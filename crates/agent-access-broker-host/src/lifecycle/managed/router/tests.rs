@@ -131,8 +131,11 @@ async fn only_a_completed_non_secret_invocation_can_finish_after_cutoff() {
 }
 
 #[tokio::test]
-async fn service_errors_preserve_protocols_and_never_infer_retry_safety() {
-    for (interrupted, expected) in [(false, "not_dispatched"), (true, "unknown")] {
+async fn only_before_routing_is_this_attempt_known_safe_to_repeat() {
+    for (dispatch, expected, safe) in [
+        (Dispatch::BeforeRouting, "not_dispatched", true),
+        (Dispatch::Interrupted, "unknown", false),
+    ] {
         for (path, format) in [
             ("/v1/invoke/fake/echo", FailureFormat::Json),
             ("/mcp", FailureFormat::Mcp),
@@ -141,7 +144,7 @@ async fn service_errors_preserve_protocols_and_never_infer_retry_safety() {
             ("/v1/applications/introspect", FailureFormat::Json),
         ] {
             let app = Router::new()
-                .fallback(move || async move { format.unavailable(interrupted) })
+                .fallback(move || async move { format.unavailable(dispatch) })
                 .layer(axum::middleware::from_fn(
                     crate::handlers::applications::protocol_error_contract,
                 ));
@@ -160,7 +163,7 @@ async fn service_errors_preserve_protocols_and_never_infer_retry_safety() {
             } else {
                 let fields = body.get("result").unwrap_or(&body);
                 assert_eq!(fields["executionState"], expected);
-                assert_eq!(fields["retrySafe"], false);
+                assert_eq!(fields["retrySafe"], safe);
             }
         }
     }

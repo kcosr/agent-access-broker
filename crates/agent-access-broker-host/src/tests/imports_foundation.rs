@@ -929,7 +929,7 @@ fn tools_import(service: &str, profile: &str) -> ImportedServiceDefinition {
 }
 
 /// Publishes a new draft import through `runtime`.
-async fn publish_draft(
+pub(super) async fn publish_draft(
     runtime: &BrokerRuntime,
     definition: ImportedServiceDefinition,
 ) -> Result<BrokerRuntime, ManagedStoreError> {

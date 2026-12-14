@@ -74,18 +74,37 @@ all its peers failed their checks.
   storage work. Healthy lightweight dependency results can be shared for
   one second. These checks cover audit, spool, credentials and a managed
   schema read.
-* A separate active check periodically opens a fresh physical connection
-  using the current database credentials and trust files. One failed
-  connection attempt cannot revoke a confirmed lease. Persistent local
-  failures withdraw readiness and can cause the process to yield ownership.
-* Before activation and after an invalidating change the Broker requires
-  a full managed integrity and key check. The active owner schedules its
-  next pass about a minute after completion on a separate reader. A pass
-  has up to ten minutes. Prior evidence expires after 675 seconds from
-  completion. A known integrity failure, approval change, key change or
-  rewrap invalidates the affected evidence immediately. Probes never start
-  these scans. Test the largest retained store over the actual network
-  and allow for scan time during activation.
+* Each new ownership term requires a successful fresh PostgreSQL login.
+  The active Broker checks again about every five seconds using the
+  current credentials and trust files. Contact evidence lasts at most
+  20 seconds. Persistent failures withdraw readiness and can cause the
+  process to yield ownership.
+* If PostgreSQL refuses a **new** connection at its limit (SQLSTATE
+  `53300`), an owner with a previously verified login on this runtime can
+  stay ready. It must still confirm its authority through the regular data
+  pool and pass the local dependency checks. The Broker continues trying
+  fresh logins. A renewal alone cannot establish readiness. A TLS,
+  authentication or other probe failure requires a successful fresh login
+  before this exception can apply again. Investigate
+  `broker_postgresql_connection_limit` even if traffic is still flowing.
+  Standbys and replacement connections may be unable to connect.
+* A new owner requires a full managed integrity and key check. The active
+  owner schedules the next pass about a minute after completion on a
+  separate reader. A pass has up to ten minutes. When the same process
+  reconfirms the same live ownership term, it repeats schema admission and
+  checks contact and local dependencies. It can reuse the last completed
+  scan of the same loaded settings and keys. A catalog-only import edit or
+  confirmed compatible patch approval also preserves that scan. It still
+  expires 675 seconds after its original completion.
+* A live configuration reload verifies the candidate's managed material
+  before publication. Only the published configuration can use that
+  result. The endpoint and login cannot change on reload, so unexpired
+  contact evidence still applies. A long reload may require a new contact
+  check. A key change, rewrap or known integrity failure requires a
+  new scan. A failed release approval requires a fresh contact and
+  authority check. Readiness requests never start full scans. Test the
+  largest retained store over the actual network and allow for scan time
+  during activation and reload.
 
 Readiness controls routing. A failed dependency check can turn it off
 while the lease is still confirmed. A request already routed to that
@@ -138,10 +157,17 @@ loss even when optional handoff is enabled.
 | Former owner returns | It must confirm its exact term or retire it. A later generation supersedes every earlier one. A returning process cannot clear its successor's lease. |
 
 The lease lasts 30 seconds. Renewal normally starts every ten seconds,
-with a five-second local safety margin. Eligible standbys usually poll
-every 4.5 to 5.5 seconds. These are internal timings. **There is no fixed
-recovery time.** In isolated exercises a clean switch took seconds and
-a site partition took tens of seconds. A long drain, database recovery,
+with a five-second local safety margin. If the renewal connection breaks,
+the owner can make one fresh attempt within the existing local deadline.
+It must lock the ownership row, verify the schema and deployment approval
+again and confirm the same unexpired term. Only a confirmed renewal extends
+the local deadline. This recovery never resubmits a business operation.
+
+Eligible standbys usually poll every 4.5 to 5.5 seconds. After retiring
+because of a local failure the former owner waits six seconds to give
+other candidates a poll before trying again. These are internal timings.
+**There is no fixed recovery time.** In isolated exercises a clean switch
+took seconds and a site partition took tens of seconds. A long drain, database recovery,
 conflicting locks, slow integrity checks or probe thresholds can add
 substantially more. Measure last successful response through first
 successful response on the actual client path.
@@ -165,6 +191,10 @@ resumption and keep saved process images out of the deployment.
   replays an operation. A command or upstream request already dispatched
   can still have effects after takeover. Database ownership cannot terminate
   a remote process or undo an external action.
+* A [Broker refusal before routing](http-api.md#unavailable-during-a-change-of-owner)
+  with `executionState: "not_dispatched"` and `retrySafe: true` covers
+  only the attempt that received that reply. Another attempt through the
+  proxy or on a previous owner may still have executed.
 * For an uncertain write, keep request IDs, inspect durable state and check
   the original host's audit and the upstream result. Use a supported
   idempotency mechanism or establish the outcome before trying again.

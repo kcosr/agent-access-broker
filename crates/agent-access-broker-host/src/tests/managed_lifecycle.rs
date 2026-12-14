@@ -43,7 +43,7 @@ async fn status(app: &Router) -> Value {
     response_json(reply).await["result"].clone()
 }
 
-struct Site {
+pub(crate) struct Site {
     config_path: PathBuf,
     id: uuid::Uuid,
     db: Database,
@@ -51,7 +51,7 @@ struct Site {
 }
 
 impl Site {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let config_path = temp_path("ownership.toml");
         let audit = temp_path("ownership.audit.sqlite");
         let token = temp_path("ownership.service-token");
@@ -68,7 +68,7 @@ impl Site {
         }
     }
 
-    async fn start(&self) -> TestBroker {
+    pub(crate) async fn start(&self) -> TestBroker {
         tokio::time::timeout(
             Duration::from_secs(40),
             TestBroker::start_with(
@@ -161,6 +161,10 @@ async fn only_an_approved_reconciled_target_is_published_and_ready() {
     let business =
         invoke_fake_project(app.clone(), "127.0.0.1:41000", "pending-denied", "TEST").await;
     assert_eq!(business.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response_json(business).await["result"],
+        serde_json::json!({"executionState": "not_dispatched", "retrySafe": true})
+    );
     drop(barrier);
     let accepted = reload.await.unwrap();
     let code = accepted.status();
@@ -168,7 +172,14 @@ async fn only_an_approved_reconciled_target_is_published_and_ready() {
     assert_eq!(code, StatusCode::OK, "{body}");
     assert!(!old.can_dispatch());
     drop(old);
-    wait_ready(&app).await;
+    let published = state.current();
+    assert!(!Arc::ptr_eq(
+        &first.readiness_cache,
+        &published.readiness_cache
+    ));
+    assert!(published.verified_material_at().unwrap() > first.verified_material_at().unwrap());
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    drop(published);
     let after = status(&app).await;
     assert_eq!(after["generation"], 2);
     assert_eq!(after["ownership"]["generation"], 1);
@@ -318,6 +329,158 @@ async fn probes_do_not_scan_encrypted_tables_and_a_failed_sweep_closes_readiness
         .unwrap();
     wait_ready(&app).await;
     assert_eq!(status(&app).await["ownership"]["generation"], 1);
+    drop((app, runtime));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn import_publication_keeps_the_verified_settings_and_keys_ready() {
+    let site = Site::new().await;
+    let hash = site.config_path.with_extension("token-key");
+    std::fs::write(
+        &hash,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([77_u8; 32]),
+    )
+    .unwrap();
+    edit_reload_config(&site.config_path, |raw| {
+        let mut config: toml::Table = toml::from_str(&raw).unwrap();
+        let imports: toml::Table = toml::from_str(&format!(
+            r#"
+[identity]
+mode = "required"
+authority = "managed"
+
+[[identity.sources]]
+name = "broker"
+type = "broker_tokens"
+header = "Authorization"
+scheme = "Bearer"
+
+[broker_tokens]
+hash_key_ref = "file:{}"
+
+[management]
+enabled = true
+
+[policy]
+authority = "managed"
+default_decision = "deny"
+
+[imports]
+enabled = true
+allowed_kinds = ["mcp_http"]
+allowed_endpoints = ["https://synthetic.invalid/mcp"]
+"#,
+            hash.display()
+        ))
+        .unwrap();
+        config.extend(imports);
+        toml::to_string(&config).unwrap()
+    });
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let state = broker.state();
+    let first = state.current();
+    let completed = first.verified_material_at().unwrap();
+    let store = first.runtime.managed_store().unwrap();
+    let permit = store.term().admit().unwrap();
+    // The import writer rechecks the actor inside its own transaction.
+    permit
+        .scope(
+            store.create_principal(
+                PrincipalWriteRequest {
+                    principal_id: "admin".into(),
+                    kind: "user".into(),
+                    role: agent_access_core::PrincipalRole::Admin,
+                    self_service_enabled: None,
+                    agent_token_issuance: Default::default(),
+                    display_name: None,
+                    email: None,
+                    external_subject: None,
+                    created_by: "test".into(),
+                },
+                &agent_access_core::ConfiguredExecutionContexts::from_config(
+                    first.runtime.config().execution_context.as_ref(),
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    permit
+        .scope(
+            state.imported_service_mutation(first.clone(), |runtime| async move {
+                let mut definition = super::imports_foundation::definition();
+                definition.adapter_kind = "mcp_http".into();
+                let draft = super::imports_foundation::publish_draft(&runtime, definition).await?;
+                Ok((draft, ()))
+            }),
+        )
+        .await
+        .unwrap();
+    let next = state.current();
+    assert!(!Arc::ptr_eq(&first, &next));
+    assert!(
+        next.runtime
+            .imported_catalog()
+            .service("observability")
+            .is_some()
+    );
+    assert_eq!(next.verified_material_at(), Some(completed));
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    drop((first, next, permit, state, app));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn same_term_recovery_keeps_the_scan_timestamp_without_an_extra_connection() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let runtime = broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    let term = store.term().clone();
+    let original = term.id();
+    let holder = agent_access_core::postgresql::test_support::test_client(site.db.config()).await;
+    // Reconnect still runs schema admission. Only the material scan can
+    // be reused. No new connection may start during the recoveries.
+    let completed = broker.state().current().verified_material_at().unwrap();
+    holder
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT 0")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .driver()
+            .probe()
+            .await
+            .unwrap_err()
+            .is_connection_limit()
+    );
+    for _ in 0..2 {
+        let old = term.admit().unwrap();
+        term.reconfirm();
+        assert!(!old.can_dispatch());
+        wait_ready(&app).await;
+        assert!(term.serving());
+        assert!(!old.can_dispatch());
+        assert!(term.admission_generation() > old.generation());
+        assert_eq!(
+            broker.state().current().verified_material_at(),
+            Some(completed)
+        );
+        assert_eq!(
+            broker.runtime().managed_store().unwrap().term().id(),
+            original
+        );
+    }
+    holder
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
+    store.driver().probe().await.unwrap();
     drop((app, runtime));
     assert!(broker.stop().await.is_clean());
 }

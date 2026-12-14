@@ -1,0 +1,133 @@
+use super::*;
+use crate::tests::{TestBroker, managed_lifecycle::Site};
+use agent_access_core::postgresql::deployment::{BuildIdentity, ReleaseAction};
+
+// Exercise the checks under real permits with private contact observations.
+// Material proofs still belong to the live configuration and key binding.
+fn observations(broker: &TestBroker) -> Published {
+    Published {
+        term: broker.runtime().managed_store().unwrap().term().clone(),
+        state: broker.state(),
+        public: axum::Router::new(),
+        gateway: None,
+        checks: Checks::default(),
+        requests: Arc::default(),
+    }
+}
+
+#[tokio::test]
+async fn recovery_cannot_extend_a_scan_or_reuse_invalidated_material() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let owner = observations(&broker);
+    let permit = owner.term.admit().unwrap();
+    let completed = owner.state.current().verified_material_at().unwrap();
+    permit.scope(owner.verify()).await.unwrap();
+    assert_eq!(
+        owner.state.current().verified_material_at(),
+        Some(completed)
+    );
+    assert!(!owner.fresh_integrity(Duration::ZERO));
+    assert!(owner.eligible());
+
+    let runtime = broker.runtime();
+    let driver = runtime.managed_store().unwrap().driver();
+    let local = owner.term.local();
+    let request = ReleaseApproval {
+        expected: DeploymentApproval::initial(&local).unwrap(),
+        candidate: agent_access_core::postgresql::deployment::LocalDeployment {
+            build: BuildIdentity::fixture(73),
+            ..(*local).clone()
+        },
+        action: ReleaseAction::AdmitBidirectionalPatchV1,
+    };
+    let approval = permit
+        .scope(owner.approve_release(driver, &request))
+        .await
+        .unwrap();
+    assert_eq!(
+        approval.admission_revision,
+        request.expected.admission_revision + 1
+    );
+    assert!(owner.eligible());
+    assert_eq!(
+        owner.state.current().verified_material_at(),
+        Some(completed)
+    );
+
+    // The same request is now stale. Reject it and require new contact
+    // before readiness, without restamping the existing material proof.
+    assert!(
+        permit
+            .scope(owner.approve_release(driver, &request))
+            .await
+            .is_err()
+    );
+    assert!(!owner.eligible());
+    permit.scope(owner.verify()).await.unwrap();
+    assert!(owner.eligible());
+    assert_eq!(
+        owner.state.current().verified_material_at(),
+        Some(completed)
+    );
+
+    let client = agent_access_core::postgresql::test_support::test_client(
+        runtime.config().postgresql.as_ref().unwrap(),
+    )
+    .await;
+    client
+        .batch_execute("CREATE TABLE main.unexpected_material (id bigint PRIMARY KEY)")
+        .await
+        .unwrap();
+    assert!(runtime.managed_integrity().await.is_err());
+    client
+        .batch_execute("DROP TABLE main.unexpected_material")
+        .await
+        .unwrap();
+    assert!(!owner.fresh_integrity(SWEEP_TTL));
+    drop((owner, permit, runtime));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn connection_limit_requires_a_verified_login_and_does_not_mask_a_bad_password() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let owner = observations(&broker);
+    let permit = owner.term.admit().unwrap();
+    let runtime = broker.runtime();
+    let pg = runtime.config().postgresql.as_ref().unwrap();
+    let client = agent_access_core::postgresql::test_support::test_client(pg).await;
+    let limited = "ALTER DATABASE broker_test CONNECTION LIMIT 0";
+    let open = "ALTER DATABASE broker_test CONNECTION LIMIT -1";
+    client.batch_execute(limited).await.unwrap();
+    assert!(permit.scope(owner.contact()).await.is_err());
+    client.batch_execute(open).await.unwrap();
+    assert!(permit.scope(owner.contact()).await.unwrap());
+    client.batch_execute(limited).await.unwrap();
+    for _ in 0..5 {
+        assert!(permit.scope(owner.contact()).await.unwrap());
+    }
+    // The old login by itself proves nothing if data-lane checks stall.
+    client
+        .batch_execute("BEGIN; LOCK TABLE main.schema_migrations IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let stalled = permit.scope(owner.contact()).await;
+    client.batch_execute("ROLLBACK").await.unwrap();
+    assert!(stalled.is_err());
+    client.batch_execute(open).await.unwrap();
+    assert!(permit.scope(owner.contact()).await.unwrap());
+    let path = pg.password_file.as_ref().unwrap();
+    let password = std::fs::read(path).unwrap();
+    std::fs::write(path, "invalid-test-password").unwrap();
+    let refused = permit.scope(owner.contact()).await;
+    std::fs::write(path, password).unwrap();
+    assert!(refused.is_err());
+    client.batch_execute(limited).await.unwrap();
+    assert!(permit.scope(owner.contact()).await.is_err());
+    client.batch_execute(open).await.unwrap();
+    assert!(permit.scope(owner.contact()).await.unwrap());
+    drop((owner, permit, runtime));
+    assert!(broker.stop().await.is_clean());
+}

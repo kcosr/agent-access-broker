@@ -376,9 +376,8 @@ impl Service {
                 .managed_store()
                 .context("missing managed store")?
                 .driver();
-            let _approval_change = active.checks.changing_approval();
             let approval = permit
-                .scope(active.term.apply_release(driver, &change))
+                .scope(active.approve_release(driver, &change))
                 .await?;
             tracing::info!(
                 event = "broker_build_approval_applied",
@@ -496,7 +495,9 @@ impl Lifecycle for Service {
         if !Arc::ptr_eq(&active.term, &term) {
             return Err(OwnershipError::Replaced);
         }
-        active.checks.invalidate();
+        // The supervisor has renewed this exact term under the writer guard.
+        // Recheck contact and dependencies. Only a completed material scan of
+        // this same published runtime can survive an admission change.
         active.verify().await
     }
 

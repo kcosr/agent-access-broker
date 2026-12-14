@@ -102,13 +102,13 @@ impl Service {
         request.headers_mut().remove("x-broker-route-check");
 
         let Some(active) = self.active.load_full() else {
-            return format.unavailable(false);
+            return format.unavailable(Dispatch::BeforeRouting);
         };
         let Some(request_lease) = active.requests.try_register() else {
-            return format.unavailable(false);
+            return format.unavailable(Dispatch::BeforeRouting);
         };
         let Ok(permit) = active.term.admit() else {
-            return format.unavailable(false);
+            return format.unavailable(Dispatch::BeforeRouting);
         };
         if readiness {
             // A probe neither initiates nor waits for a full integrity scan.
@@ -121,12 +121,12 @@ impl Service {
             {
                 Json(json!({"status": "ready"})).into_response()
             } else {
-                format.unavailable(false)
+                format.unavailable(Dispatch::BeforeRouting)
             };
         }
         let app = if gateway {
             let Some(router) = active.gateway.as_ref() else {
-                return format.unavailable(false);
+                return format.unavailable(Dispatch::BeforeRouting);
             };
             router
         } else {
@@ -136,7 +136,7 @@ impl Service {
         // Retain the exact term and cancellation handle even if the handler
         // itself is still awaiting the result when a suspension occurs.
         let Ok(transfer) = permit.start_transfer() else {
-            return format.unavailable(false);
+            return format.unavailable(Dispatch::BeforeRouting);
         };
         let mut response = permit
             .scope(app.clone().oneshot(request))
@@ -147,13 +147,13 @@ impl Service {
             Some(upstream) if upstream.belongs_to(&permit) => upstream,
             Some(_) => {
                 permit.sync_scope(|| drop(response));
-                return format.unavailable(true);
+                return format.unavailable(Dispatch::Interrupted);
             }
             None => transfer,
         };
         if !completed && !transfer.can_continue() {
             permit.sync_scope(|| drop(response));
-            return format.unavailable(true);
+            return format.unavailable(Dispatch::Interrupted);
         }
         response.map(|body| {
             Body::new(ServingBody::new(
@@ -278,16 +278,26 @@ enum FailureFormat {
     Json,
 }
 
+#[derive(Clone, Copy)]
+enum Dispatch {
+    // This Broker has not handed this attempt to a handler. No statement
+    // about an earlier attempt, a proxy retry or a different owner is implied.
+    BeforeRouting,
+    Interrupted,
+}
+
 impl FailureFormat {
-    fn unavailable(self, interrupted: bool) -> Response {
+    fn unavailable(self, dispatch: Dispatch) -> Response {
         let status = StatusCode::SERVICE_UNAVAILABLE;
-        let (execution, message) = if interrupted {
-            (
+        let (execution, retry_safe, message) = match dispatch {
+            Dispatch::BeforeRouting => {
+                ("not_dispatched", true, "Broker is not accepting new work.")
+            }
+            Dispatch::Interrupted => (
                 "unknown",
+                false,
                 "Broker operation interrupted. Check the outcome before retrying.",
-            )
-        } else {
-            ("not_dispatched", "Broker is not accepting new work.")
+            ),
         };
         let response = match self {
             Self::Readiness => (
@@ -303,7 +313,7 @@ impl FailureFormat {
             Self::Mcp => (
                 status,
                 Json(json!({
-                    "error": message, "executionState": execution, "retrySafe": false,
+                    "error": message, "executionState": execution, "retrySafe": retry_safe,
                 })),
             )
                 .into_response(),
@@ -312,7 +322,7 @@ impl FailureFormat {
                 Json(json!({
                     "decision": "error", "reasonCode": "managed_store_unavailable",
                     "error": {"message": message},
-                    "result": {"executionState": execution, "retrySafe": false}
+                    "result": {"executionState": execution, "retrySafe": retry_safe}
                 })),
             )
                 .into_response(),

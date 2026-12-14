@@ -1703,12 +1703,10 @@ impl ReloadableState {
                     if matches!(application_tokens, ApplicationTokenOutcome::Failed) {
                         return Err("application token reconciliation failed");
                     }
-                    if new_snapshot.runtime.managed_store().is_some() {
-                        new_snapshot
-                            .runtime
-                            .managed_integrity()
-                            .await
-                            .map_err(|_| "managed integrity verification failed")?;
+                    if new_snapshot.runtime.managed_store().is_some()
+                        && !new_snapshot.verify_managed_integrity().await
+                    {
+                        return Err("managed integrity verification failed");
                     }
                     let publication = self.caller_security_publication.write().await;
                     Ok((publication, application_tokens))

@@ -585,9 +585,18 @@ struct CachedReadiness {
     result: Result<(), String>,
 }
 
+// A reload builds a new cache for its own settings and loaded keys. Only
+// catalog edits clone this cache with the rest of the published snapshot.
 pub(crate) struct ReadinessCache {
     ttl: Duration,
     state: Mutex<Option<CachedReadiness>>,
+    integrity: Mutex<Option<VerifiedMaterial>>,
+}
+
+struct VerifiedMaterial {
+    completed: tokio::time::Instant,
+    term: Weak<agent_access_core::postgresql::ownership::Term>,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -601,6 +610,7 @@ impl ReadinessCache {
         Self {
             ttl,
             state: Mutex::new(None),
+            integrity: Mutex::new(None),
         }
     }
 
@@ -621,6 +631,42 @@ impl ReadinessCache {
 }
 
 impl RuntimeSnapshot {
+    /// Publish a completed check only for its original material generation.
+    /// A candidate's result becomes visible with its own snapshot, never
+    /// through the active runtime while reconciliation is still pending.
+    pub(crate) async fn verify_managed_integrity(&self) -> bool {
+        let Some(store) = self.runtime.managed_store() else {
+            return false;
+        };
+        let generation = store.integrity_generation();
+        if self.runtime.managed_integrity().await.is_err() {
+            return false;
+        }
+        let mut record = self.readiness_cache.integrity.lock().unwrap();
+        if !store.term().can_commit() || store.integrity_generation() != generation {
+            return false;
+        }
+        *record = Some(VerifiedMaterial {
+            completed: tokio::time::Instant::now(),
+            term: Arc::downgrade(store.term()),
+            generation,
+        });
+        true
+    }
+
+    pub(crate) fn verified_material_at(&self) -> Option<tokio::time::Instant> {
+        let store = self.runtime.managed_store()?;
+        let record = self.readiness_cache.integrity.lock().unwrap();
+        let proof = record.as_ref()?;
+        (proof.term.ptr_eq(&Arc::downgrade(store.term()))
+            && proof.generation == store.integrity_generation())
+        .then_some(proof.completed)
+    }
+
+    pub(crate) fn clear_verified_material(&self) {
+        self.readiness_cache.integrity.lock().unwrap().take();
+    }
+
     /// Every background pass takes fresh admission. Waiting for the next
     /// tick keeps no work registered against the serving term.
     pub(crate) async fn worker_pass<F: Future>(&self, work: F) -> Option<F::Output> {

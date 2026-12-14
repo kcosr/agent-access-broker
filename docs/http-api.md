@@ -4112,8 +4112,10 @@ process is ready for traffic. Otherwise it returns HTTP 503 with
 `{"status":"not_ready","reason":"active runtime is not ready"}`.
 Lightweight dependency results can be shared for one second. A managed
 deployment also checks the current role and admission deadline on every
-probe. Full integrity checks run independently. See
-[managed Broker availability](availability.md#route-and-monitor-traffic).
+probe. Full integrity checks run independently. Reconfirming the same term
+or publishing a catalog-only edit can reuse a valid scan of the same
+settings and keys. A configuration reload verifies its new snapshot
+before publication. See [managed Broker availability](availability.md#route-and-monitor-traffic).
 
 These endpoints are mounted only on the public listener. The optional gateway
 listener does not expose `/gateway-healthz` or `/gateway-readyz`; check gateway
@@ -4131,13 +4133,17 @@ with `Cache-Control: no-store` and the following transport error.
   "decision": "error",
   "reasonCode": "managed_store_unavailable",
   "error": { "message": "Broker is not accepting new work." },
-  "result": { "executionState": "not_dispatched", "retrySafe": false }
+  "result": { "executionState": "not_dispatched", "retrySafe": true }
 }
 ```
 
-`not_dispatched` describes this attempt only. If admission already occurred
-and the Broker cannot deliver the result, the transport error instead
-reports `result.executionState = "unknown"` and `result.retrySafe = false`.
+The Broker has not passed **this attempt** to a handler. Repeating it
+cannot duplicate an effect from this attempt, even for a write.
+`retrySafe: true` says nothing about previous attempts or separate
+requests made by a proxy. Do not replay an operation with any unresolved
+attempt. If the Broker has passed control to a handler and cannot deliver
+its result, the transport error reports `result.executionState = "unknown"`
+and `result.retrySafe = false`.
 An authorized, finalized JSON invocation result can still reach the
 caller after takeover. This exception excludes streams and actions that
 export secrets. When a stream has started the connection can close
@@ -4146,7 +4152,9 @@ without a replacement HTTP response.
 The application token, revocation and introspection endpoints keep their
 protocol error `{"error":"temporarily_unavailable"}`. The HTTP MCP
 transport returns 503 with a string `error` and top-level `executionState`
-and `retrySafe` before any JSON-RPC response. The Git gateway keeps a
+and `retrySafe` before any JSON-RPC response. The same distinction
+between a refusal before routing and an interrupted attempt applies.
+The Git gateway keeps a
 plain-text 503 message with `executionState=not_dispatched` or
 `executionState=unknown`. Health endpoints keep the responses above.
 

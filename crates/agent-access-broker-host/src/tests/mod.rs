@@ -105,7 +105,7 @@ mod lingering_close;
 mod local_identity_socket;
 mod local_login_methods;
 mod login_lockout;
-mod managed_lifecycle;
+pub(crate) mod managed_lifecycle;
 mod management_read_audit;
 mod management_service_metadata;
 mod mcp;
