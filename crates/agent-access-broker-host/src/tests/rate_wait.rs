@@ -621,6 +621,80 @@ async fn managed_limit_change_wakes_queued_requests_without_waiting_for_window_e
 }
 
 #[tokio::test]
+async fn bearer_store_outage_after_rate_wait_keeps_the_charge_without_reading_the_body() {
+    let fixture = browser_rate_fixture_with(
+        LimitsConfig {
+            invocations: InvocationLimitsConfig {
+                services: BTreeMap::from([("fake".into(), waiting_limit(1, "10s", "20s"))]),
+                ..Default::default()
+            },
+            ..test_limits()
+        },
+        |config| config.identity.sources[0].header = "Authorization".into(),
+    )
+    .await;
+    let token = &fixture.agent_tokens[0];
+    complete(pending(&fixture.app, "outage-wait-seed", token).0).await;
+    let id = "outage-wait-queued";
+    let (waiting, polls) = pending(&fixture.app, id, token);
+    queued(&fixture.app, "Authorization", token, 1).await;
+
+    // Fail Alice's token recheck, leaving the admin token usable to wake
+    // the queue without having to wait for the rate window to expire.
+    let conn = rusqlite::Connection::open(&fixture.store_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_alice_lookup BEFORE UPDATE OF last_used_at ON broker_tokens
+         WHEN OLD.principal_id = 'alice' BEGIN SELECT RAISE(ABORT, 'private-alice-lookup'); END;",
+    )
+    .unwrap();
+    let changed = authed_json_request(
+        fixture.app.clone(),
+        Method::PUT,
+        "/v1/admin/principals/alice/service-limits/fake",
+        "outage-wait-raise",
+        "Authorization",
+        format!("Bearer {}", fixture.admin_token),
+        Some(r#"{"requests":3,"windowSeconds":10}"#),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    drop(changed);
+    let response = tokio::time::timeout(WAIT_BOUND, waiting)
+        .await
+        .expect("the managed update should wake the queued invocation")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response_json(response).await;
+    assert_eq!(body["service"], "broker");
+    assert_eq!(body["action"], "request.admit");
+    assert_eq!(body["decision"], "error");
+    assert_eq!(body["reasonCode"], "identity_unavailable");
+    assert!(body.get("result").is_none());
+    assert!(!body.to_string().contains("private-alice-lookup"));
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    let records = require_audit_request(&fixture.audit_path, id, "fake", "echo");
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["brokerRequestId"], body["brokerRequestId"]);
+    assert_eq!(record["principal"], "unknown");
+    assert_eq!(record["decision"], "error");
+    assert_eq!(record["reasonCode"], "identity_unavailable");
+    assert_eq!(record["providerAudit"]["admission"]["waited"], true);
+    assert_eq!(record["providerAudit"]["admission"]["outcome"], "admitted");
+    assert!(record.get("matchedGrant").is_none());
+    assert!(record.get("identitySource").is_none());
+    assert!(!record.to_string().contains("private-alice-lookup"));
+
+    conn.execute_batch("DROP TRIGGER fail_alice_lookup")
+        .unwrap();
+    let after = detail(&fixture.app, "Authorization", token).await;
+    assert_eq!(after["limits"]["invocations"]["countedRequests"], 2);
+    assert_eq!(after["limits"]["invocations"]["queuedRequests"], 0);
+    complete(pending(&fixture.app, "outage-wait-recovered", token).0).await;
+}
+
+#[tokio::test]
 async fn anonymous_detail_omits_live_limits_without_allocating_rate_state() {
     let fixture = fixture("1s", "2s", |config| {
         config

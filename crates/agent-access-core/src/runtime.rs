@@ -8292,6 +8292,9 @@ impl BrokerTokensSource {
                     IdentityFailure::PrincipalRequired
                 }
                 ManagedStoreError::PrincipalDisabled => IdentityFailure::PrincipalDisabled,
+                // As with browser cookies, failed storage or key operations
+                // cannot establish whether the presented credential is valid.
+                error if error.reason_code().http_status() >= 500 => IdentityFailure::Unavailable,
                 _ => IdentityFailure::Invalid,
             })?;
         let token_class = identity.token_class;

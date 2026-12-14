@@ -665,11 +665,12 @@ pub(crate) async fn handle(
     {
         Ok(Ok(Ok(resolved))) if resolved.identity.authenticated => resolved,
         result => {
+            let error = match result {
+                Ok(Ok(Err(error))) => error,
+                Ok(Ok(Ok(_))) => IdentityFailure::Required,
+                _ => IdentityFailure::Unavailable,
+            };
             if ingress.is_username() {
-                let error = match result {
-                    Ok(Ok(Err(error))) => error,
-                    _ => IdentityFailure::Unavailable,
-                };
                 return crate::router::admission_failure_response(
                     &state,
                     snapshot,
@@ -690,6 +691,11 @@ pub(crate) async fn handle(
             .await
             {
                 return common::envelope_response(*response).into_response();
+            }
+            // Keep the generic bearer challenge for rejected credentials only.
+            // An unavailable store, failed worker or timeout cannot establish that.
+            if error == IdentityFailure::Unavailable {
+                return failure_response(error);
             }
             return failure(
                 StatusCode::UNAUTHORIZED,

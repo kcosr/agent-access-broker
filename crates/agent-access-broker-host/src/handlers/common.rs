@@ -253,7 +253,7 @@ pub(crate) async fn revalidate_after_admission(
     let recheck = crate::admission::identity_work(guard, recheck);
     let identity = match deadline {
         Some(deadline) => match tokio::time::timeout_at(deadline.at, recheck).await {
-            Ok(identity) if tokio::time::Instant::now() < deadline.at => identity.unwrap_or(Err(agent_access_core::IdentityFailure::Invalid)),
+            Ok(identity) if tokio::time::Instant::now() < deadline.at => identity.unwrap_or(Err(agent_access_core::IdentityFailure::Unavailable)),
             _ => {
                 let error = match deadline.kind {
                     agent_access_core::InvocationDeadlineKind::Operation => agent_access_provider::ProviderError::error(
@@ -266,7 +266,7 @@ pub(crate) async fn revalidate_after_admission(
                 return Err(Box::new(snapshot.runtime.governed_operation_error_response(context, error).await));
             }
         },
-        None => recheck.await.unwrap_or(Err(agent_access_core::IdentityFailure::Invalid)),
+        None => recheck.await.unwrap_or(Err(agent_access_core::IdentityFailure::Unavailable)),
     }.and_then(|identity| {
         if identity.principal == context.operation.identity.principal { Ok(identity) }
         else { Err(agent_access_core::IdentityFailure::Invalid) }
@@ -468,7 +468,7 @@ pub(crate) async fn resolve_identity_pending_pinned(
         })
     })
     .await
-    .unwrap_or(Err(agent_access_core::IdentityFailure::Invalid))?;
+    .unwrap_or(Err(agent_access_core::IdentityFailure::Unavailable))?;
     let reloadable = state.reloadable.clone();
     let pin = admitted.proof.map(|proof| crate::mcp::IdentityPin {
         caller_security_epoch: admission
@@ -545,7 +545,7 @@ pub(crate) async fn resolve_identity_without_renewal(
         span.in_scope(|| snapshot.runtime.resolve_identity(&headers))
     })
     .await
-    .unwrap_or(Err(agent_access_core::IdentityFailure::Invalid))
+    .unwrap_or(Err(agent_access_core::IdentityFailure::Unavailable))
 }
 
 pub(crate) fn request_id_from_headers(

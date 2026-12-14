@@ -517,6 +517,13 @@ trailer rejection is HTTP 400 JSON
 ID and no Bearer challenge. Username mode returns the reserved
 `identity_assertion_invalid` admission envelope. No trailer can supply identity.
 
+If the Broker cannot verify a managed bearer token at intake or during
+a pre-protocol recheck, HTTP MCP returns 503 without a Bearer challenge.
+The client can keep the credential and retry with a still-live session after
+recovery. If the tool request has already entered the MCP stream, a failed
+final identity check returns a tool error with `broker` / `request.admit`
+and `identity_unavailable`, before dispatch.
+
 Username failures before MCP handling use the canonical Broker JSON admission
 envelope and outer 400/401/403/503 status. They use no-store and add a Bearer
 challenge only for 401. Final tool-admission failures carry the same reserved

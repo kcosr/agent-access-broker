@@ -1103,6 +1103,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- When the [identity store is unavailable](docs/http-api.md#broker-token-and-browser-session-availability),
+  the Broker returns 503 and preserves the browser session cookie. HTTP MCP
+  and gateway clients can also reuse valid credentials after recovery.
+  ([#166](https://github.com/kcosr/agent-access-broker/pull/166))
+
 - Broker token checks now report and authorize group memberships from the
   same observation. A failed membership or renewal lookup leaves the token's
   last-used time unchanged. See [Broker tokens](docs/database.md#broker-tokens).

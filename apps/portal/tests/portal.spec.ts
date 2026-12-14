@@ -2057,6 +2057,48 @@ test("local browser login supports administration, self-service credentials, tok
   expect(pageErrors).toEqual([]);
 });
 
+test("an identity store outage keeps the signed-in account and Retry reuses its cookie", async ({ page }) => {
+  await signInAsAdmin(page);
+  await page.goto(`${baseUrl}/ui/account`);
+  const currentPassword = page.getByLabel("Current password", { exact: true });
+  await currentPassword.fill(updatedAdminPassword);
+  await page.getByLabel("New password", { exact: true }).fill("unused-new-password");
+  await page.getByLabel("Confirm new password", { exact: true }).fill("unused-new-password");
+  const sessionCookie = async () => (await page.context().cookies(baseUrl + "/v1/auth/session"))
+    .find(cookie => cookie.name === "aab_session")?.value;
+  const original = await sessionCookie();
+  expect(Boolean(original)).toBe(true);
+
+  // Fail the use record written by the real Broker on each token lookup.
+  const { DatabaseSync } = await import("node:sqlite");
+  const store = new DatabaseSync(path.join(tempDir, "managed-store.sqlite3"), { timeout: 5_000 });
+  try {
+    store.exec(`CREATE TRIGGER fail_session_lookup BEFORE UPDATE OF last_used_at ON broker_tokens
+                BEGIN SELECT RAISE(ABORT, 'synthetic lookup failure'); END;`);
+    const change = page.waitForResponse(baseUrl + "/v1/auth/local/password/change");
+    await page.getByRole("button", { name: "Update password", exact: true }).click();
+    expect((await change).status()).toBe(503);
+    await expect(page.locator("form").getByRole("alert")).toContainText("identity_unavailable");
+    await expect(currentPassword).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toHaveCount(0);
+
+    const probe = page.waitForResponse(baseUrl + "/v1/auth/session");
+    await page.reload();
+    expect((await probe).status()).toBe(503);
+    await expect(page.getByText("Couldn’t connect to the broker", { exact: true })).toBeVisible();
+    expect(await sessionCookie() === original).toBe(true);
+  } finally {
+    store.exec("DROP TRIGGER IF EXISTS fail_session_lookup");
+    store.close();
+  }
+
+  const recovered = page.waitForResponse(baseUrl + "/v1/auth/session");
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  expect((await recovered).status()).toBe(200);
+  await expect(currentPassword).toBeVisible();
+  expect(await sessionCookie() === original).toBe(true);
+});
+
 test("principal Limits distinguish default, service, and override sources", async ({ page }) => {
   const pageErrors = watchPageErrors(page);
   await signInAsAdmin(page);
