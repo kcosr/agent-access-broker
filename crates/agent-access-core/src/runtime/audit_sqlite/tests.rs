@@ -218,7 +218,7 @@ fn baseline_checksum_is_the_sha256_of_the_baseline_sql() {
 
 use super::super::tests::{
     CapturedEvents, EventCaptureLayer, TEST_NODE_ID, base_fake_config, install_audit_writer_hook,
-    temp_path, test_audit_record, test_audit_sink_lock, test_limits,
+    temp_path, test_audit_record, test_audit_sink_lock, test_limits, wait_for_health,
 };
 use super::super::{
     AuditRecord, AuditRuntimeRegistry, AuditSink, AuditWriterTestEventKind, BrokerRuntime,
@@ -1309,18 +1309,6 @@ fn prepared_bytes_on(record: &AuditRecord, node_id: &str) -> usize {
     PreparedRow::prepare(&StampedAuditRecord::new(record.clone(), node_id))
         .unwrap()
         .prepared_bytes()
-}
-
-async fn wait_for_health(sink: &AuditSink, expected: AuditFailureSet) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while recorded(sink) != expected {
-        assert!(
-            Instant::now() < deadline,
-            "health stayed {:?}, expected {expected:?}",
-            recorded(sink)
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 }
 
 async fn append_many(sink: &AuditSink, records: impl IntoIterator<Item = AuditRecord>) {

@@ -1074,6 +1074,19 @@ async fn shared_writer_records_batch_health_before_acknowledging_its_records() {
     assert_eq!(appended_ids.lock().unwrap().len(), 3);
 }
 
+pub(super) async fn wait_for_health(sink: &AuditSink, expected: AuditFailureSet) {
+    let recorded = || sink.writer.as_ref().unwrap().health.recorded();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while recorded() != expected {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health stayed {:?}, expected {expected:?}",
+            recorded()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_jsonl_probe_adds_probe_without_replacing_prune() {
@@ -1093,6 +1106,9 @@ async fn failed_jsonl_probe_adds_probe_without_replacing_prune() {
     let writer = sink.writer.as_ref().unwrap();
 
     sink.append_required(test_audit_record()).await.unwrap();
+    // The append acknowledgement precedes idle maintenance. A probe
+    // queued immediately can run before pruning has even started.
+    wait_for_health(&sink, AuditFailureSet::of(&[AuditFailureClass::Prune])).await;
     fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(sink.check_writable().await.is_err());
     assert_eq!(
