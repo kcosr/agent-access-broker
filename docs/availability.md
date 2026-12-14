@@ -124,9 +124,11 @@ Token and personal credential `lastUsedAt` values are approximate for
 snapshot hits. Broker combines reports in a bounded, in-memory queue and
 normally updates an active record at most once per five minutes. It
 checks the exact credential version before writing. Contention, outages,
-queue pressure, shutdown or takeover can lose a report. A reporting
-failure does not fail the original request. Use the local audit stream
-for individual operations. Usage reporting does not advance the snapshot
+queue pressure, shutdown or takeover can lose a report. The worker gives
+each batch half a second. It discards failed reports and lets the next
+use submit a fresh timestamp. A reporting failure does not fail the
+original request. Use the local audit stream for individual operations.
+Usage reporting does not advance the snapshot
 revision or change the expiry and rotation rules for application grants.
 
 ## Route and monitor traffic

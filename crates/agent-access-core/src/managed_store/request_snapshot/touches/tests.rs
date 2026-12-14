@@ -253,19 +253,19 @@ async fn exact_interval_and_monotonicity_survive_restart_and_imported_offsets() 
     let end = start + chrono::Duration::minutes(5);
     let before = end - chrono::Duration::nanoseconds(1);
     let summary = f.report(before).await;
-    assert_eq!(summary.skipped, 0);
+    assert_eq!(summary.skipped(), 0);
     assert_eq!(summary.cooldowns.len(), 2);
     assert!(
         summary
             .cooldowns
             .iter()
-            .all(|(_, left)| *left == Duration::from_nanos(1))
+            .all(|left| *left == Some(Duration::from_nanos(1)))
     );
     assert_eq!(f.stamps().await, both);
-    assert_eq!(f.report(end).await.cooldowns.len(), 0);
+    assert_eq!(f.report(end).await.cooldowns, vec![Some(COOLDOWN); 2]);
     let advanced = (Some(end.to_rfc3339()), Some(end.to_rfc3339()));
     assert_eq!(f.stamps().await, advanced);
-    assert_eq!(f.report(start).await.cooldowns.len(), 2);
+    assert_eq!(f.report(start).await.cooldowns, vec![Some(COOLDOWN); 2]);
     assert_eq!(f.stamps().await, advanced);
 }
 
@@ -298,7 +298,7 @@ async fn stale_rotated_material_and_ineligible_tokens_cannot_be_touched() {
         f.db.batch_execute(&format!("UPDATE broker_tokens SET {change}"))
             .await
             .unwrap();
-        assert_eq!(f.report(Utc::now()).await.skipped, 2, "{change}");
+        assert_eq!(f.report(Utc::now()).await.skipped(), 2, "{change}");
         f.db.batch_execute("UPDATE broker_tokens SET paused_at=NULL,paused_by=NULL,revoked_at=NULL,revoked_by=NULL,
                            token_class='agent_invoke',application_access_id=NULL,expires_at=NULL").await.unwrap();
     }
@@ -308,13 +308,13 @@ async fn stale_rotated_material_and_ineligible_tokens_cannot_be_touched() {
     reports[1].key.version = Some(version.into());
     let generation = f.store.term().admission_generation();
     let summary = write(&f.store, generation, &reports[1..]).await.unwrap();
-    assert_eq!(summary.skipped, 0);
+    assert_eq!(summary.skipped(), 0);
     assert_eq!(f.stamps().await, (None, Some(now.to_rfc3339())));
     f.db.batch_execute("UPDATE credentials SET status='disabled',last_used_at=NULL")
         .await
         .unwrap();
     let summary = write(&f.store, generation, &reports[1..]).await.unwrap();
-    assert_eq!(summary.skipped, 1);
+    assert_eq!(summary.skipped(), 1);
     f.db.batch_execute(
         "UPDATE credentials SET status='active';
          UPDATE principals SET status='disabled' WHERE principal_id='alice'",
@@ -322,7 +322,7 @@ async fn stale_rotated_material_and_ineligible_tokens_cannot_be_touched() {
     .await
     .unwrap();
     let summary = write(&f.store, generation, &reports).await.unwrap();
-    assert_eq!(summary.skipped, 2);
+    assert_eq!(summary.skipped(), 2);
     assert_eq!(f.stamps().await, (None, None));
 }
 
@@ -335,7 +335,7 @@ async fn busy_rows_skip_without_waiting_and_later_live_use_wins() {
         .await
         .unwrap();
     let now = Utc::now();
-    assert_eq!(f.report(now).await.skipped, 1);
+    assert_eq!(f.report(now).await.skipped(), 1);
     assert_eq!(f.stamps().await, (None, Some(now.to_rfc3339())));
     let later = now + chrono::Duration::seconds(2);
     f.db.execute(
@@ -345,7 +345,7 @@ async fn busy_rows_skip_without_waiting_and_later_live_use_wins() {
     .await
     .unwrap();
     f.db.batch_execute("COMMIT").await.unwrap();
-    assert_eq!(f.report(now).await.cooldowns.len(), 2);
+    assert_eq!(f.report(now).await.cooldowns, vec![Some(COOLDOWN); 2]);
     assert_eq!(
         f.stamps().await,
         (Some(later.to_rfc3339()), Some(now.to_rfc3339()))
@@ -456,14 +456,14 @@ async fn flush_is_bounded_and_writes_only_matching_rows_in_a_mixed_batch() {
     let (generation, batch) = f.queue().take(f.store.term()).unwrap();
     assert_eq!(batch.len(), MAX_BATCH);
     let result = write(&f.store, generation, &batch).await.unwrap();
-    assert_eq!(result.skipped, MAX_BATCH / 2 - 1);
+    assert_eq!(result.skipped(), MAX_BATCH / 2 - 1);
     let (_, remainder) = f.queue().take(f.store.term()).unwrap();
     assert_eq!(remainder.len(), 1);
     assert_eq!(
         write(&f.store, generation, &remainder)
             .await
             .unwrap()
-            .skipped,
+            .skipped(),
         1
     );
     assert!(f.queue().take(f.store.term()).is_none());
@@ -531,4 +531,89 @@ async fn selected_material_checks_snapshot_time_when_wall_time_still_allows_it()
                 .await;
         })
         .await;
+}
+
+#[tokio::test]
+async fn a_slow_guard_discards_only_the_batch_and_allows_a_fresh_use() {
+    let f = Fixture::new().await;
+    let blocker = f.store.begin(Class::Exclusive).await.unwrap();
+    let epoch = f.store.driver().pool_epoch();
+    f.queue().token(&f.token.record.token_id);
+    f.queue().credential(&f.credential, &f.version);
+    let worker = f.start();
+    crate::managed_store::tests::wait_for_contender(&blocker).await;
+    timeout(Duration::from_secs(3), async {
+        while f.queue().dropped() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.queue().dropped(), 2);
+    assert_eq!(f.store.driver().pool_epoch(), epoch);
+    blocker.rollback().await.unwrap();
+    assert_eq!(f.stamps().await, (None, None));
+    assert!(f.queue().take(f.store.term()).is_none());
+    f.queue().token(&f.token.record.token_id);
+    f.queue().credential(&f.credential, &f.version);
+    timeout(Duration::from_secs(3), async {
+        while !matches!(f.stamps().await, (Some(_), Some(_))) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn only_the_skipped_row_accepts_a_new_report_in_the_same_window() {
+    let f = Fixture::new().await;
+    f.db.batch_execute("BEGIN; SELECT token_id FROM broker_tokens FOR UPDATE")
+        .await
+        .unwrap();
+    f.queue().token(&f.token.record.token_id);
+    f.queue().credential(&f.credential, &f.version);
+    let (generation, batch) = f.queue().take(f.store.term()).unwrap();
+    let summary = write(&f.store, generation, &batch).await.unwrap();
+    assert_eq!(summary.cooldowns, [None, Some(COOLDOWN)]);
+    f.db.batch_execute("ROLLBACK").await.unwrap();
+    f.queue().finish(generation, &batch, Some(summary));
+    assert_eq!(f.queue().dropped(), 1);
+    f.queue().token(&f.token.record.token_id);
+    f.queue().credential(&f.credential, &f.version);
+    let (_, retry) = f.queue().take(f.store.term()).unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].key.id.as_ref(), f.token.record.token_id);
+    assert!(retry[0].key.version.is_none());
+}
+
+#[test]
+fn late_batch_cannot_clear_a_newer_suppression_window() {
+    let touches = Touches::default();
+    let key = Key {
+        id: "original".into(),
+        version: None,
+    };
+    let start = Instant::now();
+    let report = |accepted| Report {
+        key: key.clone(),
+        accepted,
+        used_at: Utc::now(),
+    };
+    let old = report(start);
+    let later = report(start + COOLDOWN);
+    {
+        let mut queue = touches.queue.lock().unwrap();
+        queue.generation = Some(7);
+        assert!(queue.push(report(old.accepted)));
+        queue.pending.clear();
+        assert!(queue.push(report(later.accepted)));
+    }
+    touches.finish(7, &[old], None);
+    touches.finish(6, &[later], None);
+    let queue = touches.queue.lock().unwrap();
+    assert_eq!(queue.recent[&key].until, start + 2 * COOLDOWN);
+    assert_eq!(queue.pending.len(), 1);
 }

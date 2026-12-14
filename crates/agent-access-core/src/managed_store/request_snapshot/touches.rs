@@ -215,26 +215,32 @@ impl Touches {
                 }
             };
             worker.in_flight = 0;
-            match result {
-                Err(_) => self.discard(batch.len()),
-                Ok(summary) => {
-                    self.discard(summary.skipped);
-                    // A recent live use may have happened before the local
-                    // suppression window started. Honor its earlier deadline.
-                    let mut queue = self.queue.lock().expect("usage queue");
-                    if queue.generation == Some(generation) {
-                        for (index, remaining) in summary.cooldowns {
-                            let report = &batch[index];
-                            if let Some(window) = queue.recent.get_mut(&report.key)
-                                && window.accepted == report.accepted
-                            {
-                                window.until = report.accepted + remaining;
-                            }
-                        }
-                    }
+            self.finish(generation, &batch, result.ok());
+        }
+    }
+
+    fn finish(&self, generation: u64, batch: &[Report], summary: Option<Summary>) {
+        let mut queue = self.queue.lock().expect("usage queue");
+        if queue.generation == Some(generation) {
+            for (index, report) in batch.iter().enumerate() {
+                let Some(window) = queue.recent.get_mut(&report.key) else {
+                    continue;
+                };
+                if window.accepted != report.accepted {
+                    continue;
+                }
+                if let Some(remaining) = summary.as_ref().and_then(|s| s.cooldowns[index]) {
+                    // A live use can have started the interval earlier.
+                    window.until = report.accepted + remaining;
+                } else {
+                    // Drop this report. A new use may submit a fresh one
+                    // even if this batch timed out or skipped a busy row.
+                    queue.recent.remove(&report.key);
                 }
             }
         }
+        drop(queue);
+        self.discard(summary.as_ref().map_or(batch.len(), Summary::skipped));
     }
 }
 
@@ -256,8 +262,17 @@ fn serving(term: &Term, generation: u64) -> bool {
 }
 
 struct Summary {
-    skipped: usize,
-    cooldowns: Vec<(usize, Duration)>,
+    // Indexed by report. None means this record was skipped.
+    cooldowns: Vec<Option<Duration>>,
+}
+
+impl Summary {
+    fn skipped(&self) -> usize {
+        self.cooldowns
+            .iter()
+            .filter(|window| window.is_none())
+            .count()
+    }
 }
 
 async fn write(
@@ -265,14 +280,26 @@ async fn write(
     generation: u64,
     batch: &[Report],
 ) -> Result<Summary, ManagedStoreError> {
+    // This is the queue's own time budget. Cancelling the batch discards
+    // its checkout. A busy writer is no evidence of a broken connection
+    // to the primary and must not invalidate the other pools.
+    let deadline = Instant::now() + BUDGET;
+    tokio::time::timeout_at(deadline, write_until(store, generation, batch, deadline))
+        .await
+        .map_err(|_| ManagedStoreError::Unavailable("usage reporting timed out".into()))?
+}
+
+async fn write_until(
+    store: &ManagedStore,
+    generation: u64,
+    batch: &[Report],
+    deadline: Instant,
+) -> Result<Summary, ManagedStoreError> {
     let permit = store.term().admit()?;
     if permit.generation() != generation || !permit.can_dispatch() {
         return Err(ManagedStoreError::StaleOwner);
     }
-    let tx = store
-        .driver()
-        .begin_until(Class::Usage, Instant::now() + BUDGET)
-        .await?;
+    let tx = store.driver().begin(Class::Usage).await?;
     let result = async {
         permit.check(&tx).await?;
         if !permit.can_dispatch() {
@@ -285,7 +312,8 @@ async fn write(
         Ok(summary) if permit.can_dispatch() => {
             // A draining owner may complete regular work. It must not start
             // a usage COMMIT in that grace period. Never retry lost replies.
-            tx.commit_if(|| permit.can_dispatch()).await?;
+            tx.commit_if(|| permit.can_dispatch() && Instant::now() < deadline)
+                .await?;
             Ok(summary)
         }
         failed => {
@@ -367,8 +395,7 @@ async fn stamp(
         .await?;
     let mut stamps = vec![None; batch.len()];
     let mut summary = Summary {
-        skipped: batch.len(),
-        cooldowns: Vec::new(),
+        cooldowns: vec![None; batch.len()],
     };
     let mut changes = 0i64;
     let now = Utc::now();
@@ -399,13 +426,12 @@ async fn stamp(
             if age <= chrono::Duration::zero() || (!replaced && age < chrono::Duration::minutes(5))
             {
                 let remaining = COOLDOWN.saturating_sub(age.to_std().unwrap_or_default());
-                summary.cooldowns.push((index, remaining));
-                summary.skipped -= 1;
+                summary.cooldowns[index] = Some(remaining);
                 continue;
             }
         }
         stamps[index] = Some(report.used_at.to_rfc3339());
-        summary.skipped -= 1;
+        summary.cooldowns[index] = Some(COOLDOWN);
         changes += 1;
     }
     if changes != 0 {
