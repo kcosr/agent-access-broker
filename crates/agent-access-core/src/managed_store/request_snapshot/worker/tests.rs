@@ -223,7 +223,19 @@ async fn poll_between_narrow_writes_keeps_clean_keys_and_rebuilds_the_dirty_view
     let before = published(&store).unwrap();
     change_limit(&store, "gitlab").await;
     let sampled = loader::poll(store.driver()).await.unwrap();
-    change_limit(&store, "gitlab").await;
+    // A second admin upsert would resample updated_at. Exercise an exact
+    // no-op even when this test crosses a wall-clock second.
+    let affected = store
+        .pg_client()
+        .await
+        .execute(
+            "UPDATE main.principal_service_limits SET requests = requests
+              WHERE principal_id = 'alice' AND service = 'gitlab'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(affected, 1);
     assert_eq!(loader::poll(store.driver()).await.unwrap(), sampled);
     change_limit(&store, "jira").await;
     let latest = loader::poll(store.driver()).await.unwrap();
