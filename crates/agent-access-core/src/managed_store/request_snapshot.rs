@@ -150,6 +150,9 @@ impl Cache {
         }
         state.epoch += 1;
         state.pending = Some((id, revision));
+        // A cancelled commit may never reach settle. Wake the worker so
+        // it can order receipt recovery behind the writer in that case.
+        self.wake.notify_one();
         if let Some(view) = &mut state.view
             && !view.invalidate(change)
         {

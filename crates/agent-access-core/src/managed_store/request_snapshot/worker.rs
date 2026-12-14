@@ -27,14 +27,16 @@ impl StorageScope {
     /// The last successful local preflight determines eligibility for
     /// staging, never for serving. A changed target cancels the old reader.
     pub fn stage_request_snapshots(&self, local: Option<Arc<LocalDeployment>>) {
+        let mut previous = None;
         self.standby.target.send_if_modified(|current| {
             if *current == local {
                 return false;
             }
             *current = local;
-            self.standby.candidate.lock().unwrap().take();
+            previous = self.standby.candidate.lock().unwrap().take();
             true
         });
+        drop(previous);
     }
 
     /// Run alongside the process listener. A slow or failed standby read
@@ -102,7 +104,9 @@ impl StorageScope {
         let target = self.standby.target.borrow();
         if target.as_ref().is_some_and(|t| Arc::ptr_eq(t, &local)) {
             report("standby", &records);
-            *self.standby.candidate.lock().unwrap() = Some(records);
+            let previous = self.standby.candidate.lock().unwrap().replace(records);
+            drop(target);
+            drop(previous);
         }
         Ok(true)
     }
@@ -219,10 +223,11 @@ impl ManagedStore {
             .lock()
             .expect("credential proofs")
             .register_view(&records);
-        state.epoch += 1;
+        let generation = epoch + 1;
+        state.epoch = generation;
         state.latest = Some(records.revision);
         let previous = state.view.replace(View {
-            generation: epoch,
+            generation,
             records,
             proofs,
             admission: permit.generation(),
@@ -255,24 +260,21 @@ impl ManagedStore {
             interval_seconds = interval.as_secs()
         );
         loop {
-            let requested = if delay.is_zero() {
-                false
-            } else {
+            if !delay.is_zero() {
                 tokio::select! {
-                    _=self.term().republished() => false,
+                    _=self.term().republished() => (),
                     _=cache.wake.notified() => {
                         // Combine short bursts, including consecutive rewrap pages.
                         sleep(Span::from_millis(40)).await;
-                        true
                     }
-                    _=sleep(delay)=>false,
+                    _=sleep(delay)=>(),
                 }
-            };
+            }
             if !self.term().serving() {
                 delay = Span::from_millis(250);
                 continue;
             }
-            let result = self.check_snapshot(requested).await;
+            let result = self.check_snapshot().await;
             match result {
                 Ok(()) => {
                     last_success = Some(Elapsed::now());
@@ -325,67 +327,57 @@ impl ManagedStore {
         }
     }
 
-    async fn check_snapshot(&self, requested: bool) -> Result<()> {
+    async fn check_snapshot(&self) -> Result<()> {
         let cache = &self.binding.requests;
-        let (pending, epoch, expected, refresh) = {
+        let expected = {
             let state = cache.state.lock().expect("request snapshot");
-            let current = state.view.as_ref().filter(|v| {
-                v.admission == self.term().admission_generation()
+            state.latest.filter(|_| state.pending.is_none())
+        };
+        if let Some(expected) = expected {
+            let observed = loader::poll(self.driver()).await?;
+            if observed != expected {
+                cache.observe_poll(expected, observed);
+            }
+        }
+        // Re-evaluate *after* the poll. A known revision can still need a
+        // full read after a local edit, a reload or the refresh deadline.
+        let pending = {
+            let state = cache.state.lock().expect("request snapshot");
+            if state.view.as_ref().is_some_and(|v| {
+                v.generation == state.epoch
+                    && v.admission == self.term().admission_generation()
                     && v.age.elapsed() < v.refresh_at
-                    && v.dirty_tokens.is_empty()
-                    && v.dirty_material.is_empty()
-                    && v.dirty_limits.is_empty()
-            });
-            (
-                state.pending.is_some(),
-                state.epoch,
-                state.latest,
-                current.is_none() || requested,
-            )
+            }) {
+                return Ok(());
+            }
+            state.pending.is_some()
         };
         if pending {
             // Resolve a canceled or uncertain commit even in the absence of
             // a subsequent business write. Acquiring the guard orders us
             // after the last possible commit of the previous transaction.
             self.begin(Class::Exclusive).await?.rollback().await?;
-        } else if let Some(expected) = expected {
-            let observed = loader::poll(self.driver()).await?;
-            if observed == expected {
-                if !refresh {
-                    return Ok(());
-                }
-                return self.refresh_request_snapshot().await;
-            }
-            if !cache.observe_poll(epoch, expected, observed) {
-                return Ok(());
-            }
         }
         self.refresh_request_snapshot().await
     }
 }
 
 impl Cache {
-    // A narrow or rolled-back mutation may have advanced the local
-    // epoch without accounting for the revision observed during this
-    // poll. Only preserve a concurrent publication or a known change.
-    fn observe_poll(&self, epoch: u64, expected: Revision, observed: Revision) -> bool {
+    // A poll can sample an intermediate revision while ordered local
+    // commits advance latest again. Each writer already checked the
+    // preceding revision and invalidated the affected keys. Conversely,
+    // an epoch change alone (e.g. a rollback) cannot explain drift.
+    fn observe_poll(&self, expected: Revision, observed: Revision) -> bool {
         let mut state = self.state.lock().expect("request snapshot");
-        if state.latest == Some(observed)
-            || state
-                .pending
-                .is_some_and(|(_, revision)| revision == observed)
+        if state.latest.is_some_and(|latest| {
+            latest == observed || (latest != expected && latest.number >= observed.number)
+        }) || state
+            .pending
+            .is_some_and(|(_, revision)| revision == observed)
         {
             return false;
         }
-        if state.epoch != epoch {
-            if state.latest != Some(expected)
-                && state.view.as_ref().is_none_or(|v| v.revision != expected)
-            {
-                return false;
-            }
-        } else {
-            state.latest = Some(observed);
-        }
+        state.latest = Some(observed);
         state.epoch += 1;
         let previous = state.view.take();
         drop(state);

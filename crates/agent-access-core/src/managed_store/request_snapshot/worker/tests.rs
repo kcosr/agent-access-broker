@@ -52,7 +52,7 @@ async fn unchanged_standby_is_adopted_once_and_late_loads_cannot_cross_the_claim
     // Finish an already obsolete standby pass, with the same settings.
     store.scope.stage_once(store.term().local()).await.unwrap();
     assert!(store.scope.standby.candidate.lock().unwrap().is_none());
-    store.check_snapshot(false).await.unwrap();
+    store.check_snapshot().await.unwrap();
     assert!(Arc::ptr_eq(&published(&store).unwrap(), &candidate));
 }
 
@@ -65,12 +65,12 @@ async fn matching_counter_with_a_new_tag_rejects_staged_rows_and_reloads_the_ser
     db.batch_execute(replace).await.unwrap();
     store.activate_request_snapshot().await;
     assert!(published(&store).is_none());
-    store.check_snapshot(false).await.unwrap();
+    store.check_snapshot().await.unwrap();
     let current = published(&store).unwrap();
     assert_eq!(current.revision.number, candidate.revision.number);
     assert_ne!(current.revision.tag, candidate.revision.tag);
     db.batch_execute(replace).await.unwrap();
-    store.check_snapshot(false).await.unwrap();
+    store.check_snapshot().await.unwrap();
     assert_ne!(published(&store).unwrap().revision, current.revision);
 }
 
@@ -94,7 +94,7 @@ async fn expiry_is_measured_from_loading_even_if_the_same_revision_is_polled() {
         Arc::get_mut(&mut view.records).unwrap().age = old;
     }
     assert!(published(&store).is_none());
-    store.check_snapshot(false).await.unwrap();
+    store.check_snapshot().await.unwrap();
     assert_eq!(published(&store).unwrap().revision, revision);
 }
 
@@ -112,7 +112,7 @@ async fn edits_during_loading_invalidate_only_the_known_key_and_forbid_old_publi
         Some(true)
     );
     assert!(store.publish_snapshot(pre_write, epoch, &permit).is_err());
-    store.check_snapshot(false).await.unwrap();
+    store.check_snapshot().await.unwrap();
     let loaded = published(&store).unwrap();
     assert_eq!(loaded.limits[&key].requests, 4);
 
@@ -135,7 +135,7 @@ async fn edits_during_loading_invalidate_only_the_known_key_and_forbid_old_publi
         .await
         .unwrap();
     assert!(published(&store).is_none());
-    store.check_snapshot(false).await.unwrap();
+    store.check_snapshot().await.unwrap();
     assert!(!published(&store).unwrap().identities.is_local("alice"));
 }
 
@@ -167,6 +167,9 @@ async fn cancelled_commit_holds_publication_until_an_ordered_receipt_read() {
             }=>{}
         }
     }
+    timeout(Span::from_secs(1), store.binding.requests.wake.notified())
+        .await
+        .expect("cancelled writer woke receipt recovery");
     assert!(store.publication_epoch().is_err());
     assert!(
         store
@@ -185,7 +188,7 @@ async fn cancelled_commit_holds_publication_until_an_ordered_receipt_read() {
         )
         .await
         .unwrap();
-    store.check_snapshot(false).await.unwrap();
+    store.check_snapshot().await.unwrap();
     assert!(store.publish_snapshot(pre_write, epoch, &permit).is_err());
     assert_eq!(published(&store).unwrap().limits.len(), 1);
 }
@@ -200,15 +203,54 @@ async fn an_earlier_poll_cannot_mask_drift_or_discard_a_newer_publication() {
         number: expected.number + 1,
         tag: Uuid::new_v4(),
     };
-    let epoch = store.publication_epoch().unwrap();
     let id = Uuid::new_v4();
     cache.committing(id, different, Change::Token("other".to_owned()));
-    assert!(!cache.observe_poll(epoch, expected, different));
+    assert!(!cache.observe_poll(expected, different));
     cache.settle(id, false);
-    assert!(cache.observe_poll(epoch, expected, different));
+    assert!(cache.observe_poll(expected, different));
     assert!(published(&store).is_none());
     change_limit(&store).await;
     store.refresh_request_snapshot().await.unwrap();
-    assert!(!cache.observe_poll(epoch, expected, different));
+    assert!(!cache.observe_poll(expected, different));
     assert!(published(&store).is_some());
+}
+
+#[tokio::test]
+async fn poll_between_narrow_writes_keeps_clean_keys_and_rebuilds_the_dirty_view() {
+    let store = store().await;
+    store.refresh_request_snapshot().await.unwrap();
+    let cache = &store.binding.requests;
+    let before = published(&store).unwrap();
+    change_limit(&store).await;
+    let sampled = loader::poll(store.driver()).await.unwrap();
+    change_limit(&store).await;
+    let latest = loader::poll(store.driver()).await.unwrap();
+    assert!(before.revision.number < sampled.number && sampled.number < latest.number);
+    assert!(!cache.observe_poll(before.revision, sampled));
+    assert!(Arc::ptr_eq(&before, &published(&store).unwrap()));
+    store.check_snapshot().await.unwrap();
+    assert_eq!(published(&store).unwrap().revision, latest);
+}
+
+#[tokio::test]
+async fn concurrent_preparation_cannot_hide_a_replaced_tag_at_the_same_revision() {
+    let store = store().await;
+    store.refresh_request_snapshot().await.unwrap();
+    let cache = &store.binding.requests;
+    let expected = published(&store).unwrap().revision;
+    let preparing = cache.preparing();
+    store
+        .pg_client()
+        .await
+        .batch_execute("UPDATE main.request_snapshot_revision SET tag=gen_random_uuid()")
+        .await
+        .unwrap();
+    let observed = loader::poll(store.driver()).await.unwrap();
+    assert_eq!(expected.number, observed.number);
+    assert_ne!(expected.tag, observed.tag);
+    assert!(cache.observe_poll(expected, observed));
+    assert!(published(&store).is_none());
+    drop(preparing);
+    store.refresh_request_snapshot().await.unwrap();
+    assert_eq!(published(&store).unwrap().revision, observed);
 }
