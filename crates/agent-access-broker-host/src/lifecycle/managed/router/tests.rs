@@ -221,3 +221,61 @@ async fn early_refusals_signal_close_only_for_unread_http1_uploads() {
         }
     }
 }
+
+#[tokio::test]
+async fn http1_keep_alive_cannot_override_a_refusal_before_the_upload_arrives() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_util::sync::CancellationToken;
+
+    let app = Router::new()
+        .fallback(|request: Request| async move { FailureFormat::Json.refused(&request) })
+        .layer(axum::middleware::from_fn(
+            crate::handlers::applications::protocol_error_contract,
+        ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let server = crate::http_server::serve_http(
+        listener,
+        app,
+        stop.cancelled(),
+        CancellationToken::new(),
+        None,
+        "public",
+    );
+    let client = async {
+        for version in ["1.0", "1.1"] {
+            for path in ["/v1/invoke/fake/echo", "/v1/applications/token"] {
+                let mut stream = TcpStream::connect(address).await.unwrap();
+                let request = format!(
+                    "POST {path} HTTP/{version}\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Length: 100\r\n\r\n"
+                );
+                stream.write_all(request.as_bytes()).await.unwrap();
+                // Withhold every body byte and wait for the server's EOF.
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                let (head, body) = response.split_once("\r\n\r\n").unwrap();
+                assert!(head.starts_with(&format!("HTTP/{version} 503 ")), "{head}");
+                assert!(
+                    head.lines()
+                        .any(|line| line.eq_ignore_ascii_case("connection: close")),
+                    "{head}"
+                );
+                assert!(!head.to_ascii_lowercase().contains("keep-alive"));
+                let value: serde_json::Value = serde_json::from_str(body).unwrap();
+                if path.ends_with("/token") {
+                    assert_eq!(value, json!({"error": "temporarily_unavailable"}));
+                } else {
+                    assert_eq!(value["result"]["executionState"], "not_dispatched");
+                }
+            }
+        }
+        stop.cancel();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .expect("the server must close without waiting for a request body");
+}

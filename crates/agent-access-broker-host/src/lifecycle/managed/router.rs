@@ -295,6 +295,9 @@ impl FailureFormat {
         if matches!(request.version(), Version::HTTP_10 | Version::HTTP_11)
             && !request.body().is_end_stream()
         {
+            // On a 1.0 keep-alive request Hyper rewrites close to keep-alive
+            // if it has to downgrade a default 1.1 response itself.
+            *response.version_mut() = request.version();
             response
                 .headers_mut()
                 .insert(header::CONNECTION, HeaderValue::from_static("close"));

@@ -103,6 +103,7 @@ pub(crate) async fn protocol_error_contract(request: Request, next: Next) -> Res
         _ => (StatusCode::BAD_REQUEST, "invalid_request"),
     };
     let mut replaced = protocol_error(status, error);
+    *replaced.version_mut() = response.version();
     for name in [RETRY_AFTER, CONNECTION] {
         if let Some(value) = response.headers().get(&name) {
             replaced.headers_mut().insert(name, value.clone());
