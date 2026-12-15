@@ -4,6 +4,8 @@ use serde_json::json;
 
 #[path = "application_access_key_tests.rs"]
 mod keys;
+#[path = "application_snapshot_tests.rs"]
+mod snapshots;
 
 const APP: &str = "example-runner";
 const REDIRECT: &str = "https://runner.example.test/auth/broker/callback";
@@ -587,6 +589,7 @@ async fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
                 usernames: &usernames,
                 installed_idle_ttl: store.installed_idle_ttl(&public),
                 idle_ttls: &store.application_idle_ttls,
+                purged_snapshot_rows: &mut false,
             },
             ApplicationGrant::RotatingRefreshToken {
                 refresh_token,

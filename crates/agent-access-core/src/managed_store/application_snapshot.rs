@@ -1,0 +1,102 @@
+//! Narrow application edits only after determining which token records
+//! changed. The caller excludes any independent retention sweep first.
+use super::*;
+use request_snapshot::Change;
+
+/// Management changes can revoke all the access's active tokens or the
+/// tokens for one grant, including when an access record is removed.
+pub(super) async fn finish_access<T>(
+    tx: Session,
+    result: Result<T, ManagedStoreError>,
+    principal: &str,
+    access: &str,
+    grant: Option<&str>,
+) -> Result<T, ManagedStoreError> {
+    if result.is_err() {
+        return tx.finish(result).await;
+    }
+    match linked(&tx, principal, access, grant).await {
+        Ok(change) => tx.changing(change).finish(result).await,
+        Err(error) => tx.finish(Err(error)).await,
+    }
+}
+
+/// Access and grant links on Broker tokens survive deletion of the linked
+/// records. They have indexes but no owner-enforcing foreign key. Check both
+/// links under the writer guard, including any tokens we just revoked, before
+/// attributing all edits to the access owner. A mixed legacy link stays broad.
+pub(super) async fn linked(
+    tx: &Session,
+    principal: &str,
+    access: &str,
+    grant: Option<&str>,
+) -> Result<Change, ManagedStoreError> {
+    let mixed: bool = tx
+        .fetch_one(
+            "SELECT EXISTS (SELECT FROM broker_tokens
+           WHERE (application_access_id=$2 OR application_grant_id=$3)
+             AND principal_id<>$1)",
+            bind![principal, access, grant],
+            |row| row.get(0),
+        )
+        .await
+        .map_err(sql_unavailable)?;
+    Ok(if mixed {
+        Change::All
+    } else {
+        Change::Principal(principal.to_owned())
+    })
+}
+
+pub(super) async fn mint(
+    tx: &Session,
+    outcome: &Result<ApplicationMint, ApplicationGrantRefused>,
+) -> Result<Change, ManagedStoreError> {
+    match outcome {
+        Ok(ApplicationMint::Broker(token)) => {
+            let evicted = token
+                .evicted_grant
+                .as_ref()
+                .filter(|g| g.revoked_tokens > 0);
+            // The common refresh only inserts its new token. Even another
+            // active token of this same person can stay in memory.
+            if token.replaced_tokens == 0 && !token.ended_oldest_broker_token && evicted.is_none() {
+                return Ok(Change::Token(token.record.token_id.clone()));
+            }
+            let grant = evicted.map_or(&token.grant_id, |g| &g.grant_id);
+            linked(
+                tx,
+                &token.access.principal_id,
+                &token.access.access_id,
+                Some(grant),
+            )
+            .await
+        }
+        Err(ApplicationGrantRefused {
+            principal_id: Some(owner),
+            access_id: Some(access),
+            ended_grant: Some(grant),
+            ..
+        }) => linked(tx, owner, access, Some(&grant.grant_id)).await,
+        _ => Ok(Change::All),
+    }
+}
+
+pub(super) async fn revocation(
+    tx: &Session,
+    outcome: &ApplicationRevocation,
+) -> Result<Change, ManagedStoreError> {
+    match outcome {
+        ApplicationRevocation::AccessToken { token_id, .. } => Ok(Change::Token(token_id.clone())),
+        ApplicationRevocation::Access {
+            access, grant_id, ..
+        } => linked(tx, &access.principal_id, &access.access_id, Some(grant_id)).await,
+        ApplicationRevocation::InstalledGrant {
+            principal_id,
+            access_id,
+            grant_id,
+            ..
+        } => linked(tx, principal_id, access_id, Some(grant_id)).await,
+        _ => Ok(Change::All),
+    }
+}

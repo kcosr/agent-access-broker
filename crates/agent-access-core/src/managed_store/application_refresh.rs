@@ -396,6 +396,7 @@ impl ManagedStore {
             return Ok(ApplicationRevocation::Unknown);
         }
         let tx = self.begin(Class::Exclusive).await?;
+        let mut change = request_snapshot::Change::All;
         let result = async {
             let now = Utc::now();
             let actor = format!("application:{}", registration.application_id);
@@ -417,10 +418,11 @@ impl ManagedStore {
                 revoke_installed_broker_token(&tx, registration, &hasher.hash(token)?, &actor, now)
                     .await?
             };
+            change = snapshot::revocation(&tx, &outcome).await?;
             Ok(outcome)
         }
         .await;
-        tx.finish(result).await
+        tx.changing(change).finish(result).await
     }
 }
 

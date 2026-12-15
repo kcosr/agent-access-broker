@@ -1066,6 +1066,7 @@ async fn key_at(
             usernames: &policy,
             installed_idle_ttl: None,
             idle_ttls: &store.application_idle_ttls,
+            purged_snapshot_rows: &mut false,
         },
         ApplicationGrant::RefreshToken {
             refresh_token: connection.refresh_token.as_deref().unwrap(),
