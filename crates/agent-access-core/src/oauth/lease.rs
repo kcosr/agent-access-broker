@@ -18,12 +18,53 @@ use tokio::time::{Instant, timeout_at};
 
 type RejectionResult = Option<Result<(), OAuthError>>;
 
+struct Rejection {
+    // Preserve the outcome for the request that saw the 401 and all of
+    // its peers. Only a new acquisition can initiate another write.
+    original: watch::Receiver<RejectionResult>,
+    settlement: Mutex<Option<watch::Receiver<RejectionResult>>>,
+}
+
+impl Rejection {
+    fn finished(rx: &watch::Receiver<RejectionResult>) -> bool {
+        rx.borrow().is_some() || rx.has_changed().is_err()
+    }
+
+    /// Coalesce concurrent fresh callers. Do not start a second attempt
+    /// after a confirmed write, or share a failed attempt forever.
+    fn settlement(
+        &self,
+    ) -> (
+        Option<watch::Sender<RejectionResult>>,
+        watch::Receiver<RejectionResult>,
+    ) {
+        let mut current = self.settlement.lock().expect("OAuth rejection");
+        if let Some(rx) = current.as_ref()
+            && (!Self::finished(rx) || matches!(&*rx.borrow(), Some(Ok(()))))
+        {
+            return (None, rx.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        *current = Some(rx.clone());
+        (Some(tx), rx)
+    }
+
+    async fn wait(mut rx: watch::Receiver<RejectionResult>) -> Result<(), OAuthError> {
+        let result = rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| OAuthError::CommitUnknown)?
+            .clone();
+        result.ok_or(OAuthError::CommitUnknown)?
+    }
+}
+
 /// Shared by every invocation holding the same access version in this
 /// term. A reported 401 closes it immediately, even before its database
 /// write starts. Slot changes invalidate earlier checks across an await.
 #[derive(Default)]
 pub(crate) struct AccessVersion {
-    rejection: OnceLock<watch::Receiver<RejectionResult>>,
+    rejection: OnceLock<Rejection>,
     unconfirmed_until: AtomicI64,
     revision: AtomicU64,
 }
@@ -38,7 +79,7 @@ impl AccessVersion {
         self.unconfirmed_until.load(Ordering::Acquire) > now
     }
 
-    fn rejected(&self) -> bool {
+    pub(super) fn rejected(&self) -> bool {
         self.rejection.get().is_some()
     }
 
@@ -51,19 +92,17 @@ impl AccessVersion {
             let (tx, rx) = watch::channel(None);
             self.unconfirmed_until.store(expires_at, Ordering::Release);
             writer = Some(tx);
-            rx
+            Rejection {
+                original: rx,
+                settlement: Mutex::default(),
+            }
         });
         writer
     }
 
     async fn rejection_result(&self) -> Result<(), OAuthError> {
-        let mut rx = self.rejection.get().expect("rejected access").clone();
-        let result = rx
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| OAuthError::CommitUnknown)?
-            .clone();
-        result.ok_or(OAuthError::CommitUnknown)?
+        let rejection = self.rejection.get().expect("rejected access");
+        Rejection::wait(rejection.original.clone()).await
     }
 
     pub(crate) fn changing(&self) {
@@ -143,10 +182,20 @@ impl ManagedOAuthLease {
         service: String,
         lease: OAuthLease,
     ) -> Result<DelegatedCredential, ProviderError> {
+        let selected = Arc::new(Self::new(manager, service, lease)?);
+        selected.revalidate().await?;
+        Ok(delegated_credential(selected))
+    }
+
+    pub(super) fn new(
+        manager: OAuthManager,
+        service: String,
+        lease: OAuthLease,
+    ) -> Result<Self, ProviderError> {
         let version = manager
             .version(&lease)
             .map_err(|error| oauth_provider_error(&service, error))?;
-        let selected = Arc::new(Self {
+        Ok(Self {
             manager,
             binding: delegated_binding_identity(&service, &lease),
             service,
@@ -157,9 +206,7 @@ impl ManagedOAuthLease {
                 revision: 0,
             })),
             recovered: AtomicBool::new(false),
-        });
-        selected.revalidate().await?;
-        Ok(delegated_credential(selected))
+        })
     }
 
     fn snapshot(&self) -> Result<(OAuthLease, u64), ProviderError> {
@@ -172,32 +219,69 @@ impl ManagedOAuthLease {
 
     /// Check again after any asynchronous validation. A 401 may have
     /// invalidated this version while the database read was in progress.
-    fn confirm(&self, revision: u64, next: Option<OAuthLease>) -> Result<(), ProviderError> {
-        let mut state = self.state.lock().expect("OAuth lease");
+    fn unchanged(
+        &self,
+        revision: u64,
+    ) -> Result<std::sync::MutexGuard<'_, LeaseState>, ProviderError> {
+        let state = self.state.lock().expect("OAuth lease");
         if let Some(error) = &state.rejection {
             return Err(self.error(error.clone()));
         }
         if state.revision != revision {
             return Err(self.error(OAuthError::Stale));
         }
-        if let Some(lease) = next {
-            if delegated_binding_identity(&self.service, &lease) != self.binding {
-                return Err(self.error(OAuthError::Stale));
-            }
-            let version = self
-                .manager
-                .version(&lease)
-                .map_err(|error| self.error(error))?;
-            if version.rejected() {
-                return Err(self.error(OAuthError::Stale));
-            }
-            state.version = version;
-            state.current = lease;
-            state.revision += 1;
-        } else if state.version.rejected() {
+        Ok(state)
+    }
+
+    fn install(&self, revision: u64, lease: OAuthLease) -> Result<(), ProviderError> {
+        let mut state = self.unchanged(revision)?;
+        if delegated_binding_identity(&self.service, &lease) != self.binding {
             return Err(self.error(OAuthError::Stale));
         }
+        let version = self
+            .manager
+            .version(&lease)
+            .map_err(|error| self.error(error))?;
+        if version.rejected() {
+            return Err(self.error(OAuthError::Stale));
+        }
+        state.version = version;
+        state.current = lease;
+        state.revision += 1;
         Ok(())
+    }
+
+    pub(super) async fn finish_validation(
+        &self,
+        current: &OAuthLease,
+        revision: u64,
+        validation: Result<(), OAuthError>,
+    ) -> Result<(), ProviderError> {
+        // A peer can mark the shared access after our read returned Ok.
+        // Check this lease's own rejection and revision under the same lock.
+        let peer = self.unchanged(revision)?.version.rejected();
+        match validation {
+            Ok(()) if !peer => return Ok(()),
+            Ok(()) | Err(OAuthError::Stale) => {}
+            Err(error) => return Err(self.error(error)),
+        }
+        if peer {
+            self.manager
+                .join_rejection(current, false)
+                .await
+                .map_err(|error| self.error(error))?;
+            drop(self.unchanged(revision)?);
+        }
+        let next = self
+            .manager
+            .reacquire_pinned(current, false)
+            .await
+            .map_err(|error| self.error(error))?;
+        self.manager
+            .validate_lease(&next)
+            .await
+            .map_err(|error| self.error(error))?;
+        self.install(revision, next)
     }
 
     fn error(&self, error: OAuthError) -> ProviderError {
@@ -300,23 +384,8 @@ impl DelegatedLease for ManagedOAuthLease {
     /// still issue access.
     async fn revalidate(&self) -> Result<(), ProviderError> {
         let (current, revision) = self.snapshot()?;
-        match self.manager.validate_lease(&current).await {
-            Ok(()) => self.confirm(revision, None),
-            Err(OAuthError::Stale) => {
-                let lease = self
-                    .manager
-                    .reacquire_pinned(&current, false)
-                    .await
-                    .map_err(|error| self.error(error))?;
-                self.manager
-                    .validate_lease(&lease)
-                    .await
-                    .map_err(|error| self.error(error))?;
-                self.confirm(revision, Some(lease))?;
-                Ok(())
-            }
-            Err(error) => Err(self.error(error)),
-        }
+        let validation = self.manager.validate_lease(&current).await;
+        self.finish_validation(&current, revision, validation).await
     }
 
     async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
@@ -339,13 +408,13 @@ impl DelegatedLease for ManagedOAuthLease {
             .validate_lease(&lease)
             .await
             .map_err(|error| self.error(error))?;
-        self.confirm(revision, Some(lease))?;
+        self.install(revision, lease)?;
         Ok(self.access())
     }
 }
 
 impl OAuthManager {
-    fn version(&self, lease: &OAuthLease) -> Result<Arc<AccessVersion>, OAuthError> {
+    pub(super) fn version(&self, lease: &OAuthLease) -> Result<Arc<AccessVersion>, OAuthError> {
         self.inner.store.oauth_access_version(
             &lease.owner,
             &lease.binding.registration,
@@ -367,16 +436,50 @@ impl OAuthManager {
     /// Wait only while selecting or revalidating access, when the caller
     /// can still build a new presentation. A sealed request always fails
     /// immediately on a rejected version.
-    pub(super) async fn join_rejection(&self, lease: &OAuthLease) -> Result<bool, OAuthError> {
+    pub(super) async fn join_rejection(
+        &self,
+        lease: &OAuthLease,
+        fresh: bool,
+    ) -> Result<bool, OAuthError> {
         let version = self.version(lease)?;
-        if !version.rejected() {
+        let Some(rejection) = version.rejection.get() else {
             return Ok(false);
+        };
+        if fresh && Rejection::finished(&rejection.original) && version.unconfirmed_at(super::now())
+        {
+            // A previous attempt ended without proof of retirement. The
+            // owner only settles that exact version. A cancelled requester
+            // cannot leave a detached refresh or a replay behind.
+            let (writer, rx) = rejection.settlement();
+            if let Some(writer) = writer {
+                let manager = self.clone();
+                let lease = lease.clone();
+                let rejected = version.clone();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                drop(
+                    self.own(async move {
+                        let result = manager.record_rejection(&lease, &rejected, deadline).await;
+                        writer.send_replace(Some(result));
+                        Ok(())
+                    })
+                    .map_err(|_| OAuthError::CommitUnknown)?,
+                );
+            }
+            let result = Rejection::wait(rx).await;
+            if version.unconfirmed_at(super::now()) {
+                return Err(OAuthError::CommitUnknown);
+            }
+            result?;
+        } else {
+            let result = version.rejection_result().await;
+            if version.unconfirmed_at(super::now()) {
+                return Err(OAuthError::CommitUnknown);
+            }
+            if !fresh {
+                result?;
+            }
         }
-        let result = version.rejection_result().await;
-        if version.unconfirmed_at(super::now()) {
-            return Err(OAuthError::CommitUnknown);
-        }
-        result.map(|()| true)
+        Ok(true)
     }
 
     /// Check the version attached when this physical request was built.

@@ -1626,7 +1626,9 @@ impl OAuthManager {
             .await?;
         let at = now().max(observed_at.timestamp());
         let result = self.validate_selected(lease, &slot, at);
-        if matches!(result, Err(OAuthError::CommitUnknown)) && self.join_rejection(lease).await? {
+        if matches!(result, Err(OAuthError::CommitUnknown))
+            && self.join_rejection(lease, false).await?
+        {
             return Err(OAuthError::Stale);
         }
         result
@@ -1714,27 +1716,37 @@ impl OAuthManager {
             .map_err(|_| OAuthError::RefreshUncertain)?
         };
         let recovering = rejected.is_some();
-        let mut lease = select(rejected, pinned).await?;
-        if !recovering {
-            if !self.join_rejection(&lease).await? {
-                return Ok(lease);
-            }
-            // A peer rejected this version during selection. Join a single
-            // refresh after the rejection is durable, under the original
-            // consent. Never follow a replacement.
-            let pin = (lease.generation.clone(), lease.connection_id.clone());
-            lease = select(Some(lease.access_version.clone()), Some(pin)).await?;
+        let fresh = !recovering && pinned.is_none();
+        let (lease, _guard) = select(rejected, pinned).await?;
+        if recovering {
+            self.ensure_not_rejected(&lease)?;
+            return Ok(lease);
         }
-        self.ensure_not_rejected(&lease)?;
-        Ok(lease)
+        if !self.join_rejection(&lease, fresh).await? {
+            return Ok(lease);
+        }
+        // Join a single refresh after the rejection is durable, under
+        // the original consent. Never follow a replacement.
+        let pin = (lease.generation.clone(), lease.connection_id.clone());
+        let (next, _guard) = select(Some(lease.access_version), Some(pin)).await?;
+        self.ensure_not_rejected(&next)?;
+        Ok(next)
     }
+
+    fn candidate(&self, lease: OAuthLease) -> Result<(OAuthLease, Arc<AccessVersion>), OAuthError> {
+        // Keep the version pinned through the handoff to the caller. A
+        // rejected candidate is only for joining its writer, never lending.
+        let version = self.version(&lease)?;
+        Ok((lease, version))
+    }
+
     async fn acquire_inner(
         &self,
         owner: &str,
         binding: &OAuthBinding,
         rejected: Option<&str>,
         pinned: Option<&(String, String)>,
-    ) -> Result<OAuthLease, OAuthError> {
+    ) -> Result<(OAuthLease, Arc<AccessVersion>), OAuthError> {
         let lock = self.lock(owner, &binding.registration);
         let _guard = lock.lock().await;
         self.active()?;
@@ -1766,7 +1778,7 @@ impl OAuthManager {
                     return Err(OAuthError::Stale);
                 }
                 eligible(profile, &entry.scopes, &c.family.targets)?;
-                return Ok(make_lease(owner, binding, &slot, c, entry, profile));
+                return self.candidate(make_lease(owner, binding, &slot, c, entry, profile));
             }
         }
         let slot = self.read(owner, &binding.registration).await?;
@@ -1807,16 +1819,35 @@ impl OAuthManager {
             }
             return Err(OAuthError::RefreshBusy);
         }
+        // Even a proactive refresh or an outstanding target check must
+        // wait for settlement of a rejected version. Return it only to the
+        // caller's join point, which will select live access again.
+        if let Some(entry) = connection.family.access.get(&binding.permission_profile)
+            && entry.expires_at > at
+        {
+            let version = self.inner.store.oauth_access_version(
+                owner,
+                &binding.registration,
+                &entry.version,
+            )?;
+            if version.rejected() {
+                return Ok((
+                    make_lease(owner, binding, &slot, connection, entry, profile),
+                    version,
+                ));
+            }
+        }
         if let Some(entry) = connection.usable_access(binding, at)
             && rejected != Some(entry.version.as_str())
         {
             if !entry.targets_validated {
                 return self
                     .validate_entry_targets(owner, binding, &slot, entry, profile, r)
-                    .await;
+                    .await
+                    .and_then(|lease| self.candidate(lease));
             }
             eligible(profile, &entry.scopes, &connection.family.targets)?;
-            return Ok(make_lease(
+            return self.candidate(make_lease(
                 owner, binding, &slot, connection, entry, profile,
             ));
         }
@@ -2013,6 +2044,7 @@ impl OAuthManager {
         tracing::info!(target:"agent_access_core::oauth",event="refresh_result",owner,registration=%binding.registration,connection_id=%connection.id,attempt_id=%attempt.id,outcome="committed",duration_ms=started.elapsed().as_millis() as u64);
         self.validate_entry_targets(owner, binding, &slot, &entry, profile, r)
             .await
+            .and_then(|lease| self.candidate(lease))
     }
     async fn validate_entry_targets(
         &self,
@@ -2040,8 +2072,10 @@ impl OAuthManager {
         {
             return Err(OAuthError::Stale);
         }
+        let presentation = make_lease(owner, binding, &live, observed, entry, profile);
         let revalidating = consent_revalidation(observed);
         if revalidating && observed.subject.is_some() {
+            self.ensure_not_rejected(&presentation)?;
             self.dispatch()?;
             let identity = r
                 .dialect
@@ -2053,6 +2087,7 @@ impl OAuthManager {
                 return Err(OAuthError::IdentityMismatch);
             }
         }
+        self.ensure_not_rejected(&presentation)?;
         self.dispatch()?;
         let targets = validate_targets(
             r.dialect

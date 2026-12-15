@@ -1123,10 +1123,19 @@ in the same process and records the rejection in PostgreSQL. Concurrent
 access can wait for the write and share one refresh under the same consent.
 A delayed 401 for a prior version leaves newer access intact. The bounded
 invalidation task can finish if its caller goes away. While its outcome is
-unknown the lease cannot recover or supply revalidated access. If the write fails,
-the same owner keeps that version blocked even if all callers leave and
-a later snapshot still contains it. The block lasts until confirmed
-retirement or access expiry. Each owner tracks up to 16,384 distinct access
+unknown the lease cannot recover or supply revalidated access.
+
+If the write fails, the original invocation reports its error and the
+owner keeps that version blocked even after all callers leave. Reading the
+old row again cannot restore access. Once the write has finished, a new
+request can retry recording that exact rejection in PostgreSQL. Concurrent
+requests share a bounded attempt. Only confirmed retirement lets them
+continue with a fresh access token under the original consent. An account
+replacement ends the old request. A connection without refresh material
+requires reconnecting. If the requester leaves, the rejection write can
+finish on its own without starting a refresh or replaying the request.
+
+Each owner tracks up to 16,384 distinct access
 versions in use or awaiting confirmation. At that limit, acquiring another
 version fails until space opens. This preserves existing rejection records.
 

@@ -303,9 +303,11 @@ async fn a_refresh_authorizes_only_the_new_presentation_even_before_the_next_sna
 }
 
 #[tokio::test]
-async fn an_unconfirmed_401_survives_all_lease_drops_and_a_live_read_of_the_old_slot() {
+async fn a_fresh_acquisition_settles_a_failed_401_after_the_database_returns() {
     let (_dir, store, _ring, manager, server) = fixture().await;
     connected(&manager, &server).await;
+    successive_refreshes(&server).await;
+    let old = manager.acquire("user", &binding()).await.unwrap();
     as_agent(&store, async {
         let binding = binding();
         let db = store.disconnect_for_test().await;
@@ -350,15 +352,175 @@ async fn an_unconfirmed_401_survives_all_lease_drops_and_a_live_read_of_the_old_
         );
         store.activate_request_snapshot().await;
         assert_eq!(
-            manager.acquire("user", &binding).await.unwrap_err(),
-            OAuthError::CommitUnknown
+            manager.ensure_not_rejected(&old),
+            Err(OAuthError::CommitUnknown)
         );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let next =
+            futures_util::future::join_all((0..6).map(|_| manager.acquire("user", &binding)))
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        assert!(
+            next.iter()
+                .all(|lease| lease.access_version() == next[0].access_version())
+        );
+        assert_ne!(old.access_version(), next[0].access_version());
+        assert_eq!(manager.validate_lease(&old).await, Err(OAuthError::Stale));
     })
     .await;
-    // A separate request without snapshot admission sees the same marker.
+    let fresh = manager.acquire("user", &binding()).await.unwrap();
+    assert_ne!(fresh.access_version(), old.access_version());
     assert_eq!(
-        manager.acquire("user", &binding()).await.unwrap_err(),
-        OAuthError::CommitUnknown
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/oauth/token")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn late_401_from_a_deactivated_manager_can_be_settled_only_under_the_original_consent() {
+    for mode in ["refresh", "cancel", "access_only", "replacement"] {
+        let (_dir, store, ring, original, server) = fixture().await;
+        connected(&original, &server).await;
+        if mode == "access_only" {
+            original
+                .update("user", "stub", |_, slot| {
+                    let mut slot = slot.unwrap();
+                    slot.connection.as_mut().unwrap().family.refresh_token = None;
+                    Ok((slot, ()))
+                })
+                .await
+                .unwrap();
+        }
+        let selected = original.acquire("user", &binding()).await.unwrap();
+        let credential = ManagedOAuthLease::from_selected(
+            original.clone(),
+            "oauth_stub".into(),
+            selected.clone(),
+        )
+        .await
+        .unwrap();
+        let manager = stub_manager(store.clone(), ring, original.config().clone()).unwrap();
+        manager.activate().await.unwrap();
+        original.deactivate();
+        successive_refreshes(&server).await;
+        let err = credential
+            .mark_rejected(selected.access_version())
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, OAuthError::Stale.code());
+        assert_eq!(
+            manager.ensure_not_rejected(&selected),
+            Err(OAuthError::CommitUnknown)
+        );
+        assert!(credential.recover_after_unauthorized().await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        if mode == "replacement" {
+            manager.disconnect("user", "stub").await.unwrap();
+            server.reset().await;
+            connected(&manager, &server).await;
+            server.reset().await;
+            // Settlement racing fresh consent cannot alter the replacement.
+            assert_eq!(
+                manager.join_rejection(&selected, true).await,
+                Err(OAuthError::Stale)
+            );
+            let next = manager.acquire("user", &binding()).await.unwrap();
+            assert_ne!(selected.connection_id, next.connection_id);
+            assert!(server.received_requests().await.unwrap().is_empty());
+            continue;
+        }
+        if mode == "access_only" {
+            assert_eq!(
+                manager.acquire("user", &binding()).await.unwrap_err(),
+                OAuthError::ReconnectRequired
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+            continue;
+        }
+        if mode == "cancel" {
+            use crate::postgresql::driver::Class;
+            let block = store.driver().begin(Class::Exclusive).await.unwrap();
+            {
+                let wait = manager.join_rejection(&selected, true);
+                tokio::pin!(wait);
+                assert!(futures_util::poll!(&mut wait).is_pending());
+            }
+            block.rollback().await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), store.term().drained())
+                .await
+                .unwrap();
+            // The owner can complete the write, never an implicit request or refresh.
+            assert_eq!(
+                manager.validate_lease(&selected).await,
+                Err(OAuthError::Stale)
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+        let next = manager.acquire("user", &binding()).await.unwrap();
+        assert_eq!(selected.connection_id, next.connection_id);
+        assert_ne!(selected.access_version(), next.access_version());
+        assert!(credential.recover_after_unauthorized().await.is_err());
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/oauth/token")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn peer_rejection_after_the_validation_read_joins_refresh_but_own_rejection_cannot() {
+    use agent_access_provider::DelegatedLease;
+    let (_dir, _store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    successive_refreshes(&server).await;
+    let selected = manager.acquire("user", &binding()).await.unwrap();
+    let borrower =
+        || ManagedOAuthLease::new(manager.clone(), "oauth_stub".into(), selected.clone()).unwrap();
+    let first = borrower();
+    let peer = borrower();
+    let validated = manager.validate_lease(&selected).await;
+    assert_eq!(validated, Ok(()));
+    first
+        .mark_rejected(selected.access_version())
+        .await
+        .unwrap();
+    assert!(
+        first
+            .finish_validation(&selected, 0, validated.clone())
+            .await
+            .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    peer.finish_validation(&selected, 0, validated)
+        .await
+        .unwrap();
+    let next = peer.access();
+    assert_ne!(next.version(), selected.access_version());
+    assert_eq!(first.recover_after_unauthorized().await.unwrap(), next);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/oauth/token")
+            .count(),
+        1
     );
 }
 
