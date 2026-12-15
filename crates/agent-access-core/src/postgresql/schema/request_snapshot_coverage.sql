@@ -8,6 +8,9 @@ DECLARE
     hook text;
 BEGIN
     FOR spec IN SELECT * FROM (VALUES
+        -- MCP needs the client application bound to a token. Activity
+        -- timestamps and access policy are not part of that lookup.
+        ('application_access', 'access_id', 'access_id,application_id', 'true'),
         -- Direct and application-issued agent tokens obey the same admission.
         -- Timestamp-only use and browser or administrative tokens stay out.
         ('broker_tokens', 'token_id',

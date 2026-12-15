@@ -1,6 +1,39 @@
 use super::*;
 
 #[tokio::test]
+async fn mcp_application_binding_ignores_last_use_and_access_metadata() {
+    let (_db, tx) = fixture().await;
+    change(
+        &tx,
+        "INSERT INTO main.application_access VALUES
+          ('a','alice','first',1,0,1,'t','t','t','alice',NULL)",
+        1,
+    )
+    .await;
+    change(
+        &tx,
+        "UPDATE main.application_access SET last_used_at='t1',connected_at='t1',
+           version=version+1,updated_at='t1',read_only=1",
+        0,
+    )
+    .await;
+    rejected(
+        &tx,
+        "UPDATE main.application_access SET application_id='next'",
+        "23514",
+    )
+    .await;
+    rejected(
+        &tx,
+        "UPDATE main.application_access SET access_id='other'",
+        "23514",
+    )
+    .await;
+    change(&tx, "DELETE FROM main.application_access", 1).await;
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
 async fn microsoft_group_deadlines_renewal_hints_and_binding_cascades() {
     let (_db, tx) = fixture().await;
     for sql in [

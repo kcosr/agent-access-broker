@@ -284,7 +284,7 @@ async fn coverage_tracks_the_complete_schema_and_projection_columns() {
     let (_db, tx) = fixture().await;
     const OUTSIDE: &str = "
       access_key_snapshot_sequence:3 access_key_type_links:3 access_keys:16 account_usernames:9
-      application_access:11 application_authorization_codes:11 application_authorization_requests:10
+      application_authorization_codes:11 application_authorization_requests:10
       application_grant_retired_tokens:5 application_grants:9 broker_mutation:4 broker_ownership:8
       broker_route_offer:9 browser_sessions:7 deployment_approval:8 group_access_key_types:2
       group_agent_token_issuance_contexts:2 imported_actions:7 imported_catalog_revision:2
@@ -315,6 +315,11 @@ async fn coverage_tracks_the_complete_schema_and_projection_columns() {
     // Classify every other column as a key, a projected field or explicitly
     // ignored. Check the compiled UPDATE comparisons against these lists.
     let projection = [
+        (
+            "application_access",
+            "access_id,application_id",
+            "principal_id,enabled,read_only,version,created_at,connected_at,updated_at,updated_by,last_used_at",
+        ),
         (
             "broker_tokens",
             "token_id,token_hash,principal_id,token_class,scopes_json,expires_at,revoked_at,paused_at,paused_by,application_access_id,application_grant_id",
