@@ -391,3 +391,89 @@ async fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_
     ));
     assert!(store.active_credential_key_ids().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn missing_imported_credential_preserves_live_error_order_when_disconnected() {
+    let (_temp, _config, store, ring) = fixture().await;
+    store
+        .create_imported_service(basic_definition(), "admin", accept)
+        .await
+        .unwrap();
+    let hasher = BrokerTokenHasher {
+        key: Arc::new([7; 32]),
+    };
+    let token = store
+        .issue_broker_token(
+            &hasher,
+            BrokerTokenIssueRequest {
+                principal_id: "admin".into(),
+                name: "snapshot".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes: json!({"readOnly":false,"allowedExecutionContexts":["default"]}),
+                expires_at: None,
+                created_by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let check = || async {
+        let profiles = ["username-token".to_owned()];
+        // Omit the required contract and leave the active credential absent.
+        // Execution locks the row first, discovery checks the contract first.
+        assert!(matches!(
+            store
+                .resolve_user_credential(&ring, "admin", "observability", "default", &profiles)
+                .await,
+            Err(ManagedStoreError::CredentialNotFound)
+        ));
+        assert!(matches!(
+            store
+                .check_user_credential_with_imported_contract(
+                    &ring,
+                    "admin",
+                    "observability",
+                    "default",
+                    &profiles,
+                    None,
+                )
+                .await,
+            Err(ManagedStoreError::CredentialInvalid(_))
+        ));
+        let requirement = crate::imports::ImportedCredentialRequirement::http_basic();
+        assert!(matches!(
+            store
+                .check_user_credential_with_imported_contract(
+                    &ring,
+                    "admin",
+                    "observability",
+                    "default",
+                    &profiles,
+                    Some(&requirement),
+                )
+                .await,
+            Err(ManagedStoreError::CredentialNotFound)
+        ));
+    };
+    check().await;
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(async {
+            let (identity, admission) = store
+                .resolve_broker_token_for_request(&hasher, &token.token)
+                .await
+                .unwrap();
+            store
+                .test_snapshot_credential_selection(
+                    &identity,
+                    admission.expect("snapshot admission"),
+                    check(),
+                )
+                .await;
+        })
+        .await;
+}

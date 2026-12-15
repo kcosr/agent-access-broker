@@ -47,19 +47,23 @@ impl ManagedStore {
         principal: &str,
         service: &str,
         name: &str,
-        requirement: Option<&crate::imports::ImportedCredentialRequirement>,
+        lookup: CredentialLookup<'_>,
     ) -> Result<Option<Selected>, ManagedStoreError> {
         if !self.snapshot_credential_selection(principal) {
             return Ok(None);
         }
+        let requirement = match lookup {
+            CredentialLookup::Discovery(r) | CredentialLookup::Execution(r) => r,
+        };
         let key = (principal.to_owned(), service.to_owned(), name.to_owned());
         let Some(selection) = self
             .with_request_view(|view| {
-                if view.imports.contains(service) != requirement.is_some() {
-                    return Some(Err(ManagedStoreError::CredentialInvalid(
-                        "imported credential contract is required exactly for imported connections"
-                            .into(),
-                    )));
+                // Live discovery checks the import contract first. Execution
+                // looks up an active row before checking its contract.
+                if matches!(lookup, CredentialLookup::Discovery(_))
+                    && view.imports.contains(service) != requirement.is_some()
+                {
+                    return Some(Err(imported_contract_mismatch()));
                 }
                 // The complete projection omits disabled credentials, which
                 // also resolve as CredentialNotFound live. An inserted row
@@ -77,6 +81,11 @@ impl ManagedStore {
                         .fetch_add(1, Ordering::Relaxed);
                     return None;
                 };
+                if matches!(lookup, CredentialLookup::Execution(_))
+                    && view.imports.contains(service) != requirement.is_some()
+                {
+                    return Some(Err(imported_contract_mismatch()));
+                }
                 Some(Ok(((row.clone(), proof.clone()), view.now())))
             })
             .flatten()

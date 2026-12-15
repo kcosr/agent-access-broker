@@ -5270,7 +5270,7 @@ impl ManagedStore {
             owner_principal_id,
             service,
             name,
-            requirement,
+            CredentialLookup::Execution(requirement),
         )? {
             self.binding
                 .touches
@@ -5284,10 +5284,7 @@ impl ManagedStore {
             accepted_profiles,
             |row, imported| {
                 if imported != requirement.is_some() {
-                    return Err(ManagedStoreError::CredentialInvalid(
-                        "imported credential contract is required exactly for imported connections"
-                            .into(),
-                    ));
+                    return Err(imported_contract_mismatch());
                 }
                 execution_credential_from_encrypted_row_with_imported_contract(
                     key_ring,
@@ -5444,7 +5441,7 @@ impl ManagedStore {
                 owner_principal_id,
                 service,
                 name,
-                requirement,
+                CredentialLookup::Discovery(requirement),
             )?
             .is_some()
         {
@@ -5453,10 +5450,7 @@ impl ManagedStore {
         let conn = self.begin(Class::Snapshot).await?;
         let result = async {
             if imported_store::contains_service(&conn, service).await? != requirement.is_some() {
-                return Err(ManagedStoreError::CredentialInvalid(
-                    "imported credential contract is required exactly for imported connections"
-                        .into(),
-                ));
+                return Err(imported_contract_mismatch());
             }
             let row =
                 encrypted_credential_by_tuple(&conn, owner_principal_id, service, name).await?;
@@ -5566,10 +5560,7 @@ impl ManagedStore {
                 .check_active_owner(&conn, owner_principal_id)
                 .await?;
             if imported_store::contains_service(&conn, service).await? != requirement.is_some() {
-                return Err(ManagedStoreError::CredentialInvalid(
-                    "imported credential contract is required exactly for imported connections"
-                        .into(),
-                ));
+                return Err(imported_contract_mismatch());
             }
             let row =
                 encrypted_credential_by_tuple(&conn, owner_principal_id, service, name).await?;
@@ -7234,6 +7225,17 @@ pub struct RewrapSummary {
     pub to_key: String,
     pub rewrapped: u64,
     pub conflicts: u64,
+}
+
+enum CredentialLookup<'a> {
+    Discovery(Option<&'a crate::imports::ImportedCredentialRequirement>),
+    Execution(Option<&'a crate::imports::ImportedCredentialRequirement>),
+}
+
+fn imported_contract_mismatch() -> ManagedStoreError {
+    ManagedStoreError::CredentialInvalid(
+        "imported credential contract is required exactly for imported connections".into(),
+    )
 }
 
 /// Private execution fence; contains identifiers only and exposes no material.
