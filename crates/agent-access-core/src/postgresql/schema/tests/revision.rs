@@ -1,6 +1,8 @@
 use super::*;
 
-async fn stamp(tx: &Transaction) -> (i64, Uuid) {
+mod coverage;
+
+pub(super) async fn stamp(tx: &Transaction) -> (i64, Uuid) {
     let row = tx
         .query_typed_one(
             "SELECT revision,tag FROM main.request_snapshot_revision WHERE singleton",
@@ -61,8 +63,7 @@ async fn token_class_transitions_and_usage_noise_are_distinguished() {
     let (_db, tx) = fixture().await;
     change(&tx, "INSERT INTO main.broker_tokens
         (token_id,token_hash,principal_id,name,token_class,scopes_json,created_at,created_by,application_access_id)
-        VALUES ('app','h1','alice','name','agent_invoke','[]','t','admin','a'),
-               ('browser','h2','alice','name','user_manage','[]','t','admin',NULL),
+        VALUES ('browser','h2','alice','name','user_manage','[]','t','admin',NULL),
                ('admin','h3','alice','name','admin','[]','t','admin',NULL)", 0).await;
     change(
         &tx,
@@ -111,11 +112,37 @@ async fn token_class_transitions_and_usage_noise_are_distinguished() {
         )
         .await;
     }
+    // Confidential and installed application tokens use ordinary agent
+    // admission. Both must cause a revision on grant or class changes.
+    change(
+        &tx,
+        "INSERT INTO main.broker_tokens
+        (token_id,token_hash,principal_id,name,token_class,scopes_json,created_at,created_by,
+         application_access_id,application_grant_id)
+        VALUES ('app','h1','alice','name','agent_invoke','[]','t','admin','a',NULL),
+               ('installed','h5','alice','name','agent_invoke','[]','t','admin','a','g')",
+        1,
+    )
+    .await;
+    change(&tx, "UPDATE main.broker_tokens SET last_used_at='t3'", 0).await;
+    change(
+        &tx,
+        "UPDATE main.broker_tokens SET expires_at='tomorrow'
+        WHERE token_id='installed'",
+        1,
+    )
+    .await;
+    change(
+        &tx,
+        "UPDATE main.broker_tokens SET paused_by='actor' WHERE token_id='app'",
+        1,
+    )
+    .await;
     // Disabling a user also revokes application tokens in a nested statement.
     change(
         &tx,
         "UPDATE main.principals SET status='disabled',updated_at='now'",
-        1,
+        2,
     )
     .await;
     assert!(
@@ -139,7 +166,6 @@ async fn local_identity_membership_limits_and_excluded_background_changes() {
         (login_method_id,principal_id,method,status,password_hash_phc,created_at,updated_at,created_by,updated_by)
         VALUES ('local','alice','local_password','active','x','t','t','admin','admin');
         INSERT INTO main.local_password_failures VALUES ('alice','portal',1,'t',NULL);
-        INSERT INTO main.oauth_registrations VALUES ('r','x');
         INSERT INTO main.pending_microsoft_enrollments
             (enrollment_id,principal_id,tenant_id,match_email,revision,created_at,updated_at,created_by,updated_by)
         VALUES ('en','alice','tenant','alice@example.test',1,'t','t','admin','admin');
@@ -260,18 +286,16 @@ async fn coverage_tracks_the_complete_schema_and_projection_columns() {
       access_key_snapshot_sequence:3 access_key_type_links:3 access_keys:16 account_usernames:9
       application_access:11 application_authorization_codes:11 application_authorization_requests:10
       application_grant_retired_tokens:5 application_grants:9 broker_mutation:4 broker_ownership:8
-      broker_route_offer:9 browser_sessions:7 deployment_approval:8 external_group_bindings:12
-      external_principal_groups:8 group_access_key_types:2 group_agent_token_issuance_contexts:2
-      imported_actions:7 imported_catalog_revision:2 imported_gateway_routes:4 imported_previews:2
-      imported_secret_material:7 imported_source_documents:5 local_password_failures:5
-      oauth_refresh_permits:19 oauth_refresh_results:6 oauth_registrations:2 oauth_revocations:15
-      oauth_slots:10 oidc_authorization_flows:11 oidc_membership_refresh_state:6
-      oidc_membership_renewals:17 oidc_provider_state:9 oidc_subject_flow_watermarks:3
+      broker_route_offer:9 browser_sessions:7 deployment_approval:8 group_access_key_types:2
+      group_agent_token_issuance_contexts:2 imported_actions:7 imported_catalog_revision:2
+      imported_gateway_routes:4 imported_previews:2 imported_source_documents:5
+      local_password_failures:5 oauth_refresh_permits:19 oauth_refresh_results:6
+      oauth_revocations:15 oidc_authorization_flows:11 oidc_subject_flow_watermarks:3
       pending_microsoft_enrollments:9 policy_grant_contexts:3 policy_grant_subjects:3
       policy_grants:16 policy_revisions:4 principal_access_key_types:3
       principal_agent_token_issuance_contexts:2 principal_identity_access:6 principal_identity_tokens:9
       principal_username_bindings:11 request_snapshot_revision:3 resource_group_members:3
-      resource_groups:7 resource_secret_material:6 resources:13 rights:12 schema_migrations:5
+      resource_groups:7 rights:12 schema_migrations:5
       service_policy_management_assignments:5";
     let outside = tx
         .query_typed_one(
@@ -303,8 +327,39 @@ async fn coverage_tracks_the_complete_schema_and_projection_columns() {
         ),
         (
             "principal_login_methods",
-            "login_method_id,principal_id,method",
-            "external_provider,external_subject,status,password_hash_phc,password_set_at,must_change_password,created_at,updated_at,created_by,updated_by,microsoft_observation_iat",
+            "login_method_id,principal_id,method,external_provider,external_subject,status",
+            "password_hash_phc,password_set_at,must_change_password,created_at,updated_at,created_by,updated_by,microsoft_observation_iat",
+        ),
+        (
+            "oidc_provider_state",
+            "provider_id,enabled,external_membership_ttl_s,directory_applied",
+            "tenant_id,client_id,config_generation,config_fingerprint,updated_at",
+        ),
+        (
+            "external_group_bindings",
+            "binding_id,external_group_id,group_id,status",
+            "created_at,created_by,updated_at,updated_by,directory_name,directory_refreshed_at,directory_read_seq,directory_error",
+        ),
+        (
+            "external_principal_groups",
+            "login_method_id,binding_id,valid_until,directory_confirmed,transition_until",
+            "observed_at,evidence_at,updated_at",
+        ),
+        (
+            "oidc_membership_refresh_state",
+            "login_method_id,groups_received,valid_until",
+            "observed_at,evidence_at,updated_at",
+        ),
+        (
+            "oidc_membership_renewals",
+            "login_method_id,token_version,state,next_attempt_after",
+            "ended_reason,payload_version,key_id,nonce,ciphertext,recorded_at,observation_iat,last_renewed_at,last_attempt_at,failure_count,last_failure_code,last_failure_at,updated_at",
+        ),
+        ("oauth_registrations", "registration_id,fingerprint", ""),
+        (
+            "oauth_slots",
+            "owner_principal_id,registration_id,generation,config_fingerprint,payload_version,key_id,nonce,ciphertext",
+            "updated_at,discovery_revision",
         ),
         (
             "groups",
@@ -333,8 +388,23 @@ async fn coverage_tracks_the_complete_schema_and_projection_columns() {
         ),
         (
             "imported_services",
-            "service",
-            "definition_json,status,version,created_at,created_by,updated_at,updated_by,accepted_metadata_json",
+            "service,definition_json,status,version,accepted_metadata_json",
+            "created_at,created_by,updated_at,updated_by",
+        ),
+        (
+            "imported_secret_material",
+            "service,purpose,credential_kind,material_version,key_id,nonce,ciphertext",
+            "",
+        ),
+        (
+            "resources",
+            "resource_id,resource_type,selector_kind,selector_value,allowed_execution_contexts_json,enabled,version",
+            "display_name,created_at,created_by,updated_at,updated_by,browser_url",
+        ),
+        (
+            "resource_secret_material",
+            "resource_id,attribute_name,material_version,key_id,nonce,ciphertext",
+            "",
         ),
     ];
     let rows = tx

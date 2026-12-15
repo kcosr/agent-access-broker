@@ -54,7 +54,7 @@ async fn fresh_store_is_explicit_once_and_refuses_a_live_migration() {
              AND (SELECT generation=0 FROM main.policy_revisions)
              AND (SELECT revision=0 FROM main.imported_catalog_revision)
              AND (SELECT revision=0 AND tag IS NOT NULL FROM main.request_snapshot_revision)
-             AND (SELECT count(*)=2 FROM main.schema_migrations)
+             AND (SELECT count(*)=3 FROM main.schema_migrations)
              AND NOT EXISTS(SELECT FROM main.principals)
              AND NOT EXISTS(SELECT FROM main.broker_mutation)
              AND NOT EXISTS(SELECT FROM main.oauth_refresh_permits)
@@ -130,11 +130,15 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
         "ALTER TABLE main.groups ALTER COLUMN agent_token_issuance SET DEFAULT 'read_only'",
         "ALTER TABLE main.principals DISABLE TRIGGER principal_identity_access_on_user_create",
         "ALTER TABLE main.credentials DISABLE TRIGGER request_snapshot_update",
+        "DROP TRIGGER request_snapshot_update ON main.external_principal_groups",
+        "ALTER FUNCTION main.request_snapshot_oauth_slots() SECURITY DEFINER",
         "DROP TRIGGER request_snapshot_insert ON main.principal_login_methods",
         "ALTER FUNCTION main.request_snapshot_broker_tokens() SECURITY DEFINER",
         "GRANT SELECT ON main.request_snapshot_revision TO PUBLIC",
         "UPDATE main.schema_migrations SET operation_id=gen_random_uuid() WHERE version LIKE '001%'",
         "UPDATE main.schema_migrations SET catalog_digest=sha256(''::bytea) WHERE version LIKE '001%'",
+        "UPDATE main.schema_migrations SET operation_id=gen_random_uuid() WHERE version LIKE '002%'",
+        "UPDATE main.schema_migrations SET catalog_digest=sha256(''::bytea) WHERE version LIKE '002%'",
         "DROP INDEX main.imported_actions_live_source",
         "ALTER SEQUENCE main.oidc_authorization_flows_flow_sequence_seq CACHE 2",
         "ALTER FUNCTION main.value_digest(text) VOLATILE",
@@ -162,11 +166,13 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
     for sql in [
         "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '001%'",
         "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '002%'",
+        "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '003%'",
         "UPDATE main.schema_migrations SET version='unknown' WHERE version LIKE '001%'",
         "DELETE FROM main.schema_migrations WHERE version LIKE '001%'",
         "DELETE FROM main.schema_migrations WHERE version LIKE '002%'",
+        "DELETE FROM main.schema_migrations WHERE version LIKE '003%'",
         "INSERT INTO main.schema_migrations(version,checksum,catalog_digest,operation_id)
-         SELECT '003_future',checksum,catalog_digest,gen_random_uuid() FROM main.schema_migrations LIMIT 1",
+         SELECT '004_future',checksum,catalog_digest,gen_random_uuid() FROM main.schema_migrations LIMIT 1",
     ] {
         let tx = driver.begin(Class::Offline).await.unwrap();
         tx.batch_execute(sql).await.unwrap();
@@ -427,10 +433,14 @@ async fn lost_final_commit_reply_requires_an_exact_ordered_readback() {
 
     async fn replace_current(tx: &Transaction) -> SchemaInfo {
         let ledger = Ledger::read(tx).await.unwrap();
-        tx.batch_execute("DELETE FROM main.schema_migrations WHERE version LIKE '002%'")
+        tx.batch_execute("DELETE FROM main.schema_migrations WHERE version LIKE '003%'")
             .await
             .unwrap();
-        ledger.baseline.install_current(tx).await.unwrap()
+        ledger
+            .baseline
+            .install_current(tx, ledger.snapshot.as_ref().unwrap())
+            .await
+            .unwrap()
     }
 
     let (db, owner, approval) = empty().await;

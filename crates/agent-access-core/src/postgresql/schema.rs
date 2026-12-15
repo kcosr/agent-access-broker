@@ -21,8 +21,9 @@ use ledger::{Ledger, Record};
 #[cfg(test)]
 mod tests;
 
-pub const VERSION: &str = "002_request_snapshot_revision";
+pub const VERSION: &str = "003_request_snapshot_coverage";
 const REQUEST_SNAPSHOT: &str = include_str!("schema/request_snapshot.sql");
+const REQUEST_COVERAGE: &str = include_str!("schema/request_snapshot_coverage.sql");
 // Immutable 001 SQL. Fresh stores and SQLite copies establish precisely
 // this baseline before applying the same upgrade as a stopped installation.
 const SCHEMA: &[&str] = &[
@@ -121,9 +122,16 @@ fn baseline_checksum() -> &'static str {
     VALUE.get_or_init(|| script_checksum(&[]))
 }
 
-pub fn checksum() -> &'static str {
+fn snapshot_checksum() -> &'static str {
     static VALUE: OnceLock<String> = OnceLock::new();
     VALUE.get_or_init(|| script_checksum(&[REQUEST_SNAPSHOT, PRIVILEGES]))
+}
+
+pub fn checksum() -> &'static str {
+    static VALUE: OnceLock<String> = OnceLock::new();
+    VALUE.get_or_init(|| {
+        script_checksum(&[REQUEST_SNAPSHOT, PRIVILEGES, REQUEST_COVERAGE, PRIVILEGES])
+    })
 }
 
 async fn environment(tx: &Transaction) -> Result<()> {
@@ -261,7 +269,7 @@ pub(super) async fn seal(tx: &Transaction, digest: [u8; 32]) -> Result<SchemaInf
         return Err(SchemaError::Integrity);
     }
     let baseline = Record::install_baseline(tx, digest).await?;
-    upgrade(tx, &baseline).await
+    upgrade(tx, &baseline, None).await
 }
 
 async fn revision(tx: &Transaction) -> Result<i64> {
@@ -276,10 +284,14 @@ async fn revision(tx: &Transaction) -> Result<i64> {
     row.try_get(0).map_err(|_| SchemaError::Integrity)
 }
 
-/// All provisioning paths run this once, after business data is in place.
-/// The new table, triggers, private grants and both ledger entries commit
-/// together on fresh targets. Existing installations retain their first entry.
-async fn upgrade(tx: &Transaction, baseline: &Record) -> Result<SchemaInfo> {
+/// Fresh installations, imports and 001 upgrades install the revision
+/// table first. A stopped 002 installation keeps its existing row and tag.
+/// Missing ledger entries, triggers and grants all commit together.
+async fn upgrade(
+    tx: &Transaction,
+    baseline: &Record,
+    snapshot: Option<Record>,
+) -> Result<SchemaInfo> {
     if tx.class() != Class::Offline {
         return Err(SchemaError::Active);
     }
@@ -290,12 +302,23 @@ async fn upgrade(tx: &Transaction, baseline: &Record) -> Result<SchemaInfo> {
     if owner.is_none() {
         return Err(SchemaError::Owner);
     }
-    tx.batch_execute(REQUEST_SNAPSHOT).await?;
+    let snapshot = match snapshot {
+        Some(record) => {
+            revision(tx).await?;
+            record
+        }
+        None => {
+            tx.batch_execute(REQUEST_SNAPSHOT).await?;
+            tx.batch_execute(PRIVILEGES).await?;
+            if revision(tx).await? != 0 {
+                return Err(SchemaError::Integrity);
+            }
+            baseline.install_snapshot(tx).await?
+        }
+    };
+    tx.batch_execute(REQUEST_COVERAGE).await?;
     tx.batch_execute(PRIVILEGES).await?;
-    if revision(tx).await? != 0 {
-        return Err(SchemaError::Integrity);
-    }
-    baseline.install_current(tx).await
+    baseline.install_current(tx, &snapshot).await
 }
 
 /// Lightweight recheck after full admission, including during renewal.
@@ -450,7 +473,7 @@ pub async fn migrate(driver: &Driver, expected_deployment_id: Uuid) -> Result<Sc
                 revision(tx).await?;
                 record.info
             }
-            None => upgrade(tx, &ledger.baseline).await?,
+            None => upgrade(tx, &ledger.baseline, ledger.snapshot).await?,
         };
         Ok((info, deployment, owner))
     })

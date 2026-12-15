@@ -1,15 +1,15 @@
-//! Distinguish the one supported PostgreSQL predecessor from the only
-//! runnable schema. An empty, skipped, out-of-order or future ledger cannot
-//! stand in for either. A catalog fingerprint is installation-specific.
+//! Accept a contiguous migration prefix only. Serving requires the full
+//! ledger. A catalog fingerprint is installation-specific.
 
 use tokio_postgres::Row;
 
 use super::{
     Digest, Result, SchemaError, SchemaInfo, Sha256, Transaction, Type, Uuid, VERSION,
-    baseline_checksum, catalog, checksum,
+    baseline_checksum, catalog, checksum, snapshot_checksum,
 };
 
 pub(super) const BASELINE: &str = "001_managed_postgresql";
+pub(super) const SNAPSHOT: &str = "002_request_snapshot_revision";
 
 pub(super) struct Record {
     pub info: SchemaInfo,
@@ -18,6 +18,7 @@ pub(super) struct Record {
 
 pub(super) struct Ledger {
     pub baseline: Record,
+    pub snapshot: Option<Record>,
     pub current: Option<Record>,
 }
 
@@ -26,7 +27,7 @@ impl Ledger {
         let rows = tx
             .query_typed(
                 "SELECT version,checksum,catalog_digest,operation_id,isfinite(applied_at)
-                 FROM main.schema_migrations ORDER BY version LIMIT 3",
+                 FROM main.schema_migrations ORDER BY version LIMIT 4",
                 &[],
             )
             .await
@@ -35,14 +36,18 @@ impl Ledger {
                 Some("42703" | "42804") => SchemaError::Incompatible,
                 _ => SchemaError::Driver(error),
             })?;
-        let (first, last) = match rows.as_slice() {
+        let (first, second, last) = match rows.as_slice() {
             [] => return Err(SchemaError::Incomplete),
-            [first] => (first, None),
-            [first, last] => (first, Some(last)),
+            [first] => (first, None, None),
+            [first, second] => (first, Some(second), None),
+            [first, second, last] => (first, Some(second), Some(last)),
             _ => return Err(SchemaError::Incompatible),
         };
         Ok(Self {
             baseline: Record::parse(first, BASELINE, baseline_checksum())?,
+            snapshot: second
+                .map(|row| Record::parse(row, SNAPSHOT, snapshot_checksum()))
+                .transpose()?,
             current: last
                 .map(|row| Record::parse(row, VERSION, checksum()))
                 .transpose()?,
@@ -57,9 +62,13 @@ impl Ledger {
 
     pub async fn check_catalog(&self, tx: &Transaction) -> Result<()> {
         let actual = catalog(tx).await?;
-        let matches = match &self.current {
-            None => self.baseline.digest == actual,
-            Some(current) => current.digest == self.baseline.link(actual),
+        let matches = match (&self.snapshot, &self.current) {
+            (None, None) => self.baseline.digest == actual,
+            (Some(snapshot), None) => snapshot.digest == self.baseline.link(actual),
+            (Some(snapshot), Some(current)) => {
+                current.digest == self.baseline.link(snapshot.link(actual))
+            }
+            (None, Some(_)) => return Err(SchemaError::Incompatible),
         };
         if !matches {
             return Err(SchemaError::Drift);
@@ -105,8 +114,13 @@ impl Record {
         Self::append(tx, BASELINE, baseline_checksum(), digest).await
     }
 
-    pub async fn install_current(&self, tx: &Transaction) -> Result<SchemaInfo> {
+    pub async fn install_snapshot(&self, tx: &Transaction) -> Result<Self> {
         let digest = self.link(catalog(tx).await?);
+        Self::append(tx, SNAPSHOT, snapshot_checksum(), digest).await
+    }
+
+    pub async fn install_current(&self, tx: &Transaction, snapshot: &Self) -> Result<SchemaInfo> {
+        let digest = self.link(snapshot.link(catalog(tx).await?));
         Ok(Self::append(tx, VERSION, checksum(), digest).await?.info)
     }
 
