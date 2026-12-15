@@ -630,3 +630,96 @@ async fn snapshot_other_registrations_keep_their_live_owner_check_inside_a_nativ
         })
         .await;
 }
+
+#[tokio::test]
+async fn captured_import_dispatch_ends_with_the_original_hook() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/probe"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (runtime, token) = snapshot_runtime(&server, "service").await;
+    let store = runtime.managed_store().unwrap();
+    let caller = ClientCaller::ImportAdapter {
+        kind: "mcp_http",
+        service: "gitlab".into(),
+    };
+    let base = Url::parse(&server.uri()).unwrap();
+    let client = UpstreamClient::build(
+        UpstreamClientSpec::new(
+            "fixture",
+            "gitlab",
+            &base,
+            EgressDeclaration::Ordinary(None),
+            &[format!("{}/**", server.uri())],
+            ClientProfile::Request,
+        ),
+        &runtime.network.client_factory(caller.clone()),
+    )
+    .unwrap();
+    let send = || {
+        client.get_following_redirects(
+            base.join("probe").unwrap(),
+            RedirectRules::new(1, Duration::from_secs(3)),
+            "probe",
+        )
+    };
+    let permit = store.term().admit().unwrap();
+    let mut proof = permit
+        .scope(async {
+            prepare(&runtime, admitted(&runtime, &token).await)
+                .await
+                .dispatch
+                .unwrap()
+        })
+        .await;
+    Arc::get_mut(&mut proof)
+        .unwrap()
+        .bind_test_adapter("mcp_http");
+
+    let (captured, pending) = permit
+        .scope(dispatch::with_dispatch(Some(proof.clone()), async {
+            let scope = ImportedOperationScope::current();
+            let pending = scope
+                .run(async {
+                    let selected = dispatch::RequestDispatch::for_client(
+                        &caller,
+                        &runtime.network.generation(),
+                    )
+                    .unwrap();
+                    let attempt = selected.start(None).await.unwrap();
+                    assert_eq!(send().await.unwrap().status().as_u16(), 200);
+                    attempt
+                })
+                .await;
+            (scope, pending)
+        }))
+        .await;
+    // The request and permit are still current, but even a transfer acquired
+    // before the hook finished cannot be used to begin another physical send.
+    // Preparing the invocation also performed the native project lookup.
+    let sent = server.received_requests().await.unwrap().len();
+    assert!(pending.check_dispatch().is_err());
+    assert!(matches!(
+        captured.run(send()).await,
+        Err(UpstreamError::Authorization(_))
+    ));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut hook = Box::pin(permit.scope(dispatch::with_dispatch(Some(proof), async {
+        let _ = tx.send(ImportedOperationScope::current());
+        std::future::pending::<()>().await
+    })));
+    let cancelled = tokio::select! {
+        scope = rx => scope.unwrap(),
+        () = &mut hook => unreachable!(),
+    };
+    drop(hook);
+    assert!(matches!(
+        cancelled.run(send()).await,
+        Err(UpstreamError::Authorization(_))
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), sent);
+}

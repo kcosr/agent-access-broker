@@ -417,46 +417,73 @@ impl ManagedStore {
 
 tokio::task_local! {
     static SELECTING: Option<Arc<RequestAgent>>;
-    static CURRENT_DISPATCH: Option<Arc<RequestDispatch>>;
+    static CURRENT_DISPATCH: Option<HookScope>;
 }
 
-/// Bind evidence only to one invocation of one provider hook. The next
-/// hook, another operation, and tasks spawned by providers do not inherit it.
-pub(super) fn with_dispatch<F: Future>(
+#[derive(Clone)]
+struct HookScope {
+    proof: Option<Arc<RequestDispatch>>,
+    lifetime: Weak<()>,
+}
+
+impl HookScope {
+    fn current() -> Option<Self> {
+        CURRENT_DISPATCH.try_with(Clone::clone).ok().flatten()
+    }
+
+    fn lifetime() -> Option<Weak<()>> {
+        CURRENT_DISPATCH
+            .try_with(|scope| scope.as_ref().map(|hook| hook.lifetime.clone()))
+            .ok()
+            .flatten()
+    }
+}
+
+/// Only the original hook owns the lifetime. Returning or cancelling it
+/// revokes every captured scope, including attempts still being prepared.
+pub(super) async fn with_dispatch<F: Future>(
     proof: Option<Arc<RequestDispatch>>,
     hook: F,
-) -> impl Future<Output = F::Output> {
-    CURRENT_DISPATCH.scope(proof, hook)
+) -> F::Output {
+    let lifetime = Arc::new(());
+    let scope = HookScope {
+        proof,
+        lifetime: Arc::downgrade(&lifetime),
+    };
+    let result = CURRENT_DISPATCH.scope(Some(scope), hook).await;
+    drop(lifetime);
+    result
 }
 
 /// Carries the request permit and imported execution binding into a
-/// transport task spawned by the MCP library. It cannot construct authority
-/// or select a different client, caller or provider generation.
+/// transport task spawned by the MCP library. Capturing or reinstalling
+/// the scope cannot extend its lifetime or select a different client.
 pub struct ImportedOperationScope {
     permit: Option<Permit>,
-    proof: Option<Arc<RequestDispatch>>,
+    hook: Option<HookScope>,
 }
 
 impl ImportedOperationScope {
     pub fn current() -> Self {
-        let proof = CURRENT_DISPATCH
-            .try_with(Clone::clone)
-            .ok()
-            .flatten()
-            .filter(|proof| {
+        let mut hook = HookScope::current();
+        if let Some(scope) = &mut hook {
+            scope.proof = scope.proof.take().filter(|proof| {
                 matches!(
                     proof.target,
                     Target::Client(ClientCaller::ImportAdapter { .. })
                 )
             });
+        }
         Self {
             permit: Permit::current(),
-            proof,
+            hook,
         }
     }
 
     pub async fn run<F: Future>(&self, future: F) -> F::Output {
-        let scoped = with_dispatch(self.proof.clone(), future);
+        // Propagate even an expired binding so the transport refuses it
+        // instead of falling back to a fresh live authorization.
+        let scoped = CURRENT_DISPATCH.scope(self.hook.clone(), future);
         match &self.permit {
             Some(permit) => permit.scope(scoped).await,
             None => scoped.await,
@@ -481,6 +508,7 @@ pub(crate) struct RequestDispatch {
 /// the last send boundary. Only ownership can interrupt an established stream.
 pub struct DispatchTransfer {
     pub(crate) transfer: Transfer,
+    hook: Option<Weak<()>>,
     proof: Option<Arc<RequestDispatch>>,
     access: Option<crate::oauth::DispatchAccess>,
 }
@@ -489,12 +517,20 @@ impl DispatchTransfer {
     pub(crate) fn live(transfer: Transfer) -> Self {
         Self {
             transfer,
+            hook: HookScope::lifetime(),
             proof: None,
             access: None,
         }
     }
 
     pub(crate) fn check_dispatch(&self) -> Result<(), ProviderError> {
+        if self
+            .hook
+            .as_ref()
+            .is_some_and(|hook| hook.strong_count() == 0)
+        {
+            return Err(unavailable());
+        }
         if let Some(proof) = &self.proof {
             proof.check_selected()?;
             if let Some(access) = &self.access {
@@ -515,15 +551,19 @@ impl DispatchTransfer {
 }
 
 impl RequestDispatch {
+    #[cfg(test)]
+    pub(super) fn bind_test_adapter(&mut self, kind: &'static str) {
+        self.target = Target::Client(ClientCaller::ImportAdapter {
+            kind,
+            service: self.service.clone(),
+        });
+    }
+
     pub(crate) fn for_client(caller: &ClientCaller, generation: &Arc<()>) -> Option<Arc<Self>> {
-        CURRENT_DISPATCH
-            .try_with(Clone::clone)
-            .ok()
-            .flatten()
-            .filter(|proof| {
-                matches!(&proof.target, Target::Client(bound) if caller == bound)
-                    && Arc::ptr_eq(generation, &proof.network)
-            })
+        HookScope::current()?.proof.filter(|proof| {
+            matches!(&proof.target, Target::Client(bound) if caller == bound)
+                && Arc::ptr_eq(generation, &proof.network)
+        })
     }
 
     /// Every physical send enters here, including metadata lookups, retries
@@ -606,6 +646,7 @@ impl RequestDispatch {
         }
         let attempt = DispatchTransfer {
             transfer: permit.start_transfer().map_err(|_| unavailable())?,
+            hook: HookScope::lifetime(),
             proof: Some(self.clone()),
             access,
         };
