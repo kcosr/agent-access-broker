@@ -257,7 +257,7 @@ async fn microsoft() -> ManagedStore {
     store
 }
 
-async fn parity(store: &ManagedStore, hash: &str) -> (BrokerTokenIdentity, SnapshotTiming) {
+async fn parity(store: &ManagedStore, hash: &str) -> (BrokerTokenIdentity, SnapshotEvidence) {
     let (identity, timing) = lookup(store, hash).unwrap().unwrap();
     let live = store.resolve_live_broker_token(hash).await.unwrap();
     assert_eq!(identity, live);

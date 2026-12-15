@@ -1513,18 +1513,30 @@ async fn losing_the_gateway_term_interrupts_upload_and_header_waits_and_refuses_
         )
         .await
         .unwrap();
-    let upload = audit.start_transfer(&prepared).await.unwrap().unwrap();
+    let presentation = prepared
+        .upstream_presentation(runtime.gateway_config("gitlab_git").unwrap())
+        .await
+        .unwrap();
+    let upload = audit
+        .start_transfer(&prepared, &presentation)
+        .await
+        .unwrap()
+        .unwrap();
     let (body, _, progress) = gateway_request_stream_body(
         Body::from_stream(stream::pending::<Result<Bytes, io::Error>>()),
         &limits,
     );
+    let upload = upload.into_transfer().unwrap();
     assert!(progress.transfer.set(upload.clone()).is_ok());
     let read = body.collect();
     tokio::pin!(read);
     assert!(futures_util::poll!(&mut read).is_pending());
 
     let send = send_gateway_upstream(
-        audit.start_transfer(&prepared).await.unwrap(),
+        audit
+            .start_transfer(&prepared, &presentation)
+            .await
+            .unwrap(),
         reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -1563,7 +1575,12 @@ async fn losing_the_gateway_term_interrupts_upload_and_header_waits_and_refuses_
     assert!(read.is_err());
     assert_eq!(progress.bytes.load(Ordering::Relaxed), 0);
     assert!(!upload.can_continue());
-    assert!(audit.start_transfer(&prepared).await.is_err());
+    assert!(
+        audit
+            .start_transfer(&prepared, &presentation)
+            .await
+            .is_err()
+    );
 
     // The client can poll an upload on an unrelated task after suspension.
     let (ready, _, progress) = gateway_request_stream_body(Body::from("late"), &limits);

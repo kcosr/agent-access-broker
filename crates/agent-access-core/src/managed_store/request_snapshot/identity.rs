@@ -5,7 +5,7 @@
 use super::{Budget, Transaction};
 use crate::managed_store::{
     AgentInvokeTokenCaveats, BrokerTokenClass, BrokerTokenIdentity, ManagedStore,
-    ManagedStoreError, MembershipRead, MembershipRenewalHint, Record, SnapshotTiming,
+    ManagedStoreError, MembershipRead, MembershipRenewalHint, Record, SnapshotEvidence,
     TokenPrincipal, active_token_principal, constant_time_eq, expired_at,
     microsoft_contribution_rows, normalized_timestamp, oidc_membership_renewal,
 };
@@ -61,6 +61,7 @@ impl Principal {
 
 struct Token {
     id: String,
+    application_id: Option<String>,
     principal: Arc<Principal>,
     // Bound retained scope data by the charged wire bytes. Expand it only
     // for validation during loading and for the selected token at use.
@@ -184,8 +185,9 @@ pub(super) async fn load(
     // the displayed date one day earlier. As on the live path, only the
     // full precision parsed timestamp decides whether a row is usable.
     let sql = format!(
-        "SELECT t.token_hash, t.token_id, t.principal_id, t.scopes_json, t.expires_at
+        "SELECT t.token_hash, t.token_id, t.principal_id, t.scopes_json, t.expires_at, a.application_id
          FROM main.broker_tokens t JOIN main.principals p USING (principal_id)
+         LEFT JOIN main.application_access a ON a.access_id=t.application_access_id
          WHERE {ACTIVE} AND t.token_class = 'agent_invoke'
            AND t.revoked_at IS NULL AND t.paused_at IS NULL AND t.paused_by IS NULL
            AND (t.expires_at IS NULL OR t.expires_at >=
@@ -210,6 +212,7 @@ pub(super) async fn load(
         AgentInvokeTokenCaveats::parse_stored(&scopes).map_err(|_| invalid())?;
         let token = Token {
             id: row.get(1)?,
+            application_id: row.get(5)?,
             principal: principal.clone(),
             scopes_json,
             expires_at,
@@ -231,7 +234,7 @@ pub(super) async fn load(
 pub(in crate::managed_store) fn lookup(
     store: &ManagedStore,
     hash: &str,
-) -> Option<Result<(BrokerTokenIdentity, SnapshotTiming), ManagedStoreError>> {
+) -> Option<Result<(BrokerTokenIdentity, SnapshotEvidence), ManagedStoreError>> {
     // Called only for a known hash in this particular publication.
     let clean = |view: &super::View, token: &Token| {
         let clean = view.token_clean(hash) && !view.dirty_principals.contains(&token.principal.id);
@@ -281,7 +284,8 @@ pub(in crate::managed_store) fn lookup(
     };
     Some(Ok((
         identity,
-        SnapshotTiming {
+        SnapshotEvidence {
+            application_id: token.application_id.clone(),
             read_at: now,
             membership_until,
         },

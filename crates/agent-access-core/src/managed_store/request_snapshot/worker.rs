@@ -234,6 +234,8 @@ impl ManagedStore {
             dirty_tokens: Default::default(),
             dirty_material: Default::default(),
             dirty_limits: Default::default(),
+            dirty_oauth: Default::default(),
+            dirty_principals: Default::default(),
         });
         drop(state);
         drop(previous);

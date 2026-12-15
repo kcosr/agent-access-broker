@@ -33,6 +33,7 @@ use containment::{candidate_is_universe, containment_contract_error};
 mod access_keys;
 mod discovery;
 pub(crate) mod dispatch;
+pub use dispatch::{DispatchTransfer, ImportedOperationScope};
 
 mod gateway_access;
 mod gateway_verification;
@@ -3199,7 +3200,7 @@ impl BrokerRuntime {
     }
 
     /// Enables directory integration in an isolated host test snapshot.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_microsoft_directory_fixture(mut self) -> Self {
         if let Some(config) = &mut self.microsoft_oidc {
             config.enable_directory_fixture();
@@ -5698,7 +5699,7 @@ impl BrokerRuntime {
                         HookPhase::ScopeResolution,
                         domain_reasons,
                     ),
-                    dispatch::native_hook(
+                    dispatch::with_dispatch(
                         self.lookup_dispatch(
                             &service,
                             &identity,
@@ -6146,15 +6147,13 @@ impl BrokerRuntime {
                 &policy.credential_mode,
             ),
         };
-        let dispatch = match &credentials {
-            ExecutionAccess::Static(_) => self.selected_dispatch(
-                &service,
-                &identity,
-                &policy.credential_mode,
-                execution_material.or(pre_scope_material),
-            ),
-            _ => None,
-        };
+        let dispatch = self.execution_dispatch(
+            &service,
+            &identity,
+            &policy.credential_mode,
+            &credentials,
+            execution_material.or(pre_scope_material),
+        );
         let admitted = agent_access_provider::host::admitted_request(
             agent_access_provider::host::AdmittedRequestParts {
                 service: service.clone(),
@@ -6334,10 +6333,23 @@ impl BrokerRuntime {
                 let context = execution_context.as_ref().ok_or_else(unavailable)?;
                 let store = self.managed_store.as_ref().ok_or_else(unavailable)?;
                 let ring = self.credential_key_ring.as_ref().ok_or_else(unavailable)?;
-                let values = store
-                    .resolve_resource_attributes(binding, context.as_str(), ring)
-                    .await
-                    .map_err(|_| unavailable())?;
+                let selected = dispatch.as_ref().and_then(|_| {
+                    store.snapshot_resource_attributes(
+                        &finalize_context.identity.principal,
+                        binding,
+                        context.as_str(),
+                        ring,
+                    )
+                });
+                let values = match selected {
+                    Some(result) => result,
+                    None => {
+                        store
+                            .resolve_resource_attributes(binding, context.as_str(), ring)
+                            .await
+                    }
+                }
+                .map_err(|_| unavailable())?;
                 self.validate_resource_attributes(
                     &binding.resource_type,
                     &ResourceSelector::Exact {
@@ -6410,7 +6422,7 @@ impl BrokerRuntime {
                     let inputs = agent_access_provider::host::admitted_inputs(&request);
                     let outcome = run_provider_hook(
                         hook.clone(),
-                        dispatch::native_hook(
+                        dispatch::with_dispatch(
                             dispatch,
                             provider.invoke(agent_access_provider::host::invocation(
                                 request,
@@ -7332,6 +7344,18 @@ impl BrokerRuntime {
         identity: &IdentityContext,
     ) -> Result<dispatch::Selection<ExecutionCredential>, ProviderError> {
         if self.imported_catalog.service(service).is_some() {
+            if credential_mode == "per_user"
+                && self.imported_mode_available(service, credential_mode)
+            {
+                return self
+                    .select_request_credential(
+                        service,
+                        identity,
+                        self.resolve_connection_token_with_fence(service, identity),
+                    )
+                    .await
+                    .map(|(credential, proof)| (credential, Some(proof)));
+            }
             return self
                 .resolve_imported_execution_credential(service, credential_mode, identity)
                 .await

@@ -44,43 +44,126 @@ impl ManagedStore {
         let tx = self.begin(Class::Snapshot).await?;
         let staged = async {
             let record = resources::resource_metadata_by_id(&tx, &binding.resource_id).await?;
-            let definition = &record.definition;
-            if record.version != binding.resource_version
-                || definition.resource_type != binding.resource_type
-                || definition.selector
-                    != (ResourceSelector::Exact {
-                        value: binding.selector_value.clone(),
-                    })
-            {
-                return Err(ManagedStoreError::VersionConflict);
-            }
-            if !definition.enabled
-                || !definition
-                    .allowed_execution_contexts
-                    .iter()
-                    .any(|value| value == context)
-                || binding.material_versions.is_empty()
-            {
-                return Err(input_invalid(
-                    "resource private configuration is unavailable",
-                ));
-            }
             let material = rows(&tx, Some(&binding.resource_id)).await?;
-            let material_versions = material
-                .iter()
-                .map(|row| (row.name.clone(), row.material_version.clone()))
-                .collect::<BTreeMap<_, _>>();
-            if material_versions != binding.material_versions {
-                return Err(ManagedStoreError::VersionConflict);
-            }
-            let mut result = BTreeMap::new();
-            for row in material {
-                result.insert(row.name.clone(), decrypt(ring, &row)?);
-            }
-            Ok(ResourceAttributes::from(result))
+            open_selected(&record, &material, binding, context, ring)
         }
         .await;
         tx.finish(staged).await
+    }
+}
+
+fn open_selected(
+    record: &ManagedResourceRecord,
+    material: &[AttributeRow],
+    binding: &ResourceAttributeBinding,
+    context: &str,
+    ring: &CredentialKeyRing,
+) -> Result<ResourceAttributes, ManagedStoreError> {
+    let definition = &record.definition;
+    if record.version != binding.resource_version
+        || definition.resource_type != binding.resource_type
+        || definition.selector
+            != (ResourceSelector::Exact {
+                value: binding.selector_value.clone(),
+            })
+    {
+        return Err(ManagedStoreError::VersionConflict);
+    }
+    if !definition.enabled
+        || !definition
+            .allowed_execution_contexts
+            .iter()
+            .any(|value| value == context)
+        || binding.material_versions.is_empty()
+    {
+        return Err(input_invalid(
+            "resource private configuration is unavailable",
+        ));
+    }
+    let material_versions = material
+        .iter()
+        .map(|row| (row.name.clone(), row.material_version.clone()))
+        .collect::<BTreeMap<_, _>>();
+    if material_versions != binding.material_versions {
+        return Err(ManagedStoreError::VersionConflict);
+    }
+    let mut result = BTreeMap::new();
+    for row in material {
+        result.insert(row.name.clone(), decrypt(ring, row)?);
+    }
+    Ok(ResourceAttributes::from(result))
+}
+
+/// Only resources that have private attributes need staging. The policy
+/// binding and every material version are checked before decryption.
+pub(super) struct Projection(BTreeMap<String, Arc<SelectedResource>>);
+struct SelectedResource {
+    metadata: ManagedResourceRecord,
+    attributes: Vec<AttributeRow>,
+}
+
+impl Projection {
+    pub(super) async fn load(
+        tx: &crate::postgresql::driver::Transaction,
+        budget: &mut request_snapshot::Budget,
+    ) -> Result<Self, ManagedStoreError> {
+        let mut projected = BTreeMap::new();
+        let sql = format!("SELECT {} FROM main.resources r
+            WHERE EXISTS (SELECT FROM main.resource_secret_material m WHERE m.resource_id=r.resource_id)",
+            resources::RESOURCE_RECORD_COLUMNS);
+        tx.stream::<ManagedStoreError>(&sql, |row| {
+            budget.charge(&row)?;
+            let record = resources::resource_record_from_row(&Record(row))?;
+            projected.insert(
+                record.definition.id.clone(),
+                SelectedResource {
+                    metadata: record,
+                    attributes: Vec::new(),
+                },
+            );
+            Ok(())
+        })
+        .await?;
+        tx.stream::<ManagedStoreError>(ALL_RESOURCE_ATTRIBUTES_SQL, |row| {
+            budget.charge(&row)?;
+            let attribute = attribute_row_from_row(&Record(row))?;
+            projected
+                .get_mut(&attribute.resource_id)
+                .ok_or(ManagedStoreError::ResourceNotFound)?
+                .attributes
+                .push(attribute);
+            Ok(())
+        })
+        .await?;
+        Ok(Self(
+            projected
+                .into_iter()
+                .map(|(id, row)| (id, Arc::new(row)))
+                .collect(),
+        ))
+    }
+}
+
+impl ManagedStore {
+    pub(crate) fn snapshot_resource_attributes(
+        &self,
+        principal: &str,
+        binding: &ResourceAttributeBinding,
+        context: &str,
+        ring: &CredentialKeyRing,
+    ) -> Option<Result<ResourceAttributes, ManagedStoreError>> {
+        if !self.snapshot_agent_matches(principal) {
+            return None;
+        }
+        let row =
+            self.with_request_view(|view| view.resources.0.get(&binding.resource_id).cloned())??;
+        Some(open_selected(
+            &row.metadata,
+            &row.attributes,
+            binding,
+            context,
+            ring,
+        ))
     }
 }
 

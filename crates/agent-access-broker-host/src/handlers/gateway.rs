@@ -1449,7 +1449,7 @@ async fn forward_prepared_gateway(
     // revoked without publishing a new snapshot while this check waits.
     // The transport will recheck the transfer locally before sending.
     let transfer = match material {
-        Ok(()) => attempt_audit.start_transfer(&prepared).await,
+        Ok(()) => attempt_audit.start_transfer(&prepared, &presentation).await,
         Err(error) => Err(error),
     };
     // Generated gateways must keep the original identity and generation through
@@ -1706,8 +1706,11 @@ impl GatewayAttemptAudit<'_> {
     async fn start_transfer(
         &self,
         prepared: &PreparedGatewayOperation,
-    ) -> Result<Option<Transfer>, ProviderError> {
-        self.runtime.start_gateway_transfer(prepared).await
+        presentation: &GatewayUpstreamPresentation,
+    ) -> Result<Option<agent_access_core::DispatchTransfer>, ProviderError> {
+        self.runtime
+            .start_gateway_transfer(prepared, presentation.delegated_version())
+            .await
     }
 
     /// The gateway audit value before any response bytes.
@@ -1738,7 +1741,7 @@ struct GatewayUpstreamResponse {
 /// Sends one upstream attempt, rejecting ambiguous response framing before
 /// status-driven credential recovery, body completion, or header selection.
 async fn send_gateway_upstream(
-    transfer: Option<Transfer>,
+    transfer: Option<agent_access_core::DispatchTransfer>,
     builder: reqwest::RequestBuilder,
     upload_progress: Option<Arc<GatewayRequestUploadProgress>>,
     replay_failure: Option<&AtomicU8>,
@@ -1751,6 +1754,10 @@ async fn send_gateway_upstream(
             .with_upstream(None, Some(elapsed_millis(started)))
             .with_audit(audit.value())
     };
+    let transfer = transfer
+        .map(agent_access_core::DispatchTransfer::into_transfer)
+        .transpose()
+        .map_err(|error| error.with_audit(audit.value()))?;
     if let Some(progress) = &upload_progress
         && let Some(transfer) = &transfer
     {
@@ -1917,7 +1924,7 @@ async fn retry_bodyless_gateway(
             .recover_upstream_presentation(gateway, rejected_presentation)
             .await?;
         // A completed 401 never admits a replay under the first transfer.
-        let transfer = audit.start_transfer(prepared).await?;
+        let transfer = audit.start_transfer(prepared, &presentation).await?;
         Ok((presentation, transfer))
     })
     .await

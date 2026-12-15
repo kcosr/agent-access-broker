@@ -5,13 +5,16 @@ type StoreResult<T> = Result<T, ManagedStoreError>;
 pub(super) type Key = (String, String, String);
 
 #[derive(Default)]
-pub(super) struct Budget {
+pub(in crate::managed_store) struct Budget {
     pub(super) bytes: usize,
     pub(super) rows: usize,
 }
 
 impl Budget {
-    pub(super) fn charge(&mut self, row: &tokio_postgres::Row) -> StoreResult<()> {
+    pub(in crate::managed_store) fn charge(
+        &mut self,
+        row: &tokio_postgres::Row,
+    ) -> StoreResult<()> {
         self.add(row.raw_size_bytes())
     }
 
@@ -20,7 +23,7 @@ impl Budget {
         // row including retained index keys and bound record count too.
         self.rows += 1;
         self.bytes = self.bytes.saturating_add(bytes);
-        if self.rows > 250_000 || self.bytes > 128 * 1024 * 1024 || bytes > 1024 * 1024 {
+        if self.rows > 250_000 || self.bytes > 128 * 1024 * 1024 || bytes > 2 * 1024 * 1024 {
             return Err(ManagedStoreError::Unavailable(
                 "request snapshot size limit".into(),
             ));
@@ -36,6 +39,9 @@ pub(in crate::managed_store) struct Records {
     pub(super) age: Elapsed,
     pub(super) refresh_at: Span,
     pub(super) identities: identity::Identities,
+    pub(super) oauth: oauth::Slots,
+    pub(super) imports: imports::Imports,
+    pub(in crate::managed_store) resources: resource_attributes::Projection,
     pub(super) credentials: BTreeMap<Key, Arc<EncryptedCredentialRow>>,
     pub(super) limits: BTreeMap<(String, String), PrincipalServiceLimitRecord>,
     pub(super) budget: Budget,
@@ -49,8 +55,7 @@ const CREDENTIALS: &str =
        JOIN main.principals p ON p.principal_id=c.owner_principal_id
        JOIN main.credential_secret_material m
          ON m.secret_ref=c.secret_ref AND m.credential_id=c.credential_id
-      WHERE c.owner_kind='user' AND c.status='active'
-        AND NOT EXISTS(SELECT FROM main.imported_services i WHERE i.service=c.service)";
+      WHERE c.owner_kind='user' AND c.status='active'";
 
 impl Records {
     pub(super) async fn load(
@@ -85,12 +90,15 @@ impl Records {
         let revision = Revision::read(tx).await?;
         let mut budget = Budget::default();
         let identities = identity::load(tx, &mut budget).await?;
+        let oauth = oauth::Slots::load(tx, &mut budget).await?;
+        let imports = imports::Imports::load(tx, &mut budget).await?;
+        let resources = resource_attributes::Projection::load(tx, &mut budget).await?;
         let mut credentials = BTreeMap::new();
-        let native = format!("{CREDENTIALS} AND {}", identity::LOCAL);
-        tx.stream::<ManagedStoreError>(&native, |value| {
+        let selected = format!("{CREDENTIALS} AND {}", identity::ACTIVE);
+        tx.stream::<ManagedStoreError>(&selected, |value| {
             budget.charge(&value)?;
             let row = encrypted_credential_from_row(&Record(value))?;
-            if identities.is_local(&row.owner_principal_id) {
+            if identities.is_active(&row.owner_principal_id) {
                 let key = (
                     row.owner_principal_id.clone(),
                     row.service.clone(),
@@ -108,12 +116,12 @@ impl Records {
             "SELECT l.principal_id,l.service,l.requests,l.window_seconds,l.created_at,l.created_by,
                     l.updated_at,l.updated_by FROM main.principal_service_limits l
              JOIN main.principals p ON p.principal_id=l.principal_id WHERE {}",
-            identity::LOCAL
+            identity::ACTIVE
         );
         tx.stream::<ManagedStoreError>(&overrides, |value| {
             budget.charge(&value)?;
             let record = principal_service_limits::record_from_row(&Record(value))?;
-            if identities.is_local(&record.principal_id) {
+            if identities.is_active(&record.principal_id) {
                 record.limit()?;
                 let key = (record.principal_id.clone(), record.service.clone());
                 if limits.insert(key, record).is_some() {
@@ -131,6 +139,9 @@ impl Records {
             age,
             refresh_at,
             identities,
+            oauth,
+            imports,
+            resources,
             credentials,
             limits,
             budget,
@@ -155,7 +166,9 @@ mod tests {
             budget.add(1 << 20).unwrap();
         }
         assert!(budget.add(1).is_err());
-        assert!(Budget::default().add((1 << 20) + 1).is_err());
+        // The largest valid OAuth ciphertext alone can occupy one MiB.
+        assert!(Budget::default().add((1 << 20) + 1024).is_ok());
+        assert!(Budget::default().add((2 << 20) + 1).is_err());
         let mut many = Budget {
             rows: 249_999,
             bytes: 0,

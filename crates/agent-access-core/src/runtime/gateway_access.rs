@@ -43,13 +43,13 @@ use serde_json::{Value, json};
 const PORTAL_RECONNECT: &str = "under My access > Credentials in the Agent Access Broker portal";
 
 /// The credential a prepared gateway request presents upstream.
+type Dispatch = Option<std::sync::Arc<super::dispatch::RequestDispatch>>;
+
 pub(super) enum GatewayAccess {
-    None,
-    Static(
-        ExecutionCredential,
-        Option<std::sync::Arc<super::dispatch::RequestDispatch>>,
-    ),
+    None(Dispatch),
+    Static(ExecutionCredential, Dispatch),
     ImportedStatic {
+        dispatch: Dispatch,
         credential: ExecutionCredential,
         placement: agent_access_provider::CredentialPlacement,
         personal_fence: Option<
@@ -63,10 +63,14 @@ pub(super) enum GatewayAccess {
 }
 
 impl GatewayAccess {
-    pub(super) fn dispatch(&self) -> Option<&super::dispatch::RequestDispatch> {
+    pub(super) fn dispatch(&self) -> Option<&std::sync::Arc<super::dispatch::RequestDispatch>> {
         match self {
-            Self::Static(_, proof) => proof.as_deref(),
-            _ => None,
+            Self::Static(_, proof)
+            | Self::None(proof)
+            | Self::ImportedStatic {
+                dispatch: proof, ..
+            } => proof.as_ref(),
+            Self::Delegated(access) => access.dispatch.as_ref(),
         }
     }
 
@@ -77,9 +81,15 @@ impl GatewayAccess {
         } = self
         {
             let (store, fence) = material.as_ref().clone();
-            async move { store.validate_credential_material_fence(&fence).await }
-                .await
-                .map_err(super::provider_error_from_managed_store)?;
+            if !store
+                .snapshot_fence_current(&fence)
+                .map_err(super::provider_error_from_managed_store)?
+            {
+                store
+                    .validate_credential_material_fence(&fence)
+                    .await
+                    .map_err(super::provider_error_from_managed_store)?;
+            }
         }
         Ok(())
     }
@@ -87,6 +97,7 @@ impl GatewayAccess {
 
 /// The caller's OAuth lease for one gateway request.
 pub(super) struct GatewayDelegatedAccess {
+    dispatch: Dispatch,
     credential: DelegatedCredential,
     /// The audience of the OAuth permission profile the connection selects.
     audience: String,
@@ -104,6 +115,11 @@ pub struct GatewayUpstreamPresentation {
 }
 
 impl GatewayUpstreamPresentation {
+    /// The exact OAuth access version this attempt will send.
+    pub fn delegated_version(&self) -> Option<&str> {
+        self.delegated_version.as_deref()
+    }
+
     /// Host-only: attach with the SDK's host-only
     /// [`authorize_host_request`](agent_access_provider::host::authorize_host_request).
     pub fn authorization(&self) -> Option<&UpstreamAuthorization> {
@@ -148,7 +164,11 @@ impl BrokerRuntime {
             use agent_access_provider::CredentialPlacement;
             let binding = self.imported_gateway_execution_binding(service, credential_mode)?;
             let delivery = match binding {
-                super::GatewayExecutionBinding::Anonymous => return Ok(GatewayAccess::None),
+                super::GatewayExecutionBinding::Anonymous => {
+                    return Ok(GatewayAccess::None(
+                        self.anonymous_dispatch(service, identity),
+                    ));
+                }
                 super::GatewayExecutionBinding::Static(delivery) => delivery,
             };
             let placement = match delivery {
@@ -171,7 +191,11 @@ impl BrokerRuntime {
             };
             let (credential, personal_fence) = if credential_mode == "per_user" {
                 let (credential, fence) = self
-                    .resolve_gateway_connection_token(service, identity)
+                    .select_request_credential(
+                        service,
+                        identity,
+                        self.resolve_gateway_connection_token(service, identity),
+                    )
                     .await?;
                 let store = self.managed_store.clone().ok_or_else(|| {
                     ProviderError::error(
@@ -188,6 +212,12 @@ impl BrokerRuntime {
                 )
             };
             return Ok(GatewayAccess::ImportedStatic {
+                dispatch: self.selected_dispatch(
+                    service,
+                    identity,
+                    credential_mode,
+                    personal_fence.as_ref().map(|m| m.1.clone()),
+                ),
                 credential,
                 placement,
                 personal_fence,
@@ -230,7 +260,9 @@ impl BrokerRuntime {
             (ExecutionAccess::None, _)
                 if descriptor.is_some_and(|descriptor| !descriptor.execution_required) =>
             {
-                Ok(GatewayAccess::None)
+                Ok(GatewayAccess::None(
+                    self.anonymous_dispatch(service, identity),
+                ))
             }
             (ExecutionAccess::Static(credential), _) => {
                 self.check_gateway_presentable(&credential)?;
@@ -254,6 +286,7 @@ impl BrokerRuntime {
                         )
                     })?;
                 Ok(GatewayAccess::Delegated(GatewayDelegatedAccess {
+                    dispatch: self.delegated_dispatch(service, identity, &credential),
                     credential,
                     audience,
                     connection,
@@ -340,7 +373,7 @@ impl PreparedGatewayOperation {
     ) -> Result<GatewayUpstreamPresentation, ProviderError> {
         self.validate_dispatch()?;
         match &self.access {
-            GatewayAccess::None => Ok(GatewayUpstreamPresentation {
+            GatewayAccess::None(_) => Ok(GatewayUpstreamPresentation {
                 authorization: None,
                 delegated_version: None,
             }),
@@ -439,7 +472,7 @@ impl PreparedGatewayOperation {
             && let Some(gateway) = audit.get_mut("gateway").and_then(Value::as_object_mut)
         {
             let method = match self.access {
-                GatewayAccess::None => "none",
+                GatewayAccess::None(_) => "none",
                 GatewayAccess::Static(..) | GatewayAccess::ImportedStatic { .. } => "token",
                 GatewayAccess::Delegated(_) => "oauth",
             };
@@ -607,6 +640,7 @@ mod tests {
             .await
             .unwrap();
         let access = GatewayAccess::ImportedStatic {
+            dispatch: None,
             credential,
             placement: agent_access_provider::CredentialPlacement::bearer(),
             personal_fence: Some(Box::new((store.clone(), fence.clone()))),

@@ -2504,7 +2504,10 @@ impl ManagedStore {
         let token_id = Uuid::new_v4().to_string();
         let scopes_json = serde_json::to_string(&request.scopes)
             .map_err(|_| input_invalid("token scopes must be JSON serializable"))?;
-        let conn = self.begin(Class::Exclusive).await?;
+        let conn = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Token(token_id.clone()));
         let result = async {
             if request.token_class == BrokerTokenClass::AgentInvoke {
                 validate_token_resource_references(&conn, &request.scopes, catalog).await?;
@@ -2626,7 +2629,7 @@ impl ManagedStore {
     }
 
     /// Request admission only. A keyed hash can be carried to a later
-    /// recheck only when this lookup selected a clean local agent token.
+    /// recheck only when this lookup selected a clean agent token.
     pub(crate) async fn resolve_broker_token_for_request(
         &self,
         hasher: &BrokerTokenHasher,
@@ -2634,10 +2637,16 @@ impl ManagedStore {
     ) -> Result<(BrokerTokenIdentity, Option<SnapshotAdmission>), ManagedStoreError> {
         let hash = hasher.lookup_hash(raw_token)?;
         let age = crate::postgresql::ownership::Elapsed::now();
-        let (identity, checked_at) = self.recheck_broker_token(&hash).await?;
-        let admission = checked_at.map(|read_at| {
+        let (identity, timing) = self.recheck_broker_token(&hash).await?;
+        let admission = timing.map(|timing| {
             self.binding.touches.token(&identity.token_id);
-            SnapshotAdmission { hash, read_at, age }
+            SnapshotAdmission {
+                hash,
+                application_id: timing.application_id,
+                read_at: timing.read_at,
+                membership_until: timing.membership_until,
+                age,
+            }
         });
         Ok((identity, admission))
     }
@@ -2647,9 +2656,11 @@ impl ManagedStore {
     pub(crate) async fn recheck_broker_token(
         &self,
         hash: &str,
-    ) -> Result<(BrokerTokenIdentity, Option<DateTime<Utc>>), ManagedStoreError> {
-        if let Some((identity, now)) = request_snapshot::identity::lookup(self, hash).transpose()? {
-            return Ok((identity, Some(now)));
+    ) -> Result<(BrokerTokenIdentity, Option<SnapshotEvidence>), ManagedStoreError> {
+        if let Some((identity, timing)) =
+            request_snapshot::identity::lookup(self, hash).transpose()?
+        {
+            return Ok((identity, Some(timing)));
         }
         Ok((self.resolve_live_broker_token(hash).await?, None))
     }
@@ -3504,7 +3515,17 @@ impl ManagedStore {
             .stage_oidc_login(&tx, hasher, request, evidence_at, callback_now)
             .await;
         match outcome {
-            Ok(OidcLoginWrite::Commit(result)) => tx.finish(Ok(result)).await,
+            Ok(OidcLoginWrite::Commit(result)) => {
+                // A successful callback writes the one account's methods,
+                // profile, group evidence, renewal state and browser session.
+                let tx = match &result {
+                    OidcCompletionOutcome::Succeeded { result, .. } => tx.changing(
+                        request_snapshot::Change::Principal(result.principal.principal_id.clone()),
+                    ),
+                    _ => tx,
+                };
+                tx.finish(Ok(result)).await
+            }
             Ok(OidcLoginWrite::Rollback(result)) => {
                 tx.rollback().await?;
                 Ok(result)
@@ -5240,22 +5261,21 @@ impl ManagedStore {
         accepted_profiles: &[String],
         requirement: Option<&crate::imports::ImportedCredentialRequirement>,
     ) -> Result<(ExecutionCredential, CredentialMaterialFence), ManagedStoreError> {
-        if requirement.is_none() {
-            validate_principal_id(owner_principal_id)?;
-            validate_service_and_name(service, name)?;
-            validate_profiles(accepted_profiles)?;
-            if let Some((credential, fence)) = self.snapshot_credential(
-                key_ring,
-                accepted_profiles,
-                owner_principal_id,
-                service,
-                name,
-            )? {
-                self.binding
-                    .touches
-                    .credential(&fence.credential_id, &fence.material_version);
-                return Ok((credential, fence));
-            }
+        validate_principal_id(owner_principal_id)?;
+        validate_service_and_name(service, name)?;
+        validate_profiles(accepted_profiles)?;
+        if let Some((credential, fence)) = self.snapshot_credential(
+            key_ring,
+            accepted_profiles,
+            owner_principal_id,
+            service,
+            name,
+            requirement,
+        )? {
+            self.binding
+                .touches
+                .credential(&fence.credential_id, &fence.material_version);
+            return Ok((credential, fence));
         }
         self.use_personal_credential(
             owner_principal_id,
@@ -5417,16 +5437,16 @@ impl ManagedStore {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
         validate_profiles(accepted_profiles)?;
-        if requirement.is_none()
-            && self
-                .snapshot_credential(
-                    key_ring,
-                    accepted_profiles,
-                    owner_principal_id,
-                    service,
-                    name,
-                )?
-                .is_some()
+        if self
+            .snapshot_credential(
+                key_ring,
+                accepted_profiles,
+                owner_principal_id,
+                service,
+                name,
+                requirement,
+            )?
+            .is_some()
         {
             return Ok(());
         }
@@ -6730,11 +6750,21 @@ pub struct BrokerTokenRecord {
     pub created_by: String,
 }
 
+/// Sampled with the exact effective groups used to admit the request.
+#[derive(Debug)]
+pub(crate) struct SnapshotEvidence {
+    application_id: Option<String>,
+    read_at: DateTime<Utc>,
+    membership_until: Option<DateTime<Utc>>,
+}
+
 /// Preserve the snapshot's time floor even if the wall clock stepped back
 /// before admission. The operation keeps this evidence across later refreshes.
 pub(crate) struct SnapshotAdmission {
+    pub(crate) application_id: Option<String>,
     pub(crate) hash: String,
     pub(crate) read_at: DateTime<Utc>,
+    pub(crate) membership_until: Option<DateTime<Utc>>,
     pub(crate) age: crate::postgresql::ownership::Elapsed,
 }
 
@@ -8849,6 +8879,22 @@ where
 /// A transferred observation can confer ordinary access only until its
 /// first deadline. Only a current Graph confirmation qualifies for keys.
 fn microsoft_contributions(directory_on: bool) -> String {
+    microsoft_contribution_rows(MembershipRead::Live { directory_on })
+}
+
+enum MembershipRead {
+    Live { directory_on: bool },
+    Preload,
+}
+
+/// A standby loads the same eligible sources before the runtime is active.
+/// Defer the directory setting and the time comparison to each snapshot hit.
+/// Retain the live query's distinction between no deadline and no evidence.
+fn microsoft_contribution_rows(read: MembershipRead) -> String {
+    let (directory_on, directory_enabled, unexpired) = match read {
+        MembershipRead::Live { directory_on } => (directory_on, "$2 = 1", "> $1"),
+        MembershipRead::Preload => (true, "TRUE", "IS NOT NULL"),
+    };
     let confirmed = if directory_on {
         "(ps.directory_applied=1 AND epg.directory_confirmed=1 AND epg.transition_until IS NULL)"
     } else {
@@ -8870,11 +8916,11 @@ fn microsoft_contributions(directory_on: bool) -> String {
  LEFT JOIN oidc_membership_refresh_state rs ON rs.login_method_id=lm.login_method_id
  WHERE lm.method='oidc' AND lm.external_provider='microsoft' AND lm.status='active'
    AND ps.enabled=1 AND b.status='active'
-   AND ((($2 = 1) AND {confirmed})
-        OR (epg.transition_until > $1 AND (epg.valid_until IS NULL OR epg.valid_until > $1))
+   AND ((({directory_enabled}) AND {confirmed})
+        OR (epg.transition_until {unexpired} AND (epg.valid_until IS NULL OR epg.valid_until {unexpired}))
         OR (epg.transition_until IS NULL AND epg.directory_confirmed=0 AND ps.directory_applied=0
             AND rs.groups_received=1
-            AND ((rs.valid_until > $1 AND epg.valid_until > $1)
+            AND ((rs.valid_until {unexpired} AND epg.valid_until {unexpired})
               OR (ps.external_membership_ttl_s IS NULL AND rs.valid_until IS NULL AND epg.valid_until IS NULL))))"
     )
 }

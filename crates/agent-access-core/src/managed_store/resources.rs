@@ -604,7 +604,7 @@ fn check_catalog_version(actual: i64, expected: i64) -> Result<(), ManagedStoreE
     }
 }
 
-const RESOURCE_RECORD_COLUMNS: &str = "resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by,browser_url";
+pub(super) const RESOURCE_RECORD_COLUMNS: &str = "resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by,browser_url";
 const RESOURCE_BY_ID_SQL: &str = "SELECT resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by,browser_url FROM resources WHERE resource_id=$1";
 
 pub(super) async fn resource_by_id(
@@ -631,7 +631,7 @@ pub(super) async fn resource_metadata_by_id(
         .ok_or(ManagedStoreError::ResourceNotFound)
 }
 
-fn resource_record_from_row(row: &Record) -> Decoded<ManagedResourceRecord> {
+pub(super) fn resource_record_from_row(row: &Record) -> Decoded<ManagedResourceRecord> {
     let kind: String = row.get(2)?;
     let value: String = row.get(3)?;
     let selector_json = if kind == "all" {

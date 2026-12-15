@@ -136,7 +136,7 @@ async fn edits_during_loading_invalidate_only_the_known_key_and_forbid_old_publi
         .unwrap();
     assert!(published(&store).is_none());
     store.check_snapshot().await.unwrap();
-    assert!(!published(&store).unwrap().identities.is_local("alice"));
+    assert!(!published(&store).unwrap().identities.is_active("alice"));
 }
 
 #[tokio::test]

@@ -270,6 +270,19 @@ async fn exact_interval_and_monotonicity_survive_restart_and_imported_offsets() 
 }
 
 #[tokio::test]
+async fn application_issued_agent_use_updates_the_token_without_bumping_the_revision() {
+    let f = Fixture::new().await;
+    f.db.batch_execute("UPDATE broker_tokens SET application_access_id='app'")
+        .await
+        .unwrap();
+    let before = f.revision().await;
+    let now = Utc::now();
+    assert_eq!(f.report(now).await.skipped(), 0);
+    assert_eq!(f.stamps().await.0, Some(now.to_rfc3339()));
+    assert_eq!(f.revision().await, before);
+}
+
+#[tokio::test]
 async fn stale_rotated_material_and_ineligible_tokens_cannot_be_touched() {
     let f = Fixture::new().await;
     let old = Utc::now() - chrono::Duration::seconds(15);
@@ -291,7 +304,6 @@ async fn stale_rotated_material_and_ineligible_tokens_cannot_be_touched() {
         "revoked_at='2026-01-01T00:00:00Z',revoked_by='admin'",
         "token_class='admin'",
         "token_class='user_manage'",
-        "application_access_id='app'",
         "expires_at='1999-01-01T00:00:00Z'",
         "expires_at='malformed'",
     ] {

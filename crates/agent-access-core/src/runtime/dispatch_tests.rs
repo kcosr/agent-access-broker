@@ -105,7 +105,7 @@ async fn snapshot_runtime(server: &MockServer, mode: &str) -> (BrokerRuntime, St
         .as_ref()
         .unwrap()
         .store();
-    ensure_git_principal(&store).await;
+    ensure_agent_principal(&store).await;
     let runtime = BrokerRuntime::new(config).await.unwrap();
     store_git_material(&runtime, "gitlab", PROFILE).await;
     store_git_material(&runtime, "git_transport", "git-bearer-token").await;
@@ -211,7 +211,12 @@ async fn snapshot_first_invocation_and_git_require_no_live_identity_material_or_
         let response = Box::pin(runtime.finish_prepared_invoke(prepared, vec![])).await;
         assert_eq!(response.status, 200, "{:?}", response.envelope.reason_code);
         let git = prepare_git(&runtime, &token).await;
-        let transfer = runtime.start_gateway_transfer(&git).await.unwrap().unwrap();
+        let transfer = runtime
+            .start_gateway_transfer(&git, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let transfer = transfer.into_transfer().unwrap();
         assert!(transfer.belongs_to(&permit));
         assert!(transfer.can_dispatch());
     });
@@ -246,13 +251,17 @@ async fn snapshot_rotation_between_lookup_and_execution_cannot_lend_a_replacemen
             let git = prepare_git(&runtime, &token).await;
             assert!(
                 runtime
-                    .start_gateway_transfer(&git)
+                    .start_gateway_transfer(&git, None)
                     .await
                     .unwrap()
                     .is_some()
             );
             store_git_material(&runtime, "git_transport", "git-bearer-token").await;
-            let refusal = runtime.start_gateway_transfer(&git).await.err().unwrap();
+            let refusal = runtime
+                .start_gateway_transfer(&git, None)
+                .await
+                .err()
+                .unwrap();
             assert_eq!(refusal.reason_code(), ReasonCode::CredentialInvalid);
         })
         .await;
@@ -309,7 +318,16 @@ async fn snapshot_service_redirect_and_retry_recheck_the_exact_caller_before_sen
             let prepared = prepare(&runtime, identity.clone()).await;
             let proof = prepared.dispatch.as_ref().unwrap();
             let network = runtime.network.generation();
-            assert!(dispatch::RequestDispatch::for_client(&network).is_none());
+            assert!(
+                dispatch::RequestDispatch::for_client(
+                    &ClientCaller::Native {
+                        kind: "gitlab",
+                        development: false
+                    },
+                    &network
+                )
+                .is_none()
+            );
             let base = Url::parse(&server.uri()).unwrap();
             let clients = runtime.network.client_factory(ClientCaller::native(
                 &agent_access_gitlab::GITLAB_BACKEND,
@@ -327,11 +345,38 @@ async fn snapshot_service_redirect_and_retry_recheck_the_exact_caller_before_sen
                 &clients,
             )
             .unwrap();
-            let refusal = dispatch::native_hook(Some(proof.clone()), async {
-                assert!(dispatch::RequestDispatch::for_client(&network).is_some());
-                assert!(dispatch::RequestDispatch::for_client(&Arc::new(())).is_none());
-                dispatch::native_hook(None, async {
-                    assert!(dispatch::RequestDispatch::for_client(&network).is_none());
+            let refusal = dispatch::with_dispatch(Some(proof.clone()), async {
+                assert!(
+                    dispatch::RequestDispatch::for_client(
+                        &ClientCaller::Native {
+                            kind: "gitlab",
+                            development: false
+                        },
+                        &network
+                    )
+                    .is_some()
+                );
+                assert!(
+                    dispatch::RequestDispatch::for_client(
+                        &ClientCaller::Native {
+                            kind: "gitlab",
+                            development: false
+                        },
+                        &Arc::new(())
+                    )
+                    .is_none()
+                );
+                dispatch::with_dispatch(None, async {
+                    assert!(
+                        dispatch::RequestDispatch::for_client(
+                            &ClientCaller::Native {
+                                kind: "gitlab",
+                                development: false
+                            },
+                            &network
+                        )
+                        .is_none()
+                    );
                 })
                 .await;
                 let pause = PauseOnRedirect { store, id };
@@ -349,7 +394,16 @@ async fn snapshot_service_redirect_and_retry_recheck_the_exact_caller_before_sen
                 panic!("wrong refusal")
             };
             assert_eq!(refused.reason_code(), ReasonCode::BrokerTokenPaused);
-            assert!(dispatch::RequestDispatch::for_client(&network).is_none());
+            assert!(
+                dispatch::RequestDispatch::for_client(
+                    &ClientCaller::Native {
+                        kind: "gitlab",
+                        development: false
+                    },
+                    &network
+                )
+                .is_none()
+            );
             let seen = server.received_requests().await.unwrap().len();
             let response = Box::pin(runtime.finish_prepared_invoke(prepared, vec![])).await;
             assert_eq!(
@@ -396,7 +450,12 @@ async fn snapshot_registration_cannot_be_reused_for_another_identity_route_or_re
     another
         .scope(async {
             admitted(&runtime, &token).await;
-            assert!(runtime.start_gateway_transfer(&prepared).await.is_err());
+            assert!(
+                runtime
+                    .start_gateway_transfer(&prepared, None)
+                    .await
+                    .is_err()
+            );
             let mut headers = edge_headers();
             headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
             let mut caller = runtime.resolve_identity(&headers).await.unwrap();
@@ -462,7 +521,7 @@ async fn snapshot_membership_change_does_not_rebind_a_prepared_git_request() {
                     .any(|group| group == "staff")
             );
             store.remove_group("agent-one", "staff").await.unwrap();
-            let Err(refusal) = runtime.start_gateway_transfer(&prepared).await else {
+            let Err(refusal) = runtime.start_gateway_transfer(&prepared, None).await else {
                 panic!("the admitted group set changed before dispatch");
             };
             assert_eq!(refusal.reason_code(), ReasonCode::IdentityInvalid);
@@ -477,9 +536,11 @@ async fn snapshot_membership_change_does_not_rebind_a_prepared_git_request() {
             );
             assert!(
                 runtime
-                    .start_gateway_transfer(&fresh)
+                    .start_gateway_transfer(&fresh, None)
                     .await
                     .unwrap()
+                    .unwrap()
+                    .into_transfer()
                     .unwrap()
                     .can_dispatch()
             );
@@ -511,7 +572,10 @@ async fn snapshot_other_registrations_keep_their_live_owner_check_inside_a_nativ
             let proof = prepared.dispatch.unwrap();
             for caller in [
                 ClientCaller::native(&agent_access_jira::JIRA_BACKEND, &runtime.config.deployment),
-                ClientCaller::ImportAdapter { kind: "gitlab" },
+                ClientCaller::ImportAdapter {
+                    kind: "gitlab",
+                    service: "gitlab".into(),
+                },
             ] {
                 let client = UpstreamClient::build(
                     UpstreamClientSpec::new(
@@ -552,7 +616,7 @@ async fn snapshot_other_registrations_keep_their_live_owner_check_inside_a_nativ
                     assert_eq!(server.received_requests().await.unwrap().len(), before);
                     db.batch_execute("ROLLBACK").await.unwrap();
                 };
-                let send = dispatch::native_hook(
+                let send = dispatch::with_dispatch(
                     Some(proof.clone()),
                     client.get_following_redirects(
                         base.join("probe").unwrap(),

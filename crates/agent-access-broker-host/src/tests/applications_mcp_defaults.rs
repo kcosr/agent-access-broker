@@ -284,3 +284,67 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
             .all(|record| record["identitySource"].get("applicationId").is_none())
     );
 }
+
+#[tokio::test]
+async fn snapshot_mcp_defaults_follow_the_issuing_application_during_a_database_cut() {
+    let apps = installed_apps_with(|config| {
+        config.mcp.output_schemas = OutputSchemas::On;
+        config.applications.get_mut(EDITOR).unwrap().mcp = Some(app_defaults(
+            OutputSchemas::Off,
+            false,
+            OutputContentFormat::Markdown,
+        ));
+    })
+    .await;
+    let issued = sign_in(&apps, EDITOR, None).await;
+    let Apps { config, fixture } = apps;
+    let BrowserRateFixture {
+        _broker,
+        app,
+        state,
+        agent_tokens,
+        ..
+    } = fixture;
+    drop(app);
+    drop(state);
+    _broker.stop().await;
+    let broker =
+        TestBroker::start_with_providers(&config, [Arc::new(mcp::ContentProvider::default())])
+            .await;
+    let tokens = [credential(&issued), agent_tokens[0].as_str()];
+    let sessions = [
+        session(&broker, tokens[0]).await,
+        session(&broker, tokens[1]).await,
+    ];
+    let runtime = broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    for (index, query, schemas) in [
+        (0, "", false),
+        (1, "", true),
+        (0, "?outputSchemas=on", true),
+    ] {
+        let listed = store
+            .term()
+            .admit()
+            .unwrap()
+            .scope(send(
+                &broker,
+                &format!("/mcp{query}"),
+                tokens[index],
+                Some(&sessions[index]),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            ))
+            .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = mcp::rpc_body(listed).await;
+        let echo = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "fake_echo")
+            .unwrap();
+        assert_eq!(echo.get("outputSchema").is_some(), schemas, "{echo}");
+    }
+}

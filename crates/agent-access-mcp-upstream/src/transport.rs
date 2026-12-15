@@ -11,8 +11,8 @@ use crate::{
     },
     schema::encode_header,
 };
+use agent_access_core::ImportedOperationScope;
 use agent_access_core::imports::HOST_IMPLEMENTATION;
-use agent_access_core::postgresql::ownership::Permit;
 use agent_access_provider::{
     CredentialPlacement, DelegatedAccessError, DelegatedCredential, InvocationScope, ProviderError,
     ProviderFinalizationContext, ReasonCode, UpstreamAuthorization, UpstreamCall, UpstreamClient,
@@ -96,7 +96,7 @@ struct OperationContext {
     deadline: Instant,
     finalization: Option<ProviderFinalizationContext>,
     scope: InvocationScope,
-    permit: Option<Permit>,
+    operation: ImportedOperationScope,
 }
 
 impl Operation {
@@ -125,7 +125,7 @@ impl Operation {
                 deadline,
                 finalization,
                 scope: InvocationScope::current(),
-                permit: Permit::current(),
+                operation: ImportedOperationScope::current(),
             }),
             state,
         }
@@ -300,12 +300,10 @@ impl Drop for Operation {
 impl OperationContext {
     // rmcp can drive this transport on its own tasks. A send or cleanup
     // must retain the original admission even across a same-term reload.
-    async fn run<F: Future>(&self, future: F) -> F::Output {
-        let scoped = self.scope.clone().run(future);
-        match &self.permit {
-            Some(permit) => permit.scope(scoped).await,
-            None => scoped.await,
-        }
+    // The SDK polls startup discovery on the caller's stack. Box the
+    // HTTP work before adding either scope, including for session DELETEs.
+    fn run<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
+        self.operation.run(self.scope.clone().run(Box::pin(future)))
     }
 
     fn mark_locally_interrupted(&self) {

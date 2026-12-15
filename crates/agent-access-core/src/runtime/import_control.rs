@@ -265,9 +265,7 @@ impl BrokerRuntime {
             .registry()
             .imported_adapter(&record.definition.adapter_kind)
             .ok_or_else(import_control_unavailable)?;
-        let clients = self.network.client_factory(ClientCaller::ImportAdapter {
-            kind: adapter.kind(),
-        });
+        let clients = self.network.client_factory(ClientCaller::ImportControl);
         let host = agent_access_provider::host::build_context(
             self.network.limits(),
             &clients,

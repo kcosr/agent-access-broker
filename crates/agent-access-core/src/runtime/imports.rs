@@ -1394,6 +1394,7 @@ pub(super) async fn build_providers(
             .collect::<Vec<_>>();
         let clients = network.client_factory(ClientCaller::ImportAdapter {
             kind: adapter.kind(),
+            service: record.definition.service.clone(),
         });
         let host = agent_access_provider::host::build_context(
             network.limits(),
@@ -1755,6 +1756,7 @@ impl BrokerRuntime {
         }
         let clients = self.network.client_factory(ClientCaller::ImportAdapter {
             kind: adapter.kind(),
+            service: record.definition.service.clone(),
         });
         let host = agent_access_provider::host::build_context(
             self.network.limits(),
@@ -1798,46 +1800,41 @@ impl BrokerRuntime {
             .imported_catalog
             .service(service)
             .ok_or_else(import_credential_unavailable)?;
-        if !self.imported_mode_available(service, mode) {
+        if mode != "service" || !self.imported_mode_available(service, mode) {
             return Err(import_credential_unavailable());
         }
-        if mode == "per_user" {
-            return self.resolve_connection_token(service, identity).await;
-        }
-        let store = self
-            .managed_store
-            .clone()
-            .ok_or_else(import_credential_unavailable)?;
-        let ring = self
-            .credential_key_ring
-            .clone()
-            .ok_or_else(import_credential_unavailable)?;
-        let version = record
+        self.imported_service_credential(record, identity)
+            .await
+            .ok_or_else(import_credential_unavailable)?
+            .map_err(provider_error_from_managed_store)
+    }
+
+    /// Discovery and invocation use the same declared service slot. The
+    /// transport credential belongs to the compiled provider and cannot
+    /// substitute for an absent execution credential.
+    pub(super) async fn imported_service_credential(
+        &self,
+        record: &ImportedServiceRecord,
+        identity: &IdentityContext,
+    ) -> Option<Result<ExecutionCredential, ManagedStoreError>> {
+        let service = &record.definition.service;
+        let store = self.managed_store.as_ref()?;
+        let ring = self.credential_key_ring.as_ref()?;
+        record
             .slot_versions
-            .get(&ImportedCredentialPurpose::Execution)
-            .cloned()
-            .ok_or_else(import_credential_unavailable)?;
+            .get(&ImportedCredentialPurpose::Execution)?;
         let requirement = self
             .imported_credential_contracts
-            .get(service)
-            .ok_or_else(import_credential_unavailable)?
-            .requirement(ImportedCredentialPurpose::Execution)
-            .cloned()
-            .ok_or_else(import_credential_unavailable)?;
-        let service = service.to_string();
-        async move {
-            store
-                .resolve_imported_secret(
-                    &service,
-                    ImportedCredentialPurpose::Execution,
-                    &version,
-                    &ring,
-                    &requirement,
-                )
-                .await
-        }
-        .await
-        .map_err(provider_error_from_managed_store)
+            .get(service)?
+            .requirement(ImportedCredentialPurpose::Execution)?;
+        Some(
+            self.select_request_credential(
+                service,
+                identity,
+                store.resolve_imported_agent_slot(&identity.principal, record, ring, requirement),
+            )
+            .await,
+        )
     }
 }
 fn import_credential_unavailable() -> ProviderError {

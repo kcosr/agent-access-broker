@@ -334,23 +334,15 @@ WITH wanted AS (
       FROM wanted w JOIN main.broker_tokens t ON t.token_id=w.id
       JOIN main.principals p ON p.principal_id=t.principal_id
      WHERE w.version='' AND p.status='active' AND t.token_class='agent_invoke'
-       AND t.application_access_id IS NULL AND t.application_grant_id IS NULL
        AND t.revoked_at IS NULL AND t.revoked_by IS NULL
        AND t.paused_at IS NULL AND t.paused_by IS NULL
        AND NOT EXISTS (SELECT FROM main.browser_sessions s WHERE s.token_id=t.token_id)
-       AND p.external_subject IS NULL
-       AND NOT EXISTS (SELECT FROM main.principal_login_methods l
-                        WHERE l.principal_id=p.principal_id AND l.method='oidc')
      FOR UPDATE OF t SKIP LOCKED
 ), materials AS (
     SELECT w.n, c.last_used_at, c.updated_at
       FROM wanted w JOIN main.credentials c ON c.credential_id=w.id AND c.material_version=w.version
       JOIN main.principals p ON p.principal_id=c.owner_principal_id
      WHERE w.version<>'' AND p.status='active' AND c.owner_kind='user' AND c.status='active'
-       AND NOT EXISTS (SELECT FROM main.imported_services i WHERE i.service=c.service)
-       AND p.external_subject IS NULL
-       AND NOT EXISTS (SELECT FROM main.principal_login_methods l
-                        WHERE l.principal_id=p.principal_id AND l.method='oidc')
        AND EXISTS (SELECT FROM main.credential_secret_material m
                     WHERE m.credential_id=c.credential_id AND m.secret_ref=c.secret_ref)
      FOR UPDATE OF c SKIP LOCKED
@@ -366,7 +358,6 @@ WITH due AS (
 ), tokens AS (
     UPDATE main.broker_tokens t SET last_used_at=d.stamp
       FROM due d WHERE d.version='' AND t.token_id=d.id AND t.token_class='agent_invoke'
-       AND t.application_access_id IS NULL AND t.application_grant_id IS NULL
        AND t.revoked_at IS NULL AND t.paused_at IS NULL
     RETURNING t.token_id
 ), materials AS (

@@ -48,7 +48,9 @@ pub(crate) enum ClientCaller {
         development: bool,
     },
     /// A shipped import adapter: always the ordinary routing category.
-    ImportAdapter { kind: &'static str },
+    ImportAdapter { kind: &'static str, service: String },
+    /// Administrative discovery cannot use an execution scope.
+    ImportControl,
 }
 
 impl ClientCaller {
@@ -196,14 +198,8 @@ impl HostNetwork {
         Ok(match &self.store {
             Some(store) => transport.with_authority(Arc::new(ManagedDispatch {
                 store: store.clone(),
-                native: matches!(
-                    caller,
-                    ClientCaller::Native {
-                        kind: "gitlab",
-                        development: false
-                    }
-                )
-                .then(|| self.generation()),
+                caller: caller.clone(),
+                generation: self.generation(),
                 bounded_oauth: matches!(caller, ClientCaller::HostOAuth),
             })),
             None => transport,
@@ -246,14 +242,14 @@ impl HostNetwork {
 }
 
 struct ManagedDispatch {
-    native: Option<Arc<()>>,
+    caller: ClientCaller,
+    generation: Arc<()>,
     store: crate::ManagedStore,
     bounded_oauth: bool,
 }
 
 struct ManagedTransfer {
-    proof: Option<Arc<RequestDispatch>>,
-    transfer: crate::postgresql::ownership::Transfer,
+    attempt: crate::DispatchTransfer,
     bounded_oauth: bool,
 }
 
@@ -282,22 +278,26 @@ fn unavailable() -> agent_access_provider::ProviderError {
 impl agent_access_provider::host::TransferAuthority for ManagedDispatch {
     async fn start(
         &self,
+        delegated_version: Option<&str>,
     ) -> Result<
         Arc<dyn agent_access_provider::host::OutboundTransfer>,
         agent_access_provider::ProviderError,
     > {
-        let proof = self.native.as_ref().and_then(RequestDispatch::for_client);
-        let transfer = match &proof {
-            Some(proof) => proof.start(&self.store).await.map_err(dispatch_refused)?,
-            None => self
-                .store
-                .start_transfer()
+        let proof = RequestDispatch::for_client(&self.caller, &self.generation);
+        let attempt = match proof {
+            Some(proof) => proof
+                .start(delegated_version)
                 .await
-                .map_err(|_| unavailable())?,
+                .map_err(dispatch_refused)?,
+            None => crate::DispatchTransfer::live(
+                self.store
+                    .start_transfer()
+                    .await
+                    .map_err(|_| unavailable())?,
+            ),
         };
         Ok(Arc::new(ManagedTransfer {
-            proof,
-            transfer,
+            attempt,
             bounded_oauth: self.bounded_oauth,
         }))
     }
@@ -306,17 +306,11 @@ impl agent_access_provider::host::TransferAuthority for ManagedDispatch {
 #[async_trait::async_trait]
 impl agent_access_provider::host::OutboundTransfer for ManagedTransfer {
     fn check_dispatch(&self) -> Result<(), agent_access_provider::ProviderError> {
-        if let Some(proof) = &self.proof {
-            proof.check_selected().map_err(dispatch_refused)?;
-        }
-        self.transfer
-            .can_dispatch()
-            .then_some(())
-            .ok_or_else(unavailable)
+        self.attempt.check_dispatch().map_err(dispatch_refused)
     }
 
     fn can_continue(&self) -> bool {
-        self.bounded_oauth || self.transfer.can_continue()
+        self.bounded_oauth || self.attempt.transfer.can_continue()
     }
 
     async fn interrupted(&self) {
@@ -327,7 +321,7 @@ impl agent_access_provider::host::OutboundTransfer for ManagedTransfer {
             // must independently pass start() again.
             std::future::pending().await
         } else {
-            self.transfer.cancelled().await
+            self.attempt.transfer.cancelled().await
         }
     }
 }
@@ -368,7 +362,12 @@ mod tests {
         kind: "oauth_stub",
         development: true,
     };
-    const IMPORT: ClientCaller = ClientCaller::ImportAdapter { kind: "mcp_http" };
+    fn imported() -> ClientCaller {
+        ClientCaller::ImportAdapter {
+            kind: "mcp_http",
+            service: "test".into(),
+        }
+    }
 
     fn network(
         environment: &[(&str, String)],
@@ -475,7 +474,7 @@ mod tests {
                 kind: "oauth_stub",
                 development: false,
             };
-            for caller in [PRODUCTION, disabled, IMPORT] {
+            for caller in [PRODUCTION, disabled, imported()] {
                 let refused = build(
                     &network,
                     caller.clone(),
@@ -510,7 +509,7 @@ mod tests {
             "http://[::ffff:127.0.0.1]:8787/",
             "http://10.0.0.1/",
         ] {
-            for caller in [ClientCaller::HostOAuth, DEVELOPMENT, PRODUCTION, IMPORT] {
+            for caller in [ClientCaller::HostOAuth, DEVELOPMENT, PRODUCTION, imported()] {
                 let refused = build(
                     &network,
                     caller.clone(),
@@ -551,7 +550,7 @@ mod tests {
                     serde_json::json!({"mode":"direct"}),
                     "{label} {provider}"
                 );
-                for caller in [PRODUCTION, IMPORT] {
+                for caller in [PRODUCTION, imported()] {
                     denied(build(&network, caller, label, provider, base, loopback));
                 }
             }
@@ -648,7 +647,7 @@ mod tests {
         assert_eq!(
             route(build(
                 &environment,
-                IMPORT,
+                imported(),
                 "imports.mcp_http",
                 "mcp_http",
                 "http://127.0.0.1:9/mcp",

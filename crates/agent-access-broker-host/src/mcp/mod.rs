@@ -725,18 +725,19 @@ pub(crate) async fn handle(
     // Membership renewal admission, after intake resolution and before
     // protocol handling. After a wait the pin is checked once more: the same
     // credential, or the original proof and caller-security epoch.
-    if crate::membership_renewal::admit_membership_renewal(
-        &state.reloadable,
-        &snapshot,
-        resolved.membership_renewal.as_ref(),
-        request.headers(),
-    )
-    .await
-        == crate::membership_renewal::RenewalAdmission::Waited
+    if let crate::membership_renewal::RenewalAdmission::Waited(renewal) =
+        crate::membership_renewal::admit_membership_renewal(
+            &state.reloadable,
+            &snapshot,
+            resolved.membership_renewal.as_ref(),
+            request.headers(),
+        )
+        .await
     {
         identity = match identity_pin
             .revalidate(state.reloadable.clone(), snapshot.clone(), renewal_headers)
             .await
+            .and_then(|identity| renewal.map(|()| identity).map_err(IdentityFailure::from))
         {
             Ok(identity) => identity,
             Err(error) => {
@@ -1052,16 +1053,21 @@ pub(crate) async fn handle(
             .filter(|source| source.kind == "broker_tokens")
             .and_then(|source| source.token_id.clone())
     {
-        let permits = request_permits.clone();
-        snapshot
-            .managed_store_call(move |store| async move {
-                let _permits = permits;
-                store.broker_token_application(&token_id).await
-            })
-            .await
-            .ok()
-            .flatten()
-            .and_then(|application_id| applications.mcp_defaults(&application_id))
+        let issuer = match snapshot.runtime.admitted_token_application(&token_id) {
+            Some(issuer) => issuer,
+            None => {
+                let permits = request_permits.clone();
+                snapshot
+                    .managed_store_call(move |store| async move {
+                        let _permits = permits;
+                        store.broker_token_application(&token_id).await
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        };
+        issuer.and_then(|application_id| applications.mcp_defaults(&application_id))
     } else {
         None
     };

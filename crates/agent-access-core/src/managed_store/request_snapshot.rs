@@ -1,5 +1,4 @@
-//! A complete read model of directly issued local agent identities and their
-//! native execution data. The standby copy has no authority and no proofs.
+//! A complete read model of agent identities and their encrypted execution data. The standby copy has no authority and no proofs.
 //! Only publication into a specific binding makes it usable.
 use super::*;
 use crate::postgresql::{
@@ -12,11 +11,14 @@ use tokio::sync::Notify;
 
 mod credentials;
 pub(super) mod identity;
+mod imports;
 mod loader;
+mod oauth;
 pub(super) mod touches;
 mod worker;
 
-use loader::{Budget, Records};
+pub(super) use loader::Budget;
+pub(super) use loader::Records;
 pub(super) use worker::Standby;
 
 // These are ceilings on input, independent of the number of accounts.
@@ -55,6 +57,8 @@ pub(super) enum Change {
     All,
     Token(String),
     Limit(String, String),
+    Principal(String),
+    OAuth(String, String),
     Material(String),
 }
 
@@ -64,6 +68,8 @@ pub(super) struct View {
     admission: u64,
     generation: u64,
     dirty_tokens: BTreeSet<String>,
+    dirty_principals: BTreeSet<String>,
+    dirty_oauth: BTreeSet<(String, String)>,
     dirty_material: BTreeSet<String>,
     dirty_limits: BTreeSet<(String, String)>,
 }
@@ -89,11 +95,23 @@ impl View {
 
     fn invalidate(&mut self, change: Change) -> bool {
         // Cap retained keys even under a continuous stream of edits.
-        if self.dirty_tokens.len() + self.dirty_material.len() + self.dirty_limits.len() >= 1024 {
+        if self.dirty_tokens.len()
+            + self.dirty_principals.len()
+            + self.dirty_oauth.len()
+            + self.dirty_material.len()
+            + self.dirty_limits.len()
+            >= 1024
+        {
             return false;
         }
         match change {
             Change::All => return false,
+            Change::Principal(id) => {
+                self.dirty_principals.insert(id);
+            }
+            Change::OAuth(owner, registration) => {
+                self.dirty_oauth.insert((owner, registration));
+            }
             Change::Token(id) => {
                 self.dirty_tokens.insert(id);
             }
@@ -119,6 +137,7 @@ struct State {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    oauth_dispatch: oauth::AccessRegistry,
     state: Mutex<State>,
     wake: Notify,
     fallbacks: AtomicU64,
@@ -149,6 +168,7 @@ impl Cache {
             return;
         }
         state.epoch += 1;
+        self.oauth_dispatch.changing(&change);
         state.pending = Some((id, revision));
         // A cancelled commit may never reach settle. Wake the worker so
         // it can order receipt recovery behind the writer in that case.
@@ -226,14 +246,14 @@ impl ManagedStore {
         }
         let key = (principal.to_owned(), service.to_owned());
         self.with_request_view(|view| {
-            if view.dirty_limits.contains(&key) {
+            if view.dirty_principals.contains(principal) || view.dirty_limits.contains(&key) {
                 self.binding
                     .requests
                     .fallbacks
                     .fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            if !view.identities.is_local(principal) {
+            if !view.identities.is_active(principal) {
                 return None;
             }
             Some(view.limits.get(&key).cloned())
