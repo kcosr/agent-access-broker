@@ -43,20 +43,20 @@ provider credentials stored here.
 
 ## Schema Model
 
-The current PostgreSQL schema is `002_request_snapshot_revision`. Broker
-requires both that change and its predecessor `001_managed_postgresql`,
-in order. The [business tables](../crates/agent-access-core/src/postgresql/schema/business.sql),
+The current PostgreSQL schema is `003_request_snapshot_coverage`. Broker
+requires `001_managed_postgresql`, `002_request_snapshot_revision` and
+`003_request_snapshot_coverage` in order. The [business tables](../crates/agent-access-core/src/postgresql/schema/business.sql),
 [business triggers](../crates/agent-access-core/src/postgresql/schema/triggers.sql)
 and control objects in `main` share a checksummed ledger. Each completed
 change has a unique operation ID, a catalog fingerprint and a database
-timestamp. The second fingerprint also binds the first operation ID and
-fingerprint. Missing or unexpected entries, a changed SQL checksum or an
+timestamp. Each later fingerprint binds the preceding operation ID
+and fingerprint. Missing or unexpected entries, a changed SQL checksum or an
 altered catalog prevent admission.
 
 [Import](postgresql-commands.md#import-a-stopped-sqlite-copy) reads only a
 complete managed SQLite backup through `046_microsoft_membership_lifetime`.
 The source's migration history remains with the backup. Initialization and
-import install the same two PostgreSQL ledger entries in the final commit.
+import install the same three PostgreSQL ledger entries in the final commit.
 The new request revision starts at zero after the business data is in place.
 Upgrade an older SQLite installation with its matching release before
 taking the final copy.
@@ -241,15 +241,16 @@ outside that snapshot.
 
 ### Request snapshot revision
 
-The serving Broker can resolve directly issued agent tokens for local
-principals, their groups, service limits and eligible encrypted personal
-credentials from memory. It loads a complete view and the single row in
-`main.request_snapshot_revision` in one repeatable-read transaction.
+The serving Broker can resolve direct and application-issued agent
+tokens for local and Microsoft Entra accounts, group evidence, limits
+and encrypted records from memory. It reads this view and the single
+row in `main.request_snapshot_revision` in one repeatable-read transaction.
 The row holds a nonnegative `bigint` counter and a nonzero random UUID.
 Each advance increments the counter and replaces the UUID. Broker compares
 both values because independent changes can produce equal counters.
 
-The [statement triggers](../crates/agent-access-core/src/postgresql/schema/request_snapshot.sql)
+The [original statement triggers](../crates/agent-access-core/src/postgresql/schema/request_snapshot.sql)
+and [expanded coverage](../crates/agent-access-core/src/postgresql/schema/request_snapshot_coverage.sql)
 advance this row in the same transaction as a covered change. PostgreSQL
 orders advances with the row lock and rolls them back with the business
 data. Inserts, deletes, updates, cascading changes and table clears all
@@ -257,20 +258,25 @@ participate. One transaction can advance the counter several times.
 
 | Tables | Changes that affect the revision |
 | --- | --- |
-| `broker_tokens` | Direct `agent_invoke` token identity, hash, principal, scopes, expiry, pause, revocation and transitions into or out of this class or application ownership. |
-| `principals`, `principal_login_methods` | Account identity, kind, status, role, self-service, external subject and OIDC method bindings. Any OIDC binding excludes the account, even a disabled binding. |
+| `broker_tokens` | Agent token identity, application binding, hash, account, scopes, expiry, pause, revocation and transitions into or out of `agent_invoke`. |
+| `application_access` | Issuing application ID and access ID for MCP presentation defaults. |
+| `principals`, `principal_login_methods` | Account identity, kind, status, role, self-service, external subject and OIDC method status and binding. |
 | `groups`, `principal_groups` | Group IDs, status and assignments. |
+| `oidc_provider_state`, `external_group_bindings`, `external_principal_groups` | Provider and directory settings, active mappings, confirmations, transitions and membership validity. |
+| `oidc_membership_refresh_state`, `oidc_membership_renewals` | Group evidence, deadlines, token version, renewal state and retry timing. The request view excludes Microsoft renewal secrets. |
 | `principal_service_limits` | Complete override rows, including their actor and timestamp fields. |
 | `credentials`, `credential_secret_material` | Credential identity, owner, selection fields, status, metadata, secret references, material version and encrypted material, including rewrap. |
-| `imported_services` | The presence of a service ID excludes that service from native personal credential lookup. |
+| `oauth_registrations`, `oauth_slots` | Registration fingerprint, owner, generation, configuration and encrypted slot payload. |
+| `imported_services`, `imported_secret_material` | Definition, accepted metadata, status, version and purpose-specific material. |
+| `resources`, `resource_secret_material` | Resource selection, contexts, enablement, version and encrypted attributes. |
 
 The triggers compare the relevant old and new rows. Empty writes,
-unchanged values and updates confined to `last_used_at` leave the pair
-unchanged. Changes confined to browser sessions, management or application
-tokens, OAuth, external membership evidence, lease renewals, exports or
-audit history also leave it unchanged. A related change to a covered
-record still counts. The policy generation, access-key export generation
-and last mutation receipt have independent purposes.
+unchanged values, directory observation timestamps and updates confined
+to `last_used_at` leave the pair unchanged. Changes confined to browser
+sessions, management tokens, lease renewals, exports or audit history
+also leave it unchanged. A related change to a covered record still
+counts. Policy, access-key export and mutation receipts use independent
+mechanisms.
 
 The owner invalidates affected lookups before sending the business
 commit. An uncertain commit blocks replacing those answers until the
@@ -293,13 +299,13 @@ creates or upgrades the managed schema. The public store location consists
 of the backend type and deployment UUID. Keep endpoint details, key files
 and private verification reports with the operators.
 
-For an existing `001_managed_postgresql` deployment, back up the database,
+For PostgreSQL schema `001` or `002`, back up the database,
 configuration and keys, stop every candidate and inhibit restarts.
 Run [the stopped migration and approval procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
 with the same deployment UUID. The schema owner runs `store migrate`.
 It checks the existing catalog, ledger, deployment and data, refuses a
-live lease or pending approval, then installs the new table, triggers
-and ledger entry atomically. The old approval remains in place. Repeating
+live lease or pending approval, then installs all missing schema changes and
+ledger entries atomically. Upgrading from `002` retains the revision row. The old approval remains in place. Repeating
 the command verifies the current schema without resetting the revision.
 Approve the new build with the next `configuration_revision` and verify
 the target before enabling starts. An older build cannot serve the

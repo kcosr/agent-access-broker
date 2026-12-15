@@ -294,23 +294,24 @@ agent-access-broker store migrate
 ```
 
 Run this command as the schema owner with the original deployment ID.
-It verifies an existing current installation or upgrades the exact
-`001_managed_postgresql` baseline to `002_request_snapshot_revision`.
-Fresh initialization and SQLite import install both records. The command
+It verifies an existing current installation or upgrades a verified
+`001_managed_postgresql` or `002_request_snapshot_revision` installation
+to `003_request_snapshot_coverage`. Fresh initialization and SQLite
+import install all three records. The command
 refuses an uninitialized, unrecognized, incomplete, active or pending
 deployment. After an interrupted run, check the reported schema before
 proceeding.
 
-This upgrade needs a maintenance window. The new version adds a revision
-table and triggers and retains business rows and the existing deployment
-approval. Apply service-role grants to the new objects as well. In
+This upgrade needs a maintenance window. Migration `002` adds a revision
+table and triggers. Migration `003` expands trigger coverage while keeping
+the revision row, business rows and existing deployment approval. Apply service-role grants to the new objects as well. In
 particular, the trigger functions need the writer to have `SELECT` and
 `UPDATE (revision, tag)` on `main.request_snapshot_revision`. Verify
 function execution rights and default privileges if the schema owner and
 service account differ.
 
 The earlier executable cannot serve the upgraded schema. For a change
-from baseline to this build, follow the stopped approval procedure below
+from either earlier schema to this build, follow the stopped approval procedure below
 with the next configuration revision, even if the only change is the
 executable. Use the new binary on every candidate. Rollback requires the
 pre-upgrade backup, matching files and earlier binary. Keep starts disabled

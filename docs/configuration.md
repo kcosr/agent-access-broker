@@ -969,10 +969,12 @@ and trust are independent of HTTP egress proxy and TLS configuration.
 
 #### Request snapshot checks
 
-Each eligible Broker, including a standby, loads an in-memory view of local
-accounts, group memberships, service limits and encrypted personal
-credentials. It indexes directly issued agent tokens by their keyed
-hashes. The owner can then authorize eligible native requests locally.
+Each eligible Broker, including a standby, loads an in-memory view of
+accounts, local and Microsoft group memberships, service limits and
+encrypted credentials, OAuth slots, import secrets and resource attributes.
+It indexes direct and application-issued agent tokens by their keyed hashes.
+See [request eligibility](availability.md#request-snapshots) for which
+lookups the owner can answer locally.
 A standby must win ownership and verify its staged view before using it.
 Neither polling nor loading renews a lease or extends a token or
 credential deadline.

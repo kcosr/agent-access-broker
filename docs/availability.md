@@ -61,7 +61,7 @@ any of them can win.
 
 ## Request snapshots
 
-A Broker can answer the first request from a local agent without opening
+A Broker can answer an agent’s first request without opening
 a transaction for it. After preflight, each eligible process loads a
 consistent view from PostgreSQL. Only the current owner can use that view.
 A standby cannot answer requests, run providers or report usage. After it
@@ -73,19 +73,30 @@ checks, including a full integrity scan.
 
 | Work | Where the owner looks |
 | --- | --- |
-| Directly issued agent token for an active local account | Keyed token hash, scopes, account, local groups and per-service limits in memory. Expiration is checked on use. |
-| Native GitLab REST and Git HTTP with a matching agent and static credential | Policy and registration checks in memory. For a personal credential, Broker checks its version and expiry and decrypts the selected bytes for that operation. |
-| HTTP MCP and the CLI's stdio MCP bridge | The same rules apply to each Broker request. A catalog spanning other providers or an operation requiring a live dependency can still reach the database. |
-| Unknown token hash, dirty record or unsupported identity | Normal live lookup. An absent hash alone cannot establish that a token is invalid. |
-| Management, browser sessions, application-issued identities, external identity and delegated OAuth | Live database checks. The snapshot does not authorize imported adapters or command execution to skip their live send checks. |
+| Direct or application-issued `agent_invoke` token | Keyed hash, account, token scopes, local groups, Microsoft Entra group evidence and service limits in memory. |
+| Native services and Git HTTP | Provider policy still applies. The owner can use a service or personal credential and any required encrypted resource attributes, such as a Teams destination. This covers reads and upstream writes, including Git push and Jira issue creation, when the caller has permission. |
+| Imported MCP, OpenAPI and HTTP gateways | The owner checks the published service, adapter, authentication mode and applicable execution and transport material. An unavailable personal credential never falls back to a shared one. |
+| Delegated OAuth | A ready, validated access version can be used while its connection and configuration match. Refresh, consent, rejection after a 401 and recovery need live coordination. |
+| HTTP MCP and the CLI's stdio MCP bridge | Each discovery and invocation request uses these same rules. A catalog containing a service with a live dependency can still need PostgreSQL. |
+| Unknown hash, missing view, pending edit or expired evidence needing renewal | Live lookup or renewal. An absent token hash alone cannot establish that the token is invalid. |
+| Browser sign-in, management, forwarded username or fingerprint, access-key lookup, command execution and changes to Broker state | Keep their existing live checks. |
 
-This removes database exchanges from eligible requests. Background
-ownership, health, snapshot and usage tasks still run. Each request
-presents its own token. Broker never stores the submitted bearer or a
-decrypted secret in the view. It rechecks the selected identity and
-credential before a supported dispatch, including redirects and retries.
-An operation that loses its selected material cannot switch credentials
-midway through a transfer. A new operation may select the replacement.
+For example, an Entra user who has already signed in can make a first
+Jira request during a short database interruption if their agent token,
+group evidence and credential are current. Signing in or refreshing an
+expired grant during that same interruption still needs the database.
+A Microsoft membership can expire even when the snapshot revision has
+not changed. A separate local assignment or another valid mapping can
+still grant the same group. Broker checks deadlines on use, including
+after queue waits. A required membership renewal needs live storage.
+
+Eligible requests need no database exchange. Background ownership,
+health, snapshot, renewal and usage tasks still run. Each request presents
+its own token. The view holds keyed hashes and encrypted material. Broker
+decrypts selected secrets only for use. Each physical send, including
+redirects and retries, checks the operation's identity and the selected
+credential. A rotation cannot silently substitute different material for
+an in-flight operation. A new operation may select the replacement.
 
 ### Refresh and size
 
@@ -110,7 +121,7 @@ view expires five minutes after its read began, even if every poll still
 matches. A slow or failed refresh never extends a token, credential, view
 or ownership deadline. Budget for the old and new view during replacement.
 Broker rejects an incomplete view or a projection exceeding 250,000 rows,
-128 MiB of input or 1 MiB in one row. Decoded values, indexes, transient
+128 MiB of input or 2 MiB in one row. Decoded values, indexes, transient
 allocations and request work add memory beyond those input limits.
 
 Monitor `broker_request_snapshot_loaded` for role, revision, row and byte
@@ -142,7 +153,7 @@ operations. Keep the load balancer from serving a backend solely because
 all its peers failed their checks.
 
 **Readiness means this owner can accept eligible requests.** During a
-database outage, a native request using a verified snapshot can succeed
+database outage, a request using a verified snapshot can succeed
 while an operation requiring live storage returns 503 on the same host.
 Monitor database connectivity separately from the load balancer.
 

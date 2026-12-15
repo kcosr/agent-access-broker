@@ -3428,9 +3428,14 @@ runtime stops admitting work. A replacement loads the committed state
 before serving.
 
 The [request snapshot](availability.md#request-snapshots) is a separate
-in-memory view for local agent requests. Each eligible process loads the
-revision, local identities, limits and encrypted records in one repeatable
-read. The owner validates a standby view after reconciliation. Publication
+in-memory view for agent requests. Each eligible process loads the
+revision, identities, local and Microsoft group evidence, limits and
+encrypted records in one repeatable read. Membership deadlines are checked
+when evaluating the identity and again before dispatch. An operation pins
+its caller, service, provider client, network generation and selected
+credentials. Imported operations also pin the catalog publication, including
+when MCP sends from library tasks. Each physical send checks the delegated
+access version it actually presents. The owner validates a standby view after reconciliation. Publication
 registers credential versions under the same lock as material retirement.
 A change marks its affected entries unavailable before the transaction
 commits. A canceled or uncertain commit keeps them unavailable until an
