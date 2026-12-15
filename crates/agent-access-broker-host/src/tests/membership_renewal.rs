@@ -581,6 +581,27 @@ impl Fixture {
         .await
     }
 
+    /// Read the test grant through ordinary discovery. Invoking the
+    /// development-only provider requires a live registration check.
+    async fn agent_sees_echo_service(&self, request_id: &str) -> bool {
+        let response = self
+            .send(
+                &self.app,
+                self.request(Method::GET, "/v1/services", request_id)
+                    .header(AUTHORIZATION, format!("Bearer {}", self.person.agent_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response_json(response)
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|service| service["service"] == "fake")
+    }
+
     /// A Git ref discovery through the gateway with `credential` headers.
     async fn git_fetch(
         &self,
@@ -689,6 +710,168 @@ fn assert_git_allowed(response: &axum::response::Response, case: &str) {
         "gateway_upstream_denied",
         "{case}"
     );
+}
+
+#[tokio::test]
+async fn snapshot_microsoft_grants_authorize_bearer_mcp_and_git_while_postgres_is_unreachable() {
+    let f = fixture().await;
+    // All three entry points depend solely on a Microsoft group. No personal
+    // or local group assignment could independently admit these actions.
+    f.expires_in(&f.person.method, 3 * 3600).await;
+    let session = f.mcp_session().await;
+    let runtime = f.broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    // TestBroker bypasses the managed listener. Give each request its own
+    // admission in the same way the production listener would.
+    let visible = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(f.agent_sees_echo_service("entra-snapshot-services"))
+        .await;
+    assert!(visible);
+    let listing = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(f.mcp_rpc(&session, "tools/list", json!({}), "entra-snapshot-mcp"))
+        .await;
+    assert!(
+        listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == echo_tool())
+    );
+    let git = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(f.git_fetch(&Fixture::git_basic(&f.person), "entra-snapshot-git"))
+        .await;
+    assert_git_allowed(&git, "Entra snapshot");
+    assert_eq!(f.provider.refresh_count(), 0);
+}
+
+#[tokio::test]
+async fn snapshot_microsoft_ahead_attempt_can_fail_while_current_groups_still_apply() {
+    let f = fixture().await;
+    // One hour remains of the eight-hour evidence lifetime. This is inside
+    // the speculative renewal window but outside the blocking renewal path.
+    f.expires_in(&f.person.method, 3600).await;
+    let runtime = f.broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    let git = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(f.git_fetch(&Fixture::git_basic(&f.person), "entra-ahead-cut"))
+        .await;
+    assert_git_allowed(&git, "Entra ahead");
+    f.state().membership_renewals.wait_idle().await;
+    // A failed durable attempt start cannot redeem the refresh token.
+    assert_eq!(f.provider.refresh_count(), 0);
+}
+
+#[tokio::test]
+async fn snapshot_microsoft_backoff_keeps_local_grants_but_no_expired_groups_during_a_cut() {
+    for (state, failure, has_local_grant) in [
+        ("blocked", "client_rejected", false),
+        ("retrying", "groups_incomplete", true),
+    ] {
+        let f = fixture().await;
+        if has_local_grant {
+            f.store
+                .add_group(&f.person.principal, "microsoft-users", "test")
+                .await
+                .unwrap();
+            // An overage leaves no trusted deadline. The independent local
+            // assignment remains usable until the next attempt is due.
+            f.sql("UPDATE oidc_membership_refresh_state SET groups_received=0, valid_until=NULL")
+                .await;
+        }
+        f.sql(&format!(
+            "UPDATE oidc_membership_renewals SET state='{state}', last_failure_code='{failure}',
+             last_failure_at='2026-10-20T01:00:00Z', next_attempt_after='2099-01-01T00:00:00Z'"
+        ))
+        .await;
+        let runtime = f.broker.runtime();
+        let store = runtime.managed_store().unwrap();
+        store.activate_request_snapshot().await;
+        let _control = store.disconnect_for_test().await;
+        let visible = store
+            .term()
+            .admit()
+            .unwrap()
+            .scope(f.agent_sees_echo_service("entra-backoff-cut"))
+            .await;
+        assert_eq!(visible, has_local_grant, "{state}");
+        assert_eq!(f.provider.refresh_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_expired_microsoft_evidence_needs_postgres_before_renewal_or_use() {
+    let f = fixture().await;
+    let runtime = f.broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let control = store.disconnect_for_test().await;
+    let response = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(f.invoke("entra-expired-cut"))
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response_json(response).await;
+    assert_eq!(body["reasonCode"], "identity_unavailable");
+    assert!(body.get("result").is_none());
+    let mcp = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(f.mcp(
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"membership-renewal","version":"1"}
+            }}),
+            "entra-expired-cut-mcp",
+        ))
+        .await;
+    assert_eq!(mcp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let git = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(f.git_fetch(&Fixture::git_basic(&f.person), "entra-expired-cut-git"))
+        .await;
+    assert_eq!(git.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        git.headers()[agent_access_core::REASON_CODE_HEADER],
+        "identity_unavailable"
+    );
+    f.state().membership_renewals.wait_idle().await;
+    assert_eq!(f.provider.refresh_count(), 0);
+
+    control
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
+    f.clock.advance_seconds(61);
+    let response = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(f.invoke("entra-expired-recovered"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(f.provider.refresh_count(), 1);
 }
 
 /// Expired evidence renews once on every entry point that resolves the

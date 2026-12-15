@@ -415,7 +415,10 @@ impl<T: Send + 'static, E: Send + 'static> PendingIdentity<T, E> {
         state: &AppState,
         snapshot: &RuntimeSnapshot,
         headers: &HeaderMap,
-    ) -> Result<T, E> {
+    ) -> Result<T, E>
+    where
+        E: From<crate::membership_renewal::RenewalUnavailable>,
+    {
         match crate::membership_renewal::admit_membership_renewal(
             &state.reloadable,
             snapshot,
@@ -425,7 +428,11 @@ impl<T: Send + 'static, E: Send + 'static> PendingIdentity<T, E> {
         .await
         {
             crate::membership_renewal::RenewalAdmission::Proceed => Ok(self.value),
-            crate::membership_renewal::RenewalAdmission::Waited => self.recheck.await,
+            crate::membership_renewal::RenewalAdmission::Waited(renewal) => {
+                let identity = self.recheck.await?;
+                renewal?;
+                Ok(identity)
+            }
         }
     }
 }

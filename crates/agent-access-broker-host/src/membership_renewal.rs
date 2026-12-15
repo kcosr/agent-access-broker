@@ -54,6 +54,7 @@ const MAX_CONCURRENT_REDEMPTIONS: usize = 8;
 const MAX_QUEUED_FLIGHTS: usize = 256;
 /// A full queue is logged at most this often.
 const QUEUE_FULL_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+const STORE_UNAVAILABLE: &str = "store_unavailable";
 
 tokio::task_local! {
     static REQUEST_RENEWAL: Arc<RenewalContext>;
@@ -105,7 +106,26 @@ pub(crate) enum RenewalAdmission {
     Proceed,
     /// The request waited for a renewal: its entry point performs one
     /// current identity check before continuing.
-    Waited,
+    Waited(Result<(), RenewalUnavailable>),
+}
+
+/// An expired caller needed a renewal that could not start or record its
+/// result in the store. A fresh identity check can now succeed from memory,
+/// so that check alone cannot report the outage to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RenewalUnavailable;
+
+impl From<RenewalUnavailable> for agent_access_core::IdentityFailure {
+    fn from(_: RenewalUnavailable) -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<RenewalUnavailable> for agent_access_provider::ProviderError {
+    fn from(_: RenewalUnavailable) -> Self {
+        let failure = agent_access_core::IdentityFailure::Unavailable;
+        Self::error(failure.reason_code(), failure.message())
+    }
 }
 
 /// Why a renewal ran.
@@ -241,7 +261,7 @@ struct Flight {
     broker_request_id: String,
     phase: Mutex<Phase>,
     cancel: CancellationToken,
-    done: watch::Sender<bool>,
+    done: watch::Sender<Option<Result<(), RenewalUnavailable>>>,
 }
 
 impl Flight {
@@ -271,13 +291,22 @@ impl Flight {
         true
     }
 
-    fn finish(&self) {
-        self.done.send_replace(true);
+    fn finish(&self, end: &FlightEnd) {
+        let outcome = match end {
+            FlightEnd::Skipped(STORE_UNAVAILABLE) | FlightEnd::WriteFailed(_) => {
+                Err(RenewalUnavailable)
+            }
+            _ => Ok(()),
+        };
+        self.done.send_replace(Some(outcome));
     }
 
-    async fn wait(&self, deadline: tokio::time::Instant) {
+    async fn wait(&self, deadline: tokio::time::Instant) -> Result<(), RenewalUnavailable> {
         let mut done = self.done.subscribe();
-        let _ = tokio::time::timeout_at(deadline, done.wait_for(|done| *done)).await;
+        let _ = tokio::time::timeout_at(deadline, done.wait_for(Option::is_some)).await;
+        // A timeout leaves the renewal running. As before, recheck the
+        // current groups and never restore the expired contribution.
+        done.borrow().unwrap_or(Ok(()))
     }
 }
 
@@ -420,7 +449,7 @@ impl MembershipRenewals {
                                 broker_request_id: new_broker_request_id(),
                                 phase: Mutex::new(Phase::Queued),
                                 cancel: CancellationToken::new(),
-                                done: watch::channel(false).0,
+                                done: watch::channel(None).0,
                             });
                             flights.insert(hint.login_method_id.clone(), Arc::clone(&flight));
                             let registry = Arc::clone(self);
@@ -453,8 +482,7 @@ impl MembershipRenewals {
         match (flight, wait, deadline) {
             (Some(flight), Some(context), Some(deadline)) => {
                 context.record_wait(deadline);
-                flight.wait(deadline).await;
-                RenewalAdmission::Waited
+                RenewalAdmission::Waited(flight.wait(deadline).await)
             }
             _ => RenewalAdmission::Proceed,
         }
@@ -510,7 +538,7 @@ impl MembershipRenewals {
         let end = self.fly(&state, &flight, permit).await;
         // Waiters continue once the outcome is written; the audit append
         // follows in this same tracked task.
-        flight.finish();
+        flight.finish(&end);
         report(&flight, end, started).await;
         let mut flights = self.flights.lock().unwrap();
         if flights
@@ -561,7 +589,7 @@ impl MembershipRenewals {
             return FlightEnd::Skipped("throttled");
         }
         let Some(key_ring) = snapshot.runtime.credential_key_ring().cloned() else {
-            return FlightEnd::Skipped("store_unavailable");
+            return FlightEnd::Skipped(STORE_UNAVAILABLE);
         };
         let request = OidcMembershipRenewalAttemptRequest {
             login_method_id: flight.login_method_id.clone(),
@@ -589,7 +617,7 @@ impl MembershipRenewals {
             Err(ManagedStoreError::VersionConflict) => {
                 return FlightEnd::Skipped("snapshot_changed");
             }
-            Err(_) => return FlightEnd::Skipped("store_unavailable"),
+            Err(_) => return FlightEnd::Skipped(STORE_UNAVAILABLE),
         };
         if flight.cancel.is_cancelled() {
             return FlightEnd::Skipped("shutdown");
@@ -973,7 +1001,7 @@ async fn report(flight: &Flight, end: FlightEnd, started: Instant) {
         FlightEnd::Skipped(reason) => {
             // An unavailable audit or managed store is an operational
             // problem; the other reasons are ordinary.
-            if matches!(*reason, "audit_unavailable" | "store_unavailable") {
+            if matches!(*reason, "audit_unavailable" | STORE_UNAVAILABLE) {
                 tracing::warn!(
                     event = "oidc_membership_renewal",
                     loginMethodId = flight.login_method_id.as_str(),
@@ -1256,7 +1284,7 @@ mod tests {
             broker_request_id: "broker".into(),
             phase: Mutex::new(Phase::Redeeming),
             cancel: CancellationToken::new(),
-            done: watch::channel(false).0,
+            done: watch::channel(None).0,
         };
         let cancelled = flight();
         cancelled.cancel_unsubmitted();
