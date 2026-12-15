@@ -1,27 +1,62 @@
-//! Only directly issued agent tokens for local accounts. Both external
-//! contributions and renewal hints require an OIDC login method. Exclude
-//! even disabled bindings so neither can become relevant to a cached answer.
+//! Agent tokens share account data, including time-bound Microsoft group
+//! contributions. Recompute effective membership from the request clock at
+//! each admission and recheck. Renewal tokens never enter this projection.
 
 use super::{Budget, Transaction};
 use crate::managed_store::{
     AgentInvokeTokenCaveats, BrokerTokenClass, BrokerTokenIdentity, ManagedStore,
-    ManagedStoreError, Record, TokenPrincipal, active_token_principal, constant_time_eq,
-    expired_at,
+    ManagedStoreError, MembershipRead, MembershipRenewalHint, Record, SnapshotTiming,
+    TokenPrincipal, active_token_principal, constant_time_eq, expired_at,
+    microsoft_contribution_rows, normalized_timestamp, oidc_membership_renewal,
 };
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-pub(super) const LOCAL: &str = "p.status = 'active' AND p.external_subject IS NULL
-    AND NOT EXISTS (SELECT FROM main.principal_login_methods l
-                     WHERE l.principal_id = p.principal_id AND l.method = 'oidc')";
+pub(super) const ACTIVE: &str = "p.status = 'active'";
+
+struct Membership {
+    group: String,
+    active: bool,
+    permanent: bool,
+    confirmed: bool,
+    valid_until: Option<DateTime<Utc>>,
+}
 
 struct Principal {
     id: String,
     access: TokenPrincipal,
-    groups: Vec<String>,
-    policy_groups: Vec<String>,
+    memberships: Vec<Membership>,
+    live_membership: bool,
+    renewal: Option<MembershipRenewalHint>,
+}
+
+impl Principal {
+    fn groups_at(
+        &self,
+        now: DateTime<Utc>,
+        directory: bool,
+    ) -> (Vec<String>, Vec<String>, Option<DateTime<Utc>>) {
+        let mut groups = Vec::new();
+        let mut policy_groups = Vec::new();
+        let mut membership_until = None;
+        for membership in &self.memberships {
+            if !(membership.permanent || (membership.confirmed && directory)) {
+                let Some(until) = membership.valid_until.filter(|until| *until > now) else {
+                    continue;
+                };
+                membership_until = Some(until.min(membership_until.unwrap_or(until)));
+            }
+            // As in resolve_locked_token, disabled groups remain visible but
+            // cannot confer policy authority.
+            groups.push(membership.group.clone());
+            if membership.active {
+                policy_groups.push(membership.group.clone());
+            }
+        }
+        (groups, policy_groups, membership_until)
+    }
 }
 
 struct Token {
@@ -39,8 +74,14 @@ pub(super) struct Identities {
 }
 
 impl Identities {
-    pub(super) fn is_local(&self, principal: &str) -> bool {
+    pub(super) fn is_active(&self, principal: &str) -> bool {
         self.principals.contains_key(principal)
+    }
+
+    pub(super) fn is_active_user(&self, principal: &str) -> bool {
+        self.principals
+            .get(principal)
+            .is_some_and(|owner| owner.access.kind == crate::PrincipalKind::User)
     }
 
     pub(super) fn token_id(&self, hash: &str) -> Option<&str> {
@@ -57,19 +98,25 @@ pub(super) async fn load(
     budget: &mut Budget,
 ) -> Result<Identities, ManagedStoreError> {
     let mut principals = HashMap::new();
+    // The lateral subquery is the same metadata-only projection read with a
+    // live token. At most one Microsoft method can exist for each principal.
+    let renewal = oidc_membership_renewal::renewal_hint_sql("account.principal_id");
     let sql = format!(
-        "SELECT p.principal_id, p.kind, p.status, p.role, p.self_service_enabled
-         FROM main.principals p WHERE {LOCAL}"
+        "SELECT hint.*, account.*
+         FROM (SELECT p.principal_id, p.kind, p.status, p.role, p.self_service_enabled
+               FROM main.principals p WHERE {ACTIVE}) account
+         LEFT JOIN LATERAL ({renewal}) hint ON TRUE"
     );
     tx.stream::<ManagedStoreError>(&sql, |row| {
         budget.charge(&row)?;
         let row = Record(row);
-        let id: String = row.get(0)?;
+        let id: String = row.get(5)?;
         let principal = Principal {
             id: id.clone(),
-            access: active_token_principal(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)?,
-            groups: Vec::new(),
-            policy_groups: Vec::new(),
+            access: active_token_principal(row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?)?,
+            memberships: Vec::new(),
+            live_membership: false,
+            renewal: oidc_membership_renewal::decode_hint(&row)?,
         };
         if principals.insert(id, Arc::new(principal)).is_some() {
             return Err(invalid());
@@ -78,14 +125,27 @@ pub(super) async fn load(
     })
     .await?;
 
-    // The membership PK prevents duplicates. As in resolve_locked_token,
-    // disabled groups remain visible but cannot confer policy authority.
+    // The live query unions group IDs. Collapse independent sources for each
+    // group here, retaining the last effective deadline for duplicate mappings.
+    // A permanent local assignment survives expiration of any mapping.
+    let contributions = microsoft_contribution_rows(MembershipRead::Preload);
     let sql = format!(
-        "SELECT m.principal_id, g.group_id, g.status = 'active'
-         FROM main.principal_groups m
+        "WITH membership AS (
+            SELECT principal_id,group_id,NULL::text AS valid_until,FALSE AS directory_applied
+              FROM main.principal_groups
+            UNION ALL
+            SELECT principal_id,group_id,valid_until,directory_applied
+              FROM ({contributions}) external_groups
+         )
+         SELECT m.principal_id, g.group_id, g.status = 'active',
+                bool_or(m.valid_until IS NULL AND NOT m.directory_applied),
+                bool_or(m.directory_applied), max(m.valid_until)
+         FROM membership m
          JOIN main.principals p USING (principal_id)
          JOIN main.groups g USING (group_id)
-         WHERE {LOCAL} ORDER BY m.principal_id, g.group_id"
+         WHERE {ACTIVE}
+         GROUP BY m.principal_id, g.group_id
+         ORDER BY m.principal_id, g.group_id"
     );
     tx.stream::<ManagedStoreError>(&sql, |row| {
         budget.charge(&row)?;
@@ -94,23 +154,39 @@ pub(super) async fn load(
             .get_mut(&row.get::<String>(0)?)
             .and_then(Arc::get_mut)
             .ok_or_else(invalid)?;
-        let group: String = row.get(1)?;
-        if row.get::<bool>(2)? {
-            principal.policy_groups.push(group.clone());
-        }
-        principal.groups.push(group);
+        let valid_until = if let Some(raw) = row.get::<Option<String>>(5)? {
+            // The live membership query compares canonical UTC seconds as
+            // text. Don't reinterpret a noncanonical imported deadline as a
+            // potentially longer grant. Resolve just this account live.
+            let parsed = DateTime::parse_from_rfc3339(&raw).ok().map(|t| t.to_utc());
+            if parsed.is_none_or(|deadline| normalized_timestamp(deadline) != raw) {
+                principal.live_membership = true;
+                return Ok(());
+            }
+            parsed
+        } else {
+            None
+        };
+        principal.memberships.push(Membership {
+            group: row.get(1)?,
+            active: row.get(2)?,
+            permanent: row.get(3)?,
+            confirmed: row.get(4)?,
+            valid_until,
+        });
         Ok(())
     })
     .await?;
 
+    // Application-issued agent tokens have the same admission rules and
+    // stored caveats as directly issued ones.
     // Avoid transferring long-expired history. An RFC3339 offset can move
     // the displayed date one day earlier. As on the live path, only the
     // full precision parsed timestamp decides whether a row is usable.
     let sql = format!(
         "SELECT t.token_hash, t.token_id, t.principal_id, t.scopes_json, t.expires_at
          FROM main.broker_tokens t JOIN main.principals p USING (principal_id)
-         WHERE {LOCAL} AND t.token_class = 'agent_invoke'
-           AND t.application_access_id IS NULL AND t.application_grant_id IS NULL
+         WHERE {ACTIVE} AND t.token_class = 'agent_invoke'
            AND t.revoked_at IS NULL AND t.paused_at IS NULL AND t.paused_by IS NULL
            AND (t.expires_at IS NULL OR t.expires_at >=
                 to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 day', 'YYYY-MM-DD'))"
@@ -124,16 +200,17 @@ pub(super) async fn load(
         if expired_at(expires_at.as_deref(), as_of) {
             return Ok(());
         }
+        let principal = principals.get(&row.get::<String>(2)?).ok_or_else(invalid)?;
+        if principal.live_membership {
+            return Ok(());
+        }
         let scopes_json: String = row.get(3)?;
         let scopes = serde_json::from_str(&scopes_json).map_err(|_| invalid())?;
         // The runtime still checks configured contexts at resolution.
         AgentInvokeTokenCaveats::parse_stored(&scopes).map_err(|_| invalid())?;
         let token = Token {
             id: row.get(1)?,
-            principal: principals
-                .get(&row.get::<String>(2)?)
-                .ok_or_else(invalid)?
-                .clone(),
+            principal: principal.clone(),
             scopes_json,
             expires_at,
         };
@@ -154,10 +231,10 @@ pub(super) async fn load(
 pub(in crate::managed_store) fn lookup(
     store: &ManagedStore,
     hash: &str,
-) -> Option<Result<(BrokerTokenIdentity, DateTime<Utc>), ManagedStoreError>> {
+) -> Option<Result<(BrokerTokenIdentity, SnapshotTiming), ManagedStoreError>> {
     // Called only for a known hash in this particular publication.
-    let clean = |view: &super::View| {
-        let clean = view.token_clean(hash);
+    let clean = |view: &super::View, token: &Token| {
+        let clean = view.token_clean(hash) && !view.dirty_principals.contains(&token.principal.id);
         if !clean {
             store
                 .binding
@@ -167,35 +244,60 @@ pub(in crate::managed_store) fn lookup(
         }
         clean
     };
-    let (generation, token) = store.with_request_view(|view| {
+    let (generation, token, started) = store.with_request_view(|view| {
         let (stored, token) = view.identities.by_hash.get_key_value(hash)?;
-        (constant_time_eq(stored.as_bytes(), hash.as_bytes()) && clean(view))
-            .then(|| (view.generation, token.clone()))
+        (constant_time_eq(stored.as_bytes(), hash.as_bytes()) && clean(view, token))
+            .then(|| (view.generation, token.clone(), view.now()))
     })??;
+    let scopes = serde_json::from_str(&token.scopes_json).ok()?;
     let principal = &token.principal;
+    let (mut groups, mut policy_groups, mut membership_until) =
+        principal.groups_at(started, store.microsoft_directory);
+    let now = store.with_request_view(|view| {
+        (view.generation == generation && clean(view, &token)).then(|| view.now().max(started))
+    })??;
+    // This is a positive, still-clean record. A live retry would test only
+    // wall time and could undo elapsed expiry after a clock correction.
+    if expired_at(token.expires_at.as_deref(), now) {
+        return Some(Err(ManagedStoreError::BrokerTokenExpired));
+    }
+    if membership_until.is_some_and(|until| until <= now) {
+        // A deadline passed while parsing caveats and expanding the lists.
+        (groups, policy_groups, membership_until) =
+            principal.groups_at(now, store.microsoft_directory);
+    }
     let identity = BrokerTokenIdentity {
         principal_id: principal.id.clone(),
         principal_kind: Some(principal.access.kind),
-        groups: principal.groups.clone(),
-        policy_groups: principal.policy_groups.clone(),
-        membership_renewal: None,
+        groups,
+        policy_groups,
+        membership_renewal: principal.renewal.clone(),
         role: principal.access.role,
         self_service_enabled: principal.access.self_service_enabled,
         token_class: BrokerTokenClass::AgentInvoke,
         token_id: token.id.clone(),
-        scopes: serde_json::from_str(&token.scopes_json).ok()?,
+        scopes,
         expires_at: token.expires_at.clone(),
     };
-    let now = store.with_request_view(|view| {
-        (view.generation == generation && clean(view)).then(|| view.now())
-    })??;
-    // This is a positive, still-clean record. A live retry would test only
-    // wall time and could undo elapsed expiry after a clock correction.
-    Some(if expired_at(identity.expires_at.as_deref(), now) {
-        Err(ManagedStoreError::BrokerTokenExpired)
-    } else {
-        Ok((identity, now))
-    })
+    Some(Ok((
+        identity,
+        SnapshotTiming {
+            read_at: now,
+            membership_until,
+        },
+    )))
+}
+
+impl BrokerTokenIdentity {
+    /// Refresh scheduling and token rotation can change without changing
+    /// authority. An operation keeps the deadline from its original admission.
+    pub(crate) fn matches_admission(mut self, admitted: &Self) -> bool {
+        if self.membership_renewal != admitted.membership_renewal {
+            self.membership_renewal
+                .clone_from(&admitted.membership_renewal);
+        }
+        &self == admitted
+    }
 }
 
 impl ManagedStore {
@@ -206,7 +308,9 @@ impl ManagedStore {
         hash: &str,
         identity: &BrokerTokenIdentity,
     ) -> bool {
-        matches!(lookup(self, hash), Some(Ok((current, _))) if current == *identity)
+        lookup(self, hash).is_some_and(|result| {
+            result.is_ok_and(|(current, _)| current.matches_admission(identity))
+        })
     }
 }
 

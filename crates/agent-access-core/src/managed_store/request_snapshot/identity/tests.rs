@@ -46,7 +46,7 @@ async fn fixture() -> ManagedStore {
 }
 
 #[tokio::test]
-async fn loads_only_local_accounts_and_shares_one_membership_per_principal() {
+async fn loads_active_accounts_and_shares_one_membership_per_principal() {
     let store = fixture().await;
     store
         .pg_client()
@@ -69,26 +69,32 @@ async fn loads_only_local_accounts_and_shares_one_membership_per_principal() {
         .unwrap();
     let mut budget = Budget::default();
     let identities = project(&store, &mut budget).await.unwrap();
-    assert_eq!(budget.rows, 2 + 128 + 64);
-    assert!(identities.is_local("empty"));
-    assert!(identities.is_local("local"));
-    assert_eq!(identities.principals.len(), 2);
-    assert_eq!(identities.by_hash.len(), 64);
+    assert_eq!(budget.rows, 5 + 4 * 128 + 67);
+    assert!(identities.is_active("empty"));
+    assert!(identities.is_active("local"));
+    assert_eq!(identities.principals.len(), 5);
+    assert_eq!(identities.by_hash.len(), 67);
     let local = &identities.principals["local"];
-    assert_eq!(local.groups.len(), 128);
-    assert_eq!(local.policy_groups.len(), 64);
-    assert!(local.groups.is_sorted());
-    assert!(
+    assert_eq!(local.memberships.len(), 128);
+    assert_eq!(local.memberships.iter().filter(|g| g.active).count(), 64);
+    assert!(local.memberships.is_sorted_by(|a, b| a.group < b.group));
+    assert_eq!(
         identities
             .by_hash
             .values()
-            .all(|token| Arc::ptr_eq(local, &token.principal))
+            .filter(|token| Arc::ptr_eq(local, &token.principal))
+            .count(),
+        64
     );
 
     store.refresh_request_snapshot().await.unwrap();
     for hash in ["external", "bound", "old_binding"] {
-        let (identity, local) = store.recheck_broker_token(hash).await.unwrap();
-        assert!(local.is_none());
+        let (identity, timing) = store.recheck_broker_token(hash).await.unwrap();
+        assert!(timing.is_some());
+        assert_eq!(
+            store.resolve_live_broker_token(hash, None).await.unwrap(),
+            identity
+        );
         assert_eq!(identity.principal_id, hash);
         assert_eq!(identity.policy_groups.len(), 64);
     }
@@ -128,7 +134,7 @@ async fn no_partial_identities_on_malformed_caveats_or_exhausted_budget() {
         ));
     }
     client.execute(
-        "UPDATE main.broker_tokens SET scopes_json=repeat(' ',1048577) WHERE token_hash='local'", &[],
+        "UPDATE main.broker_tokens SET scopes_json=repeat(' ',2*1024*1024+1) WHERE token_hash='local'", &[],
     ).await.unwrap();
     assert!(matches!(
         project(&store, &mut Budget::default()).await,
@@ -177,7 +183,7 @@ async fn clean_hit_checks_original_offset_and_elapsed_expiry_after_loading() {
         Arc::get_mut(records).unwrap().origin = deadline - Duration::seconds(20);
     }
     let (_, checked_at) = store.recheck_broker_token("local").await.unwrap();
-    assert!(checked_at.unwrap() >= deadline - Duration::seconds(20));
+    assert!(checked_at.unwrap().read_at >= deadline - Duration::seconds(20));
     {
         let mut state = store.binding.requests.state.lock().unwrap();
         let records = &mut state.view.as_mut().unwrap().records;
@@ -187,4 +193,261 @@ async fn clean_hit_checks_original_offset_and_elapsed_expiry_after_loading() {
         store.recheck_broker_token("local").await,
         Err(ManagedStoreError::BrokerTokenExpired)
     ));
+}
+
+const MAPPED: &str = "80000000-1111-4111-8111-000000000001";
+const FIRST: &str = "2099-01-01T00:00:00Z";
+const SECOND: &str = "2099-01-02T00:00:00Z";
+const THIRD: &str = "2099-01-03T00:00:00Z";
+const FOURTH: &str = "2099-01-04T00:00:00Z";
+
+fn instant(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw).unwrap().to_utc()
+}
+
+fn advance_to(store: &ManagedStore, raw: &str) {
+    // Advance the snapshot's elapsed-time floor without advancing the host
+    // clock, simulating a backwards clock step before another dispatch.
+    let mut state = store.binding.requests.state.lock().unwrap();
+    let records = &mut state.view.as_mut().unwrap().records;
+    Arc::get_mut(records).unwrap().origin = instant(raw);
+}
+
+async fn microsoft() -> ManagedStore {
+    let store = fixture().await;
+    // Two independent group bindings can point at one Broker group. The
+    // earlier deadline for one binding must not shorten the other's grant.
+    store.pg_client().await.batch_execute(&format!(
+        "INSERT INTO main.oidc_provider_state
+            (provider_id,tenant_id,client_id,enabled,config_generation,config_fingerprint,
+             external_membership_ttl_s,updated_at)
+         VALUES ('microsoft', gen_random_uuid()::text, gen_random_uuid()::text,1,1,'test',3600,
+                 '2026-01-01T00:00:00Z');
+         INSERT INTO main.groups(group_id,status,created_at,created_by,updated_at,updated_by)
+         SELECT name, status, '2026-01-01T00:00:00Z','admin','2026-01-01T00:00:00Z','admin'
+         FROM (VALUES ('manual','active'), ('mapped','active'), ('multi','active'),
+                      ('disabled','disabled')) entries(name,status);
+         INSERT INTO main.principal_groups (principal_id,group_id,created_at,created_by)
+         VALUES ('bound','manual','2026-01-01T00:00:00Z','admin');
+         INSERT INTO main.external_group_bindings
+            (binding_id,external_group_id,group_id,status,created_at,created_by,updated_at,updated_by)
+         SELECT id, gen_random_uuid()::text, name, 'active', '2026-01-01T00:00:00Z','admin',
+                '2026-01-01T00:00:00Z','admin' FROM (VALUES
+                    ('{MAPPED}', 'mapped'), ('first','multi'), ('second','multi'),
+                    ('inactive','disabled')) entries(id,name);
+         INSERT INTO main.oidc_membership_refresh_state
+            (login_method_id,observed_at,evidence_at,valid_until,updated_at,groups_received)
+         SELECT login_method_id, created_at, created_at, '{THIRD}', created_at, 1
+           FROM main.principal_login_methods WHERE method='oidc';
+         INSERT INTO main.external_principal_groups
+            (login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at)
+         SELECT m.login_method_id, b.binding_id, m.created_at, m.created_at,
+                CASE b.binding_id WHEN 'first' THEN '{FIRST}' WHEN 'second' THEN '{SECOND}'
+                     ELSE '{FOURTH}' END, m.created_at
+           FROM main.principal_login_methods m CROSS JOIN main.external_group_bindings b
+          WHERE m.method='oidc';
+         INSERT INTO main.oidc_membership_renewals
+            (login_method_id,token_version,state,payload_version,key_id,nonce,ciphertext,
+             recorded_at,observation_iat,updated_at)
+         SELECT login_method_id, gen_random_uuid()::text, 'active',1,'excluded',
+                decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'),created_at,1,created_at
+           FROM main.principal_login_methods WHERE method='oidc'"
+    )).await.unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    store
+}
+
+async fn parity(store: &ManagedStore, hash: &str) -> (BrokerTokenIdentity, SnapshotTiming) {
+    let (identity, timing) = lookup(store, hash).unwrap().unwrap();
+    let live = store.resolve_live_broker_token(hash, None).await.unwrap();
+    assert_eq!(identity, live);
+    (identity, timing)
+}
+
+#[tokio::test]
+async fn microsoft_groups_expire_per_contribution_without_a_poll() {
+    let store = microsoft().await;
+    let (original, timing) = parity(&store, "bound").await;
+    assert_eq!(original.groups, ["disabled", "manual", "mapped", "multi"]);
+    assert_eq!(original.policy_groups, ["manual", "mapped", "multi"]);
+    assert_eq!(timing.membership_until, Some(instant(SECOND)));
+    let hint = original.membership_renewal.as_ref().unwrap();
+    assert_eq!(hint.login_method_id, "bound");
+    assert_eq!(hint.valid_until.as_deref(), Some(THIRD));
+    assert_eq!(hint.state.as_str(), "active");
+    let (disabled, _) = parity(&store, "old_binding").await;
+    assert!(disabled.groups.is_empty());
+    assert!(disabled.membership_renewal.is_none());
+
+    advance_to(&store, FIRST);
+    assert!(store.snapshot_token_matches("bound", &original));
+    advance_to(&store, SECOND);
+    assert!(!store.snapshot_token_matches("bound", &original));
+    let (next, timing) = lookup(&store, "bound").unwrap().unwrap();
+    assert_eq!(next.policy_groups, ["manual", "mapped"]);
+    assert_eq!(timing.membership_until, Some(instant(THIRD)));
+    advance_to(&store, THIRD);
+    let (expired, timing) = lookup(&store, "bound").unwrap().unwrap();
+    assert_eq!(expired.groups, ["manual"]);
+    assert_eq!(expired.policy_groups, ["manual"]);
+    assert_eq!(timing.membership_until, None);
+    // Keep the renewal hint when the last external grant expires. Admission
+    // can still trigger a renewal and recheck without granting stale groups.
+    assert_eq!(expired.membership_renewal, original.membership_renewal);
+    // The guarded read for renewal must not bring back elapsed groups even
+    // though the wall clock still sees them as valid.
+    let (live, timing) = store.recheck_broker_token("bound").await.unwrap();
+    assert!(timing.is_none());
+    assert_eq!(live, expired);
+}
+
+#[tokio::test]
+async fn noncanonical_membership_deadline_keeps_only_that_account_live() {
+    let store = microsoft().await;
+    store
+        .pg_client()
+        .await
+        .batch_execute(&format!(
+            "UPDATE main.external_principal_groups SET valid_until='2098-12-31T23:00:00-05:00'
+          WHERE login_method_id='bound' AND binding_id='{MAPPED}'"
+        ))
+        .await
+        .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    let (live, timing) = store.recheck_broker_token("bound").await.unwrap();
+    assert!(timing.is_none());
+    assert!(live.policy_groups.iter().any(|group| group == "mapped"));
+    assert!(
+        store
+            .recheck_broker_token("local")
+            .await
+            .unwrap()
+            .1
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn microsoft_no_deadline_needs_complete_evidence_and_both_null_deadlines() {
+    let store = microsoft().await;
+    let db = store.pg_client().await;
+    db.batch_execute(
+        "UPDATE main.oidc_provider_state SET external_membership_ttl_s=NULL;
+         UPDATE main.oidc_membership_refresh_state SET valid_until=NULL;
+         UPDATE main.external_principal_groups SET valid_until=NULL WHERE binding_id='first';
+         DELETE FROM main.oidc_membership_renewals",
+    )
+    .await
+    .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    let (never, timing) = parity(&store, "bound").await;
+    assert_eq!(never.groups, ["manual", "multi"]);
+    assert!(never.membership_renewal.is_none());
+    assert!(timing.membership_until.is_none());
+    advance_to(&store, FOURTH);
+    assert!(store.snapshot_token_matches("bound", &never));
+
+    for edit in [
+        "UPDATE main.oidc_membership_refresh_state SET groups_received=0",
+        "DELETE FROM main.oidc_membership_refresh_state",
+    ] {
+        db.batch_execute(edit).await.unwrap();
+        store.refresh_request_snapshot().await.unwrap();
+        assert_eq!(parity(&store, "bound").await.0.groups, ["manual"]);
+    }
+}
+
+#[tokio::test]
+async fn directory_confirmation_requires_current_mode_and_transition_deadlines_still_apply() {
+    let store = microsoft().await;
+    store
+        .pg_client()
+        .await
+        .batch_execute(&format!(
+            "UPDATE main.oidc_provider_state SET directory_applied=1;
+         UPDATE main.external_principal_groups SET directory_confirmed=1,valid_until=NULL
+          WHERE binding_id='{MAPPED}';
+         UPDATE main.external_principal_groups SET transition_until='{THIRD}'
+          WHERE binding_id IN ('first','second');
+         UPDATE main.external_principal_groups SET transition_until='{FIRST}'
+          WHERE binding_id='inactive'"
+        ))
+        .await
+        .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    let directory = store.clone().with_microsoft_directory(true);
+    let (off, _) = parity(&store, "bound").await;
+    assert_eq!(off.policy_groups, ["manual", "multi"]);
+    let (on, timing) = parity(&directory, "bound").await;
+    assert_eq!(on.policy_groups, ["manual", "mapped", "multi"]);
+    assert_eq!(timing.membership_until, Some(instant(FIRST)));
+    advance_to(&directory, FIRST);
+    let (remaining, timing) = lookup(&directory, "bound").unwrap().unwrap();
+    assert_eq!(remaining.groups, ["manual", "mapped", "multi"]);
+    assert_eq!(timing.membership_until, Some(instant(SECOND)));
+    advance_to(&directory, FOURTH);
+    let (remaining, timing) = lookup(&directory, "bound").unwrap().unwrap();
+    assert_eq!(remaining.groups, ["manual", "mapped"]);
+    assert_eq!(timing.membership_until, None);
+}
+
+#[tokio::test]
+async fn binding_edits_invalidate_before_rebuild_and_reenable_cannot_restore_old_evidence() {
+    let store = microsoft().await;
+    let (initial, _) = parity(&store, "bound").await;
+    for enabled in [false, true] {
+        store
+            .set_external_group_binding_enabled(MAPPED, enabled, "admin")
+            .await
+            .unwrap();
+        assert!(!store.snapshot_token_matches("bound", &initial));
+        let (live, timing) = store.recheck_broker_token("bound").await.unwrap();
+        assert!(timing.is_none());
+        assert_eq!(live.policy_groups, ["manual", "multi"]);
+        store.refresh_request_snapshot().await.unwrap();
+        assert_eq!(parity(&store, "bound").await.0, live);
+    }
+}
+
+#[tokio::test]
+async fn membership_renewal_schedule_updates_do_not_change_authority() {
+    let store = microsoft().await;
+    let (admitted, _) = parity(&store, "bound").await;
+    let db = store.pg_client().await;
+    for state in ["blocked", "retrying"] {
+        db.batch_execute(&format!(
+            "UPDATE main.oidc_membership_renewals SET state='{state}',
+                 token_version=gen_random_uuid()::text, last_failure_code='unavailable',
+                 last_failure_at='2026-01-01T00:00:00Z', next_attempt_after='{FIRST}'"
+        ))
+        .await
+        .unwrap();
+        store.refresh_request_snapshot().await.unwrap();
+        let (identity, _) = parity(&store, "bound").await;
+        let hint = identity.membership_renewal.unwrap();
+        assert_eq!(hint.state.as_str(), state);
+        assert_eq!(hint.next_attempt_after.as_deref(), Some(FIRST));
+        assert!(store.snapshot_token_matches("bound", &admitted));
+    }
+    db.batch_execute("UPDATE main.oidc_membership_refresh_state SET groups_received=0")
+        .await
+        .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    let (identity, _) = parity(&store, "bound").await;
+    assert!(identity.membership_renewal.unwrap().valid_until.is_none());
+    assert!(!store.snapshot_token_matches("bound", &admitted));
+    let (live, timing) = store.recheck_broker_token("bound").await.unwrap();
+    assert!(timing.is_none());
+    assert_eq!(live.policy_groups, ["manual"]);
+    for edit in [
+        "UPDATE main.oidc_provider_state SET enabled=0",
+        "UPDATE main.oidc_provider_state SET enabled=1;
+         UPDATE main.principal_login_methods SET status='disabled' WHERE principal_id='bound'",
+    ] {
+        db.batch_execute(edit).await.unwrap();
+        store.refresh_request_snapshot().await.unwrap();
+        let (identity, _) = parity(&store, "bound").await;
+        assert!(identity.membership_renewal.is_none());
+        assert_eq!(identity.groups, ["manual"]);
+    }
 }
