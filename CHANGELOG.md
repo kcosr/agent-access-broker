@@ -15,7 +15,7 @@ All notable changes to this project are documented in this file.
   Broker, CLI and portal together. Audit stays local. Static configurations
   can still run without a managed database. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
-  ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#167](https://github.com/kcosr/agent-access-broker/pull/167), [#169](https://github.com/kcosr/agent-access-broker/pull/169))
+  ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#170](https://github.com/kcosr/agent-access-broker/pull/170))
 
 - **Update provider SDK implementations.** Implement `deployment_settings`
   on backend and gateway configurations and make `DelegatedLease::mark_rejected`
@@ -24,7 +24,7 @@ All notable changes to this project are documented in this file.
   Host implementations must accept the presented delegated access version
   in `TransferAuthority::start`, retain transfer authority and await the async
   managed-store APIs. See the [provider SDK](docs/provider-sdk.md).
-  ([#167](https://github.com/kcosr/agent-access-broker/pull/167))
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
 
 - **Review Jira `issue.view` access before upgrading.** Every view now returns
   nullable time totals that can include restricted worklogs. All views use
@@ -366,7 +366,7 @@ All notable changes to this project are documented in this file.
   active-token scans on `main.broker_tokens`.
   Reconcile uncertain writes before retrying. See
   [availability and recovery](docs/availability.md).
-  ([#167](https://github.com/kcosr/agent-access-broker/pull/167), [#169](https://github.com/kcosr/agent-access-broker/pull/169))
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
 
 - **Jira worklogs.** Grant `worklog.list` for time entries and `worklog.view`
   for individual entries and notes. With both grants, request the first page
@@ -1140,7 +1140,7 @@ All notable changes to this project are documented in this file.
 - The portal waits for import settings before showing the new service form.
   Opening the dialog while the catalog loads can no longer erase the service
   ID when the portal learns which import types are available.
-  ([#167](https://github.com/kcosr/agent-access-broker/pull/167))
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
 
 - When the [identity store is unavailable](docs/http-api.md#broker-token-and-browser-session-availability),
   the Broker returns 503 and preserves the browser session cookie. HTTP MCP
