@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "dispatch_tests.rs"]
 mod dispatch_tests;
+#[path = "native_snapshot_tests.rs"]
+mod native_snapshot_tests;
 
 const PROFILE: &str = "atlassian-api-token";
 
@@ -52,23 +54,7 @@ async fn connection_config(connection: &str) -> BrokerConfig {
 
 async fn store_token(runtime: &BrokerRuntime, service: &str, token: &str) {
     let store = runtime.managed_store().unwrap();
-    store
-        .create_or_update_principal(
-            crate::PrincipalWriteRequest {
-                agent_token_issuance: crate::PrincipalAgentTokenIssuanceSetting::default(),
-                role: crate::PrincipalRole::User,
-                self_service_enabled: None,
-                principal_id: "agent-one".into(),
-                kind: "user".into(),
-                display_name: None,
-                email: None,
-                external_subject: None,
-                created_by: "admin".into(),
-            },
-            &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        )
-        .await
-        .unwrap();
+    ensure_agent_principal(store).await;
     store
         .upsert_user_credential(
             runtime.credential_key_ring().unwrap(),
@@ -948,11 +934,11 @@ async fn command_dispatch_refuses_a_static_principal_whose_kind_changed() {
 /// A personal Git token for `agent-one` through the connection `gitlab`,
 /// stored as `profile`: basic for `git-basic-api-token`, bearer otherwise.
 async fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
-    ensure_git_principal(runtime.managed_store().unwrap()).await;
+    ensure_agent_principal(runtime.managed_store().unwrap()).await;
     store_git_material(runtime, "gitlab", profile).await;
 }
 
-async fn ensure_git_principal(store: &ManagedStore) {
+async fn ensure_agent_principal(store: &ManagedStore) {
     store
         .create_or_update_principal(
             crate::PrincipalWriteRequest {
