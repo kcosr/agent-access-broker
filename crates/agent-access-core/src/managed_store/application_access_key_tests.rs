@@ -87,6 +87,14 @@ async fn key(store: &ManagedStore, connection: &ApplicationTokenMint) -> Applica
     .unwrap()
 }
 
+#[tokio::test]
+async fn key_mint_retention_keeps_existing_broker_tokens_local() {
+    let (store, connection) = key_fixture().await;
+    snapshots::stage_retention(&store).await;
+    key(&store, &connection).await;
+    snapshots::swept(&store, &connection).await;
+}
+
 async fn resolution(
     store: &ManagedStore,
     current: Option<ApplicationRegistration>,
@@ -1066,7 +1074,6 @@ async fn key_at(
             usernames: &policy,
             installed_idle_ttl: None,
             idle_ttls: &store.application_idle_ttls,
-            purged_snapshot_rows: &mut false,
         },
         ApplicationGrant::RefreshToken {
             refresh_token: connection.refresh_token.as_deref().unwrap(),

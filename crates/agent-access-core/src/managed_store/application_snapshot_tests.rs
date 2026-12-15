@@ -96,11 +96,11 @@ async fn installed_rotation_retry_and_revocations_scope_the_changed_tokens() {
     )
     .await
     .unwrap();
-    store.refresh_request_snapshot().await.unwrap();
+    stage_retention(&store).await;
     let refresh = first.refresh_token.as_deref().unwrap();
     let next = rotate(&store, refresh).await;
     local(&store, &first).await;
-    local(&store, &other).await;
+    swept(&store, &other).await;
     store.refresh_request_snapshot().await.unwrap();
     let retry = rotate(&store, refresh).await;
     assert!(retry.refresh_retry);
@@ -242,17 +242,48 @@ async fn legacy_mixed_owner_links_cannot_hide_a_revocation() {
     revoked(&store, &first).await;
 }
 
-#[tokio::test]
-async fn an_actual_retention_sweep_precludes_single_owner_invalidation() {
-    let store = fixture().await;
-    let _other = connect(&store, "bob").await;
-    let first = connect(&store, "alice").await;
+/// Expired and revoked history from another account can be swept by any
+/// mint. Publish *after* staging history so it cannot count as local drift.
+pub(super) async fn stage_retention(store: &ManagedStore) {
     sql(
-        &store,
-        "UPDATE broker_tokens SET expires_at='2000-01-01T00:00:00Z' WHERE principal_id='bob'",
+        store,
+        "INSERT INTO application_access VALUES
+         ('orphan','bob','retired',1,0,1,'t','t','t','bob',NULL);
+         INSERT INTO broker_tokens (
+            token_id,token_hash,principal_id,name,token_class,scopes_json,created_at,
+            expires_at,revoked_at,revoked_by,created_by,application_access_id)
+         SELECT id,id,'bob',id,'agent_invoke','{}','1999-01-01T00:00:00Z',
+            expiry,revocation,actor,'bob','orphan'
+         FROM (VALUES
+             ('expired','2000-01-01T00:00:00.123456789-03:30',NULL,NULL),
+             ('revoked',NULL,'2000-01-01T00:00:00.123456789+05:45','bob')
+         ) AS old(id,expiry,revocation,actor)",
     )
     .await;
     store.refresh_request_snapshot().await.unwrap();
+}
+
+pub(super) async fn swept(store: &ManagedStore, token: &ApplicationTokenMint) {
+    let row = store
+        .pg_client()
+        .await
+        .query_one(
+            "SELECT NOT EXISTS (SELECT FROM broker_tokens WHERE token_id IN ('expired','revoked'))
+                AND NOT EXISTS (SELECT FROM application_access WHERE access_id='orphan')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    local(store, token).await;
+}
+
+#[tokio::test]
+async fn sweeping_another_accounts_history_keeps_live_tokens_local() {
+    let store = fixture().await;
+    let other = connect(&store, "bob").await;
+    let first = connect(&store, "alice").await;
+    stage_retention(&store).await;
     local(&store, &first).await;
     refresh(
         &store,
@@ -261,5 +292,43 @@ async fn an_actual_retention_sweep_precludes_single_owner_invalidation() {
     )
     .await
     .unwrap();
-    assert!(store.with_request_view(|_| ()).is_none());
+    swept(&store, &first).await;
+    local(&store, &other).await;
+
+    stage_retention(&store).await;
+    let refused = refresh(&store, Some(&registration(false)), "unknown").await;
+    assert_eq!(refusal(refused), ApplicationGrantRefusal::GrantInvalid);
+    swept(&store, &other).await;
+    local(&store, &first).await;
+}
+
+#[tokio::test]
+async fn retention_preserves_even_a_cross_account_legacy_access_link() {
+    let store = fixture().await;
+    let other = connect(&store, "bob").await;
+    sql(
+        &store,
+        "INSERT INTO application_access VALUES
+          ('cross','alice','legacy',1,0,1,'t','t','t','alice',NULL);
+         UPDATE broker_tokens SET application_access_id='cross' WHERE principal_id='bob'",
+    )
+    .await;
+    stage_retention(&store).await;
+    request(&store).await;
+    swept(&store, &other).await;
+    let (_, local) = store
+        .resolve_broker_token_for_request(&hasher(), &other.token)
+        .await
+        .unwrap();
+    assert_eq!(local.unwrap().application_id.as_deref(), Some("legacy"));
+    let row = store
+        .pg_client()
+        .await
+        .query_one(
+            "SELECT application_id FROM application_access WHERE access_id='cross'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "legacy");
 }

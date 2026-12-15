@@ -1,5 +1,6 @@
-//! Narrow application edits only after determining which token records
-//! changed. The caller excludes any independent retention sweep first.
+//! Narrow application edits only after determining which usable token
+//! records changed. See `purge` for why retention cannot change a live grant's
+//! mapping from Broker token to application.
 use super::*;
 use request_snapshot::Change;
 
@@ -78,6 +79,12 @@ pub(super) async fn mint(
             ended_grant: Some(grant),
             ..
         }) => linked(tx, owner, access, Some(&grant.grant_id)).await,
+        // Request consumption, grant usage and access key issuance do not
+        // change the projection. Only an accompanying purge may advance it.
+        Ok(ApplicationMint::AccessKey(_))
+        | Err(ApplicationGrantRefused {
+            ended_grant: None, ..
+        }) => Ok(Change::ApplicationRetention),
         _ => Ok(Change::All),
     }
 }

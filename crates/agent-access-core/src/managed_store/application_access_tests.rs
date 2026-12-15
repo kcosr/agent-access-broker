@@ -589,7 +589,6 @@ async fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
                 usernames: &usernames,
                 installed_idle_ttl: store.installed_idle_ttl(&public),
                 idle_ttls: &store.application_idle_ttls,
-                purged_snapshot_rows: &mut false,
             },
             ApplicationGrant::RotatingRefreshToken {
                 refresh_token,

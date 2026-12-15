@@ -893,12 +893,17 @@ async fn purge_lapsed_grants(
 
 /// Retention: used or expired requests and codes go at once, and
 /// application-minted tokens once expired or revoked for the retention time.
-/// Report actual deletions from snapshot tables. A sweep may span owners.
+///
+/// This may sweep several owners without invalidating any usable request
+/// identity. A deleted token is already revoked or past its expiry. The access
+/// mapping survives while *any* token using it remains live, even a legacy
+/// token owned by another principal. Keep that condition in sync with the
+/// narrow invalidations in `snapshot::mint`.
 async fn purge(
     conn: &Session,
     now: DateTime<Utc>,
     idle_ttls: &BTreeMap<String, u64>,
-) -> Result<bool, ManagedStoreError> {
+) -> Result<(), ManagedStoreError> {
     let current = now.to_rfc3339();
     let cutoff = now - Duration::seconds(APPLICATION_TOKEN_RETENTION_SECONDS);
     let expired = format!("{} <= {}", instant_sql("expires_at"), instant_sql("$1"));
@@ -917,10 +922,9 @@ async fn purge(
     purge_lapsed_grants(conn, now, idle_ttls).await?;
     // An access that is neither connected, awaiting its code exchange nor
     // restricted by an administrator records nothing.
-    let removed_access = conn
-        .execute(
-            &format!(
-                "DELETE FROM application_access
+    conn.execute(
+        &format!(
+            "DELETE FROM application_access
          WHERE enabled = 1 AND read_only = 0
            AND NOT EXISTS (SELECT 1 FROM application_grants g
              WHERE g.access_id = application_access.access_id)
@@ -932,32 +936,29 @@ async fn purge(
            AND NOT EXISTS (SELECT 1 FROM access_keys k
              WHERE k.application_access_id = application_access.access_id
                AND {})",
-                live_sql("t.", "$1"),
-                live_sql("k.", "$1")
-            ),
-            bind![current],
-        )
-        .await
-        .map_err(sql_unavailable)?;
-    let mut purged_snapshot_rows = removed_access != 0;
+            live_sql("t.", "$1"),
+            live_sql("k.", "$1")
+        ),
+        bind![current],
+    )
+    .await
+    .map_err(sql_unavailable)?;
     let revoked = format!("{} <= {}", instant_sql("revoked_at"), instant_sql("$1"));
     for (table, selector) in [
         ("broker_tokens", "application_access_id IS NOT NULL"),
         ("access_keys", "origin = 'application'"),
     ] {
-        let deleted = conn
-            .execute(
-                &format!(
-                    "DELETE FROM {table} WHERE {selector}
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE {selector}
                        AND ((revoked_at IS NOT NULL AND revoked_at < $2 AND {revoked})
                          OR (expires_at IS NOT NULL AND expires_at < $2 AND {expired}))"
-                ),
-                bind![cutoff.to_rfc3339(), past_candidate_limit(cutoff)],
-            )
-            .await?;
-        purged_snapshot_rows |= table == "broker_tokens" && deleted != 0;
+            ),
+            bind![cutoff.to_rfc3339(), past_candidate_limit(cutoff)],
+        )
+        .await?;
     }
-    Ok(purged_snapshot_rows)
+    Ok(())
 }
 
 /// Why `principal` may not connect an application whose registration is
@@ -1105,7 +1106,8 @@ impl ManagedStore {
             Ok(Some(request_id))
         }
         .await;
-        tx.finish(result)
+        tx.changing(request_snapshot::Change::ApplicationRetention)
+            .finish(result)
             .await?
             .ok_or(ManagedStoreError::ApplicationAuthorizationCapacity)
     }
@@ -1272,13 +1274,12 @@ impl ManagedStore {
         let tx = self.begin(Class::Exclusive).await?;
         let mut change = request_snapshot::Change::All;
         let result = async {
-            let mut purged_snapshot_rows = false;
             let rotating_refresh = matches!(grant, ApplicationGrant::RotatingRefreshToken { .. });
             let now = Utc::now();
             // The refresh or shared code must match its owner before
             // any retention work can change unrelated state.
             if !rotating_refresh && application_id != UNLISTED_APPLICATION_ID {
-                purged_snapshot_rows = purge(&tx, now, &self.application_idle_ttls).await?;
+                purge(&tx, now, &self.application_idle_ttls).await?;
             }
             let registration =
                 registration.filter(|registration| registration.application_id == application_id);
@@ -1293,18 +1294,15 @@ impl ManagedStore {
                     usernames: &usernames,
                     installed_idle_ttl: registration.and_then(|r| self.installed_idle_ttl(r)),
                     idle_ttls: &self.application_idle_ttls,
-                    purged_snapshot_rows: &mut purged_snapshot_rows,
                 },
                 grant,
                 now,
             )
             .await?;
             if rotating_refresh && outcome.is_ok() {
-                purged_snapshot_rows |= purge(&tx, now, &self.application_idle_ttls).await?;
+                purge(&tx, now, &self.application_idle_ttls).await?;
             }
-            if !purged_snapshot_rows {
-                change = snapshot::mint(&tx, &outcome).await?;
-            }
+            change = snapshot::mint(&tx, &outcome).await?;
             // A refusal can still commit retention, code consumption or reuse handling.
             Ok(outcome)
         }
@@ -1900,9 +1898,6 @@ struct MintConfig<'a> {
     usernames: &'a AccountUsernamePolicy,
     installed_idle_ttl: Option<u64>,
     idle_ttls: &'a BTreeMap<String, u64>,
-    // A shared-client code is purged only after proving its ownership.
-    // Include those deletions in the same decision as ordinary retention.
-    purged_snapshot_rows: &'a mut bool,
 }
 
 struct ConsumedCode {
@@ -2111,7 +2106,7 @@ async fn mint_tx(
                 return refused(ApplicationGrantRefusal::GrantInvalid, None);
             };
             if application_id == UNLISTED_APPLICATION_ID {
-                *config.purged_snapshot_rows |= purge(tx, now, config.idle_ttls).await?;
+                purge(tx, now, config.idle_ttls).await?;
             }
             let access = access_by(tx, "a.access_id", &code.access_id, now).await?;
             let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));

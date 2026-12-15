@@ -55,6 +55,9 @@ impl Revision {
 pub(super) enum Change {
     #[default]
     All,
+    /// Only expired or revoked tokens and access records with no live
+    /// token were removed. Account for the revision without evicting data.
+    ApplicationRetention,
     Token(String),
     Limit(String, String),
     Principal(String),
@@ -106,6 +109,7 @@ impl View {
         }
         match change {
             Change::All => return false,
+            Change::ApplicationRetention => {}
             Change::Principal(id) => {
                 self.dirty_principals.insert(id);
             }
