@@ -91,3 +91,38 @@ impl ManagedFixture {
         store
     }
 }
+
+impl ManagedStore {
+    /// Cut only this fixture's database route. Keep one observer connected
+    /// so a test can check for unexpected sessions or reopen the database.
+    /// The cluster is private to the fixture and dies with it.
+    pub async fn disconnect_for_test(&self) -> tokio_postgres::Client {
+        let control = self.pg_client().await;
+        control
+            .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT 0")
+            .await
+            .unwrap();
+        control
+            .batch_execute(
+                "SELECT pg_terminate_backend(pid, 5000)
+                 FROM pg_stat_activity
+                 WHERE datname = current_database() AND usename = current_user
+                   AND backend_type = 'client backend' AND pid <> pg_backend_pid()",
+            )
+            .await
+            .unwrap();
+        // A socket may have closed while the server was terminating it.
+        // Check the actual state in a new statement.
+        let connected: i64 = control
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+                 AND backend_type = 'client backend'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(connected, 1, "only the test observer should be connected");
+        control
+    }
+}
