@@ -31,7 +31,18 @@ impl UpstreamClient {
     ) -> Result<Dispatch, UpstreamError> {
         let interrupted = if let Some(authority) = &self.authority {
             let refused = |error| UpstreamError::Authorization(Box::new(error));
-            let transfer = authority.start().await.map_err(refused)?;
+            let mut versions = call
+                .authorizations
+                .iter()
+                .filter_map(|a| a.delegated_version.as_deref());
+            let presented = versions.next();
+            if versions.any(|version| Some(version) != presented) {
+                return Err(UpstreamError::NotSent {
+                    timed_out: false,
+                    detail: "inconsistent delegated access versions".into(),
+                });
+            }
+            let transfer = authority.start(presented).await.map_err(refused)?;
             transfer.check_dispatch().map_err(refused)?;
             let during_io = transfer.clone();
             let wake = async move { during_io.interrupted().await }

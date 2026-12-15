@@ -1490,7 +1490,14 @@ and keep the raw responses out of verification metadata and audit.
 A managed host attaches its `TransferAuthority` with
 `host::TransportClient::with_authority`. Use `route()` to inspect the
 selected egress route. Keep the transport intact so the SDK can check
-authority for each send, including retries and redirects. The resulting
+authority for each send, including retries and redirects.
+`TransferAuthority::start` receives the opaque version from the delegated
+authorization on this attempt or `None` when no delegated header is sent.
+A redirect that omits the header still belongs to the same operation.
+Construct authorizations from the selected access through `authorization`
+or `authorization_as` so the version stays attached. Never log the token.
+Conflicting delegated versions on one attempt fail before dispatch.
+The resulting
 `OutboundTransfer` remains registered while request or response bytes
 are in flight. It can interrupt an active stream when ownership ends.
 

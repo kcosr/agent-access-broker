@@ -10,6 +10,7 @@ use wiremock::{
 #[derive(Default)]
 struct Authority {
     started: AtomicU32,
+    presented: std::sync::Mutex<Vec<Option<String>>>,
     refuse_first: AtomicBool,
     no_more_frames: AtomicBool,
     interrupt: CancellationToken,
@@ -24,7 +25,15 @@ struct Factory(Arc<Authority>);
 
 #[async_trait]
 impl TransferAuthority for Factory {
-    async fn start(&self) -> Result<Arc<dyn OutboundTransfer>, ProviderError> {
+    async fn start(
+        &self,
+        version: Option<&str>,
+    ) -> Result<Arc<dyn OutboundTransfer>, ProviderError> {
+        self.0
+            .presented
+            .lock()
+            .unwrap()
+            .push(version.map(str::to_owned));
         Ok(Arc::new(Attempt {
             sequence: self.0.started.fetch_add(1, Ordering::SeqCst),
             authority: self.0.clone(),
@@ -82,6 +91,40 @@ fn refused(error: UpstreamError) {
     assert_eq!(
         failure.reason_code().standard(),
         Some(ReasonCode::ManagedStoreUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn transfer_binds_the_presented_access_version_and_refuses_ambiguous_versions() {
+    let server = MockServer::start().await;
+    let (client, authority) = client(&server);
+    let access = |version: &str| {
+        crate::DelegatedAccess::new("private", "target", "audience", version, i64::MAX)
+    };
+    let first = access("selected").authorization();
+    let second = access("replacement")
+        .authorization_as(&crate::host::token_as_basic("oauth2"))
+        .unwrap();
+    let _ = client
+        .authorize_dispatch(UpstreamCall::new("read").with_authorization(&first))
+        .await
+        .unwrap();
+    // This authority refuses a second attempt. It must still see the new version.
+    refused(
+        client
+            .authorize_dispatch(UpstreamCall::new("retry").with_authorization(&second))
+            .await
+            .err()
+            .expect("second attempt refused"),
+    );
+    let ambiguous = [first, second];
+    let result = client
+        .authorize_dispatch(UpstreamCall::new("read").with_authorizations(&ambiguous))
+        .await;
+    assert!(matches!(result, Err(UpstreamError::NotSent { .. })));
+    assert_eq!(
+        *authority.presented.lock().unwrap(),
+        [Some("selected".into()), Some("replacement".into())]
     );
 }
 

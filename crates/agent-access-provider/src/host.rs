@@ -166,7 +166,12 @@ impl<'a> ClientTransportSpec<'a> {
 #[async_trait::async_trait]
 pub trait TransferAuthority: Send + Sync {
     /// Refusal happens before dispatch and must retain the host failure.
-    async fn start(&self) -> Result<Arc<dyn OutboundTransfer>, ProviderError>;
+    /// `delegated_version` identifies the access used to construct this
+    /// send's authorization, including a refreshed or redirected request.
+    async fn start(
+        &self,
+        delegated_version: Option<&str>,
+    ) -> Result<Arc<dyn OutboundTransfer>, ProviderError>;
 }
 
 /// A single outbound effect, held until the response body ends or is dropped.

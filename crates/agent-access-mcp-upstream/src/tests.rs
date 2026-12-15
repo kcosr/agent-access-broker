@@ -1378,7 +1378,7 @@ async fn managed_transfer_refusal_after_discovery_does_not_dispatch_a_tool_or_re
 
     #[async_trait]
     impl TransferAuthority for DiscoveryOnly {
-        async fn start(&self) -> Result<Arc<dyn OutboundTransfer>, ProviderError> {
+        async fn start(&self, _: Option<&str>) -> Result<Arc<dyn OutboundTransfer>, ProviderError> {
             if self.0.swap(true, Ordering::SeqCst) {
                 return Err(port_failure(
                     HostPort::ManagedTransfer,

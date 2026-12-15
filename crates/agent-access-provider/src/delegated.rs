@@ -49,7 +49,9 @@ impl DelegatedAccess {
     /// The token as `Authorization: Bearer <token>`, presented as issued,
     /// without further checks.
     pub fn authorization(&self) -> UpstreamAuthorization {
-        Material::Token(&self.token).authorization()
+        let mut authorization = Material::Token(&self.token).authorization();
+        authorization.delegated_version = Some(self.version.clone());
+        authorization
     }
 
     /// The token presented in `placement`, after the placement's checks of
@@ -61,7 +63,9 @@ impl DelegatedAccess {
         &self,
         placement: &CredentialPlacement,
     ) -> Result<UpstreamAuthorization, CredentialPlacementError> {
-        Material::Token(&self.token).placed(placement)
+        let mut authorization = Material::Token(&self.token).placed(placement)?;
+        authorization.delegated_version = Some(self.version.clone());
+        Ok(authorization)
     }
 
     /// The upstream resource the access is bound to.
