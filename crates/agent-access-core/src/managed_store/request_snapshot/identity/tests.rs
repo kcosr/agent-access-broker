@@ -92,7 +92,7 @@ async fn loads_active_accounts_and_shares_one_membership_per_principal() {
         let (identity, timing) = store.recheck_broker_token(hash).await.unwrap();
         assert!(timing.is_some());
         assert_eq!(
-            store.resolve_live_broker_token(hash, None).await.unwrap(),
+            store.resolve_live_broker_token(hash).await.unwrap(),
             identity
         );
         assert_eq!(identity.principal_id, hash);
@@ -259,7 +259,7 @@ async fn microsoft() -> ManagedStore {
 
 async fn parity(store: &ManagedStore, hash: &str) -> (BrokerTokenIdentity, SnapshotTiming) {
     let (identity, timing) = lookup(store, hash).unwrap().unwrap();
-    let live = store.resolve_live_broker_token(hash, None).await.unwrap();
+    let live = store.resolve_live_broker_token(hash).await.unwrap();
     assert_eq!(identity, live);
     (identity, timing)
 }
@@ -294,11 +294,11 @@ async fn microsoft_groups_expire_per_contribution_without_a_poll() {
     // Keep the renewal hint when the last external grant expires. Admission
     // can still trigger a renewal and recheck without granting stale groups.
     assert_eq!(expired.membership_renewal, original.membership_renewal);
-    // The guarded read for renewal must not bring back elapsed groups even
-    // though the wall clock still sees them as valid.
-    let (live, timing) = store.recheck_broker_token("bound").await.unwrap();
-    assert!(timing.is_none());
-    assert_eq!(live, expired);
+    // A recheck is still local. The host decides whether an attempt can
+    // run now, and only its actual renewal interacts with PostgreSQL.
+    let (current, timing) = store.recheck_broker_token("bound").await.unwrap();
+    assert!(timing.is_some());
+    assert_eq!(current, expired);
 }
 
 #[tokio::test]
@@ -436,9 +436,9 @@ async fn membership_renewal_schedule_updates_do_not_change_authority() {
     let (identity, _) = parity(&store, "bound").await;
     assert!(identity.membership_renewal.unwrap().valid_until.is_none());
     assert!(!store.snapshot_token_matches("bound", &admitted));
-    let (live, timing) = store.recheck_broker_token("bound").await.unwrap();
-    assert!(timing.is_none());
-    assert_eq!(live.policy_groups, ["manual"]);
+    let (current, timing) = store.recheck_broker_token("bound").await.unwrap();
+    assert!(timing.is_some());
+    assert_eq!(current.policy_groups, ["manual"]);
     for edit in [
         "UPDATE main.oidc_provider_state SET enabled=0",
         "UPDATE main.oidc_provider_state SET enabled=1;
