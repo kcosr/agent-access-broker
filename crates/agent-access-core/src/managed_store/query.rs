@@ -579,20 +579,16 @@ impl Session {
                 return Err(error);
             }
         };
-        let _preparing = self
+        let binding = &self
             .owner
             .as_ref()
             .ok_or(ManagedStoreError::StaleOwner)?
             .0
-            .binding
+            .binding;
+        let _preparing = binding
             .requests
-            .preparing();
-        let commit = self
-            .owner
-            .as_ref()
-            .ok_or(ManagedStoreError::StaleOwner)?
-            .0
-            .binding
+            .preparing_with_proofs(binding.proofs.clone());
+        let commit = binding
             .proofs
             .lock()
             .expect("credential proofs")
@@ -668,6 +664,15 @@ impl Session {
                 return Err(error);
             }
         };
+        struct WakeIfPending<'a>(&'a Receipt);
+        impl Drop for WakeIfPending<'_> {
+            fn drop(&mut self) {
+                if self.0.result.load(Ordering::Acquire) == PENDING {
+                    self.0.requests.wake_for_pending();
+                }
+            }
+        }
+        let _wake_if_pending = WakeIfPending(&receipt);
         let result = tx.commit_if(|| permit.can_commit()).await;
         match &result {
             Ok(()) => store.binding.pending.settle(&receipt, true),

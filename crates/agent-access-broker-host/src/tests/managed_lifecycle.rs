@@ -129,6 +129,39 @@ async fn request_snapshot_poll_interval_reload_compares_effective_durations() {
 }
 
 #[tokio::test]
+async fn max_data_connections_reload_accepts_default_and_requires_restart_on_change() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let original = site.approval().await;
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("[postgresql]", "[postgresql]\nmax_data_connections = 8")
+    });
+    let equivalent = broker.running().reload().await.unwrap();
+    assert!(equivalent.is_success(), "{equivalent:?}");
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("max_data_connections = 8", "max_data_connections = 16")
+    });
+    let denied = broker.running().reload().await.unwrap();
+    assert!(!denied.is_success(), "{denied:?}");
+    assert_eq!(denied.reason_code(), Some("config_admission_failed"));
+    assert!(denied.message().unwrap().contains("restart"));
+    assert_eq!(site.approval().await, original);
+    assert_eq!(
+        broker
+            .state()
+            .current()
+            .runtime
+            .config()
+            .postgresql
+            .as_ref()
+            .unwrap()
+            .max_data_connections,
+        8
+    );
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
 async fn only_an_approved_reconciled_target_is_published_and_ready() {
     let site = Site::new().await;
     let broker = site.start().await;
@@ -665,6 +698,74 @@ async fn same_term_recovery_keeps_the_scan_timestamp_without_an_extra_connection
         .await
         .unwrap();
     store.driver().probe().await.unwrap();
+    drop((app, runtime));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn single_data_connection_host_serves_startup_admin_writes_and_reloads() {
+    let site = Site::new().await;
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("[postgresql]", "[postgresql]\nmax_data_connections = 1")
+    });
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+
+    let runtime = broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    assert_eq!(status(&app).await["ownership"]["generation"], 1);
+
+    // Exercise admin HTTP reads + store mutations + background snapshot worker
+    // under a 1-connection ordinary data pool (verifying no store/host path
+    // holds two ordinary data checkouts simultaneously).
+    store
+        .create_principal(
+            agent_access_core::PrincipalWriteRequest {
+                principal_id: "single-conn-user".into(),
+                kind: "user".into(),
+                display_name: None,
+                email: None,
+                external_subject: None,
+                created_by: "admin".into(),
+                role: agent_access_core::PrincipalRole::User,
+                self_service_enabled: None,
+                agent_token_issuance: Default::default(),
+            },
+            &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let principals = admin_request(
+        app.clone(),
+        Method::GET,
+        "/v1/admin/principals",
+        Some("single-conn-list"),
+        Some("admin-token"),
+    )
+    .await;
+    assert_eq!(principals.status(), StatusCode::OK);
+    let body = response_json(principals).await;
+    assert!(body["result"].to_string().contains("single-conn-user"));
+
+    store
+        .upsert_principal_service_limit(agent_access_core::PrincipalServiceLimitWriteRequest {
+            principal_id: "single-conn-user".into(),
+            service: "gitlab".into(),
+            actor: "admin".into(),
+            limit: agent_access_core::InvocationLimit::new(15, 60).unwrap(),
+        })
+        .await
+        .unwrap();
+    let limit = store
+        .principal_service_limit("single-conn-user", "gitlab")
+        .await
+        .unwrap()
+        .expect("saved limit");
+    assert_eq!(limit.requests, 15);
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+
     drop((app, runtime));
     assert!(broker.stop().await.is_clean());
 }

@@ -53,8 +53,12 @@ async fn fresh_store_is_explicit_once_and_refuses_a_live_migration() {
             "SELECT length(stream_id)=32 AND generation=decode(repeat('00',8),'hex')
              AND (SELECT generation=0 FROM main.policy_revisions)
              AND (SELECT revision=0 FROM main.imported_catalog_revision)
-             AND (SELECT revision=0 AND tag IS NOT NULL FROM main.request_snapshot_revision)
-             AND (SELECT count(*)=3 FROM main.schema_migrations)
+             AND (SELECT revision=0 AND tag IS NOT NULL
+                     AND identities_revision=0 AND attested_revision=0 AND oauth_revision=0
+                     AND imports_revision=0 AND resources_revision=0
+                     AND credentials_revision=0 AND limits_revision=0
+                    FROM main.request_snapshot_revision)
+             AND (SELECT count(*)=1 FROM main.schema_migrations)
              AND NOT EXISTS(SELECT FROM main.principals)
              AND NOT EXISTS(SELECT FROM main.broker_mutation)
              AND NOT EXISTS(SELECT FROM main.oauth_refresh_permits)
@@ -135,10 +139,10 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
         "DROP TRIGGER request_snapshot_insert ON main.principal_login_methods",
         "ALTER FUNCTION main.request_snapshot_broker_tokens() SECURITY DEFINER",
         "GRANT SELECT ON main.request_snapshot_revision TO PUBLIC",
-        "UPDATE main.schema_migrations SET operation_id=gen_random_uuid() WHERE version LIKE '001%'",
         "UPDATE main.schema_migrations SET catalog_digest=sha256(''::bytea) WHERE version LIKE '001%'",
-        "UPDATE main.schema_migrations SET operation_id=gen_random_uuid() WHERE version LIKE '002%'",
-        "UPDATE main.schema_migrations SET catalog_digest=sha256(''::bytea) WHERE version LIKE '002%'",
+        "DROP TRIGGER request_snapshot_update ON main.principal_identity_tokens",
+        "ALTER FUNCTION main.request_snapshot_principal_username_bindings() SECURITY DEFINER",
+        "DROP INDEX main.idx_broker_tokens_active_agent_invoke",
         "DROP INDEX main.imported_actions_live_source",
         "ALTER SEQUENCE main.oidc_authorization_flows_flow_sequence_seq CACHE 2",
         "ALTER FUNCTION main.value_digest(text) VOLATILE",
@@ -165,20 +169,17 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
     }
     for sql in [
         "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '001%'",
-        "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '002%'",
-        "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '003%'",
+        "UPDATE main.schema_migrations SET operation_id='00000000-0000-0000-0000-000000000000' WHERE version LIKE '001%'",
         "UPDATE main.schema_migrations SET version='unknown' WHERE version LIKE '001%'",
         "DELETE FROM main.schema_migrations WHERE version LIKE '001%'",
-        "DELETE FROM main.schema_migrations WHERE version LIKE '002%'",
-        "DELETE FROM main.schema_migrations WHERE version LIKE '003%'",
         "INSERT INTO main.schema_migrations(version,checksum,catalog_digest,operation_id)
-         SELECT '004_future',checksum,catalog_digest,gen_random_uuid() FROM main.schema_migrations LIMIT 1",
+         SELECT '002_future',checksum,catalog_digest,gen_random_uuid() FROM main.schema_migrations LIMIT 1",
     ] {
         let tx = driver.begin(Class::Offline).await.unwrap();
         tx.batch_execute(sql).await.unwrap();
         assert!(matches!(
             check_ledger(&tx).await,
-            Err(SchemaError::Incompatible)
+            Err(SchemaError::Incompatible | SchemaError::Incomplete)
         ));
         tx.rollback().await.unwrap();
     }
@@ -347,7 +348,8 @@ async fn prepared_default_privileges_admit_a_service_role_without_ddl_rights() {
     .await
     .unwrap();
     integrity(&tx).await.unwrap();
-    assert_eq!(revision(&tx).await.unwrap(), 1);
+    // Inserting a user also inserts its identity access gate and token inventory row.
+    assert_eq!(current_revision(&tx).await.unwrap().0, 3);
     rejected(&tx, "CREATE TABLE main.accidental(id bigint)", "42501").await;
     rejected(&tx, "DROP TABLE main.broker_mutation", "42501").await;
     tx.commit().await.unwrap();
@@ -432,15 +434,11 @@ async fn lost_final_commit_reply_requires_an_exact_ordered_readback() {
     use tokio::time::Instant;
 
     async fn replace_current(tx: &Transaction) -> SchemaInfo {
-        let ledger = Ledger::read(tx).await.unwrap();
-        tx.batch_execute("DELETE FROM main.schema_migrations WHERE version LIKE '003%'")
+        let digest = catalog(tx).await.unwrap();
+        tx.batch_execute("DELETE FROM main.schema_migrations WHERE version LIKE '001%'")
             .await
             .unwrap();
-        ledger
-            .baseline
-            .install_current(tx, ledger.snapshot.as_ref().unwrap())
-            .await
-            .unwrap()
+        Record::install(tx, digest).await.unwrap()
     }
 
     let (db, owner, approval) = empty().await;

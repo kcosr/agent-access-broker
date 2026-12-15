@@ -3,16 +3,24 @@
 use super::*;
 
 impl CredentialMaterialProofs {
-    pub(super) fn register_view(&mut self, records: &Records) -> BTreeMap<String, Arc<AtomicU8>> {
+    pub(super) fn try_register_view(
+        &mut self,
+        records: &Records,
+    ) -> Option<BTreeMap<String, Arc<AtomicU8>>> {
+        if self.preparing_material != 0 {
+            return None;
+        }
         self.current.retain(|_, proof| proof.strong_count() > 0);
-        records
-            .credentials
-            .values()
-            .map(|row| {
-                let proof = self.capture_live(&row.credential_id, &row.material_version);
-                (row.credential_id.clone(), proof)
-            })
-            .collect()
+        Some(
+            records
+                .credentials
+                .values()
+                .map(|row| {
+                    let proof = self.capture_live(&row.credential_id, &row.material_version);
+                    (row.credential_id.clone(), proof)
+                })
+                .collect(),
+        )
     }
 }
 
@@ -52,6 +60,7 @@ impl ManagedStore {
         if !self.snapshot_credential_selection(principal) {
             return Ok(None);
         }
+        let metrics = &self.binding.requests.metrics;
         let requirement = match lookup {
             CredentialLookup::Discovery(r) | CredentialLookup::Execution(r) => r,
         };
@@ -63,6 +72,7 @@ impl ManagedStore {
                 if matches!(lookup, CredentialLookup::Discovery(_))
                     && view.imports.contains(service) != requirement.is_some()
                 {
+                    metrics.credential_hit();
                     return Some(Err(imported_contract_mismatch()));
                 }
                 // The complete projection omits disabled credentials, which
@@ -70,20 +80,23 @@ impl ManagedStore {
                 // can have an unknown ID until the next refresh, so any
                 // pending material edit makes an absence inconclusive.
                 let Some(row) = view.credentials.get(&key) else {
-                    return (view.dirty_material.is_empty()
-                        && view.identities.is_active(principal))
-                    .then_some(Err(ManagedStoreError::CredentialNotFound));
+                    if !view.dirty_material.is_empty() {
+                        metrics.fallback_dirty_material();
+                        return None;
+                    }
+                    return view.identities.is_active(principal).then(|| {
+                        metrics.credential_hit();
+                        Err(ManagedStoreError::CredentialNotFound)
+                    });
                 };
                 let Some(proof) = view.material_proof(row) else {
-                    self.binding
-                        .requests
-                        .fallbacks
-                        .fetch_add(1, Ordering::Relaxed);
+                    metrics.fallback_dirty_material();
                     return None;
                 };
                 if matches!(lookup, CredentialLookup::Execution(_))
                     && view.imports.contains(service) != requirement.is_some()
                 {
+                    metrics.credential_hit();
                     return Some(Err(imported_contract_mismatch()));
                 }
                 Some(Ok(((row.clone(), proof.clone()), view.now())))
@@ -105,6 +118,7 @@ impl ManagedStore {
         // Only a new selection can retry a race against rotation. The
         // returned fence pins the operation to exactly this version.
         if !selectable(&fence, now)? {
+            metrics.fallback_dirty_material();
             return Ok(None);
         }
         let opened = execution_credential_from_encrypted_row_with_imported_contract(
@@ -114,8 +128,10 @@ impl ManagedStore {
             requirement,
         );
         if !selectable(&fence, now.max(Utc::now()))? {
+            metrics.fallback_dirty_material();
             return Ok(None);
         }
+        metrics.credential_hit();
         Ok(Some((opened?, fence)))
     }
 
@@ -126,8 +142,10 @@ impl ManagedStore {
         fence: &CredentialMaterialFence,
     ) -> Result<bool, ManagedStoreError> {
         if !self.snapshot_principal(&fence.owner_principal_id) {
+            self.binding.requests.metrics.fallback_not_eligible();
             return Ok(false);
         }
+        let metrics = &self.binding.requests.metrics;
         let key = (
             fence.owner_principal_id.clone(),
             fence.service.clone(),
@@ -143,6 +161,9 @@ impl ManagedStore {
             });
             if matches {
                 fence.validate_current_at(view.now())?;
+                metrics.credential_hit();
+            } else {
+                metrics.fallback_dirty_material();
             }
             Ok(matches)
         })

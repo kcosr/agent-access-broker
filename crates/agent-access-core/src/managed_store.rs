@@ -16,6 +16,8 @@ pub use identity_access::{
     AttestedIdentityProof, IdentityAccessRecord, ResolvedAttestedIdentity, UsernameBindingRecord,
     UsernameBindingUpdate,
 };
+use identity_access::{AttestedProofLookup, AttestedSnapshotEvidence};
+pub(crate) use identity_access::{AttestedRequestIdentity, AttestedSnapshotAdmission};
 pub use identity_resolution::{
     IdentityTokenFacts, IdentityTokenResolution, is_identity_token_fingerprint,
 };
@@ -476,8 +478,17 @@ const MATERIAL_RETIRED: u8 = 2;
 #[derive(Default)]
 struct CredentialMaterialProofs {
     current: BTreeMap<(String, String), Weak<AtomicU8>>,
+    preparing_material: usize,
 }
 impl CredentialMaterialProofs {
+    fn begin_preparing(&mut self) {
+        self.preparing_material += 1;
+    }
+
+    fn end_preparing(&mut self) {
+        self.preparing_material -= 1;
+    }
+
     fn capture(&mut self, credential_id: &str, version: &str) -> Arc<AtomicU8> {
         self.current.retain(|_, proof| proof.strong_count() > 0);
         self.capture_live(credential_id, version)
@@ -2637,14 +2648,16 @@ impl ManagedStore {
     ) -> Result<(BrokerTokenIdentity, Option<SnapshotAdmission>), ManagedStoreError> {
         let hash = hasher.lookup_hash(raw_token)?;
         let age = crate::postgresql::ownership::Elapsed::now();
-        let (identity, timing) = self.recheck_broker_token(&hash).await?;
+        let (identity, timing) = self.lookup_broker_token(&hash, false).await?;
         let admission = timing.map(|timing| {
             self.binding.touches.token(&identity.token_id);
             SnapshotAdmission {
                 hash,
                 application_id: timing.application_id,
+                view_generation: timing.view_generation,
                 read_at: timing.read_at,
                 membership_until: timing.membership_until,
+                cached_caveats: timing.cached_caveats,
                 age,
             }
         });
@@ -2653,13 +2666,53 @@ impl ManagedStore {
 
     /// Never infer denial from a miss. A paused, expired or revoked token
     /// needs its precise refusal, and excluded identities still resolve live.
+    #[cfg(test)]
     pub(crate) async fn recheck_broker_token(
         &self,
         hash: &str,
     ) -> Result<(BrokerTokenIdentity, Option<SnapshotEvidence>), ManagedStoreError> {
-        if let Some((identity, timing)) =
-            request_snapshot::identity::lookup(self, hash).transpose()?
+        self.lookup_broker_token(hash, true).await
+    }
+
+    /// Dispatch-time proof recheck for an already-admitted snapshot token.
+    /// Uses an O(1) generation + dirty-set + deadline check when the snapshot
+    /// generation has not changed, falling back to full snapshot comparison
+    /// across clean reloads and to live PostgreSQL on any miss or dirty entry.
+    pub(crate) async fn recheck_admitted_broker_token(
+        &self,
+        view_generation: u64,
+        hash: &str,
+        admitted: &BrokerTokenIdentity,
+        expires: Option<DateTime<Utc>>,
+        membership_until: Option<DateTime<Utc>>,
+    ) -> Result<bool, ManagedStoreError> {
+        if let Some(matched) = request_snapshot::identity::recheck_admitted(
+            self,
+            view_generation,
+            hash,
+            admitted,
+            expires,
+            membership_until,
+        )
+        .transpose()?
         {
+            return Ok(matched);
+        }
+        let current = self.resolve_live_broker_token(hash).await?;
+        Ok(current.matches_admission(admitted))
+    }
+
+    async fn lookup_broker_token(
+        &self,
+        hash: &str,
+        is_recheck: bool,
+    ) -> Result<(BrokerTokenIdentity, Option<SnapshotEvidence>), ManagedStoreError> {
+        let hit = if is_recheck {
+            request_snapshot::identity::lookup_recheck(self, hash)
+        } else {
+            request_snapshot::identity::lookup(self, hash)
+        };
+        if let Some((identity, timing)) = hit.transpose()? {
             return Ok((identity, Some(timing)));
         }
         Ok((self.resolve_live_broker_token(hash).await?, None))
@@ -2669,6 +2722,7 @@ impl ManagedStore {
         &self,
         token_hash: &str,
     ) -> Result<BrokerTokenIdentity, ManagedStoreError> {
+        self.record_live_token_lookup();
         // A successful check records use. Wait for the writer before reading
         // revocation and expiring membership, including across store reloads.
         let (tx, locked) = self
@@ -4392,6 +4446,7 @@ impl ManagedStore {
         hasher: &BrokerTokenHasher,
         raw_token: &str,
     ) -> Result<BrowserSessionIdentity, ManagedStoreError> {
+        self.record_live_browser_session_lookup();
         let token_hash = hasher.lookup_hash(raw_token)?;
         // Keep the usage update provisional until the browser session and
         // its login method pass the same guarded check. An ordinary bearer
@@ -6741,21 +6796,34 @@ pub struct BrokerTokenRecord {
     pub created_by: String,
 }
 
+/// Normalized stored `agent_invoke` caveats cached lazily on hot tokens
+/// (bounded by wire size) so warm admission and policy checks avoid repeating
+/// JSON deserialization and canonicalization.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedTokenCaveats {
+    pub(crate) normalized_scopes: Value,
+    pub(crate) caveats: Arc<AgentInvokeTokenCaveats>,
+}
+
 /// Sampled with the exact effective groups used to admit the request.
 #[derive(Debug)]
 pub(crate) struct SnapshotEvidence {
     application_id: Option<String>,
+    view_generation: u64,
     read_at: DateTime<Utc>,
     membership_until: Option<DateTime<Utc>>,
+    cached_caveats: Option<CachedTokenCaveats>,
 }
 
 /// Preserve the snapshot's time floor even if the wall clock stepped back
 /// before admission. The operation keeps this evidence across later refreshes.
 pub(crate) struct SnapshotAdmission {
     pub(crate) application_id: Option<String>,
+    pub(crate) view_generation: u64,
     pub(crate) hash: String,
     pub(crate) read_at: DateTime<Utc>,
     pub(crate) membership_until: Option<DateTime<Utc>>,
+    pub(crate) cached_caveats: Option<CachedTokenCaveats>,
     pub(crate) age: crate::postgresql::ownership::Elapsed,
 }
 

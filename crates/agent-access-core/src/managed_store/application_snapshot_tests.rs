@@ -332,3 +332,32 @@ async fn retention_preserves_even_a_cross_account_legacy_access_link() {
         .unwrap();
     assert_eq!(row.get::<_, &str>(0), "legacy");
 }
+
+#[tokio::test]
+async fn legacy_mixed_owner_access_key_evicts_snapshot_on_disconnect() {
+    let store = fixture().await;
+    let first = connect(&store, "alice").await;
+    let now = normalized_now_string();
+    let future = normalized_timestamp(Utc::now() + Duration::hours(1));
+    let key_fp = format!("sha256:{}", sha256_hex(b"mixed-owner-app-key"));
+    sql(
+        &store,
+        &format!(
+            "INSERT INTO access_keys
+               (key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by,
+                expires_at,application_access_id,broker_tools_fingerprint,application_grant_id)
+             VALUES ('ak_mixed1','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','bob',
+                     'app','application','inc-bob','{now}','bob','{future}','{}','{key_fp}','{}')",
+            first.access.access_id, first.grant_id
+        ),
+    )
+    .await;
+    store.refresh_request_snapshot().await.unwrap();
+    local(&store, &first).await;
+    store
+        .revoke_application_token(&hasher(), APP, first.refresh_token.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert!(store.with_request_view(|_| ()).is_none());
+    revoked(&store, &first).await;
+}

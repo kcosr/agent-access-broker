@@ -619,6 +619,48 @@ pub(super) async fn key_access(
     .map_err(sql_unavailable)
 }
 
+/// Set-based equivalent of [`key_access`] for batch proof verification inside
+/// one read snapshot.
+pub(super) async fn key_access_batch(
+    conn: &Session,
+    key_ids: &[String],
+) -> Result<BTreeMap<String, KeyAccess>, ManagedStoreError> {
+    if key_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let key_ids = key_ids.to_vec();
+    let rows = collect_rows(
+        conn.fetch(
+            "SELECT k.key_id, a.access_id, a.application_id, a.enabled, a.read_only, a.version
+             FROM main.application_access a
+             JOIN main.access_keys k ON k.application_access_id = a.access_id
+             JOIN main.application_grants g ON g.grant_id = k.application_grant_id
+               AND g.access_id = a.access_id
+             WHERE k.key_id = ANY($1::text[]) AND g.rotates = 0 AND g.client_id IS NULL",
+            bind![key_ids],
+            |row| {
+                Ok((
+                    row.get::<String>(0)?,
+                    KeyAccess {
+                        access_id: row.get(1)?,
+                        application_id: row.get(2)?,
+                        enabled: row.get(3)?,
+                        read_only: row.get(4)?,
+                        version: row.get(5)?,
+                    },
+                ))
+            },
+        )
+        .await
+        .map_err(sql_unavailable)?,
+    )?;
+    let mut map = BTreeMap::new();
+    for (key_id, access) in rows {
+        map.insert(key_id, access);
+    }
+    Ok(map)
+}
+
 /// Ends the grants and every live credential of the access.
 async fn end_access_grants(
     conn: &Session,
@@ -1275,14 +1317,25 @@ impl ManagedStore {
         let mut change = request_snapshot::Change::All;
         let result = async {
             let rotating_refresh = matches!(grant, ApplicationGrant::RotatingRefreshToken { .. });
+            let registration =
+                registration.filter(|registration| registration.application_id == application_id);
+            let confidential_code_exchange =
+                matches!(grant, ApplicationGrant::AuthorizationCode { .. })
+                    && registration
+                        .is_some_and(|r| r.client_type == ApplicationClientType::Confidential);
+            let broker_tools_key = matches!(
+                grant,
+                ApplicationGrant::RefreshToken {
+                    target: ApplicationTokenTarget::AccessKey { broker_tools: true },
+                    ..
+                }
+            );
             let now = Utc::now();
             // The refresh or shared code must match its owner before
             // any retention work can change unrelated state.
             if !rotating_refresh && application_id != UNLISTED_APPLICATION_ID {
                 purge(&tx, now, &self.application_idle_ttls).await?;
             }
-            let registration =
-                registration.filter(|registration| registration.application_id == application_id);
             let outcome = mint_tx(
                 self.microsoft_directory,
                 &tx,
@@ -1302,7 +1355,8 @@ impl ManagedStore {
             if rotating_refresh && outcome.is_ok() {
                 purge(&tx, now, &self.application_idle_ttls).await?;
             }
-            change = snapshot::mint(&tx, &outcome).await?;
+            change =
+                snapshot::mint(&tx, &outcome, confidential_code_exchange, broker_tools_key).await?;
             // A refusal can still commit retention, code consumption or reuse handling.
             Ok(outcome)
         }

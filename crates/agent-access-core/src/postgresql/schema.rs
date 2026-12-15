@@ -21,11 +21,11 @@ use ledger::{Ledger, Record};
 #[cfg(test)]
 mod tests;
 
-pub const VERSION: &str = "003_request_snapshot_coverage";
+pub const VERSION: &str = "001_managed_postgresql";
 const REQUEST_SNAPSHOT: &str = include_str!("schema/request_snapshot.sql");
-const REQUEST_COVERAGE: &str = include_str!("schema/request_snapshot_coverage.sql");
-// Immutable 001 SQL. Fresh stores and SQLite copies establish precisely
-// this baseline before applying the same upgrade as a stopped installation.
+// Managed tables, indexes, and control structures installed before bulk data
+// import. Business triggers and request-snapshot triggers run afterward so
+// imported rows start at request revision zero without trigger overhead.
 const SCHEMA: &[&str] = &[
     include_str!("schema/ledger.sql"),
     include_str!("schema/business.sql"),
@@ -103,35 +103,68 @@ impl From<DeploymentError> for SchemaError {
 
 type Result<T> = std::result::Result<T, SchemaError>;
 
-fn script_checksum(extra: &[&str]) -> String {
+fn script_checksum() -> String {
     let mut hash = Sha256::new();
-    for sql in SCHEMA
-        .iter()
-        .copied()
-        .chain([ownership::SEED_SQL, SEED, SEED_STREAM, TRIGGERS, PRIVILEGES])
-        .chain(extra.iter().copied())
-    {
+    for sql in SCHEMA.iter().copied().chain([
+        ownership::SEED_SQL,
+        SEED,
+        SEED_STREAM,
+        TRIGGERS,
+        REQUEST_SNAPSHOT,
+        PRIVILEGES,
+    ]) {
         hash.update((sql.len() as u64).to_be_bytes());
         hash.update(sql.as_bytes());
     }
     format!("{:x}", hash.finalize())
 }
 
-fn baseline_checksum() -> &'static str {
-    static VALUE: OnceLock<String> = OnceLock::new();
-    VALUE.get_or_init(|| script_checksum(&[]))
-}
-
-fn snapshot_checksum() -> &'static str {
-    static VALUE: OnceLock<String> = OnceLock::new();
-    VALUE.get_or_init(|| script_checksum(&[REQUEST_SNAPSHOT, PRIVILEGES]))
-}
-
 pub fn checksum() -> &'static str {
     static VALUE: OnceLock<String> = OnceLock::new();
-    VALUE.get_or_init(|| {
-        script_checksum(&[REQUEST_SNAPSHOT, PRIVILEGES, REQUEST_COVERAGE, PRIVILEGES])
-    })
+    VALUE.get_or_init(script_checksum)
+}
+
+/// Per-domain monotonic counters on `main.request_snapshot_revision`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DomainRevisions {
+    pub identities: i64,
+    pub attested: i64,
+    pub oauth: i64,
+    pub imports: i64,
+    pub resources: i64,
+    pub credentials: i64,
+    pub limits: i64,
+}
+
+impl DomainRevisions {
+    pub(crate) fn is_monotonic_from(self, base: Self) -> bool {
+        self.identities >= base.identities
+            && self.attested >= base.attested
+            && self.oauth >= base.oauth
+            && self.imports >= base.imports
+            && self.resources >= base.resources
+            && self.credentials >= base.credentials
+            && self.limits >= base.limits
+    }
+
+    fn decode_row(row: &tokio_postgres::Row) -> Result<Self> {
+        let get = |name| -> Result<i64> {
+            let value: i64 = row.try_get(name).map_err(|_| SchemaError::Integrity)?;
+            if value < 0 {
+                return Err(SchemaError::Integrity);
+            }
+            Ok(value)
+        };
+        Ok(Self {
+            identities: get("identities_revision")?,
+            attested: get("attested_revision")?,
+            oauth: get("oauth_revision")?,
+            imports: get("imports_revision")?,
+            resources: get("resources_revision")?,
+            credentials: get("credentials_revision")?,
+            limits: get("limits_revision")?,
+        })
+    }
 }
 
 async fn environment(tx: &Transaction) -> Result<()> {
@@ -190,6 +223,7 @@ pub(super) async fn bootstrap(tx: &Transaction, approval: &DeploymentApproval) -
 
 pub(super) async fn install_triggers(tx: &Transaction) -> Result<()> {
     tx.batch_execute(TRIGGERS).await?;
+    tx.batch_execute(REQUEST_SNAPSHOT).await?;
     tx.batch_execute(PRIVILEGES).await?;
     Ok(())
 }
@@ -222,6 +256,7 @@ async fn singletons(tx: &Transaction) -> Result<()> {
             "SELECT EXISTS(SELECT FROM main.policy_revisions WHERE id=1)
             AND EXISTS(SELECT FROM main.imported_catalog_revision WHERE singleton=1)
             AND EXISTS(SELECT FROM main.access_key_snapshot_sequence WHERE singleton=1)
+            AND EXISTS(SELECT FROM main.request_snapshot_revision WHERE singleton)
             AND EXISTS(SELECT FROM main.broker_ownership WHERE singleton)
             AND EXISTS(SELECT FROM main.deployment_approval WHERE singleton)",
             &[],
@@ -238,6 +273,7 @@ async fn singletons(tx: &Transaction) -> Result<()> {
 
 pub(super) async fn integrity(tx: &Transaction) -> Result<()> {
     singletons(tx).await?;
+    current_revision(tx).await?;
     DeploymentApproval::read(tx).await?;
     let row = tx
         .query_typed_one(include_str!("schema/integrity.sql"), &[])
@@ -252,6 +288,10 @@ pub(super) async fn integrity(tx: &Transaction) -> Result<()> {
 }
 
 pub(super) async fn seal(tx: &Transaction, digest: [u8; 32]) -> Result<SchemaInfo> {
+    if tx.class() != Class::Offline {
+        return Err(SchemaError::Active);
+    }
+    require_owner(tx).await?;
     // Imported rows never populate PostgreSQL-only authority or routing state.
     let clean = tx
         .query_typed_one(
@@ -268,62 +308,50 @@ pub(super) async fn seal(tx: &Transaction, digest: [u8; 32]) -> Result<SchemaInf
     {
         return Err(SchemaError::Integrity);
     }
-    let baseline = Record::install_baseline(tx, digest).await?;
-    upgrade(tx, &baseline, None).await
+    if current_revision(tx).await? != (0, DomainRevisions::default()) {
+        return Err(SchemaError::Integrity);
+    }
+    Record::install(tx, digest).await
 }
 
-async fn revision(tx: &Transaction) -> Result<i64> {
+async fn current_revision(tx: &Transaction) -> Result<(i64, DomainRevisions)> {
     let row = tx
         .query_typed_opt(
-            "SELECT revision FROM main.request_snapshot_revision
-         WHERE singleton AND revision >= 0 AND tag <> '00000000-0000-0000-0000-000000000000'",
+            "SELECT revision, identities_revision, attested_revision, oauth_revision,
+                    imports_revision, resources_revision, credentials_revision, limits_revision
+               FROM main.request_snapshot_revision
+              WHERE singleton AND revision >= 0
+                AND tag <> '00000000-0000-0000-0000-000000000000'
+                AND identities_revision >= 0 AND attested_revision >= 0
+                AND oauth_revision >= 0 AND imports_revision >= 0
+                AND resources_revision >= 0 AND credentials_revision >= 0
+                AND limits_revision >= 0",
             &[],
         )
         .await?
         .ok_or(SchemaError::Integrity)?;
-    row.try_get(0).map_err(|_| SchemaError::Integrity)
+    let rev: i64 = row
+        .try_get("revision")
+        .map_err(|_| SchemaError::Integrity)?;
+    Ok((rev, DomainRevisions::decode_row(&row)?))
 }
 
-/// Fresh installations, imports and 001 upgrades install the revision
-/// table first. A stopped 002 installation keeps its existing row and tag.
-/// Missing ledger entries, triggers and grants all commit together.
-async fn upgrade(
-    tx: &Transaction,
-    baseline: &Record,
-    snapshot: Option<Record>,
-) -> Result<SchemaInfo> {
-    if tx.class() != Class::Offline {
-        return Err(SchemaError::Active);
-    }
-    let owner = tx.query_typed_opt(
-        "SELECT 1 FROM pg_namespace WHERE nspname='main' AND nspowner=current_user::regrole::oid",
-        &[],
-    ).await?;
+async fn require_owner(tx: &Transaction) -> Result<()> {
+    let owner = tx
+        .query_typed_opt(
+            "SELECT 1 FROM pg_namespace WHERE nspname='main' AND nspowner=current_user::regrole::oid",
+            &[],
+        )
+        .await?;
     if owner.is_none() {
         return Err(SchemaError::Owner);
     }
-    let snapshot = match snapshot {
-        Some(record) => {
-            revision(tx).await?;
-            record
-        }
-        None => {
-            tx.batch_execute(REQUEST_SNAPSHOT).await?;
-            tx.batch_execute(PRIVILEGES).await?;
-            if revision(tx).await? != 0 {
-                return Err(SchemaError::Integrity);
-            }
-            baseline.install_snapshot(tx).await?
-        }
-    };
-    tx.batch_execute(REQUEST_COVERAGE).await?;
-    tx.batch_execute(PRIVILEGES).await?;
-    baseline.install_current(tx, &snapshot).await
+    Ok(())
 }
 
 /// Lightweight recheck after full admission, including during renewal.
 pub(crate) async fn check_ledger(tx: &Transaction) -> Result<SchemaInfo> {
-    Ledger::read(tx).await?.require_current()
+    Ok(Ledger::read(tx).await?.current.info)
 }
 
 /// Admission for an existing store. No configuration can turn it into init.
@@ -331,10 +359,115 @@ pub(crate) async fn admit(tx: &Transaction) -> Result<SchemaInfo> {
     environment(tx).await?;
     let ledger = Ledger::read(tx).await?;
     ledger.check_catalog(tx).await?;
-    let info = ledger.require_current()?;
     singletons(tx).await?;
-    revision(tx).await?;
-    Ok(info)
+    current_revision(tx).await?;
+    Ok(ledger.current.info)
+}
+
+/// Snapshot load header admission. Full catalog verification (`catalog.sql`)
+/// runs on cold start, standby loads, admission transitions, and periodic
+/// refreshes; write-triggered owner reloads within a verified admission window
+/// combine environment, ledger, singleton, deployment approval, and revision
+/// checks into a single exchange.
+pub(crate) async fn admit_snapshot_header(
+    tx: &Transaction,
+    full_catalog: bool,
+) -> Result<(DeploymentApproval, i64, Uuid, DomainRevisions)> {
+    if full_catalog {
+        admit(tx).await?;
+        let row = tx
+            .query_typed_opt(
+                "SELECT d.deployment_id, d.configuration_revision, d.key_set_revision,
+                        d.settings_digest, d.admission_revision, d.allowed_builds, d.pending,
+                        r.revision, r.tag,
+                        r.identities_revision, r.attested_revision, r.oauth_revision,
+                        r.imports_revision, r.resources_revision, r.credentials_revision,
+                        r.limits_revision
+                   FROM main.deployment_approval AS d
+                   JOIN main.request_snapshot_revision AS r
+                     ON r.singleton AND r.revision >= 0
+                    AND r.tag <> '00000000-0000-0000-0000-000000000000'
+                  WHERE d.singleton",
+                &[],
+            )
+            .await?
+            .ok_or(SchemaError::Integrity)?;
+        let approval = DeploymentApproval::decode_row(&row)?;
+        let rev: i64 = row
+            .try_get("revision")
+            .map_err(|_| SchemaError::Integrity)?;
+        let tag: Uuid = row.try_get("tag").map_err(|_| SchemaError::Integrity)?;
+        let domains = DomainRevisions::decode_row(&row)?;
+        return Ok((approval, rev, tag, domains));
+    }
+
+    let row = tx
+        .query_typed_opt(
+            "WITH ledger AS (
+                 SELECT version, checksum, operation_id, isfinite(applied_at) AS finite
+                   FROM main.schema_migrations
+             )
+             SELECT
+                 (current_setting('server_encoding') = 'UTF8'
+                  AND current_setting('client_encoding') = 'UTF8'
+                  AND current_setting('server_version_num')::integer >= 160000
+                  AND current_setting('is_superuser') = 'off'
+                  AND NOT pg_catalog.pg_is_in_recovery()) AS env_ok,
+                 (EXISTS(SELECT FROM main.policy_revisions WHERE id = 1)
+                  AND EXISTS(SELECT FROM main.imported_catalog_revision WHERE singleton = 1)
+                  AND EXISTS(SELECT FROM main.access_key_snapshot_sequence WHERE singleton = 1)
+                  AND EXISTS(SELECT FROM main.request_snapshot_revision WHERE singleton)
+                  AND EXISTS(SELECT FROM main.broker_ownership WHERE singleton)
+                  AND EXISTS(SELECT FROM main.deployment_approval WHERE singleton)) AS singletons_ok,
+                 ((SELECT count(*) FROM ledger) = 1
+                  AND EXISTS(SELECT FROM ledger WHERE version = $1 AND checksum = $2
+                             AND finite AND operation_id <> '00000000-0000-0000-0000-000000000000')) AS ledger_ok,
+                 d.deployment_id, d.configuration_revision, d.key_set_revision,
+                 d.settings_digest, d.admission_revision, d.allowed_builds, d.pending,
+                 r.revision, r.tag,
+                 r.identities_revision, r.attested_revision, r.oauth_revision,
+                 r.imports_revision, r.resources_revision, r.credentials_revision,
+                 r.limits_revision
+             FROM main.deployment_approval AS d
+             JOIN main.request_snapshot_revision AS r
+               ON r.singleton AND r.revision >= 0
+              AND r.tag <> '00000000-0000-0000-0000-000000000000'
+             WHERE d.singleton",
+            &[(&VERSION, Type::TEXT), (&checksum(), Type::TEXT)],
+        )
+        .await
+        .map_err(|error| match error.code().map(|code| code.code()) {
+            Some("42P01" | "3F000") => SchemaError::Incomplete,
+            Some("42703" | "42804") => SchemaError::Incompatible,
+            _ => SchemaError::Driver(error),
+        })?
+        .ok_or(SchemaError::Integrity)?;
+
+    if !row
+        .try_get::<_, bool>("env_ok")
+        .map_err(|_| SchemaError::Environment)?
+    {
+        return Err(SchemaError::Environment);
+    }
+    if !row
+        .try_get::<_, bool>("ledger_ok")
+        .map_err(|_| SchemaError::Incompatible)?
+    {
+        return Err(SchemaError::Incompatible);
+    }
+    if !row
+        .try_get::<_, bool>("singletons_ok")
+        .map_err(|_| SchemaError::Integrity)?
+    {
+        return Err(SchemaError::Integrity);
+    }
+    let approval = DeploymentApproval::decode_row(&row)?;
+    let rev: i64 = row
+        .try_get("revision")
+        .map_err(|_| SchemaError::Integrity)?;
+    let tag: Uuid = row.try_get("tag").map_err(|_| SchemaError::Integrity)?;
+    let domains = DomainRevisions::decode_row(&row)?;
+    Ok((approval, rev, tag, domains))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -462,20 +595,15 @@ pub async fn migrate(driver: &Driver, expected_deployment_id: Uuid) -> Result<Sc
         let ledger = Ledger::read(tx).await?;
         ledger.check_catalog(tx).await?;
         singletons(tx).await?;
+        current_revision(tx).await?;
         let deployment = DeploymentApproval::read(tx).await?;
         if deployment.deployment_id != expected_deployment_id || deployment.pending {
             return Err(SchemaError::Deployment);
         }
         let owner = OfflineOwner::read(tx).await?;
         integrity(tx).await?;
-        let info = match ledger.current {
-            Some(record) => {
-                revision(tx).await?;
-                record.info
-            }
-            None => upgrade(tx, &ledger.baseline, ledger.snapshot).await?,
-        };
-        Ok((info, deployment, owner))
+        require_owner(tx).await?;
+        Ok((ledger.current.info, deployment, owner))
     })
     .await?;
     confirm(tx, driver, &deployment, owner, info, || true).await

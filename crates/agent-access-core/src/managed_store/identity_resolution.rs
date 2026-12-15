@@ -84,6 +84,7 @@ impl ManagedStore {
         if !is_identity_token_fingerprint(fingerprint) {
             return Ok(IdentityTokenResolution::Unknown);
         }
+        self.record_live_forwarded_identity_lookup();
         let policy = self.account_username_policy();
         let tx = self.begin(Class::Snapshot).await?;
         let result = async {

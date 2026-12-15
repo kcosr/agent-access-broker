@@ -11,10 +11,8 @@ All notable changes to this project are documented in this file.
   [SQLite upgrade build](docs/postgresql-commands.md#import-a-stopped-sqlite-copy).
   Stop all writers, import a checked copy into a fresh database and verify
   before admitting traffic. Replace managed file and automatic migration
-  settings with the PostgreSQL connection and deployment settings. If already
-  on PostgreSQL schema `001` or `002`, [stop and migrate](docs/postgresql-commands.md#migrate-or-approve-a-stopped-installation)
-  to `003` and approve the new build. Upgrade Broker, CLI and portal together.
-  Audit stays local. Static configurations
+  settings with the PostgreSQL connection and deployment settings. Upgrade
+  Broker, CLI and portal together. Audit stays local. Static configurations
   can still run without a managed database. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#167](https://github.com/kcosr/agent-access-broker/pull/167), [#169](https://github.com/kcosr/agent-access-broker/pull/169))
@@ -361,7 +359,11 @@ All notable changes to this project are documented in this file.
   continue through a brief database interruption while group evidence
   and credentials remain valid. Token and credential usage times
   for these requests are approximate. Configure background refresh checks
-  with `[postgresql].request_snapshot_poll_interval` (default `5s`).
+  with `[postgresql].request_snapshot_poll_interval` (default `5s`) and tune the
+  ordinary PostgreSQL data pool with `[postgresql].max_data_connections`
+  (default `8`, range `1`–`64`). Per-domain snapshot revision counters enable
+  incremental owner reloads, and a partial active-token index accelerates
+  active-token scans on `main.broker_tokens`.
   Reconcile uncertain writes before retrying. See
   [availability and recovery](docs/availability.md).
   ([#167](https://github.com/kcosr/agent-access-broker/pull/167), [#169](https://github.com/kcosr/agent-access-broker/pull/169))

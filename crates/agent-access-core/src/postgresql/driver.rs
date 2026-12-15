@@ -131,6 +131,11 @@ impl Driver {
         self.pools.epoch()
     }
 
+    #[cfg(test)]
+    pub(crate) fn invalidate_pools_for_test(&self) {
+        self.pools.invalidate(self.pools.epoch());
+    }
+
     pub(crate) async fn begin(&self, class: Class) -> Result<Transaction, DriverError> {
         self.begin_until(class, Instant::now() + class.budget())
             .await

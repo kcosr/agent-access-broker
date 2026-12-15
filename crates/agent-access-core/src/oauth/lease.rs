@@ -301,17 +301,35 @@ impl ManagedOAuthLease {
 /// so routine refresh keeps the identity while new consent, replacement and
 /// reconnecting change it.
 pub(crate) fn delegated_binding_identity(service: &str, lease: &OAuthLease) -> DelegatedBindingId {
+    delegated_binding_identity_parts(
+        service,
+        &lease.owner,
+        &lease.binding,
+        &lease.config_fingerprint,
+        &lease.generation,
+        &lease.connection_id,
+    )
+}
+
+fn delegated_binding_identity_parts(
+    service: &str,
+    owner: &str,
+    binding: &OAuthBinding,
+    config_fingerprint: &str,
+    generation: &str,
+    connection_id: &str,
+) -> DelegatedBindingId {
     const DOMAIN: &[u8] = b"agent-access-broker/delegated-binding/v1";
     let mut digest = Sha256::new();
     for field in [
         DOMAIN,
         service.as_bytes(),
-        lease.owner.as_bytes(),
-        lease.binding.registration.as_bytes(),
-        lease.binding.permission_profile.as_bytes(),
-        lease.config_fingerprint.as_bytes(),
-        lease.generation.as_bytes(),
-        lease.connection_id.as_bytes(),
+        owner.as_bytes(),
+        binding.registration.as_bytes(),
+        binding.permission_profile.as_bytes(),
+        config_fingerprint.as_bytes(),
+        generation.as_bytes(),
+        connection_id.as_bytes(),
     ] {
         digest.update((field.len() as u64).to_be_bytes());
         digest.update(field);
@@ -428,7 +446,23 @@ impl OAuthManager {
     }
 
     pub(super) fn ensure_not_rejected(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
-        let version = self.version(lease)?;
+        self.ensure_version_not_rejected(
+            &lease.owner,
+            &lease.binding.registration,
+            &lease.access_version,
+        )
+    }
+
+    pub(super) fn ensure_version_not_rejected(
+        &self,
+        owner: &str,
+        registration: &str,
+        access_version: &str,
+    ) -> Result<(), OAuthError> {
+        let version = self
+            .inner
+            .store
+            .oauth_access_version(owner, registration, access_version)?;
         if version.rejected() {
             if version.unconfirmed_at(super::now()) {
                 return Err(OAuthError::CommitUnknown);
@@ -499,30 +533,46 @@ impl OAuthManager {
                     .oauth_access_version(owner, &binding.registration, presented)?;
             let revision = current.revision.load(Ordering::Acquire);
             let (slot, observed_at) = self
-                .read_for_access(owner, binding, super::AccessRead::Dispatch)
+                .read_metadata_for_access(owner, binding, super::AccessRead::Dispatch)
                 .await?;
             let age = Elapsed::now();
             self.active()?;
             let connection = slot.connection.as_ref().ok_or(OAuthError::Stale)?;
             let entry = connection
-                .family
                 .access
                 .get(&binding.permission_profile)
                 .ok_or(OAuthError::Stale)?;
-            let selected = super::make_lease(owner, binding, &slot, connection, entry, profile);
             let held = credential.access();
             if held.version() != presented
-                || selected.access_version != presented
-                || held.expires_at() != selected.expires_at
-                || held.target() != selected.target
-                || held.audience() != selected.audience
-                || credential.binding_identity() != delegated_binding_identity(service, &selected)
+                || entry.version != presented
+                || held.expires_at() != entry.expires_at
+                || held.target() != profile.target
+                || held.audience() != profile.audience
+                || credential.binding_identity()
+                    != delegated_binding_identity_parts(
+                        service,
+                        owner,
+                        binding,
+                        &slot.config_fingerprint,
+                        &slot.generation,
+                        &connection.id,
+                    )
             {
                 return Err(OAuthError::Stale);
             }
-            self.validate_selected(&selected, &slot, observed_at.timestamp().max(super::now()))?;
-            let expiry = chrono::DateTime::from_timestamp(selected.expires_at, 0)
-                .ok_or(OAuthError::Stale)?;
+            self.validate_selected_metadata(
+                owner,
+                binding,
+                &slot.generation,
+                &slot.config_fingerprint,
+                &connection.id,
+                &entry.version,
+                entry.expires_at,
+                &slot,
+                observed_at.timestamp().max(super::now()),
+            )?;
+            let expiry =
+                chrono::DateTime::from_timestamp(entry.expires_at, 0).ok_or(OAuthError::Stale)?;
             let remaining = (expiry - observed_at)
                 .to_std()
                 .map_err(|_| OAuthError::Stale)?;
@@ -530,7 +580,7 @@ impl OAuthManager {
                 current,
                 revision,
                 service: service.to_owned(),
-                expires_at: selected.expires_at,
+                expires_at: entry.expires_at,
                 age,
                 remaining,
             })

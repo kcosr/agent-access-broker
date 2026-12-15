@@ -102,45 +102,63 @@ struct SelectedResource {
     attributes: Vec<AttributeRow>,
 }
 
-impl Projection {
-    pub(super) async fn load(
-        tx: &crate::postgresql::driver::Transaction,
-        budget: &mut request_snapshot::Budget,
-    ) -> Result<Self, ManagedStoreError> {
-        let mut projected = BTreeMap::new();
-        let sql = format!("SELECT {} FROM main.resources r
+#[derive(Default)]
+pub(super) struct ProjectionBuilder {
+    projected: BTreeMap<String, SelectedResource>,
+}
+
+impl ProjectionBuilder {
+    pub(super) fn resources_sql() -> String {
+        format!(
+            "SELECT {} FROM main.resources r
             WHERE EXISTS (SELECT FROM main.resource_secret_material m WHERE m.resource_id=r.resource_id)",
-            resources::RESOURCE_RECORD_COLUMNS);
-        tx.stream::<ManagedStoreError>(&sql, |row| {
-            budget.charge(&row)?;
-            let record = resources::resource_record_from_row(&Record(row))?;
-            projected.insert(
-                record.definition.id.clone(),
-                SelectedResource {
-                    metadata: record,
-                    attributes: Vec::new(),
-                },
-            );
-            Ok(())
-        })
-        .await?;
-        tx.stream::<ManagedStoreError>(ALL_RESOURCE_ATTRIBUTES_SQL, |row| {
-            budget.charge(&row)?;
-            let attribute = attribute_row_from_row(&Record(row))?;
-            projected
-                .get_mut(&attribute.resource_id)
-                .ok_or(ManagedStoreError::ResourceNotFound)?
-                .attributes
-                .push(attribute);
-            Ok(())
-        })
-        .await?;
-        Ok(Self(
-            projected
+            resources::RESOURCE_RECORD_COLUMNS
+        )
+    }
+
+    pub(super) const fn attributes_sql() -> &'static str {
+        ALL_RESOURCE_ATTRIBUTES_SQL
+    }
+
+    pub(super) fn push_resource(
+        &mut self,
+        row: tokio_postgres::Row,
+        budget: &mut request_snapshot::Budget,
+    ) -> Result<(), ManagedStoreError> {
+        budget.charge(&row)?;
+        let record = resources::resource_record_from_row(&Record(row))?;
+        self.projected.insert(
+            record.definition.id.clone(),
+            SelectedResource {
+                metadata: record,
+                attributes: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn push_attribute(
+        &mut self,
+        row: tokio_postgres::Row,
+        budget: &mut request_snapshot::Budget,
+    ) -> Result<(), ManagedStoreError> {
+        budget.charge(&row)?;
+        let attribute = attribute_row_from_row(&Record(row))?;
+        self.projected
+            .get_mut(&attribute.resource_id)
+            .ok_or(ManagedStoreError::ResourceNotFound)?
+            .attributes
+            .push(attribute);
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Projection {
+        Projection(
+            self.projected
                 .into_iter()
                 .map(|(id, row)| (id, Arc::new(row)))
                 .collect(),
-        ))
+        )
     }
 }
 
@@ -155,8 +173,14 @@ impl ManagedStore {
         if !self.snapshot_agent_matches(principal) {
             return None;
         }
-        let row =
-            self.with_request_view(|view| view.resources.0.get(&binding.resource_id).cloned())??;
+        let row = self.with_request_view(|view| {
+            let row = view.resources.0.get(&binding.resource_id).cloned();
+            if row.is_none() {
+                self.record_snapshot_missing_resource();
+            }
+            row
+        })??;
+        self.record_snapshot_resource_hit();
         Some(open_selected(
             &row.metadata,
             &row.attributes,

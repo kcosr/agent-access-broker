@@ -1,6 +1,7 @@
 //! A real managed owner with the linked GitLab and Git modules. The tests
 //! keep PostgreSQL private and never contact an external origin.
 use super::*;
+use crate::sqlite_support::sha256_hex;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -722,4 +723,288 @@ async fn captured_import_dispatch_ends_with_the_original_hook() {
         Err(UpstreamError::Authorization(_))
     ));
     assert_eq!(server.received_requests().await.unwrap().len(), sent);
+}
+
+#[tokio::test]
+async fn forwarded_identity_and_trusted_username_dispatch_use_request_snapshot() {
+    let server = MockServer::start().await;
+    let mut config = git_connection_config(&[PROFILE], &[]).await;
+    config
+        .managed_store
+        .as_mut()
+        .unwrap()
+        .require_registered_principal_for_invocation = true;
+    config.identity = IdentityConfig {
+        trusted_callers: BTreeMap::from([
+            (
+                "edge".into(),
+                crate::TrustedCallerConfig {
+                    credential_ref: format!("file:{}", write_temp_secret(RELAY_SECRET).display()),
+                    credential_transport:
+                        crate::TrustedCallerCredentialTransport::CallerAuthorization,
+                    username_namespace: None,
+                    context_mode: crate::TrustedCallerContextMode::Fixed,
+                    execution_context: Some("default".into()),
+                    allowed_execution_contexts: None,
+                    allow_forwarded_identity: true,
+                    allow_access_key_resolution: false,
+                    access_key_snapshot_types: Vec::new(),
+                    allow_identity_token_resolution: false,
+                },
+            ),
+            (
+                "launcher".into(),
+                crate::TrustedCallerConfig {
+                    credential_ref: format!(
+                        "file:{}",
+                        write_temp_secret("launcher-secret-01234567890123456789").display()
+                    ),
+                    credential_transport:
+                        crate::TrustedCallerCredentialTransport::CallerAuthorization,
+                    username_namespace: Some("linux".into()),
+                    context_mode: crate::TrustedCallerContextMode::Fixed,
+                    execution_context: Some("default".into()),
+                    allowed_execution_contexts: None,
+                    allow_forwarded_identity: false,
+                    allow_access_key_resolution: false,
+                    access_key_snapshot_types: Vec::new(),
+                    allow_identity_token_resolution: false,
+                },
+            ),
+        ]),
+        mode: "required".into(),
+        authority: "managed".into(),
+        sources: vec![],
+        groups: vec![],
+    };
+    let key =
+        write_temp_secret(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9_u8; 32]));
+    config.broker_tokens = Some(BrokerTokensConfig {
+        hash_key_ref: format!("file:{}", key.display()),
+        ..Default::default()
+    });
+    config
+        .providers
+        .insert(agent_access_gitlab::GitlabProviderConfig {
+            provisioning: Default::default(),
+            attachments: Default::default(),
+            api_base_url: format!("{}/api/v4", server.uri()),
+            web_base_url: server.uri(),
+            egress_proxy: None,
+            allowed_upstream_hosts: vec![format!("{}/api/v4/**", server.uri())],
+            content: Default::default(),
+            search: Default::default(),
+            webhooks: Default::default(),
+        });
+    let credential = config.credentials.per_user["gitlab_git"].clone();
+    config
+        .credentials
+        .per_user
+        .insert("gitlab".into(), credential);
+    let mut git = config.credentials.connections["gitlab"].clone();
+    git.token_profiles = Some(vec!["git-bearer-token".into()]);
+    config
+        .credentials
+        .connections
+        .insert("git_transport".into(), git);
+    config
+        .credentials
+        .per_user
+        .get_mut("gitlab_git")
+        .unwrap()
+        .connection = Some("git_transport".into());
+    config.policy.grants.push(PolicyGrantConfig {
+        subjects: vec!["user:agent-one".into()],
+        service: "gitlab".into(),
+        actions: vec!["project.view".into()],
+        resources: resource_selection(&["repository-sip-service"]),
+        execution_contexts: None,
+        credential_mode: "per_user".into(),
+        priority: None,
+    });
+    let store = config
+        .postgresql
+        .as_ref()
+        .unwrap()
+        .fixture
+        .as_ref()
+        .unwrap()
+        .store();
+    ensure_agent_principal(&store).await;
+    let enc_key =
+        write_temp_secret(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4_u8; 32]));
+    let ring = crate::CredentialKeyRing::load(&crate::CredentialEncryptionConfig {
+        active_key: "k1".into(),
+        keys: vec![crate::CredentialEncryptionKeyConfig {
+            id: "k1".into(),
+            provider: "file".into(),
+            env: None,
+            path: Some(enc_key.display().to_string()),
+        }],
+    })
+    .unwrap();
+    let identity_secret = "agent-one-forwarded-identity-token-0123456789";
+    let identity_fp = format!("sha256:{}", sha256_hex(identity_secret.as_bytes()));
+    store
+        .set_identity_token("agent-one", identity_secret, &ring)
+        .await
+        .unwrap();
+    let binding = store
+        .create_username_binding("agent-one", "linux", "agent-one", false, "admin")
+        .await
+        .unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
+    store_git_material(&runtime, "gitlab", PROFILE).await;
+    store.activate_request_snapshot().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/sip%2Fservice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 42, "path_with_namespace": "sip/service"
+        })))
+        .mount(&server)
+        .await;
+
+    // Mode 2: forwarded identity fingerprint resolves, prepares, and dispatches with 0 live reads.
+    let permit = store.term().admit().unwrap();
+    permit
+        .scope(async {
+            let mut headers = edge_headers();
+            headers.insert("x-aw-identity-token-sha256", identity_fp.parse().unwrap());
+            let admission = runtime.admit_ingress(&headers).unwrap();
+            let before = store.request_snapshot_metrics();
+            let admitted = runtime
+                .resolve_forwarded_identity_with_proof(&admission)
+                .await
+                .unwrap();
+            assert!(store.snapshot_principal("agent-one"));
+            assert!(runtime.snapshot_registration("gitlab", &admitted.identity));
+
+            // Revalidation stays on snapshot too and refreshes the request agent.
+            let proof = admitted.proof.as_ref().unwrap();
+            let revalidated = runtime
+                .revalidate_admitted_identity(proof, &admission)
+                .await
+                .unwrap();
+            assert_eq!(revalidated.principal, "agent-one");
+            assert!(store.snapshot_principal("agent-one"));
+            assert_eq!(
+                store.request_snapshot_metrics().live_identity_revalidations,
+                before.live_identity_revalidations
+            );
+
+            let prepared = prepare(&runtime, revalidated).await;
+            let transfer = prepared
+                .dispatch
+                .as_ref()
+                .unwrap()
+                .start(None)
+                .await
+                .unwrap();
+            assert!(transfer.check_dispatch().is_ok());
+
+            let after = store.request_snapshot_metrics();
+            assert_eq!(
+                after.live_forwarded_identity_lookups,
+                before.live_forwarded_identity_lookups
+            );
+            assert_eq!(
+                after.live_identity_revalidations,
+                before.live_identity_revalidations
+            );
+            assert!(after.identity_hits > before.identity_hits);
+            assert!(after.identity_recheck_hits > before.identity_recheck_hits);
+
+            // Pausing the identity gate immediately fails dispatch closed.
+            let gate = store.identity_access("agent-one").await.unwrap();
+            let paused = store
+                .set_identity_access_paused("agent-one", true, gate.version, "admin")
+                .await
+                .unwrap();
+            let err = prepared
+                .dispatch
+                .as_ref()
+                .unwrap()
+                .start(None)
+                .await
+                .err()
+                .expect("paused gate must block dispatch");
+            assert_eq!(err.reason_code(), ReasonCode::IdentityInvalid);
+            store
+                .set_identity_access_paused("agent-one", false, paused.version, "admin")
+                .await
+                .unwrap();
+        })
+        .await;
+
+    // Mode 3: trusted username resolves, revalidates, prepares, and dispatches with 0 live reads.
+    store.activate_request_snapshot().await;
+    let permit = store.term().admit().unwrap();
+    permit
+        .scope(async {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CALLER_AUTHORIZATION_HEADER,
+                "Bearer launcher-secret-01234567890123456789"
+                    .parse()
+                    .unwrap(),
+            );
+            headers.insert(USER_HEADER, "agent-one".parse().unwrap());
+            let admission = runtime.admit_mcp_ingress(&headers).unwrap();
+            let before = store.request_snapshot_metrics();
+            let admitted = runtime
+                .resolve_admitted_identity_with_proof(&headers, &admission)
+                .await
+                .unwrap();
+            assert!(store.snapshot_principal("agent-one"));
+            assert!(runtime.snapshot_registration("gitlab", &admitted.identity));
+            let proof = admitted.proof.as_ref().unwrap();
+            let revalidated = runtime
+                .revalidate_admitted_identity(proof, &admission)
+                .await
+                .unwrap();
+            assert!(store.snapshot_principal("agent-one"));
+            let prepared = prepare(&runtime, revalidated).await;
+            let transfer = prepared
+                .dispatch
+                .as_ref()
+                .unwrap()
+                .start(None)
+                .await
+                .unwrap();
+            assert!(transfer.check_dispatch().is_ok());
+
+            let after = store.request_snapshot_metrics();
+            assert_eq!(after.live_username_lookups, before.live_username_lookups);
+            assert_eq!(
+                after.live_identity_revalidations,
+                before.live_identity_revalidations
+            );
+            assert!(after.identity_hits > before.identity_hits);
+            assert!(after.identity_recheck_hits > before.identity_recheck_hits);
+
+            // Disabling the username binding immediately fails dispatch closed with AssertionDenied.
+            store
+                .update_username_binding(
+                    "agent-one",
+                    &binding.binding_id,
+                    crate::UsernameBindingUpdate {
+                        enabled: Some(false),
+                        read_only: None,
+                    },
+                    binding.version,
+                    "admin",
+                )
+                .await
+                .unwrap();
+            let err = prepared
+                .dispatch
+                .as_ref()
+                .unwrap()
+                .start(None)
+                .await
+                .err()
+                .expect("disabled binding must block dispatch");
+            assert_eq!(err.reason_code(), ReasonCode::IdentityAssertionDenied);
+        })
+        .await;
 }

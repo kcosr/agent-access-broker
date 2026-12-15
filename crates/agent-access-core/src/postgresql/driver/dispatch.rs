@@ -228,4 +228,38 @@ impl Driver {
         }
         result
     }
+
+    /// Single-exchange read-only poll of the request-snapshot revision on the
+    /// primary. Pipelining `BEGIN`, `SELECT`, and `ROLLBACK` saves two round
+    /// trips while remaining PgBouncer transaction-pool safe.
+    pub(crate) async fn poll_request_snapshot_revision(&self) -> Result<Row, DriverError> {
+        const REVISION_SQL: &str = "SELECT revision, tag FROM main.request_snapshot_revision
+             WHERE singleton AND NOT pg_catalog.pg_is_in_recovery()";
+        let deadline = Instant::now() + Class::Preload.budget();
+        let lease = self.pools.checkout(Class::Preload, deadline).await?;
+        let exchange = Box::pin(async {
+            let client = lease.client();
+            let begin = sql::begin(Class::Preload);
+            let (_, row, _) = tokio::try_join!(
+                biased;
+                client.batch_execute(&begin),
+                client.query_typed_one(REVISION_SQL, &[]),
+                client.batch_execute("ROLLBACK"),
+            )
+            .map_err(|error| DriverError::sql(error, false))?;
+            Ok::<Row, DriverError>(row)
+        });
+        let error = match timeout_at(deadline, exchange).await {
+            Ok(Ok(row)) if Instant::now() < deadline => {
+                lease.return_idle();
+                return Ok(row);
+            }
+            Ok(Err(error)) => error,
+            _ => DriverError::deadline(false),
+        };
+        if error.invalidates_pool() {
+            lease.invalidate();
+        }
+        Err(error)
+    }
 }

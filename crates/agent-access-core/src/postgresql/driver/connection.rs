@@ -1,6 +1,14 @@
 //! A physical client owns exactly one protocol task. Cancelling a checkout,
 //! failing admission, or evicting the client also tears down that task.
-use std::{fs::OpenOptions, future::poll_fn, io::Read, path::Path, sync::Arc, time::Duration};
+use std::{
+    ffi::OsString,
+    fs::OpenOptions,
+    future::poll_fn,
+    io::Read,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant as StdInstant, SystemTime},
+};
 
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
@@ -325,20 +333,99 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, DriverError
     Ok(certs)
 }
 
-fn roots(path: Option<&Path>) -> Result<RootCertStore, DriverError> {
-    let mut store = RootCertStore::empty();
+const NATIVE_ROOTS_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeRootKey {
+    cert_file: Option<OsString>,
+    cert_file_meta: Option<(u64, Option<SystemTime>)>,
+    cert_dir: Option<OsString>,
+}
+
+impl NativeRootKey {
+    fn current() -> Self {
+        let cert_file = std::env::var_os("SSL_CERT_FILE");
+        let cert_file_meta = cert_file.as_ref().and_then(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+        });
+        let cert_dir = std::env::var_os("SSL_CERT_DIR");
+        Self {
+            cert_file,
+            cert_file_meta,
+            cert_dir,
+        }
+    }
+}
+
+struct CachedNativeRoots {
+    key: NativeRootKey,
+    loaded_at: StdInstant,
+    store: Arc<RootCertStore>,
+}
+
+fn native_roots_cache() -> &'static Mutex<Option<CachedNativeRoots>> {
+    static CACHE: OnceLock<Mutex<Option<CachedNativeRoots>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn load_native_roots_cached(
+    cache: &Mutex<Option<CachedNativeRoots>>,
+    key: NativeRootKey,
+    now: StdInstant,
+    load: impl FnOnce() -> Result<(RootCertStore, bool), DriverError>,
+) -> Result<Arc<RootCertStore>, DriverError> {
+    {
+        let guard = cache.lock().expect("native root certs cache");
+        if let Some(entry) = guard.as_ref()
+            && entry.key == key
+            && now.saturating_duration_since(entry.loaded_at) < NATIVE_ROOTS_TTL
+        {
+            return Ok(Arc::clone(&entry.store));
+        }
+    }
+    let (store, cacheable) = load()?;
+    let loaded = Arc::new(store);
+    if cacheable {
+        let mut guard = cache.lock().expect("native root certs cache");
+        *guard = Some(CachedNativeRoots {
+            key,
+            loaded_at: now,
+            store: Arc::clone(&loaded),
+        });
+    }
+    Ok(loaded)
+}
+
+fn roots(path: Option<&Path>) -> Result<Arc<RootCertStore>, DriverError> {
     if let Some(path) = path {
+        // Explicit operator CA files are always read fresh on every connect so
+        // CA rotation takes effect without a restart.
+        let mut store = RootCertStore::empty();
         for cert in certificates(path)? {
             store.add(cert).map_err(|_| cert_error())?;
         }
-    } else {
-        let native = rustls_native_certs::load_native_certs();
-        store.add_parsable_certificates(native.certs);
-        if store.is_empty() {
-            return Err(cert_error());
-        }
+        return Ok(Arc::new(store));
     }
-    Ok(store)
+    load_native_roots_cached(
+        native_roots_cache(),
+        NativeRootKey::current(),
+        StdInstant::now(),
+        || {
+            let mut store = RootCertStore::empty();
+            let native = rustls_native_certs::load_native_certs();
+            let cacheable = native.errors.is_empty();
+            store.add_parsable_certificates(native.certs);
+            if store.is_empty() {
+                return Err(cert_error());
+            }
+            // Partial loads that encountered transient I/O errors remain usable
+            // for this attempt when non-empty, but are never cached so recovery
+            // takes effect immediately on the next connection or probe.
+            Ok((store, cacheable))
+        },
+    )
 }
 
 fn prepare(
@@ -442,5 +529,130 @@ impl ServerCertVerifier for EncryptionOnly {
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod root_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn native_roots_cache_reuses_store_until_key_or_ttl_changes_and_never_caches_errors() {
+        let cache = Mutex::new(None);
+        let loads = AtomicUsize::new(0);
+        let t0 = StdInstant::now();
+        let key_a = NativeRootKey {
+            cert_file: None,
+            cert_file_meta: None,
+            cert_dir: None,
+        };
+
+        // Failed loads must never populate the cache.
+        assert!(
+            load_native_roots_cached(&cache, key_a.clone(), t0, || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Err(cert_error())
+            })
+            .is_err()
+        );
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+
+        // Partial loads (transient I/O errors alongside some valid certs) return
+        // a usable store for this attempt without poisoning the cache, so the
+        // very next clean load recovers and caches immediately.
+        let partial = load_native_roots_cached(&cache, key_a.clone(), t0, || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            Ok((RootCertStore::empty(), false))
+        })
+        .unwrap();
+        assert_eq!(loads.load(Ordering::Relaxed), 2);
+
+        // First clean load populates the cache; repeat within TTL reuses Arc.
+        let first = load_native_roots_cached(&cache, key_a.clone(), t0, || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            Ok((RootCertStore::empty(), true))
+        })
+        .unwrap();
+        assert!(!Arc::ptr_eq(&partial, &first));
+        let second =
+            load_native_roots_cached(&cache, key_a.clone(), t0 + Duration::from_secs(60), || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Ok((RootCertStore::empty(), true))
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(loads.load(Ordering::Relaxed), 3);
+
+        // Key change (e.g. SSL_CERT_FILE change) reloads immediately.
+        let key_b = NativeRootKey {
+            cert_file: Some(OsString::from("/tmp/custom-ca.pem")),
+            cert_file_meta: Some((123, None)),
+            cert_dir: None,
+        };
+        let third =
+            load_native_roots_cached(&cache, key_b.clone(), t0 + Duration::from_secs(61), || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Ok((RootCertStore::empty(), true))
+            })
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(loads.load(Ordering::Relaxed), 4);
+
+        // TTL expiry refreshes the platform bundle without restart.
+        let fourth = load_native_roots_cached(
+            &cache,
+            key_b,
+            t0 + Duration::from_secs(61) + NATIVE_ROOTS_TTL,
+            || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Ok((RootCertStore::empty(), true))
+            },
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&third, &fourth));
+        assert_eq!(loads.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn explicit_ca_file_is_always_read_fresh_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        let key_path = dir.path().join("ca.key");
+        let write_ca = |cn: &str| {
+            let status = std::process::Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-days",
+                    "2",
+                    "-subj",
+                    &format!("/CN={cn}"),
+                    "-keyout",
+                    key_path.to_str().unwrap(),
+                    "-out",
+                    path.to_str().unwrap(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("openssl available for TLS test");
+            assert!(status.success());
+        };
+        write_ca("ca-one.test");
+        let store1 = roots(Some(&path)).unwrap();
+        let pem1 = std::fs::read(&path).unwrap();
+        write_ca("ca-two.test");
+        let pem2 = std::fs::read(&path).unwrap();
+        let store2 = roots(Some(&path)).unwrap();
+        assert_ne!(pem1, pem2);
+        assert!(!Arc::ptr_eq(&store1, &store2));
+        assert_eq!(store1.len(), 1);
+        assert_eq!(store2.len(), 1);
     }
 }

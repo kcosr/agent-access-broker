@@ -569,9 +569,104 @@ impl ConnectionState {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SlotMetadata {
+    pub(crate) generation: String,
+    pub(crate) config_fingerprint: String,
+    pub(crate) max_flow_expires_at: Option<i64>,
+    pub(crate) connection: Option<ConnectionMetadata>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectionMetadata {
+    pub(crate) id: String,
+    pub(crate) status: OAuthConnectionStatus,
+    pub(crate) reason: Option<String>,
+    pub(crate) revalidation: ConsentRevalidation,
+    pub(crate) has_refresh_token: bool,
+    pub(crate) consent_scopes: BTreeSet<String>,
+    pub(crate) targets: Vec<OAuthTarget>,
+    pub(crate) access: BTreeMap<String, AccessMetadata>,
+    pub(crate) attempt: Option<(String, i64)>,
+    pub(crate) retry_not_before: i64,
+}
+
+#[derive(Clone)]
+pub(crate) struct AccessMetadata {
+    pub(crate) version: String,
+    pub(crate) scopes: BTreeSet<String>,
+    pub(crate) expires_at: i64,
+    pub(crate) refresh_after: i64,
+    pub(crate) targets_validated: bool,
+}
+
+impl SlotMetadata {
+    pub(crate) fn from_slot(slot: &SlotState) -> Self {
+        Self {
+            generation: slot.generation.clone(),
+            config_fingerprint: slot.config_fingerprint.clone(),
+            max_flow_expires_at: slot.flows.values().map(|flow| flow.expires_at).max(),
+            connection: slot.connection.as_ref().map(|c| ConnectionMetadata {
+                id: c.id.clone(),
+                status: c.status.clone(),
+                reason: c.reason.clone(),
+                revalidation: c.revalidation,
+                has_refresh_token: c.family.refresh_token.is_some(),
+                consent_scopes: c.family.consent_scopes.clone(),
+                targets: c.family.targets.clone(),
+                access: c
+                    .family
+                    .access
+                    .iter()
+                    .map(|(profile, entry)| {
+                        (
+                            profile.clone(),
+                            AccessMetadata {
+                                version: entry.version.clone(),
+                                scopes: entry.scopes.clone(),
+                                expires_at: entry.expires_at,
+                                refresh_after: entry.refresh_after,
+                                targets_validated: entry.targets_validated,
+                            },
+                        )
+                    })
+                    .collect(),
+                attempt: c
+                    .family
+                    .attempt
+                    .as_ref()
+                    .map(|a| (a.id.clone(), a.expires_at)),
+                retry_not_before: c.family.retry_not_before,
+            }),
+        }
+    }
+
+    pub(super) fn has_pending_flow(&self, at: i64) -> bool {
+        self.max_flow_expires_at.is_some_and(|expires| expires > at)
+    }
+}
+
+impl ConnectionMetadata {
+    fn usable_access(&self, binding: &OAuthBinding, at: i64) -> Option<&AccessMetadata> {
+        let entry = self.access.get(&binding.permission_profile)?;
+        (entry.expires_at > at
+            && (entry.refresh_after > at || !self.has_refresh_token)
+            && self.revalidation != ConsentRevalidation::Required)
+            .then_some(entry)
+    }
+
+    fn status_error(&self) -> OAuthError {
+        status_error_fields(&self.status, self.reason.as_deref())
+    }
+
+    fn cooldown_error(&self) -> OAuthError {
+        cooldown_error_fields(self.retry_not_before, self.reason.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ConsentRevalidation {
+pub(crate) enum ConsentRevalidation {
     None,
     Required,
     Pending,
@@ -970,21 +1065,22 @@ impl OAuthManager {
     /// Only credential selection, discovery and an invocation's lease
     /// validation use the agent projection. Keep management, consent and
     /// durable refresh decisions on their normal database transactions.
-    async fn read_for_access(
+    /// Returns non-secret slot metadata without re-decrypting warm slots.
+    async fn read_metadata_for_access(
         &self,
         owner: &str,
         binding: &OAuthBinding,
         purpose: AccessRead,
-    ) -> Result<(SlotState, chrono::DateTime<Utc>), OAuthError> {
+    ) -> Result<(Arc<SlotMetadata>, chrono::DateTime<Utc>), OAuthError> {
         let registration = &binding.registration;
         let fingerprint = &self.registration(registration)?.fingerprint;
-        if let Some(slot) =
-            self.inner
-                .store
-                .snapshot_oauth(&self.inner.ring, owner, registration, fingerprint)
-        {
-            let (slot, observed_at) = slot?;
-            return Ok((slot, observed_at));
+        if let Some(meta) = self.inner.store.snapshot_oauth_metadata(
+            &self.inner.ring,
+            owner,
+            registration,
+            fingerprint,
+        ) {
+            return meta;
         }
         let slot = match purpose {
             AccessRead::Inspect => self.read(owner, registration).await?,
@@ -995,7 +1091,7 @@ impl OAuthManager {
                     .await?
             }
         };
-        Ok((slot, Utc::now()))
+        Ok((Arc::new(SlotMetadata::from_slot(&slot)), Utc::now()))
     }
 
     async fn update<T>(
@@ -1571,10 +1667,10 @@ impl OAuthManager {
         self.active()?;
         let (registration, profile) = self.profile(binding)?;
         let (slot, observed_at) = self
-            .read_for_access(owner, binding, AccessRead::Inspect)
+            .read_metadata_for_access(owner, binding, AccessRead::Inspect)
             .await?;
         let at = now().max(observed_at.timestamp());
-        if slot.flows.values().any(|flow| flow.expires_at > at) {
+        if slot.has_pending_flow(at) {
             return Err(OAuthError::ConsentPending);
         }
         let connection = slot
@@ -1582,18 +1678,14 @@ impl OAuthManager {
             .as_ref()
             .ok_or(OAuthError::ReconnectRequired)?;
         if connection.status != OAuthConnectionStatus::Ready {
-            return Err(status_error(connection));
+            return Err(connection.status_error());
         }
-        if let Some(attempt) = &connection.family.attempt {
-            let refresh_in_progress = self.live(&attempt.id);
-            if refresh_in_progress && connection.family.refresh_token.is_some() {
-                return eligible(
-                    profile,
-                    &connection.family.consent_scopes,
-                    &connection.family.targets,
-                );
+        if let Some((attempt_id, attempt_expires_at)) = &connection.attempt {
+            let refresh_in_progress = self.live(attempt_id);
+            if refresh_in_progress && connection.has_refresh_token {
+                return eligible(profile, &connection.consent_scopes, &connection.targets);
             }
-            if attempt.expires_at <= self.inner.store.oauth_clock().await? {
+            if *attempt_expires_at <= self.inner.store.oauth_clock().await? {
                 // Match execution's interrupted-attempt classification without
                 // retiring the attempt or writing a cooldown during discovery.
                 return Err(refresh_error(
@@ -1604,28 +1696,34 @@ impl OAuthManager {
             return Err(OAuthError::RefreshBusy);
         }
         if let Some(entry) = connection.usable_access(binding, at) {
-            return eligible(profile, &entry.scopes, &connection.family.targets);
+            return eligible(profile, &entry.scopes, &connection.targets);
         }
-        if connection.family.retry_not_before > now_millis() {
-            return Err(cooldown_error(connection));
+        if connection.retry_not_before > now_millis() {
+            return Err(connection.cooldown_error());
         }
-        if connection.family.refresh_token.is_none() {
+        if !connection.has_refresh_token {
             return Err(OAuthError::ReconnectRequired);
         }
-        eligible(
-            profile,
-            &connection.family.consent_scopes,
-            &connection.family.targets,
-        )
+        eligible(profile, &connection.consent_scopes, &connection.targets)
     }
 
     pub async fn validate_lease(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
         self.active()?;
         let (slot, observed_at) = self
-            .read_for_access(&lease.owner, &lease.binding, AccessRead::Inspect)
+            .read_metadata_for_access(&lease.owner, &lease.binding, AccessRead::Inspect)
             .await?;
         let at = now().max(observed_at.timestamp());
-        let result = self.validate_selected(lease, &slot, at);
+        let result = self.validate_selected_metadata(
+            &lease.owner,
+            &lease.binding,
+            &lease.generation,
+            &lease.config_fingerprint,
+            &lease.connection_id,
+            &lease.access_version,
+            lease.expires_at,
+            &slot,
+            at,
+        );
         if matches!(result, Err(OAuthError::CommitUnknown))
             && self.join_rejection(lease, false).await?
         {
@@ -1634,34 +1732,40 @@ impl OAuthManager {
         result
     }
 
-    fn validate_selected(
+    #[allow(clippy::too_many_arguments)]
+    fn validate_selected_metadata(
         &self,
-        lease: &OAuthLease,
-        slot: &SlotState,
+        owner: &str,
+        binding: &OAuthBinding,
+        generation: &str,
+        config_fingerprint: &str,
+        connection_id: &str,
+        access_version: &str,
+        expires_at: i64,
+        slot: &SlotMetadata,
         at: i64,
     ) -> Result<(), OAuthError> {
         let c = slot.connection.as_ref().ok_or(OAuthError::Stale)?;
         let entry = c
-            .family
             .access
-            .get(&lease.binding.permission_profile)
+            .get(&binding.permission_profile)
             .ok_or(OAuthError::Stale)?;
-        if slot.flows.values().any(|f| f.expires_at > at)
-            || consent_revalidation(c)
-            || slot.generation != lease.generation
-            || slot.config_fingerprint != lease.config_fingerprint
-            || c.id != lease.connection_id
+        if slot.has_pending_flow(at)
+            || c.revalidation != ConsentRevalidation::None
+            || slot.generation != generation
+            || slot.config_fingerprint != config_fingerprint
+            || c.id != connection_id
             || c.status != OAuthConnectionStatus::Ready
-            || lease.expires_at <= at
-            || entry.expires_at != lease.expires_at
-            || entry.version != lease.access_version
+            || expires_at <= at
+            || entry.expires_at != expires_at
+            || entry.version != access_version
             || !entry.targets_validated
         {
             return Err(OAuthError::Stale);
         }
-        let (_, profile) = self.profile(&lease.binding)?;
-        self.ensure_not_rejected(lease)?;
-        eligible(profile, &entry.scopes, &c.family.targets)
+        let (_, profile) = self.profile(binding)?;
+        self.ensure_version_not_rejected(owner, &binding.registration, access_version)?;
+        eligible(profile, &entry.scopes, &c.targets)
     }
     pub async fn acquire(
         &self,
@@ -1692,6 +1796,43 @@ impl OAuthManager {
         )
         .await
     }
+    fn try_acquire_from_snapshot(
+        &self,
+        owner: &str,
+        binding: &OAuthBinding,
+        pinned: Option<&(String, String)>,
+    ) -> Result<SnapshotAcquire, OAuthError> {
+        let (r, profile) = self.profile(binding)?;
+        let mut min_at = now();
+        if let Some(projected) = self.inner.store.snapshot_oauth(
+            &self.inner.ring,
+            owner,
+            &binding.registration,
+            &r.fingerprint,
+        ) {
+            let (slot, observed_at) = projected?;
+            min_at = now().max(observed_at.timestamp());
+            if let Some(c) = &slot.connection
+                && c.status == OAuthConnectionStatus::Ready
+                && c.family.attempt.is_none()
+                && !slot.flows.values().any(|flow| flow.expires_at > min_at)
+                && let Some(entry) = c.usable_access(binding, min_at)
+                && entry.targets_validated
+            {
+                if pinned
+                    .is_some_and(|(generation, id)| generation != &slot.generation || id != &c.id)
+                {
+                    return Err(OAuthError::Stale);
+                }
+                eligible(profile, &entry.scopes, &c.family.targets)?;
+                return self
+                    .candidate(make_lease(owner, binding, &slot, c, entry, profile))
+                    .map(|candidate| SnapshotAcquire::Ready(Box::new(candidate)));
+            }
+        }
+        Ok(SnapshotAcquire::Fallback { min_at })
+    }
+
     async fn acquire_owned(
         &self,
         owner: &str,
@@ -1703,21 +1844,39 @@ impl OAuthManager {
         self.profile(binding)?;
         // Keep the invocation context and the per-connection lock through
         // durable commitment even if every waiter cancels.
-        let select = async |rejected: Option<String>, pinned: Option<(String, String)>| {
-            let manager = self.clone();
-            let owner = owner.to_owned();
-            let binding = binding.clone();
-            self.own(async move {
-                manager
-                    .acquire_inner(&owner, &binding, rejected.as_deref(), pinned.as_ref())
-                    .await
-            })?
-            .await
-            .map_err(|_| OAuthError::RefreshUncertain)?
-        };
+        let select =
+            async |rejected: Option<String>, pinned: Option<(String, String)>, min_at: i64| {
+                let manager = self.clone();
+                let owner = owner.to_owned();
+                let binding = binding.clone();
+                self.own(async move {
+                    manager
+                        .acquire_inner(
+                            &owner,
+                            &binding,
+                            rejected.as_deref(),
+                            pinned.as_ref(),
+                            min_at,
+                        )
+                        .await
+                })?
+                .await
+                .map_err(|_| OAuthError::RefreshUncertain)?
+            };
         let recovering = rejected.is_some();
         let fresh = !recovering && pinned.is_none();
-        let (lease, _guard) = select(rejected, pinned).await?;
+        // Warm read-only snapshot hits never write or start a refresh, so run
+        // them directly on the caller task without spawning or taking the
+        // per-connection refresh mutex; concurrent 401 rejections still join
+        // recovery below.
+        let (lease, _guard) = if !recovering {
+            match self.try_acquire_from_snapshot(owner, binding, pinned.as_ref())? {
+                SnapshotAcquire::Ready(candidate) => *candidate,
+                SnapshotAcquire::Fallback { min_at } => select(None, pinned, min_at).await?,
+            }
+        } else {
+            select(rejected, pinned, 0).await?
+        };
         if recovering {
             self.ensure_not_rejected(&lease)?;
             return Ok(lease);
@@ -1728,7 +1887,7 @@ impl OAuthManager {
         // Join a single refresh after the rejection is durable, under
         // the original consent. Never follow a replacement.
         let pin = (lease.generation.clone(), lease.connection_id.clone());
-        let (next, _guard) = select(Some(lease.access_version), Some(pin)).await?;
+        let (next, _guard) = select(Some(lease.access_version), Some(pin), 0).await?;
         self.ensure_not_rejected(&next)?;
         Ok(next)
     }
@@ -1746,43 +1905,15 @@ impl OAuthManager {
         binding: &OAuthBinding,
         rejected: Option<&str>,
         pinned: Option<&(String, String)>,
+        min_at: i64,
     ) -> Result<(OAuthLease, Arc<AccessVersion>), OAuthError> {
         let lock = self.lock(owner, &binding.registration);
         let _guard = lock.lock().await;
         self.active()?;
         let (r, profile) = self.profile(binding)?;
-        // Never let an in-memory slot start a refresh or a discovery
-        // attempt. Rejecting an access version also requires a live read.
         // Preserve elapsed expiry across the fallback if wall time moved.
-        let mut at = now();
-        if rejected.is_none()
-            && let Some(projected) = self.inner.store.snapshot_oauth(
-                &self.inner.ring,
-                owner,
-                &binding.registration,
-                &r.fingerprint,
-            )
-        {
-            let (slot, observed_at) = projected?;
-            at = now().max(observed_at.timestamp());
-            if let Some(c) = &slot.connection
-                && c.status == OAuthConnectionStatus::Ready
-                && c.family.attempt.is_none()
-                && !slot.flows.values().any(|flow| flow.expires_at > at)
-                && let Some(entry) = c.usable_access(binding, at)
-                && entry.targets_validated
-            {
-                if pinned
-                    .is_some_and(|(generation, id)| generation != &slot.generation || id != &c.id)
-                {
-                    return Err(OAuthError::Stale);
-                }
-                eligible(profile, &entry.scopes, &c.family.targets)?;
-                return self.candidate(make_lease(owner, binding, &slot, c, entry, profile));
-            }
-        }
         let slot = self.read(owner, &binding.registration).await?;
-        at = at.max(now());
+        let at = now().max(min_at);
         if slot.flows.values().any(|flow| flow.expires_at > at) {
             return Err(OAuthError::ConsentPending);
         }
@@ -2592,29 +2723,32 @@ fn now_millis() -> i64 {
         .timestamp_millis()
         .max(now().saturating_mul(1000))
 }
-fn status_error(c: &ConnectionState) -> OAuthError {
-    if c.status == OAuthConnectionStatus::OperatorActionRequired {
-        if c.reason.as_deref() == Some("oauth_request_rejected") {
+fn status_error_fields(status: &OAuthConnectionStatus, reason: Option<&str>) -> OAuthError {
+    if *status == OAuthConnectionStatus::OperatorActionRequired {
+        if reason == Some("oauth_request_rejected") {
             OAuthError::RequestRejected
         } else {
             OAuthError::ApplicationCredential
         }
-    } else if c.reason.as_deref() == Some("oauth_refresh_uncertain") {
+    } else if reason == Some("oauth_refresh_uncertain") {
         OAuthError::RefreshUncertain
     } else {
         OAuthError::ReconnectRequired
     }
+}
+fn status_error(c: &ConnectionState) -> OAuthError {
+    status_error_fields(&c.status, c.reason.as_deref())
 }
 /// The error for a refresh requested while `c`'s cooldown runs. The
 /// connection's persisted reason is the code of the failure that started the
 /// cooldown (see `fail_attempt`), so the cause survives restarts: throttling
 /// stays [`OAuthError::RetryLater`]; any other failure is
 /// [`OAuthError::RefreshPaused`] with that failure.
-fn cooldown_error(c: &ConnectionState) -> OAuthError {
-    let seconds = ((c.family.retry_not_before - now_millis()).max(0) as u64)
+fn cooldown_error_fields(retry_not_before: i64, reason: Option<&str>) -> OAuthError {
+    let seconds = ((retry_not_before - now_millis()).max(0) as u64)
         .div_ceil(1000)
         .max(1);
-    match c.reason.as_deref().and_then(cooldown_cause) {
+    match reason.and_then(cooldown_cause) {
         Some(OAuthError::Throttled) => OAuthError::RetryLater(seconds),
         failure => OAuthError::RefreshPaused {
             seconds,
@@ -2623,6 +2757,14 @@ fn cooldown_error(c: &ConnectionState) -> OAuthError {
             failure: Box::new(failure.unwrap_or(OAuthError::Provider)),
         },
     }
+}
+fn cooldown_error(c: &ConnectionState) -> OAuthError {
+    cooldown_error_fields(c.family.retry_not_before, c.reason.as_deref())
+}
+
+enum SnapshotAcquire {
+    Ready(Box<(OAuthLease, Arc<AccessVersion>)>),
+    Fallback { min_at: i64 },
 }
 /// The error whose code a cooldown's persisted reason names. Only failures
 /// that start a cooldown in `fail_attempt` qualify; `oauth_throttled` is

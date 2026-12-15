@@ -316,6 +316,11 @@ impl IdentityContext {
         if source.token_class != Some(BrokerTokenClass::AgentInvoke) || source.token_id.is_none() {
             return None;
         }
+        if let Some(caveats) = dispatch::cached_agent_invoke_caveats(self) {
+            return Some(BrokerTokenSummary {
+                read_only: caveats.read_only,
+            });
+        }
         let caveats = AgentInvokeTokenCaveats::parse_stored(source.token_scopes.as_ref()?).ok()?;
         Some(BrokerTokenSummary {
             read_only: caveats.read_only,
@@ -8595,17 +8600,30 @@ impl BrokerTokensSource {
             error if error.reason_code().http_status() >= 500 => IdentityFailure::Unavailable,
             _ => IdentityFailure::Invalid,
         })?;
+        let cached_caveats = evidence
+            .as_ref()
+            .and_then(|admission| admission.cached_caveats.clone());
+        let (token_scopes, parsed_caveats) =
+            if identity.token_class == BrokerTokenClass::AgentInvoke {
+                if let Some(cached) = cached_caveats {
+                    cached
+                        .caveats
+                        .validate_configured_context_membership(self.execution_context.as_ref())
+                        .map_err(|_| IdentityFailure::Invalid)?;
+                    (cached.normalized_scopes, Some(cached.caveats))
+                } else {
+                    let (normalized, caveats) = normalized_stored_agent_invoke_caveats(
+                        &identity.scopes,
+                        self.execution_context.as_ref(),
+                    )?;
+                    (normalized, Some(Arc::new(caveats)))
+                }
+            } else {
+                (identity.scopes.clone(), None)
+            };
         let request_token =
-            dispatch::RequestToken::from_snapshot(evidence, &identity).map(Box::new);
-        let token_class = identity.token_class;
-        let token_scopes = if token_class == BrokerTokenClass::AgentInvoke {
-            normalized_stored_agent_invoke_caveats(
-                &identity.scopes,
-                self.execution_context.as_ref(),
-            )?
-        } else {
-            identity.scopes
-        };
+            dispatch::RequestToken::from_snapshot(evidence, &identity, parsed_caveats)
+                .map(Box::new);
         Ok(SourceResolution::Resolved(
             Box::new(ResolvedTokenIdentity {
                 principal: identity.principal_id,
@@ -8613,7 +8631,7 @@ impl BrokerTokensSource {
                 subject: None,
                 groups: identity.groups,
                 policy_groups: identity.policy_groups,
-                token_class: Some(token_class),
+                token_class: Some(identity.token_class),
                 token_id: Some(identity.token_id),
                 token_scopes: Some(token_scopes),
                 membership_renewal: identity.membership_renewal,
@@ -8626,14 +8644,15 @@ impl BrokerTokensSource {
 fn normalized_stored_agent_invoke_caveats(
     scopes: &Value,
     execution_context: Option<&crate::ExecutionContextConfig>,
-) -> Result<Value, IdentityFailure> {
+) -> Result<(Value, AgentInvokeTokenCaveats), IdentityFailure> {
     let caveats = AgentInvokeTokenCaveats::parse_stored(scopes)
         .and_then(|caveats| {
             caveats.validate_configured_context_membership(execution_context)?;
             Ok(caveats)
         })
         .map_err(|_| IdentityFailure::Invalid)?;
-    Ok(caveats.to_scopes_value())
+    let normalized = caveats.to_scopes_value();
+    Ok((normalized, caveats))
 }
 
 fn load_identity_sources(
@@ -9046,16 +9065,17 @@ fn parsed_agent_invoke_token_caveats(
         .token_scopes
         .as_ref()
         .ok_or_else(invalid_agent_invoke_caveats)?;
-    AgentInvokeTokenCaveats::parse_stored(scopes)
-        .map(|caveats| {
-            Some(ParsedAgentInvokeTokenCaveats {
-                token_id: source.token_id.as_deref(),
-                caveats,
-                read_only_access: source.read_only_access == Some(true),
-                application_key: source.kind == "forwarded_application_key",
-            })
-        })
-        .map_err(|_| invalid_agent_invoke_caveats())
+    let caveats = if let Some(cached) = dispatch::cached_agent_invoke_caveats(identity) {
+        (*cached).clone()
+    } else {
+        AgentInvokeTokenCaveats::parse_stored(scopes).map_err(|_| invalid_agent_invoke_caveats())?
+    };
+    Ok(Some(ParsedAgentInvokeTokenCaveats {
+        token_id: source.token_id.as_deref(),
+        caveats,
+        read_only_access: source.read_only_access == Some(true),
+        application_key: source.kind == "forwarded_application_key",
+    }))
 }
 
 /// Why an `agent_invoke` ceiling refuses an action, before any grant is
@@ -10231,6 +10251,7 @@ enum AuditCommand {
     Append {
         record: StampedAuditRecord,
         ack: oneshot::Sender<std::io::Result<()>>,
+        enqueued_at: std::time::Instant,
         _permit: OwnedSemaphorePermit,
     },
     Probe {
@@ -10239,6 +10260,7 @@ enum AuditCommand {
     },
     TerminalAppend {
         record: StampedAuditRecord,
+        enqueued_at: std::time::Instant,
         _permit: OwnedSemaphorePermit,
     },
     Shutdown {
@@ -10392,6 +10414,7 @@ impl AuditWriterHandle {
                 .try_send(AuditCommand::Append {
                     record,
                     ack,
+                    enqueued_at: std::time::Instant::now(),
                     _permit: permit,
                 })
                 .map_err(|error| self.command_send_error(error))?;
@@ -10536,6 +10559,7 @@ impl AuditWriterHandle {
         }
         if let Err(error) = self.sender.try_send(AuditCommand::TerminalAppend {
             record: record.clone(),
+            enqueued_at: std::time::Instant::now(),
             _permit: permit,
         }) {
             self.health.mark_failure(AuditFailureClass::TerminalWrite);
@@ -11039,6 +11063,125 @@ impl GatewayTerminalAuditState {
     }
 }
 
+const AUDIT_WRITER_STATS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct AuditWriterStats {
+    window_batches: u64,
+    window_records: u64,
+    window_required_records: u64,
+    window_terminal_records: u64,
+    window_single_record_batches: u64,
+    window_max_batch_records: usize,
+    window_total_append_us: u64,
+    window_max_append_us: u64,
+    window_total_required_ack_us: u64,
+    window_max_required_ack_us: u64,
+    total_batches: u64,
+    total_records: u64,
+    last_reported: std::time::Instant,
+}
+
+struct AuditBatchSample {
+    len: usize,
+    required_records: u64,
+    terminal_records: u64,
+    append_us: u64,
+    required_ack_us_sum: u64,
+    required_ack_us_max: u64,
+    acked_at: std::time::Instant,
+}
+
+impl AuditWriterStats {
+    fn new() -> Self {
+        Self {
+            window_batches: 0,
+            window_records: 0,
+            window_required_records: 0,
+            window_terminal_records: 0,
+            window_single_record_batches: 0,
+            window_max_batch_records: 0,
+            window_total_append_us: 0,
+            window_max_append_us: 0,
+            window_total_required_ack_us: 0,
+            window_max_required_ack_us: 0,
+            total_batches: 0,
+            total_records: 0,
+            last_reported: std::time::Instant::now(),
+        }
+    }
+
+    fn record_batch(&mut self, sample: AuditBatchSample) -> bool {
+        self.window_batches = self.window_batches.saturating_add(1);
+        self.window_records = self.window_records.saturating_add(sample.len as u64);
+        self.window_required_records = self
+            .window_required_records
+            .saturating_add(sample.required_records);
+        self.window_terminal_records = self
+            .window_terminal_records
+            .saturating_add(sample.terminal_records);
+        if sample.len == 1 {
+            self.window_single_record_batches = self.window_single_record_batches.saturating_add(1);
+        }
+        self.window_max_batch_records = self.window_max_batch_records.max(sample.len);
+        self.window_total_append_us = self.window_total_append_us.saturating_add(sample.append_us);
+        self.window_max_append_us = self.window_max_append_us.max(sample.append_us);
+        self.window_total_required_ack_us = self
+            .window_total_required_ack_us
+            .saturating_add(sample.required_ack_us_sum);
+        self.window_max_required_ack_us = self
+            .window_max_required_ack_us
+            .max(sample.required_ack_us_max);
+        self.total_batches = self.total_batches.saturating_add(1);
+        self.total_records = self.total_records.saturating_add(sample.len as u64);
+        if sample
+            .acked_at
+            .saturating_duration_since(self.last_reported)
+            >= AUDIT_WRITER_STATS_INTERVAL
+        {
+            self.last_reported = sample.acked_at;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_and_reset(&mut self, shutdown: bool) {
+        if self.window_batches == 0 {
+            return;
+        }
+        let avg_required_ack_us = self
+            .window_total_required_ack_us
+            .checked_div(self.window_required_records)
+            .unwrap_or(0);
+        tracing::debug!(
+            event = "audit_writer_stats",
+            shutdown,
+            window_batches = self.window_batches,
+            window_records = self.window_records,
+            window_required_records = self.window_required_records,
+            window_terminal_records = self.window_terminal_records,
+            window_single_record_batches = self.window_single_record_batches,
+            window_max_batch_records = self.window_max_batch_records as u64,
+            avg_append_us = self.window_total_append_us / self.window_batches,
+            max_append_us = self.window_max_append_us,
+            avg_required_ack_us,
+            max_required_ack_us = self.window_max_required_ack_us,
+            total_batches = self.total_batches,
+            total_records = self.total_records
+        );
+        self.window_batches = 0;
+        self.window_records = 0;
+        self.window_required_records = 0;
+        self.window_terminal_records = 0;
+        self.window_single_record_batches = 0;
+        self.window_max_batch_records = 0;
+        self.window_total_append_us = 0;
+        self.window_max_append_us = 0;
+        self.window_total_required_ack_us = 0;
+        self.window_max_required_ack_us = 0;
+    }
+}
+
 /// The writer thread's state: the shared loop around one storage backend.
 struct AuditWriterLoop {
     config: Arc<AuditWriterConfig>,
@@ -11048,6 +11191,7 @@ struct AuditWriterLoop {
     /// append; it is handled next, so probes and shutdown keep their order.
     held: Option<AuditCommand>,
     maintenance: MaintenanceState,
+    stats: AuditWriterStats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11064,6 +11208,7 @@ struct QueuedAppend {
     kind: AuditAppendKind,
     record: StampedAuditRecord,
     ack: Option<oneshot::Sender<std::io::Result<()>>>,
+    enqueued_at: std::time::Instant,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -11074,17 +11219,24 @@ impl QueuedAppend {
             AuditCommand::Append {
                 record,
                 ack,
+                enqueued_at,
                 _permit,
             } => Self {
                 kind: AuditAppendKind::Required,
                 record,
                 ack: Some(ack),
+                enqueued_at,
                 _permit,
             },
-            AuditCommand::TerminalAppend { record, _permit } => Self {
+            AuditCommand::TerminalAppend {
+                record,
+                enqueued_at,
+                _permit,
+            } => Self {
                 kind: AuditAppendKind::Terminal,
                 record,
                 ack: None,
+                enqueued_at,
                 _permit,
             },
             _ => unreachable!("only append commands are queued appends"),
@@ -11110,6 +11262,7 @@ fn run_audit_writer(
         storage,
         held: None,
         maintenance: MaintenanceState::Idle,
+        stats: AuditWriterStats::new(),
     };
     while let Some(command) = writer.next_command(&mut receiver) {
         #[cfg(test)]
@@ -11118,6 +11271,7 @@ fn run_audit_writer(
         }
         if let Some(shutdown_ack) = writer.handle(command, &mut receiver) {
             writer.drain_for_shutdown(&mut receiver);
+            writer.stats.emit_and_reset(true);
             let _ = shutdown_ack.send(writer.storage.close());
             break;
         }
@@ -11193,6 +11347,7 @@ impl AuditWriterLoop {
     /// record is acknowledged before every health change of its batch,
     /// including a recovery its commit triggered, is recorded.
     fn append_batch(&mut self, batch: Vec<QueuedAppend>) {
+        let append_started = std::time::Instant::now();
         let AuditAppendOutcome {
             entries,
             health,
@@ -11209,6 +11364,11 @@ impl AuditWriterLoop {
             let _guard = lock.lock().unwrap();
             self.storage.append_batch(&entries, self.health.recorded())
         };
+        let append_us = append_started
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let batch_len = batch.len();
         let mut outcomes = entries.into_iter();
         let results = batch
             .iter()
@@ -11227,17 +11387,39 @@ impl AuditWriterLoop {
             })
             .collect::<Vec<_>>();
         self.health.apply(health);
+        let mut required_records = 0u64;
+        let mut terminal_records = 0u64;
+        let mut required_ack_us_sum = 0u64;
+        let mut required_ack_us_max = 0u64;
         for (append, result) in batch.into_iter().zip(results) {
+            let enqueued_at = append.enqueued_at;
             match append.ack {
                 Some(ack) => {
                     let _ = ack.send(result);
+                    let ack_us = enqueued_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                    required_records = required_records.saturating_add(1);
+                    required_ack_us_sum = required_ack_us_sum.saturating_add(ack_us);
+                    required_ack_us_max = required_ack_us_max.max(ack_us);
                 }
                 None => {
+                    terminal_records = terminal_records.saturating_add(1);
                     if let Err(error) = &result {
                         log_terminal_append_failure(&self.config.path_label, &append.record, error);
                     }
                 }
             }
+        }
+        let acked_at = std::time::Instant::now();
+        if self.stats.record_batch(AuditBatchSample {
+            len: batch_len,
+            required_records,
+            terminal_records,
+            append_us,
+            required_ack_us_sum,
+            required_ack_us_max,
+            acked_at,
+        }) {
+            self.stats.emit_and_reset(false);
         }
         if maintenance_due && self.maintenance == MaintenanceState::Idle {
             self.maintenance = MaintenanceState::Pending;

@@ -1,15 +1,9 @@
-//! Accept a contiguous migration prefix only. Serving requires the full
-//! ledger. A catalog fingerprint is installation-specific.
+//! Accept only the complete checksummed migration ledger. A catalog
+//! fingerprint is installation-specific.
 
 use tokio_postgres::Row;
 
-use super::{
-    Digest, Result, SchemaError, SchemaInfo, Sha256, Transaction, Type, Uuid, VERSION,
-    baseline_checksum, catalog, checksum, snapshot_checksum,
-};
-
-pub(super) const BASELINE: &str = "001_managed_postgresql";
-pub(super) const SNAPSHOT: &str = "002_request_snapshot_revision";
+use super::{Result, SchemaError, SchemaInfo, Transaction, Type, Uuid, VERSION, catalog, checksum};
 
 pub(super) struct Record {
     pub info: SchemaInfo,
@@ -17,9 +11,7 @@ pub(super) struct Record {
 }
 
 pub(super) struct Ledger {
-    pub baseline: Record,
-    pub snapshot: Option<Record>,
-    pub current: Option<Record>,
+    pub current: Record,
 }
 
 impl Ledger {
@@ -27,7 +19,7 @@ impl Ledger {
         let rows = tx
             .query_typed(
                 "SELECT version,checksum,catalog_digest,operation_id,isfinite(applied_at)
-                 FROM main.schema_migrations ORDER BY version LIMIT 4",
+                 FROM main.schema_migrations ORDER BY version LIMIT 2",
                 &[],
             )
             .await
@@ -36,41 +28,20 @@ impl Ledger {
                 Some("42703" | "42804") => SchemaError::Incompatible,
                 _ => SchemaError::Driver(error),
             })?;
-        let (first, second, last) = match rows.as_slice() {
-            [] => return Err(SchemaError::Incomplete),
-            [first] => (first, None, None),
-            [first, second] => (first, Some(second), None),
-            [first, second, last] => (first, Some(second), Some(last)),
-            _ => return Err(SchemaError::Incompatible),
+        let [only] = rows.as_slice() else {
+            return Err(if rows.is_empty() {
+                SchemaError::Incomplete
+            } else {
+                SchemaError::Incompatible
+            });
         };
         Ok(Self {
-            baseline: Record::parse(first, BASELINE, baseline_checksum())?,
-            snapshot: second
-                .map(|row| Record::parse(row, SNAPSHOT, snapshot_checksum()))
-                .transpose()?,
-            current: last
-                .map(|row| Record::parse(row, VERSION, checksum()))
-                .transpose()?,
+            current: Record::parse(only, VERSION, checksum())?,
         })
     }
 
-    pub fn require_current(self) -> Result<SchemaInfo> {
-        self.current
-            .map(|record| record.info)
-            .ok_or(SchemaError::Incompatible)
-    }
-
     pub async fn check_catalog(&self, tx: &Transaction) -> Result<()> {
-        let actual = catalog(tx).await?;
-        let matches = match (&self.snapshot, &self.current) {
-            (None, None) => self.baseline.digest == actual,
-            (Some(snapshot), None) => snapshot.digest == self.baseline.link(actual),
-            (Some(snapshot), Some(current)) => {
-                current.digest == self.baseline.link(snapshot.link(actual))
-            }
-            (None, Some(_)) => return Err(SchemaError::Incompatible),
-        };
-        if !matches {
+        if self.current.digest != catalog(tx).await? {
             return Err(SchemaError::Drift);
         }
         Ok(())
@@ -99,40 +70,10 @@ impl Record {
         })
     }
 
-    // Bind the predecessor's operation and catalog to the new fingerprint.
-    // Its exact structural image can no longer be computed after the upgrade.
-    fn link(&self, digest: [u8; 32]) -> [u8; 32] {
-        Sha256::new()
-            .chain_update(self.info.operation_id.as_bytes())
-            .chain_update(self.digest)
-            .chain_update(digest)
-            .finalize()
-            .into()
-    }
-
-    pub async fn install_baseline(tx: &Transaction, digest: [u8; 32]) -> Result<Self> {
-        Self::append(tx, BASELINE, baseline_checksum(), digest).await
-    }
-
-    pub async fn install_snapshot(&self, tx: &Transaction) -> Result<Self> {
-        let digest = self.link(catalog(tx).await?);
-        Self::append(tx, SNAPSHOT, snapshot_checksum(), digest).await
-    }
-
-    pub async fn install_current(&self, tx: &Transaction, snapshot: &Self) -> Result<SchemaInfo> {
-        let digest = self.link(snapshot.link(catalog(tx).await?));
-        Ok(Self::append(tx, VERSION, checksum(), digest).await?.info)
-    }
-
-    async fn append(
-        tx: &Transaction,
-        version: &'static str,
-        checksum: &str,
-        digest: [u8; 32],
-    ) -> Result<Self> {
+    pub async fn install(tx: &Transaction, digest: [u8; 32]) -> Result<SchemaInfo> {
         let info = SchemaInfo {
-            version,
-            checksum: checksum.to_owned(),
+            version: VERSION,
+            checksum: checksum().to_owned(),
             operation_id: Uuid::new_v4(),
         };
         if tx
@@ -140,7 +81,7 @@ impl Record {
                 "INSERT INTO main.schema_migrations(version,checksum,catalog_digest,operation_id)
                  VALUES ($1,$2,$3,$4)",
                 &[
-                    (&version, Type::TEXT),
+                    (&info.version, Type::TEXT),
                     (&info.checksum, Type::TEXT),
                     (&digest.as_slice(), Type::BYTEA),
                     (&info.operation_id, Type::UUID),
@@ -151,6 +92,6 @@ impl Record {
         {
             return Err(SchemaError::Incomplete);
         }
-        Ok(Self { info, digest })
+        Ok(info)
     }
 }

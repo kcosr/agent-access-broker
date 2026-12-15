@@ -60,15 +60,32 @@ impl ManagedStore {
         ring: &CredentialKeyRing,
     ) -> Result<IdentityTokenMetadata, ManagedStoreError> {
         let tx = self.begin(Class::Exclusive).await?;
+        let mut change = request_snapshot::Change::Principal(principal.to_owned());
         let staged = async {
             require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
             identity_access::identity_access_conn(&tx, principal).await?;
             set_token(&tx, ring, principal, token).await?;
+            let collides_other_key: bool = tx
+                .fetch_one(
+                    "SELECT EXISTS (SELECT 1 FROM access_keys
+                      WHERE origin='application' AND broker_tools_fingerprint=$1
+                        AND principal_id<>$2)",
+                    bind![
+                        format!("sha256:{}", sha256_hex(token.as_bytes())),
+                        principal
+                    ],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if collides_other_key {
+                change = request_snapshot::Change::All;
+            }
             let result = metadata(&tx, principal).await?;
             Ok(result)
         }
         .await;
-        tx.finish(staged).await
+        tx.changing(change).finish(staged).await
     }
 
     pub async fn reveal_identity_token(
@@ -108,7 +125,9 @@ impl ManagedStore {
             Ok(result)
         }
         .await;
-        tx.finish(staged).await
+        tx.changing(request_snapshot::Change::Principal(principal.to_owned()))
+            .finish(staged)
+            .await
     }
 
     /// Changes the token's path settings, never its secret. A change advances
@@ -154,7 +173,9 @@ impl ManagedStore {
             Ok((before, after))
         }
         .await;
-        tx.finish(staged).await
+        tx.changing(request_snapshot::Change::Principal(principal.to_owned()))
+            .finish(staged)
+            .await
     }
 
     #[cfg(test)]

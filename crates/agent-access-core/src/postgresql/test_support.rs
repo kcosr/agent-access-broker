@@ -265,6 +265,7 @@ impl Database {
             client_key_file: None,
             password_file: Some(password_file),
             request_snapshot_poll_interval: super::config::default_request_snapshot_poll_interval(),
+            max_data_connections: super::config::default_max_data_connections(),
             fixture: None,
         };
         let mut db = Self {

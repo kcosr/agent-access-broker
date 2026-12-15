@@ -79,6 +79,11 @@ pub struct PostgresqlConfig {
         deserialize_with = "deserialize_poll_interval"
     )]
     pub request_snapshot_poll_interval: Duration,
+    /// Maximum number of concurrent PostgreSQL connections in this instance's
+    /// ordinary data pool. Dedicated control, preload, export, integrity, and
+    /// route-offer lanes remain isolated at one connection each.
+    #[serde(default = "default_max_data_connections")]
+    pub max_data_connections: u16,
     #[cfg(any(test, feature = "test-support"))]
     #[serde(skip)]
     pub fixture: Option<super::test_support::ManagedFixture>,
@@ -99,6 +104,15 @@ const fn default_port() -> u16 {
 pub(super) const fn default_request_snapshot_poll_interval() -> Duration {
     Duration::from_secs(5)
 }
+
+pub(super) const fn default_max_data_connections() -> u16 {
+    8
+}
+
+pub(super) const MIN_DATA_CONNECTIONS: u16 = 1;
+pub(super) const MAX_DATA_CONNECTIONS: u16 = 64;
+
+const MAX_DATA_CONNECTIONS_ERROR: &str = "postgresql.max_data_connections must be between 1 and 64";
 
 const POLL_INTERVAL_ERROR: &str =
     "postgresql.request_snapshot_poll_interval must be a whole-second duration from 1s to 1m";
@@ -145,6 +159,9 @@ impl PostgresqlConfig {
         }
         if !valid_poll_interval(self.request_snapshot_poll_interval) {
             errors.push(POLL_INTERVAL_ERROR.into());
+        }
+        if !(MIN_DATA_CONNECTIONS..=MAX_DATA_CONNECTIONS).contains(&self.max_data_connections) {
+            errors.push(MAX_DATA_CONNECTIONS_ERROR.into());
         }
         for (field, value) in [("database", &self.database), ("user", &self.user)] {
             if value.trim().is_empty() || value.contains(char::is_control) {
@@ -278,6 +295,35 @@ mod tests {
         ] {
             cfg.request_snapshot_poll_interval = interval;
             assert!(cfg.validate(false).is_err());
+        }
+    }
+
+    #[test]
+    fn max_data_connections_defaults_and_bounds() {
+        let default_cfg = config("");
+        assert_eq!(default_cfg.max_data_connections, 8);
+        default_cfg.validate(true).unwrap();
+
+        for valid in [1u16, 8, 16, 64] {
+            let cfg = config(&format!("max_data_connections={valid}"));
+            assert_eq!(cfg.max_data_connections, valid);
+            cfg.validate(true).unwrap();
+        }
+        for invalid in ["0", "65", "1000"] {
+            let cfg = config(&format!("max_data_connections={invalid}"));
+            let error = cfg.validate(false).unwrap_err();
+            assert!(
+                format!("{error:?}").contains("max_data_connections"),
+                "{invalid}: {error:?}"
+            );
+        }
+        for bad_type in ["-1", "'8'", "true"] {
+            assert!(
+                toml::from_str::<PostgresqlConfig>(&format!(
+                    "{BASE}max_data_connections={bad_type}"
+                ))
+                .is_err()
+            );
         }
     }
 

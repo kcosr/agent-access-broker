@@ -924,6 +924,7 @@ tls = "verify"
 ca_file = "/etc/broker/db-roots.pem"
 password_file = "/run/broker/database-password"
 request_snapshot_poll_interval = "5s"  # optional, per instance
+# max_data_connections = 8             # optional, per instance (1-64)
 # client_cert_file = "/run/broker/db-client.pem"
 # client_key_file = "/run/broker/db-client-key.pem"
 ```
@@ -954,6 +955,7 @@ request_snapshot_poll_interval = "5s"  # optional, per instance
 | `client_cert_file`, `client_key_file` | Optional client certificate chain in PEM, leaf first, and one corresponding unencrypted PEM private key. Set both together with TLS enabled |
 | `password_file` | File containing the password if required by server authentication. One final LF or CRLF is removed. Other whitespace is significant |
 | `request_snapshot_poll_interval` | How often this instance checks the request snapshot revision. Optional, default `"5s"`. Use a whole-number duration from `"1s"` through `"1m"` inclusive |
+| `max_data_connections` | Maximum concurrent PostgreSQL connections in this instance's ordinary data pool. Optional, default `8` (valid range `1` through `64`). Dedicated control, preload, export, integrity and route-offer pools stay isolated at one connection each |
 
 Connection strings, driver option strings and inline passwords are
 rejected. Use readable regular files. On Unix, stage passwords and private
@@ -987,14 +989,15 @@ data locally without waiting for a poll. Startup, promotion, edits, retries
 and periodic full reads can add database traffic.
 
 Each instance schedules a full refresh 240–270 seconds after the start
-of the last successful load, even when the revision stays the same.
+of the last successful full load, even when the revision stays the same.
 The view expires at five minutes. Matching polls cannot extend that
 deadline. When a view is missing, stale or incomplete, Broker uses
 guarded database reads for the affected requests.
 
 Polls and full reads share one dedicated connection per process,
-separate from lease renewal. Budget up to 14 connections per Broker
-including the readiness probe, or 28 for a pair, plus
+separate from lease renewal. Budget up to `max_data_connections + 6`
+connections per Broker including the readiness probe (14 at the default
+`max_data_connections = 8`, or 28 for a pair at default), plus
 [replacement and rollout capacity](postgresql-commands.md#prepare-the-endpoint).
 
 Use a quoted duration. `config validate` rejects bare numbers, fractions,

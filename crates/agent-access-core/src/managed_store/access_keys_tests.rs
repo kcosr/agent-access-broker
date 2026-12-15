@@ -5054,3 +5054,127 @@ async fn mint_cap_and_username_counts_compare_imported_instants_across_pages() {
         .unwrap();
     assert_eq!(notice.ended_keys, cap as u64);
 }
+
+#[test]
+fn shared_carried_types_effective_expires_and_proof_evaluators_cover_edge_cases() {
+    let created = time("2026-11-01T00:00:00Z");
+    let key_exp = Some(created + Duration::hours(2));
+    let types = AccessKeyTypes::for_test([
+        AccessKeyType {
+            id: "short".into(),
+            display_name: "Short".into(),
+            description: None,
+            lifetime_options: vec!["30m".into()],
+            default_lifetime: "30m".into(),
+            self_service: true,
+        },
+        AccessKeyType {
+            id: "long".into(),
+            display_name: "Long".into(),
+            description: None,
+            lifetime_options: vec!["24h".into()],
+            default_lifetime: "24h".into(),
+            self_service: true,
+        },
+        AccessKeyType {
+            id: "never".into(),
+            display_name: "Never".into(),
+            description: None,
+            lifetime_options: vec!["never".into()],
+            default_lifetime: "never".into(),
+            self_service: true,
+        },
+    ]);
+    let setting = PrincipalAccessKeyTypes::new(vec!["short".into()], vec!["long".into()]).unwrap();
+    let requested = vec![
+        "short".into(),
+        "long".into(),
+        "missing".into(),
+        "never".into(),
+    ];
+
+    // short allowed by principal, long denied over inherit, missing unconfigured, never inherited.
+    let carried =
+        evaluate_carried_types(&types, &requested, created, key_exp, Some(&setting), |id| {
+            id == "long" || id == "never"
+        });
+    assert_eq!(carried.len(), 4);
+    assert!(carried[0].eligible);
+    assert_eq!(
+        carried[0].valid_until,
+        Some(created + Duration::minutes(30))
+    );
+    assert!(!carried[0].outlasts_key);
+    assert!(!carried[1].eligible);
+    assert!(!carried[2].eligible);
+    assert!(carried[3].eligible);
+    assert_eq!(carried[3].valid_until, key_exp);
+    assert!(carried[3].outlasts_key);
+
+    // resolve_effective_expires picks the latest still-live bounded deadline, or None if unbounded.
+    let bounded = vec![
+        Some(created + Duration::minutes(30)),
+        Some(created + Duration::hours(2)),
+    ];
+    assert_eq!(
+        resolve_effective_expires(key_exp, &bounded, created + Duration::minutes(10)),
+        Some(Some(created + Duration::hours(2)))
+    );
+    assert_eq!(
+        resolve_effective_expires(
+            key_exp,
+            &[Some(created + Duration::minutes(30))],
+            created + Duration::minutes(30)
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_effective_expires(
+            None,
+            &[Some(created + Duration::minutes(30)), None],
+            created + Duration::hours(1)
+        ),
+        Some(None)
+    );
+    assert_eq!(
+        resolve_effective_expires(key_exp, &[None], created + Duration::hours(2)),
+        None
+    );
+
+    // Shared proof builder enforces read_only ceiling from either terms or access.
+    let terms = crate::ApplicationAccessTerms {
+        application_id: "app-1".into(),
+        access_token_ttl_seconds: 600,
+        refresh_idle_ttl_seconds: 3600,
+        read_only: false,
+        allowed_execution_contexts: vec!["default".into()],
+        allowed_services: Some(vec!["jira".into()]),
+        access_key_types: vec!["short".into()],
+    };
+    let (scopes_rw, proof_rw) = build_application_key_proof(
+        &terms,
+        "alice".into(),
+        "inc-1".into(),
+        1,
+        "sha256:aa".into(),
+        "k1".into(),
+        "acc-1".into(),
+        false,
+        2,
+    );
+    let (scopes_ro, proof_ro) = build_application_key_proof(
+        &terms,
+        "alice".into(),
+        "inc-1".into(),
+        1,
+        "sha256:aa".into(),
+        "k1".into(),
+        "acc-1".into(),
+        true,
+        2,
+    );
+    assert!(!proof_rw.read_only());
+    assert!(proof_ro.read_only());
+    assert_ne!(scopes_rw, scopes_ro);
+    assert_ne!(proof_rw, proof_ro);
+}

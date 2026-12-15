@@ -224,3 +224,217 @@ async fn preload_stream_respects_deadlines_and_rejects_transaction_control() {
     assert!(tx.commit().await.is_err());
     assert_eq!(driver.pools.size(Class::Preload), 0);
 }
+
+#[tokio::test]
+async fn stream_batch_pipelines_queries_in_order_including_large_and_empty_sets() {
+    let (_db, driver) = fixture().await;
+    let tx = driver.begin(Class::Preload).await.unwrap();
+    let mut last_query = 0usize;
+    let mut counts = [0usize; 4];
+    let mut sum_large = 0i64;
+    tx.stream_batch::<DriverError>(
+        &[
+            "SELECT 42::bigint",
+            "SELECT id FROM event",
+            "SELECT generate_series(1, 5000)::bigint",
+            "SELECT 99::bigint",
+        ],
+        |query_index, row| {
+            assert!(
+                query_index >= last_query,
+                "out-of-order pipelined row: {query_index} after {last_query}"
+            );
+            last_query = query_index;
+            counts[query_index] += 1;
+            let val: i64 = row.get(0);
+            match query_index {
+                0 => assert_eq!(val, 42),
+                1 => panic!("empty query must yield zero rows"),
+                2 => {
+                    assert_eq!(val, counts[2] as i64);
+                    sum_large += val;
+                }
+                3 => assert_eq!(val, 99),
+                _ => unreachable!(),
+            }
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts, [1, 0, 5000, 1]);
+    assert_eq!(sum_large, 5000 * 5001 / 2);
+    // Empty batch is a clean no-op.
+    tx.stream_batch::<DriverError>(&[], |_, _| panic!("empty batch"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(driver.pools.size(Class::Preload), 1);
+}
+
+#[tokio::test]
+async fn stream_batch_refusal_sql_error_and_guards_preserve_other_pools() {
+    let (_db, driver) = fixture().await;
+    let backend = async |class| {
+        let tx = driver.begin(class).await.unwrap();
+        let id: i32 = tx
+            .query_typed_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        tx.rollback().await.unwrap();
+        id
+    };
+    let mut idle = Vec::new();
+    for class in [
+        Class::Read,
+        Class::Renewal,
+        Class::Offer,
+        Class::Integrity,
+        Class::Export,
+    ] {
+        idle.push((class, backend(class).await));
+    }
+    let epoch = driver.pool_epoch();
+
+    // 1. Visitor refusal mid-batch discards only the preload checkout even with a slow tail query pipelined.
+    let preload_pid = backend(Class::Preload).await;
+    let tx = driver.begin(Class::Preload).await.unwrap();
+    let mut visited = 0usize;
+    let refused = tx
+        .stream_batch(
+            &[
+                "SELECT generate_series(1, 5000)",
+                "SELECT 'tail' FROM pg_sleep(2)",
+            ],
+            |query_index, _row| {
+                assert_eq!(query_index, 0);
+                visited += 1;
+                if visited > 10 {
+                    return Err(DriverError::failed());
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(visited, 11);
+    assert_eq!(refused.outcome(), Outcome::Failed);
+    assert_eq!(
+        tx.rollback().await.unwrap_err().outcome(),
+        Outcome::NotApplied
+    );
+    assert_eq!(driver.pools.size(Class::Preload), 0);
+    assert_eq!(driver.pool_epoch(), epoch);
+    for (class, id) in &idle {
+        assert_eq!(backend(*class).await, *id, "{class:?}");
+    }
+    assert_ne!(backend(Class::Preload).await, preload_pid);
+
+    // 2. SQL error on query 0 while query 1 is pipelined seals and latches the SQL error without invalidating other pools.
+    let tx = driver.begin(Class::Preload).await.unwrap();
+    let sql_err = tx
+        .stream_batch::<DriverError>(&["SELECT 1 / 0", "SELECT 1"], |_, _| Ok(()))
+        .await
+        .unwrap_err();
+    assert_eq!(sql_err.code(), Some(&SqlState::DIVISION_BY_ZERO));
+    assert_eq!(tx.commit().await.unwrap_err(), sql_err);
+    assert_eq!(driver.pools.size(Class::Preload), 0);
+    assert_eq!(driver.pool_epoch(), epoch);
+
+    // 3. Non-preload class, forbidden statement in batch, and deadline are all rejected cleanly.
+    let ordinary = driver.begin(Class::Read).await.unwrap();
+    assert!(
+        ordinary
+            .stream_batch::<DriverError>(&["SELECT 1"], |_, _| Ok(()))
+            .await
+            .is_err()
+    );
+    ordinary.rollback().await.unwrap();
+
+    let tx = driver.begin(Class::Preload).await.unwrap();
+    assert!(
+        tx.stream_batch::<DriverError>(&["SELECT 1", "COMMIT"], |_, _| Ok(()))
+            .await
+            .is_err()
+    );
+    assert!(tx.commit().await.is_err());
+
+    let tx = driver
+        .begin_until(Class::Preload, deadline(300))
+        .await
+        .unwrap();
+    let timed_out = tx
+        .stream_batch::<DriverError>(&["SELECT 1", "SELECT pg_sleep(3)"], |_, _| Ok(()))
+        .await
+        .unwrap_err();
+    assert_eq!(timed_out.outcome(), Outcome::NotApplied);
+    assert!(tx.commit().await.is_err());
+    assert_eq!(driver.pools.size(Class::Preload), 0);
+}
+
+#[tokio::test]
+async fn max_data_connections_bounds_only_the_ordinary_data_pool() {
+    let (db, _default_driver) = fixture().await;
+
+    // 0. Minimum setting (= 1) supports ordinary reads, exclusive writes, and
+    //    dedicated lanes concurrently while blocking a 2nd data checkout.
+    let mut min_cfg = db.config().clone();
+    min_cfg.max_data_connections = 1;
+    let min_driver = Driver::new(&min_cfg);
+    let writer = min_driver.begin(Class::Exclusive).await.unwrap();
+    let blocked_second = min_driver
+        .begin_until(Class::Read, deadline(100))
+        .await
+        .unwrap_err();
+    assert_eq!(blocked_second.outcome(), Outcome::Unavailable);
+    let preload = min_driver.begin(Class::Preload).await.unwrap();
+    preload.rollback().await.unwrap();
+    let control_read = min_driver.begin(Class::ControlRead).await.unwrap();
+    control_read.rollback().await.unwrap();
+    writer.rollback().await.unwrap();
+    let control = min_driver.begin(Class::Control).await.unwrap();
+    control.rollback().await.unwrap();
+
+    // 1. Small data pool (= 2) blocks a 3rd concurrent data checkout while dedicated lanes remain available.
+    let mut small_cfg = db.config().clone();
+    small_cfg.max_data_connections = 2;
+    let small = Driver::new(&small_cfg);
+    let tx1 = small.begin(Class::Read).await.unwrap();
+    let tx2 = small.begin(Class::Read).await.unwrap();
+    let blocked = small
+        .begin_until(Class::Read, deadline(100))
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.outcome(), Outcome::Unavailable);
+    for dedicated in [
+        Class::Control,
+        Class::Preload,
+        Class::Export,
+        Class::Integrity,
+        Class::Offer,
+    ] {
+        let tx = small.begin(dedicated).await.unwrap();
+        tx.rollback().await.unwrap();
+    }
+    tx1.rollback().await.unwrap();
+    tx2.rollback().await.unwrap();
+
+    // 2. Expanded data pool (= 12) allows more than the default 8 concurrent data checkouts.
+    let mut large_cfg = db.config().clone();
+    large_cfg.max_data_connections = 12;
+    let large = Driver::new(&large_cfg);
+    let mut held = Vec::with_capacity(12);
+    for _ in 0..12 {
+        held.push(large.begin(Class::Read).await.unwrap());
+    }
+    assert_eq!(large.pools.size(Class::Read), 12);
+    let blocked_13 = large
+        .begin_until(Class::Read, deadline(100))
+        .await
+        .unwrap_err();
+    assert_eq!(blocked_13.outcome(), Outcome::Unavailable);
+    for tx in held {
+        tx.rollback().await.unwrap();
+    }
+}

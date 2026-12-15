@@ -722,3 +722,102 @@ async fn late_rejection_releases_the_marker_only_when_the_slot_generation_ended(
         );
     }
 }
+
+#[tokio::test]
+async fn warm_metadata_cache_eliminates_repeat_decrypts_and_rejects_wrong_ring() {
+    let (_dir, store, ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    let fingerprint = manager.registration("stub").unwrap().fingerprint.clone();
+    as_agent(&store, async {
+        let _control = store.disconnect_for_test().await;
+        let binding = binding();
+        assert_eq!(store.snapshot_oauth_decrypt_count(), 0);
+
+        // Acquire decrypts once to return the bearer and caches non-secret metadata.
+        let lease = manager.acquire("user", &binding).await.unwrap();
+        assert_eq!(store.snapshot_oauth_decrypt_count(), 1);
+
+        // Validation, dispatch, and discovery checks all reuse non-secret metadata (0 decrypts).
+        manager.validate_lease(&lease).await.unwrap();
+        let credential =
+            ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
+                .await
+                .unwrap();
+        credential.revalidate().await.unwrap();
+        let guard = manager
+            .check_dispatch_access(
+                "user",
+                "oauth_stub",
+                &binding,
+                &credential,
+                lease.access_version(),
+            )
+            .await
+            .unwrap();
+        guard.check().unwrap();
+        manager.check_credential("user", &binding).await.unwrap();
+        assert_eq!(store.snapshot_oauth_decrypt_count(), 1);
+
+        // A different key ring with the same key ID but wrong key bytes must
+        // NEVER receive cached metadata and must fail decryption cleanly.
+        let wrong_key = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(wrong_key.path(), URL_SAFE_NO_PAD.encode([0xA5_u8; 32])).unwrap();
+        let wrong_ring = crate::CredentialKeyRing::load(&crate::CredentialEncryptionConfig {
+            active_key: ring.active_key_id().to_owned(),
+            keys: vec![crate::CredentialEncryptionKeyConfig {
+                id: ring.active_key_id().to_owned(),
+                provider: "file".into(),
+                env: None,
+                path: Some(wrong_key.path().display().to_string()),
+            }],
+        })
+        .unwrap();
+        assert!(matches!(
+            store.snapshot_oauth_metadata(&wrong_ring, "user", "stub", &fingerprint),
+            Some(Err(OAuthError::StorageInvalid))
+        ));
+        assert_eq!(store.snapshot_oauth_decrypt_count(), 2);
+
+        // The original valid ring still hits cached metadata without decrypting again.
+        assert!(matches!(
+            store.snapshot_oauth_metadata(&ring, "user", "stub", &fingerprint),
+            Some(Ok(_))
+        ));
+        assert_eq!(store.snapshot_oauth_decrypt_count(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn warm_acquire_bypasses_refresh_mutex_while_preserving_concurrent_rejection_join() {
+    let (_dir, store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    as_agent(&store, async {
+        let binding = binding();
+        // Hold the per-connection refresh mutex; a clean warm snapshot acquire
+        // must complete immediately without blocking on it or spawning a task.
+        let lock = manager.lock("user", "stub");
+        let held = lock.lock_owned().await;
+        let lease = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.acquire("user", &binding),
+        )
+        .await
+        .expect("warm snapshot acquire must not block on refresh mutex")
+        .unwrap();
+        drop(held);
+
+        // Concurrent rejection still marks the version and forces join + refresh.
+        let credential =
+            ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
+                .await
+                .unwrap();
+        credential
+            .mark_rejected(lease.access_version())
+            .await
+            .unwrap();
+        let next = manager.acquire("user", &binding).await.unwrap();
+        assert_ne!(next.access_version(), lease.access_version());
+    })
+    .await;
+}

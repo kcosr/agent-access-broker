@@ -43,23 +43,22 @@ provider credentials stored here.
 
 ## Schema Model
 
-The current PostgreSQL schema is `003_request_snapshot_coverage`. Broker
-requires `001_managed_postgresql`, `002_request_snapshot_revision` and
-`003_request_snapshot_coverage` in order. The [business tables](../crates/agent-access-core/src/postgresql/schema/business.sql),
-[business triggers](../crates/agent-access-core/src/postgresql/schema/triggers.sql)
+The current PostgreSQL schema is `001_managed_postgresql`. The
+[business tables](../crates/agent-access-core/src/postgresql/schema/business.sql),
+[business triggers](../crates/agent-access-core/src/postgresql/schema/triggers.sql),
+[request-snapshot revision control and triggers](../crates/agent-access-core/src/postgresql/schema/request_snapshot.sql),
 and control objects in `main` share a checksummed ledger. Each completed
 change has a unique operation ID, a catalog fingerprint and a database
-timestamp. Each later fingerprint binds the preceding operation ID
-and fingerprint. Missing or unexpected entries, a changed SQL checksum or an
+timestamp. Missing or unexpected entries, a changed SQL checksum or an
 altered catalog prevent admission.
 
 [Import](postgresql-commands.md#import-a-stopped-sqlite-copy) reads only a
 complete managed SQLite backup through `046_microsoft_membership_lifetime`.
 The source's migration history remains with the backup. Initialization and
-import install the same three PostgreSQL ledger entries in the final commit.
-The new request revision starts at zero after the business data is in place.
-Upgrade an older SQLite installation with its matching release before
-taking the final copy.
+import install the same `001_managed_postgresql` ledger entry in the final
+commit. The request revision and its per-domain counters start at zero after
+the business data is in place. Upgrade an older SQLite installation with its
+matching release before taking the final copy.
 
 The 54 business tables preserve existing IDs, counters, timestamps, key
 identifiers and encrypted material. Binary data uses `bytea`, including the
@@ -131,7 +130,7 @@ erDiagram
 | `broker_ownership` | Single serving owner and database lease. | `holder_id`, `generation`, `lease_until`, `holder_node_id`, `preferred_holder_id`, `prefer_until` |
 | `broker_route_offer` | Optional, short-lived indication of another eligible route. | Deployment and approval revisions, holder and candidate IDs, observed time |
 | `broker_mutation` | Latest exclusive business mutation receipt. | `holder_id`, `generation`, `operation_id` |
-| `request_snapshot_revision` | Change indicator for the in-memory request data. | `singleton = true`, `revision`, `tag` |
+| `request_snapshot_revision` | Change indicator for the in-memory request data. | `singleton = true`, `revision`, `tag`, per-domain counters (`identities_revision`, `attested_revision`, `oauth_revision`, `imports_revision`, `resources_revision`, `credentials_revision`, `limits_revision`) |
 | `oauth_refresh_permits` | Scoped permission for a refresh result, including late results. | `attempt_id`, `family_id`, `capability_hash`, `attempt_until`, `accept_until` |
 | `oauth_refresh_results` | One encrypted result for an authorized attempt. | `attempt_id`, `key_id`, `nonce`, `ciphertext`, `received_at` |
 | `principals` | Managed identities that can own tokens, rights, and credentials. `kind = service_account` is noninteractive and agent-token-only. | `principal_id`, `kind`, `role`, `self_service_enabled`, `agent_token_issuance`, `status`, `display_name`, `email`, `external_subject`, `microsoft_group_enrollment_processed`, `account_username_mode`, timestamps |
@@ -245,12 +244,18 @@ The serving Broker can resolve direct and application-issued agent
 tokens for local and Microsoft Entra accounts, group evidence, limits
 and encrypted records from memory. It reads this view and the single
 row in `main.request_snapshot_revision` in one repeatable-read transaction.
-The row holds a nonnegative `bigint` counter and a nonzero random UUID.
-Each advance increments the counter and replaces the UUID. Broker compares
-both values because independent changes can produce equal counters.
+The row holds a nonnegative `bigint` counter, a nonzero random UUID, and seven
+nonnegative `bigint` per-domain counters (`identities_revision`,
+`attested_revision`, `oauth_revision`, `imports_revision`,
+`resources_revision`, `credentials_revision`, `limits_revision`). Each advance
+increments the global counter, replaces the UUID, and increments every domain
+counter whose projection reads from the modified table. Broker compares both
+global values because independent changes can produce equal counters, and uses
+the per-domain counters on verified fast-header owner reloads to reuse
+unchanged immutable domains without extending the five-minute full-read
+lifetime.
 
-The [original statement triggers](../crates/agent-access-core/src/postgresql/schema/request_snapshot.sql)
-and [expanded coverage](../crates/agent-access-core/src/postgresql/schema/request_snapshot_coverage.sql)
+The [request-snapshot statement triggers](../crates/agent-access-core/src/postgresql/schema/request_snapshot.sql)
 advance this row in the same transaction as a covered change. PostgreSQL
 orders advances with the row lock and rolls them back with the business
 data. Inserts, deletes, updates, cascading changes and table clears all
@@ -259,7 +264,9 @@ participate. One transaction can advance the counter several times.
 | Tables | Changes that affect the revision |
 | --- | --- |
 | `broker_tokens` | Agent token identity, application binding, hash, account, scopes, expiry, pause, revocation and transitions into or out of `agent_invoke`. |
-| `application_access` | Issuing application ID and access ID for MCP presentation defaults. |
+| `application_access`, `application_grants` | Issuing application ID, access policy (`enabled`, `read_only`, `version`) and non-rotating confidential grants backing forwarded application keys. |
+| `principal_identity_access`, `principal_identity_tokens`, `principal_username_bindings` | Human identity-access gate state, non-secret identity-token fingerprint/path settings (`enabled`, `read_only`, `revision`), and trusted username bindings. |
+| `access_keys`, `account_usernames`, `principal_access_key_types`, `group_access_key_types` | Broker-tools forwarded application keys (`origin = 'application'` with `broker_tools_fingerprint`), account username allocations/confirmations, and principal/group access-key type rules. |
 | `principals`, `principal_login_methods` | Account identity, kind, status, role, self-service, external subject and OIDC method status and binding. |
 | `groups`, `principal_groups` | Group IDs, status and assignments. |
 | `oidc_provider_state`, `external_group_bindings`, `external_principal_groups` | Provider and directory settings, active mappings, confirmations, transitions and membership validity. |
@@ -299,25 +306,25 @@ creates or upgrades the managed schema. The public store location consists
 of the backend type and deployment UUID. Keep endpoint details, key files
 and private verification reports with the operators.
 
-For PostgreSQL schema `001` or `002`, back up the database,
-configuration and keys, stop every candidate and inhibit restarts.
+For a stopped maintenance check or restart-only managed change, back up the
+database, configuration and keys, stop every candidate and inhibit restarts.
 Run [the stopped migration and approval procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
-with the same deployment UUID. The schema owner runs `store migrate`.
-It checks the existing catalog, ledger, deployment and data, refuses a
-live lease or pending approval, then installs all missing schema changes and
-ledger entries atomically. Upgrading from `002` retains the revision row. The old approval remains in place. Repeating
-the command verifies the current schema without resetting the revision.
-Approve the new build with the next `configuration_revision` and verify
-the target before enabling starts. An older build cannot serve the
-upgraded database.
+with the same deployment UUID. The schema owner runs `store migrate` to verify
+an intact, stopped `001_managed_postgresql` installation; it checks the catalog,
+ledger, deployment, ownership and data, refuses a live lease or pending
+approval, and leaves existing data and the snapshot revision unchanged. Approve
+the target settings or incompatible build with the next `configuration_revision`
+and verify the target before enabling starts.
 
-For the new control row the runtime role needs `SELECT` on
-`main.request_snapshot_revision` and
-`UPDATE` on its `revision` and `tag` columns. The triggers run with the
-writer's privileges. Check that named grants cover the new table and
-functions, especially when grants were issued once on existing objects.
-The runtime needs no schema creation, trigger management or table
-truncation rights. Keep public access revoked.
+For the control row the runtime role needs `SELECT` on
+`main.request_snapshot_revision` (including `singleton`) and `UPDATE` on its
+`revision`, `tag`, and seven per-domain counter columns (`identities_revision`,
+`attested_revision`, `oauth_revision`, `imports_revision`, `resources_revision`,
+`credentials_revision`, `limits_revision`). The triggers run with the
+writer's privileges. Check that named grants cover `main.request_snapshot_revision`
+and the trigger functions when privileges are granted explicitly rather than
+through default privileges. The runtime needs no schema creation, trigger
+management or table truncation rights. Keep public access revoked.
 
 A candidate verifies the current deployment, settings and build before
 claiming ownership. Each process generates a new holder UUID. An eligible

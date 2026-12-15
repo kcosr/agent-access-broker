@@ -30,7 +30,7 @@ impl AccountUsernameHolderKind {
         }
     }
 
-    fn from_stored(value: &str) -> Option<Self> {
+    pub(super) fn from_stored(value: &str) -> Option<Self> {
         match value {
             "user" => Some(Self::User),
             "service_account" => Some(Self::ServiceAccount),
@@ -60,7 +60,7 @@ impl AccountUsernameOrigin {
         }
     }
 
-    fn from_stored(value: &str) -> Option<Self> {
+    pub(super) fn from_stored(value: &str) -> Option<Self> {
         match value {
             "derived" => Some(Self::Derived),
             "administrator" => Some(Self::Administrator),
@@ -154,7 +154,7 @@ impl AccountUsernameMode {
         }
     }
 
-    fn from_stored(value: &str) -> Option<Self> {
+    pub(super) fn from_stored(value: &str) -> Option<Self> {
         match value {
             "from_email" => Some(Self::FromEmail),
             "manual" => Some(Self::Manual),
@@ -468,7 +468,7 @@ fn invalid_row() -> ManagedStoreError {
     ManagedStoreError::SchemaInvalid("username is invalid".into())
 }
 
-fn state_of(
+pub(super) fn state_of(
     policy: &AccountUsernamePolicy,
     kind: AccountUsernameHolderKind,
     name: &str,

@@ -74,12 +74,13 @@ checks, including a full integrity scan.
 | Work | Where the owner looks |
 | --- | --- |
 | Direct or application-issued `agent_invoke` token | Keyed hash, account, token scopes, local groups, Microsoft Entra group evidence and service limits in memory. |
+| Forwarded identity fingerprint or trusted username | Non-secret identity-token metadata (never encrypted secrets), Broker-tools application key metadata with active access, grant, username and access-key-type standing, enabled username bindings, human identity-access gates, local and Microsoft Entra group evidence and service limits in memory. A disabled identity token never falls back to an application key; a missing gate fails closed to live. |
 | Native services and Git HTTP | Provider policy still applies. The owner can use a service or personal credential and any required encrypted resource attributes, such as a Teams destination. This covers reads and upstream writes, including Git push and Jira issue creation, when the caller has permission. |
 | Imported MCP, OpenAPI and HTTP gateways | The owner checks the published service, adapter, authentication mode and applicable execution and transport material. An unavailable personal credential never falls back to a shared one. |
 | Delegated OAuth | A ready, validated access version can be used while its connection and configuration match. Refresh, consent, rejection after a 401 and recovery need live coordination. |
 | HTTP MCP and the CLI's stdio MCP bridge | Each discovery and invocation request uses these same rules. A catalog containing a service with a live dependency can still need PostgreSQL. |
-| Unknown hash, missing view, pending edit or expired evidence needing renewal | Live lookup or renewal. An absent token hash alone cannot establish that the token is invalid. |
-| Browser sign-in, management, forwarded username or fingerprint, access-key lookup, command execution and changes to Broker state | Keep their existing live checks. |
+| Unknown hash, missing view, pending edit or expired evidence needing renewal | Live lookup or renewal. An absent token hash or fingerprint alone cannot establish that the identity is invalid. |
+| Browser sign-in, management, external access-key or identity-token resolution endpoints, command execution and changes to Broker state | Keep their existing live checks. |
 
 For example, an Entra user who has already signed in can make a first
 Jira request during a short database interruption if their agent token,
@@ -109,25 +110,50 @@ need to reload more often on promotion.
 
 The owner sets aside affected records before submitting a change for
 commit. It uses live lookups for these records until a fresh read succeeds.
-A failed or interrupted commit cannot republish an older view. The owner
-coalesces edit notifications and refreshes without waiting for the next
-poll. A revision change of unknown origin invalidates the entire view.
-Use Broker APIs for updates. Direct SQL edits bypass the normal publication
-and audit mechanisms.
+A failed or interrupted commit cannot republish an older view. Under
+sustained narrow edits, a strictly newer view may publish while carrying
+forward post-load narrow invalidations so affected records continue using
+live lookups until covered by a later read. The owner coalesces edit
+notifications, paces routine narrow rebuilds when the current view is
+healthy, skips reloads for expired-history retention sweeps, and verifies
+the full catalog schema on cold start, adoption, admission changes, and
+periodic refreshes. A revision change of unknown origin invalidates the
+entire view. Use Broker APIs for updates. Direct SQL edits bypass the normal
+publication and audit mechanisms.
 
-An unchanged revision skips the full read. Each process independently
-schedules a full replacement after four to four and a half minutes. A
-view expires five minutes after its read began, even if every poll still
-matches. A slow or failed refresh never extends a token, credential, view
-or ownership deadline. Budget for the old and new view during replacement.
-Broker rejects an incomplete view or a projection exceeding 250,000 rows,
-128 MiB of input or 2 MiB in one row. Decoded values, indexes, transient
-allocations and request work add memory beyond those input limits.
+An unchanged revision skips the full read. Standbys space background
+reloads to at least thirty seconds while already holding a warm view and
+always validate the current revision before adoption on promotion. Each
+process independently schedules a full replacement after four to four and a
+half minutes. A view expires five minutes after its read began, even if
+every poll still matches. A slow or failed refresh never extends a token,
+credential, view, or ownership deadline. Budget for the old and new view
+during replacement. Broker rejects an incomplete view or a projection
+exceeding 250,000 rows, 128 MiB of input or 2 MiB in one row. Decoded
+values, indexes, transient allocations and request work add memory beyond
+those input limits.
 
 Monitor `broker_request_snapshot_loaded` for role, revision, row and byte
-counts and load duration. Investigate `broker_request_snapshot_unavailable`
-and `broker_standby_snapshot_unavailable` alongside database load and
-authorization latency. A ready Broker can be using the live lookup path.
+counts, load duration, `full_catalog`, `incremental`, `reloaded_domains`,
+`carried_dirty`, `previous_dirty_keys`, `previous_oldest_dirty_ms`,
+`carried_oldest_dirty_ms`, and per-ownership-term publication counters
+(attempts, published, published_carried, fast_header, reload_incremental,
+adopted, discarded, failed, and cancelled), and watch
+`broker_request_snapshot_discarded` for loads discarded before publication
+along with active dirty-key count and age. Fast header verification stays
+bound to the current ownership admission, driver pool epoch, and an
+independent periodic full-catalog verification deadline (four to four and a
+half minutes); within that verified window, write-triggered owner reloads
+reload only snapshot domains whose database counter advanced and preserve the
+original full-read lifetime ceiling. Debug logging adds per-ownership-term
+lookup counters (separating initial identity admissions from internal rechecks,
+per-reason fallbacks, live identity-source lookups, and dirty-key state) on
+`broker_request_snapshot_checked` and windowed batch/append/required-ack latency
+summaries on `audit_writer_stats`. Investigate
+`broker_request_snapshot_unavailable` (which also reports dirty-key count and
+age during repeated failures or sustained publication conflicts) and
+`broker_standby_snapshot_unavailable` alongside database load and authorization
+latency. A ready Broker can be using the live lookup path.
 
 ### Usage times
 

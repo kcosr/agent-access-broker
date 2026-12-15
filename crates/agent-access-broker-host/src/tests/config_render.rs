@@ -684,6 +684,7 @@ fn postgresql_value(config: &agent_access_core::postgresql::config::PostgresqlCo
         client_key_file,
         password_file,
         request_snapshot_poll_interval,
+        max_data_connections,
         fixture: _,
     } = config;
     let path = |p: &std::path::PathBuf| {
@@ -712,6 +713,7 @@ fn postgresql_value(config: &agent_access_core::postgresql::config::PostgresqlCo
             "request_snapshot_poll_interval",
             format!("{}s", request_snapshot_poll_interval.as_secs()),
         )
+        .int("max_data_connections", *max_data_connections)
         .value()
 }
 

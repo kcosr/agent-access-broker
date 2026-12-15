@@ -3,7 +3,10 @@
 //! transport to that evidence only within the corresponding host hook.
 use super::*;
 use crate::{
-    managed_store::{BrokerTokenIdentity, CredentialMaterialFence, SnapshotAdmission},
+    managed_store::{
+        AttestedRequestIdentity, AttestedSnapshotAdmission, BrokerTokenIdentity,
+        CredentialMaterialFence, SnapshotAdmission,
+    },
     postgresql::ownership::{Elapsed, Transfer},
 };
 
@@ -16,7 +19,9 @@ pub(super) type Selection<T> = (T, Option<CredentialMaterialFence>);
 pub(super) struct RequestToken {
     hash: String,
     application_id: Option<String>,
+    view_generation: u64,
     original: BrokerTokenIdentity,
+    parsed_caveats: Option<Arc<AgentInvokeTokenCaveats>>,
     membership_until: Option<chrono::DateTime<Utc>>,
     expires: Option<chrono::DateTime<Utc>>,
     read_at: chrono::DateTime<Utc>,
@@ -27,13 +32,16 @@ impl RequestToken {
     pub(super) fn from_snapshot(
         admission: Option<SnapshotAdmission>,
         original: &BrokerTokenIdentity,
+        parsed_caveats: Option<Arc<AgentInvokeTokenCaveats>>,
     ) -> Option<Self> {
         let SnapshotAdmission {
             hash,
             application_id,
+            view_generation,
             age,
             read_at,
             membership_until,
+            cached_caveats: _,
         } = admission?;
         if original.token_class != BrokerTokenClass::AgentInvoke {
             return None;
@@ -47,7 +55,9 @@ impl RequestToken {
             .map(|time| time.to_utc());
         Some(Self {
             hash,
+            view_generation,
             original: original.clone(),
+            parsed_caveats,
             application_id,
             membership_until,
             expires,
@@ -77,11 +87,100 @@ impl RequestToken {
     }
 }
 
+/// Present only on a successful attested-identity snapshot hit.
+/// Holds the private proof and pinned config snapshots; no Debug or serde.
+pub(super) struct RequestAttested {
+    view_generation: u64,
+    proof: crate::AttestedIdentityProof,
+    original: AttestedRequestIdentity,
+    applications: Arc<crate::RegisteredApplications>,
+    access_key_types: Arc<crate::AccessKeyTypes>,
+    username_policy: Option<Arc<crate::AccountUsernamePolicy>>,
+    membership_until: Option<chrono::DateTime<Utc>>,
+    expires: Option<chrono::DateTime<Utc>>,
+    read_at: chrono::DateTime<Utc>,
+    age: Elapsed,
+}
+
+impl RequestAttested {
+    fn check_time(&self) -> Result<chrono::DateTime<Utc>, ProviderError> {
+        let elapsed = chrono::Duration::from_std(self.age.elapsed()).map_err(|_| unavailable())?;
+        let now = self
+            .read_at
+            .checked_add_signed(elapsed)
+            .ok_or_else(unavailable)?
+            .max(Utc::now());
+        if self.expires.is_some_and(|expires| expires <= now) {
+            return Err(attested_denied(&self.proof));
+        }
+        if self.membership_until.is_some_and(|until| until <= now) {
+            return Err(unavailable());
+        }
+        Ok(now)
+    }
+}
+
+enum RequestAuthority {
+    Token(Box<RequestToken>),
+    Attested(Box<RequestAttested>),
+}
+
+impl RequestAuthority {
+    fn check_time(&self) -> Result<chrono::DateTime<Utc>, ProviderError> {
+        match self {
+            Self::Token(token) => token.check_time(),
+            Self::Attested(attested) => attested.check_time(),
+        }
+    }
+
+    fn matches_snapshot(&self, store: &ManagedStore) -> bool {
+        match self {
+            Self::Token(token) => store.snapshot_token_matches_admitted(
+                token.view_generation,
+                &token.hash,
+                &token.original,
+                token.expires,
+                token.membership_until,
+            ),
+            Self::Attested(attested) => store.snapshot_attested_matches_admitted(
+                attested.view_generation,
+                &attested.proof,
+                &attested.original,
+                attested.expires,
+                attested.membership_until,
+                attested.username_policy.as_ref(),
+                &|id| attested.applications.registration(id),
+                &attested.access_key_types,
+            ),
+        }
+    }
+}
+
 /// The exact admitted identity, after the runtime applied group and scope
 /// normalization, bound to this request's ownership registration.
 pub(crate) struct RequestAgent {
-    token: RequestToken,
+    authority: RequestAuthority,
     identity: IdentityContext,
+    parsed_caveats: Option<Arc<AgentInvokeTokenCaveats>>,
+}
+
+pub(super) fn cached_agent_invoke_caveats(
+    identity: &IdentityContext,
+) -> Option<Arc<AgentInvokeTokenCaveats>> {
+    let source = identity.source.as_ref()?;
+    let permit = Permit::current()?;
+    let agent = permit.request_agent()?;
+    let cached = agent.parsed_caveats.as_ref()?;
+    let agent_source = agent.identity.source.as_ref()?;
+    if agent.identity.principal == identity.principal
+        && agent_source.token_class == source.token_class
+        && agent_source.token_id == source.token_id
+        && agent_source.token_scopes == source.token_scopes
+    {
+        Some(Arc::clone(cached))
+    } else {
+        None
+    }
 }
 
 pub(super) fn clear_request_agent() {
@@ -108,21 +207,55 @@ impl BrokerRuntime {
             Some(source_audit),
         );
         identity.caller_id = admission.caller_id().map(str::to_owned);
-        if let Some(token) = token
+        if let Some(mut token) = token
             && let Some(permit) = Permit::current()
             && self
                 .managed_store()
                 .is_some_and(|store| Arc::ptr_eq(store.term(), permit.term()))
         {
+            let parsed_caveats = token.parsed_caveats.take();
             permit.set_request_agent(Some(Arc::new(RequestAgent {
-                token: *token,
+                authority: RequestAuthority::Token(token),
                 identity: identity.clone(),
+                parsed_caveats,
             })));
         }
         AdmittedIdentity {
             identity,
             proof: None,
             membership_renewal: resolved.membership_renewal,
+        }
+    }
+
+    pub(super) fn attach_attested_request_agent(
+        &self,
+        snapshot: AttestedSnapshotAdmission,
+        original: AttestedRequestIdentity,
+        identity: &IdentityContext,
+        parsed_caveats: Option<Arc<AgentInvokeTokenCaveats>>,
+    ) {
+        if let Some(permit) = Permit::current()
+            && self
+                .managed_store()
+                .is_some_and(|store| Arc::ptr_eq(store.term(), permit.term()))
+        {
+            let proof = original.proof.clone();
+            permit.set_request_agent(Some(Arc::new(RequestAgent {
+                authority: RequestAuthority::Attested(Box::new(RequestAttested {
+                    view_generation: snapshot.view_generation,
+                    proof,
+                    original,
+                    applications: self.applications.clone(),
+                    access_key_types: self.access_key_types.clone(),
+                    username_policy: snapshot.username_policy,
+                    membership_until: snapshot.membership_until,
+                    expires: snapshot.expires,
+                    read_at: snapshot.read_at,
+                    age: snapshot.age,
+                })),
+                identity: identity.clone(),
+                parsed_caveats,
+            })));
         }
     }
 }
@@ -203,20 +336,25 @@ impl BrokerRuntime {
     /// lookup, including when a different request supplied the token ID.
     pub fn admitted_token_application(&self, token_id: &str) -> Option<Option<String>> {
         let agent = self.managed_store()?.current_request_agent()?;
-        (agent.token.original.token_id == token_id).then(|| agent.token.application_id.clone())
+        match &agent.authority {
+            RequestAuthority::Token(token) if token.original.token_id == token_id => {
+                Some(token.application_id.clone())
+            }
+            _ => None,
+        }
     }
 
     /// A matching current snapshot already established active registration
-    /// when it resolved this exact direct agent and its groups.
+    /// when it resolved this exact agent or attested caller and its groups.
     pub(super) fn snapshot_registration(&self, service: &str, identity: &IdentityContext) -> bool {
         let Some(store) = self.managed_store() else {
             return false;
         };
         store.current_request_agent().is_some_and(|agent| {
             agent.identity == *identity
-                && agent.token.check_time().is_ok()
+                && agent.authority.check_time().is_ok()
                 && self.request_target(service).is_some()
-                && store.snapshot_token_matches(&agent.token.hash, &agent.token.original)
+                && agent.authority.matches_snapshot(store)
         })
     }
 
@@ -386,32 +524,42 @@ impl ManagedStore {
 
     pub(crate) fn snapshot_principal(&self, principal_id: &str) -> bool {
         self.current_request_agent().is_some_and(|agent| {
-            agent.identity.principal == principal_id && agent.token.check_time().is_ok()
+            agent.identity.principal == principal_id && agent.authority.check_time().is_ok()
         })
     }
 
     pub(crate) fn snapshot_agent_matches(&self, principal_id: &str) -> bool {
-        self.current_request_agent().is_some_and(|agent| {
-            agent.identity.principal == principal_id
-                && agent.token.check_time().is_ok()
-                && self.snapshot_token_matches(&agent.token.hash, &agent.token.original)
-        })
+        let Some(agent) = self.current_request_agent() else {
+            self.record_snapshot_not_eligible();
+            return false;
+        };
+        if agent.identity.principal != principal_id || agent.authority.check_time().is_err() {
+            self.record_snapshot_not_eligible();
+            return false;
+        }
+        agent.authority.matches_snapshot(self)
     }
 
     pub(crate) fn snapshot_credential_selection(&self, principal_id: &str) -> bool {
         let Some(agent) = self.current_request_agent() else {
+            self.record_snapshot_not_eligible();
             return false;
         };
-        agent.identity.principal == principal_id
-            && agent.token.check_time().is_ok()
-            && self.snapshot_token_matches(&agent.token.hash, &agent.token.original)
-            && SELECTING
-                .try_with(|selection| {
-                    selection
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &agent))
-                })
-                .unwrap_or(false)
+        let selecting = SELECTING
+            .try_with(|selection| {
+                selection
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &agent))
+            })
+            .unwrap_or(false);
+        if !selecting
+            || agent.identity.principal != principal_id
+            || agent.authority.check_time().is_err()
+        {
+            self.record_snapshot_not_eligible();
+            return false;
+        }
+        agent.authority.matches_snapshot(self)
     }
 }
 
@@ -635,14 +783,42 @@ impl RequestDispatch {
                 .map_err(|_| unavailable())?;
         }
         // Identity is last, after any contended metadata or owner reads.
-        // A miss does the ordered live token lookup, including its own
+        // A miss does the ordered live lookup, including its own
         // transaction guard and owner check. No subsequent database waits.
-        let (current, _) = store
-            .recheck_broker_token(&self.agent.token.hash)
-            .await
-            .map_err(dispatch_error)?;
-        if !current.matches_admission(&self.agent.token.original) {
-            return Err(IdentityFailure::Invalid.provider_error());
+        match &self.agent.authority {
+            RequestAuthority::Token(token) => {
+                let matched = store
+                    .recheck_admitted_broker_token(
+                        token.view_generation,
+                        &token.hash,
+                        &token.original,
+                        token.expires,
+                        token.membership_until,
+                    )
+                    .await
+                    .map_err(dispatch_error)?;
+                if !matched {
+                    return Err(IdentityFailure::Invalid.provider_error());
+                }
+            }
+            RequestAuthority::Attested(attested) => {
+                let matched = store
+                    .recheck_admitted_attested_identity(
+                        attested.view_generation,
+                        &attested.proof,
+                        &attested.original,
+                        attested.expires,
+                        attested.membership_until,
+                        attested.username_policy.as_ref(),
+                        &|id| attested.applications.registration(id),
+                        &attested.access_key_types,
+                    )
+                    .await
+                    .map_err(|error| attested_dispatch_error(&attested.proof, error))?;
+                if !matched {
+                    return Err(attested_denied(&attested.proof));
+                }
+            }
         }
         let attempt = DispatchTransfer {
             transfer: permit.start_transfer().map_err(|_| unavailable())?,
@@ -655,7 +831,7 @@ impl RequestDispatch {
     }
 
     fn check_access_time(&self, expires_at: i64) -> Result<(), ProviderError> {
-        let now = self.agent.token.check_time()?;
+        let now = self.agent.authority.check_time()?;
         if now.timestamp() >= expires_at {
             return Err(ProviderError::deny(
                 ReasonCode::CredentialExpired,
@@ -673,7 +849,7 @@ impl RequestDispatch {
         {
             return Err(import_changed());
         }
-        let now = self.agent.token.check_time()?;
+        let now = self.agent.authority.check_time()?;
         if let Some(material) = &self.material {
             material.validate_current_at(now).map_err(dispatch_error)?;
         }
@@ -716,6 +892,24 @@ fn dispatch_error(error: ManagedStoreError) -> ProviderError {
     }
 }
 
+fn attested_denied(proof: &crate::AttestedIdentityProof) -> ProviderError {
+    if proof.is_username() {
+        IdentityFailure::AssertionDenied.provider_error()
+    } else {
+        IdentityFailure::Invalid.provider_error()
+    }
+}
+
+fn attested_dispatch_error(
+    proof: &crate::AttestedIdentityProof,
+    error: ManagedStoreError,
+) -> ProviderError {
+    match error {
+        ManagedStoreError::AttestedIdentityDenied => attested_denied(proof),
+        other => dispatch_error(other),
+    }
+}
+
 #[cfg(test)]
 impl ManagedStore {
     /// Store tests use real agent lookups without needing a backend registry.
@@ -727,15 +921,16 @@ impl ManagedStore {
     ) -> F::Output {
         let permit = Permit::current().expect("request permit");
         assert!(Arc::ptr_eq(permit.term(), self.term()));
-        let token =
-            RequestToken::from_snapshot(Some(admission), identity).expect("eligible agent token");
+        let token = RequestToken::from_snapshot(Some(admission), identity, None)
+            .expect("eligible agent token");
         let agent = Arc::new(RequestAgent {
-            token,
+            authority: RequestAuthority::Token(Box::new(token)),
             identity: IdentityContext {
                 principal: identity.principal_id.clone(),
                 authenticated: true,
                 ..IdentityContext::anonymous()
             },
+            parsed_caveats: None,
         });
         permit.set_request_agent(Some(agent.clone()));
         let result = SELECTING.scope(Some(agent), future).await;
@@ -763,27 +958,29 @@ mod tests {
             scopes: serde_json::json!({}),
             expires_at: Some((Utc::now() + chrono::Duration::seconds(30)).to_rfc3339()),
         };
-        assert!(RequestToken::from_snapshot(None, &identity).is_none());
+        assert!(RequestToken::from_snapshot(None, &identity, None).is_none());
         // Simulate a correction before admission. The source snapshot is
         // already twenty seconds ahead of the new wall-clock reading.
         let admission = || SnapshotAdmission {
             application_id: None,
+            view_generation: 1,
             hash: "hash".into(),
             membership_until: None,
+            cached_caveats: None,
             age: Elapsed::now(),
             read_at: Utc::now() + chrono::Duration::seconds(20),
         };
-        let token = RequestToken::from_snapshot(Some(admission()), &identity).unwrap();
+        let token = RequestToken::from_snapshot(Some(admission()), &identity, None).unwrap();
         let mut expiring = admission();
         expiring.membership_until = Some(expiring.read_at + chrono::Duration::seconds(3));
-        let membership = RequestToken::from_snapshot(Some(expiring), &identity).unwrap();
+        let membership = RequestToken::from_snapshot(Some(expiring), &identity, None).unwrap();
         tokio::time::advance(Duration::from_secs(3)).await;
         assert_eq!(
             membership.check_time().unwrap_err().reason_code(),
             ReasonCode::ManagedStoreUnavailable
         );
         identity.token_class = BrokerTokenClass::Admin;
-        assert!(RequestToken::from_snapshot(Some(admission()), &identity).is_none());
+        assert!(RequestToken::from_snapshot(Some(admission()), &identity, None).is_none());
         token.check_time().unwrap();
         tokio::time::advance(Duration::from_secs(11)).await;
         assert_eq!(

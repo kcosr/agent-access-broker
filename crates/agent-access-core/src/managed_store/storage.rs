@@ -16,7 +16,7 @@ pub(super) struct Binding {
     pub(super) pending: query::PendingMutation,
     pub(super) requests: Arc<request_snapshot::Cache>,
     pub(super) touches: Arc<request_snapshot::touches::Touches>,
-    pub(super) proofs: Mutex<CredentialMaterialProofs>,
+    pub(super) proofs: Arc<Mutex<CredentialMaterialProofs>>,
     pub(super) integrity: AtomicU64,
     // True until the last possible rewrap commit is known to be ordered
     // before the next sweep, including after cancellation or a lost reply.
@@ -57,7 +57,7 @@ impl StorageScope {
                     term,
                     pending: query::PendingMutation::default(),
                     requests: Arc::default(),
-                    proofs: Mutex::default(),
+                    proofs: Arc::default(),
                     integrity: AtomicU64::new(1),
                     rewrap: tokio::sync::Mutex::new(false),
                 });

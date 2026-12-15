@@ -5,6 +5,7 @@ use super::super::{AuditRecord, SearchAuthorizationAudit, StampedAuditRecord};
 use agent_access_provider::{ResourceSelector, ScalarResourceSelector};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// The largest prepared size (record JSON plus full-text text) the SQLite
@@ -203,7 +204,7 @@ fn phase(provider_audit: Option<&Value>) -> Option<&str> {
 /// The indexed text: the curated fields below, never raw JSON keys, each
 /// distinct value once, capped at 32 KiB at a token boundary.
 fn fts_text(record: &AuditRecord) -> String {
-    let mut text = FtsText::default();
+    let mut text = FtsText::with_capacity();
     text.push(&record.principal);
     if let Some(subject) = &record.principal_subject {
         text.push(subject);
@@ -301,20 +302,26 @@ fn fts_text(record: &AuditRecord) -> String {
     text.finish()
 }
 
-#[derive(Default)]
-struct FtsText {
+struct FtsText<'a> {
     text: String,
-    seen: HashSet<String>,
+    seen: HashSet<Cow<'a, str>>,
 }
 
-impl FtsText {
+impl<'a> FtsText<'a> {
+    fn with_capacity() -> Self {
+        Self {
+            text: String::with_capacity(256),
+            seen: HashSet::with_capacity(24),
+        }
+    }
+
     fn is_full(&self) -> bool {
         self.text.len() > FTS_TEXT_MAX_BYTES
     }
 
-    fn push(&mut self, value: &str) {
+    fn push(&mut self, value: &'a str) {
         let value = value.trim();
-        if value.is_empty() || self.is_full() || !self.seen.insert(value.to_string()) {
+        if value.is_empty() || self.is_full() || !self.seen.insert(Cow::Borrowed(value)) {
             return;
         }
         if !self.text.is_empty() {
@@ -323,24 +330,44 @@ impl FtsText {
         self.text.push_str(value);
     }
 
+    fn push_owned(&mut self, value: String) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || self.is_full() {
+            return;
+        }
+        let owned = if trimmed.len() == value.len() {
+            value
+        } else {
+            trimmed.to_owned()
+        };
+        if self.seen.contains(owned.as_str()) {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        self.text.push_str(&owned);
+        self.seen.insert(Cow::Owned(owned));
+    }
+
     /// Pushes the string leaves of `value` (and number leaves when
     /// `numbers`), skipping object fields whose names end in `Sha256`.
-    fn push_leaves(&mut self, value: &Value, numbers: bool) {
+    fn push_leaves(&mut self, value: &'a Value, numbers: bool) {
         self.push_leaves_where(value, numbers, &|key| !key.ends_with("Sha256"));
     }
 
     /// Every string leaf of a captured input, whatever its object keys.
-    fn push_input_leaves(&mut self, value: &Value) {
+    fn push_input_leaves(&mut self, value: &'a Value) {
         self.push_leaves_where(value, false, &|_| true);
     }
 
-    fn push_leaves_where(&mut self, value: &Value, numbers: bool, field: &dyn Fn(&str) -> bool) {
+    fn push_leaves_where(&mut self, value: &'a Value, numbers: bool, field: &dyn Fn(&str) -> bool) {
         if self.is_full() {
             return;
         }
         match value {
             Value::String(value) => self.push(value),
-            Value::Number(number) if numbers => self.push(&number.to_string()),
+            Value::Number(number) if numbers => self.push_owned(number.to_string()),
             Value::Array(values) => {
                 for value in values {
                     self.push_leaves_where(value, numbers, field);

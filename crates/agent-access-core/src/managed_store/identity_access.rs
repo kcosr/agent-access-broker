@@ -1,6 +1,7 @@
 //! Managed attested identities. The human gate is independent of bearer inventory.
 use super::*;
 use crate::{AccessKeyTypes, AccountUsernamePolicy, ApplicationRegistration};
+use std::collections::{HashMap, HashSet};
 
 #[path = "application_key_identity.rs"]
 mod application_keys;
@@ -136,6 +137,97 @@ impl AttestedIdentityProof {
         }
     }
 
+    pub(super) fn lookup_key(&self) -> AttestedProofLookup<'_> {
+        match &self.kind {
+            AttestedIdentityKind::Username {
+                namespace,
+                username,
+                ..
+            } => AttestedProofLookup::Username {
+                namespace,
+                username,
+            },
+            AttestedIdentityKind::Fingerprint { fingerprint, .. }
+            | AttestedIdentityKind::ApplicationKey { fingerprint, .. } => {
+                AttestedProofLookup::Fingerprint(fingerprint)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn username(
+        principal_id: String,
+        gate_incarnation: String,
+        gate_version: i64,
+        read_only: bool,
+        namespace: String,
+        username: String,
+        binding_id: String,
+        binding_version: i64,
+    ) -> Self {
+        Self {
+            principal_id,
+            gate_incarnation,
+            gate_version,
+            read_only,
+            kind: AttestedIdentityKind::Username {
+                namespace,
+                username,
+                binding_id,
+                binding_version,
+            },
+        }
+    }
+
+    pub(super) fn fingerprint(
+        principal_id: String,
+        gate_incarnation: String,
+        gate_version: i64,
+        read_only: bool,
+        fingerprint: String,
+        inventory_revision: i64,
+    ) -> Self {
+        Self {
+            principal_id,
+            gate_incarnation,
+            gate_version,
+            read_only,
+            kind: AttestedIdentityKind::Fingerprint {
+                fingerprint,
+                inventory_revision,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn application_key_proof(
+        principal_id: String,
+        gate_incarnation: String,
+        gate_version: i64,
+        read_only: bool,
+        fingerprint: String,
+        key_id: String,
+        application_id: String,
+        access_id: String,
+        access_version: i64,
+        limits_digest: String,
+    ) -> Self {
+        Self {
+            principal_id,
+            gate_incarnation,
+            gate_version,
+            read_only,
+            kind: AttestedIdentityKind::ApplicationKey {
+                fingerprint,
+                key_id,
+                application_id,
+                access_id,
+                access_version,
+                limits_digest,
+            },
+        }
+    }
+
     /// Length-delimited private input for the keyed MCP session-owner digest.
     /// These bytes contain identity evidence and must never be exposed or logged.
     pub fn session_binding(&self) -> Vec<u8> {
@@ -188,6 +280,75 @@ impl AttestedIdentityProof {
         }
         bytes
     }
+}
+
+pub(super) enum AttestedProofLookup<'a> {
+    Username {
+        namespace: &'a str,
+        username: &'a str,
+    },
+    Fingerprint(&'a str),
+}
+
+/// Request-path attested identity facts shared between live lookups and the
+/// in-memory request snapshot (never carries fabricated management fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttestedRequestIdentity {
+    pub(crate) principal_id: String,
+    pub(crate) principal_kind: Option<crate::PrincipalKind>,
+    pub(crate) external_subject: Option<String>,
+    pub(crate) groups: Vec<String>,
+    pub(crate) policy_groups: Vec<String>,
+    pub(crate) proof: AttestedIdentityProof,
+    pub(crate) membership_renewal: Option<MembershipRenewalHint>,
+    pub(crate) application_key_scopes: Option<Value>,
+}
+
+impl AttestedRequestIdentity {
+    pub(crate) fn read_only(&self) -> bool {
+        self.proof.read_only()
+    }
+
+    pub(crate) fn from_resolved(resolved: ResolvedAttestedIdentity) -> Self {
+        let principal_kind = resolved.principal.principal_kind();
+        Self {
+            principal_id: resolved.principal.principal_id,
+            principal_kind,
+            external_subject: resolved.principal.external_subject,
+            groups: resolved.principal.groups,
+            policy_groups: resolved.policy_groups,
+            proof: resolved.proof,
+            membership_renewal: resolved.membership_renewal,
+            application_key_scopes: resolved.application_key_scopes,
+        }
+    }
+
+    /// Refresh scheduling and token rotation can change without changing
+    /// authority. An operation keeps the deadline from its original admission.
+    pub(crate) fn matches_admission(mut self, admitted: &Self) -> bool {
+        if self.membership_renewal != admitted.membership_renewal {
+            self.membership_renewal
+                .clone_from(&admitted.membership_renewal);
+        }
+        &self == admitted
+    }
+}
+
+pub(crate) struct AttestedSnapshotEvidence {
+    pub(crate) view_generation: u64,
+    pub(crate) read_at: DateTime<Utc>,
+    pub(crate) membership_until: Option<DateTime<Utc>>,
+    pub(crate) expires: Option<DateTime<Utc>>,
+    pub(crate) username_policy: Option<Arc<AccountUsernamePolicy>>,
+}
+
+pub(crate) struct AttestedSnapshotAdmission {
+    pub(crate) view_generation: u64,
+    pub(crate) read_at: DateTime<Utc>,
+    pub(crate) membership_until: Option<DateTime<Utc>>,
+    pub(crate) expires: Option<DateTime<Utc>>,
+    pub(crate) username_policy: Option<Arc<AccountUsernamePolicy>>,
+    pub(crate) age: crate::postgresql::ownership::Elapsed,
 }
 
 #[derive(Debug, Clone)]
@@ -252,7 +413,9 @@ impl ManagedStore {
             Ok(record)
         }
         .await;
-        tx.finish(result).await
+        tx.changing(request_snapshot::Change::Principal(principal.to_owned()))
+            .finish(result)
+            .await
     }
 
     pub async fn list_username_bindings(
@@ -324,7 +487,9 @@ impl ManagedStore {
             Ok(record)
         }
         .await;
-        tx.finish(result).await
+        tx.changing(request_snapshot::Change::Principal(principal.to_owned()))
+            .finish(result)
+            .await
     }
 
     /// Applies the requested settings with one version increment, or writes
@@ -374,7 +539,9 @@ impl ManagedStore {
             Ok((before, after))
         }
         .await;
-        tx.finish(result).await
+        tx.changing(request_snapshot::Change::Principal(principal.to_owned()))
+            .finish(result)
+            .await
     }
 
     pub async fn delete_username_binding(
@@ -401,7 +568,9 @@ impl ManagedStore {
             Ok(previous)
         }
         .await;
-        tx.finish(result).await
+        tx.changing(request_snapshot::Change::Principal(principal.to_owned()))
+            .finish(result)
+            .await
     }
 
     pub async fn resolve_username_identity(
@@ -412,6 +581,7 @@ impl ManagedStore {
         if !is_safe_identifier(namespace) || !crate::is_valid_identity_username(username) {
             return Err(ManagedStoreError::AttestedIdentityDenied);
         }
+        self.record_live_username_lookup();
         let tx = self.begin(Class::Snapshot).await?;
         let result = async {
             let (principal, proof) = resolve_username_conn(&tx, namespace, username).await?;
@@ -429,6 +599,7 @@ impl ManagedStore {
         registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
         access_key_types: &AccessKeyTypes,
     ) -> Result<ResolvedAttestedIdentity, ManagedStoreError> {
+        self.record_live_forwarded_identity_lookup();
         let policy = self.account_username_policy();
         let tx = self.begin(Class::Snapshot).await?;
         let result = async {
@@ -456,6 +627,7 @@ impl ManagedStore {
         registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
         access_key_types: &AccessKeyTypes,
     ) -> Result<ResolvedAttestedIdentity, ManagedStoreError> {
+        self.record_live_identity_revalidation();
         let policy = self.account_username_policy();
         let tx = self.begin(Class::Snapshot).await?;
         let result = async {
@@ -479,36 +651,280 @@ impl ManagedStore {
         tx.finish(result).await
     }
 
+    /// Request-path trusted username admission. Uses the published request
+    /// snapshot when clean and eligible, falling back to a live snapshot read.
+    pub(crate) async fn resolve_username_identity_for_request(
+        &self,
+        namespace: &str,
+        username: &str,
+    ) -> Result<(AttestedRequestIdentity, Option<AttestedSnapshotAdmission>), ManagedStoreError>
+    {
+        if !is_safe_identifier(namespace) || !crate::is_valid_identity_username(username) {
+            return Err(ManagedStoreError::AttestedIdentityDenied);
+        }
+        let age = crate::postgresql::ownership::Elapsed::now();
+        if let Some((identity, evidence)) =
+            request_snapshot::attested::lookup_username(self, namespace, username, false)
+                .transpose()?
+        {
+            return Ok((
+                identity,
+                Some(AttestedSnapshotAdmission {
+                    view_generation: evidence.view_generation,
+                    read_at: evidence.read_at,
+                    membership_until: evidence.membership_until,
+                    expires: evidence.expires,
+                    username_policy: evidence.username_policy,
+                    age,
+                }),
+            ));
+        }
+        let resolved = self.resolve_username_identity(namespace, username).await?;
+        Ok((AttestedRequestIdentity::from_resolved(resolved), None))
+    }
+
+    /// Request-path forwarded fingerprint admission (identity tokens and
+    /// Broker-tools application keys). Uses the published request snapshot
+    /// when clean and eligible, falling back to a live snapshot read.
+    pub(crate) async fn resolve_identity_fingerprint_for_request(
+        &self,
+        fingerprint: &str,
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> Result<(AttestedRequestIdentity, Option<AttestedSnapshotAdmission>), ManagedStoreError>
+    {
+        let age = crate::postgresql::ownership::Elapsed::now();
+        if let Some((identity, evidence)) = request_snapshot::attested::lookup_fingerprint(
+            self,
+            fingerprint,
+            registration,
+            access_key_types,
+            false,
+        )
+        .transpose()?
+        {
+            return Ok((
+                identity,
+                Some(AttestedSnapshotAdmission {
+                    view_generation: evidence.view_generation,
+                    read_at: evidence.read_at,
+                    membership_until: evidence.membership_until,
+                    expires: evidence.expires,
+                    username_policy: evidence.username_policy,
+                    age,
+                }),
+            ));
+        }
+        let resolved = self
+            .resolve_identity_fingerprint_with_proof(fingerprint, registration, access_key_types)
+            .await?;
+        Ok((AttestedRequestIdentity::from_resolved(resolved), None))
+    }
+
+    /// Request-path atomic revalidation of a previously issued attested proof.
+    pub(crate) async fn revalidate_attested_identity_for_request(
+        &self,
+        expected: &AttestedIdentityProof,
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> Result<(AttestedRequestIdentity, Option<AttestedSnapshotAdmission>), ManagedStoreError>
+    {
+        let age = crate::postgresql::ownership::Elapsed::now();
+        if let Some((identity, evidence)) = request_snapshot::attested::lookup_proof(
+            self,
+            expected,
+            registration,
+            access_key_types,
+            true,
+        )
+        .transpose()?
+        {
+            return Ok((
+                identity,
+                Some(AttestedSnapshotAdmission {
+                    view_generation: evidence.view_generation,
+                    read_at: evidence.read_at,
+                    membership_until: evidence.membership_until,
+                    expires: evidence.expires,
+                    username_policy: evidence.username_policy,
+                    age,
+                }),
+            ));
+        }
+        let resolved = self
+            .revalidate_attested_identity(expected, registration, access_key_types)
+            .await?;
+        Ok((AttestedRequestIdentity::from_resolved(resolved), None))
+    }
+
+    /// Dispatch-time proof recheck for an admitted attested identity.
+    #[cfg(test)]
+    pub(crate) async fn recheck_attested_identity(
+        &self,
+        expected: &AttestedIdentityProof,
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> Result<AttestedRequestIdentity, ManagedStoreError> {
+        if let Some((identity, _)) = request_snapshot::attested::lookup_proof(
+            self,
+            expected,
+            registration,
+            access_key_types,
+            true,
+        )
+        .transpose()?
+        {
+            return Ok(identity);
+        }
+        let resolved = self
+            .revalidate_attested_identity(expected, registration, access_key_types)
+            .await?;
+        Ok(AttestedRequestIdentity::from_resolved(resolved))
+    }
+
+    /// Operation-scoped dispatch-time recheck for an admitted snapshot attested
+    /// identity. Uses an O(1) generation + dirty-set + policy + deadline check
+    /// on an unchanged view, falling back across reloads to full snapshot
+    /// comparison and to live PostgreSQL on any miss or dirty principal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn recheck_admitted_attested_identity(
+        &self,
+        view_generation: u64,
+        expected: &AttestedIdentityProof,
+        admitted: &AttestedRequestIdentity,
+        expires: Option<DateTime<Utc>>,
+        membership_until: Option<DateTime<Utc>>,
+        username_policy: Option<&Arc<AccountUsernamePolicy>>,
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> Result<bool, ManagedStoreError> {
+        if let Some(matched) = request_snapshot::attested::recheck_admitted(
+            self,
+            view_generation,
+            expected,
+            admitted,
+            expires,
+            membership_until,
+            username_policy,
+            registration,
+            access_key_types,
+        )
+        .transpose()?
+        {
+            return Ok(matched);
+        }
+        let resolved = self
+            .revalidate_attested_identity(expected, registration, access_key_types)
+            .await?;
+        Ok(AttestedRequestIdentity::from_resolved(resolved).matches_admission(admitted))
+    }
+
+    /// Proof of current registration specific to the admitted attested proof
+    /// and its account/group/scope projections.
+    #[cfg(test)]
+    pub(crate) fn snapshot_attested_matches(
+        &self,
+        expected: &AttestedIdentityProof,
+        admitted: &AttestedRequestIdentity,
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> bool {
+        request_snapshot::attested::lookup_proof(
+            self,
+            expected,
+            registration,
+            access_key_types,
+            true,
+        )
+        .is_some_and(|result| result.is_ok_and(|(current, _)| current.matches_admission(admitted)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn snapshot_attested_matches_admitted(
+        &self,
+        view_generation: u64,
+        expected: &AttestedIdentityProof,
+        admitted: &AttestedRequestIdentity,
+        expires: Option<DateTime<Utc>>,
+        membership_until: Option<DateTime<Utc>>,
+        username_policy: Option<&Arc<AccountUsernamePolicy>>,
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> bool {
+        matches!(
+            request_snapshot::attested::recheck_admitted(
+                self,
+                view_generation,
+                expected,
+                admitted,
+                expires,
+                membership_until,
+                username_policy,
+                registration,
+                access_key_types,
+            ),
+            Some(Ok(true))
+        )
+    }
+
     /// One authoritative read snapshot for a caller-bounded cleanup batch.
     /// Unavailability/corruption is an error, never evidence that a session is stale.
+    /// When every proof in the batch is clean and valid under a single unchanged
+    /// request-snapshot generation, answers the entire batch in memory; if any
+    /// proof is dirty, stale, unknown, ineligible, or the snapshot generation
+    /// advances mid-batch, falls back atomically to one set-based live snapshot
+    /// transaction for the whole batch.
     pub async fn batch_proof_current(
         &self,
         proofs: &[AttestedIdentityProof],
         registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
         access_key_types: &AccessKeyTypes,
     ) -> Result<Vec<bool>, ManagedStoreError> {
+        let (current, _) = self
+            .batch_proof_current_counted(proofs, registration, access_key_types)
+            .await?;
+        Ok(current)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn batch_proof_current_with_query_count(
+        &self,
+        proofs: &[AttestedIdentityProof],
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> Result<(Vec<bool>, usize), ManagedStoreError> {
+        self.batch_proof_current_counted(proofs, registration, access_key_types)
+            .await
+    }
+
+    async fn batch_proof_current_counted(
+        &self,
+        proofs: &[AttestedIdentityProof],
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> Result<(Vec<bool>, usize), ManagedStoreError> {
+        if proofs.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if let Some(all_current) = request_snapshot::attested::lookup_batch_current(
+            self,
+            proofs,
+            registration,
+            access_key_types,
+        ) {
+            return Ok((all_current, 0));
+        }
+        self.record_live_identity_revalidation();
         let policy = self.account_username_policy();
         let tx = self.begin(Class::Snapshot).await?;
-        let result = async {
-            let mut current = Vec::with_capacity(proofs.len());
-            for expected in proofs {
-                match resolve_proof_conn(
-                    self.microsoft_directory,
-                    &tx,
-                    expected,
-                    &policy,
-                    registration,
-                    access_key_types,
-                )
-                .await
-                {
-                    Ok((_, proof, _)) => current.push(proof == *expected),
-                    Err(ManagedStoreError::AttestedIdentityDenied) => current.push(false),
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(current)
-        }
+        let result = resolve_batch_proofs_conn(
+            self.microsoft_directory,
+            &tx,
+            proofs,
+            &policy,
+            registration,
+            access_key_types,
+        )
         .await;
         tx.finish(result).await
     }
@@ -788,6 +1204,249 @@ async fn resolve_proof_conn(
             .await
         }
     }
+}
+
+struct BatchUsernameRow {
+    binding_id: String,
+    principal_id: String,
+    namespace: String,
+    username: String,
+    enabled: bool,
+    read_only: bool,
+    binding_version: i64,
+    p_id: Option<String>,
+    p_kind: Option<String>,
+    p_status: Option<String>,
+    gate_incarnation: Option<String>,
+    gate_paused: Option<bool>,
+    gate_version: Option<i64>,
+}
+
+struct BatchIdentityTokenRow {
+    fingerprint: String,
+    principal_id: String,
+    inventory_revision: i64,
+    enabled: bool,
+    read_only: bool,
+    p_id: Option<String>,
+    p_kind: Option<String>,
+    p_status: Option<String>,
+    gate_incarnation: Option<String>,
+    gate_paused: Option<bool>,
+    gate_version: Option<i64>,
+}
+
+/// Set-based live verification of a caller-bounded batch of attested proofs
+/// inside one `REPEATABLE READ READ ONLY` transaction. Keeps PostgreSQL round
+/// trips constant (1 for username-only batches, 1–2 for identity-token-only
+/// batches, at most 5 for mixed username + identity-token + application-key
+/// batches) so a single stale or dirty proof in a 64-session cleanup batch
+/// cannot exhaust the transaction deadline under WAN RTT.
+async fn resolve_batch_proofs_conn(
+    directory_on: bool,
+    conn: &Session,
+    proofs: &[AttestedIdentityProof],
+    policy: &AccountUsernamePolicy,
+    registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+    access_key_types: &AccessKeyTypes,
+) -> Result<(Vec<bool>, usize), ManagedStoreError> {
+    let mut username_seen = HashSet::new();
+    let mut namespaces = Vec::new();
+    let mut usernames = Vec::new();
+    let mut fp_seen = HashSet::new();
+    let mut fingerprints = Vec::new();
+
+    for expected in proofs {
+        match &expected.kind {
+            AttestedIdentityKind::Username {
+                namespace,
+                username,
+                ..
+            } => {
+                if username_seen.insert((namespace.as_str(), username.as_str())) {
+                    namespaces.push(namespace.clone());
+                    usernames.push(username.clone());
+                }
+            }
+            AttestedIdentityKind::Fingerprint { fingerprint, .. }
+            | AttestedIdentityKind::ApplicationKey { fingerprint, .. } => {
+                if fp_seen.insert(fingerprint.as_str()) {
+                    fingerprints.push(fingerprint.clone());
+                }
+            }
+        }
+    }
+
+    let mut queries = 0usize;
+    let mut username_proofs: HashMap<(String, String), AttestedIdentityProof> = HashMap::new();
+    if !namespaces.is_empty() {
+        let rows = collect_rows(
+            conn.fetch(
+                "SELECT b.binding_id, b.principal_id, b.namespace, b.username, b.enabled,
+                        b.read_only, b.version,
+                        p.principal_id, p.kind, p.status,
+                        g.incarnation, g.paused, g.version
+                   FROM unnest($1::text[], $2::text[]) AS req(namespace, username)
+                   JOIN main.principal_username_bindings b
+                     ON b.namespace = req.namespace AND b.username = req.username
+                   LEFT JOIN main.principals p ON p.principal_id = b.principal_id
+                   LEFT JOIN main.principal_identity_access g ON g.principal_id = b.principal_id",
+                bind![namespaces, usernames],
+                |row| {
+                    Ok(BatchUsernameRow {
+                        binding_id: row.get(0)?,
+                        principal_id: row.get(1)?,
+                        namespace: row.get(2)?,
+                        username: row.get(3)?,
+                        enabled: row.get(4)?,
+                        read_only: row.get(5)?,
+                        binding_version: row.get(6)?,
+                        p_id: row.get(7)?,
+                        p_kind: row.get(8)?,
+                        p_status: row.get(9)?,
+                        gate_incarnation: row.get(10)?,
+                        gate_paused: row.get(11)?,
+                        gate_version: row.get(12)?,
+                    })
+                },
+            )
+            .await
+            .map_err(sql_unavailable)?,
+        )?;
+        queries += 1;
+        for row in rows {
+            if !row.enabled {
+                continue;
+            }
+            if row.p_id.is_none() || row.p_kind.as_deref() != Some("user") {
+                continue;
+            }
+            let Some(incarnation) = row.gate_incarnation else {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "human identity access gate is missing".into(),
+                ));
+            };
+            let (Some(paused), Some(gate_version)) = (row.gate_paused, row.gate_version) else {
+                return Err(ManagedStoreError::StorageFailure);
+            };
+            if row.p_status.as_deref() != Some("active") || paused {
+                continue;
+            }
+            let proof = AttestedIdentityProof::username(
+                row.principal_id,
+                incarnation,
+                gate_version,
+                row.read_only,
+                row.namespace.clone(),
+                row.username.clone(),
+                row.binding_id,
+                row.binding_version,
+            );
+            username_proofs.insert((row.namespace, row.username), proof);
+        }
+    }
+
+    let mut fingerprint_proofs: HashMap<String, AttestedIdentityProof> = HashMap::new();
+    if !fingerprints.is_empty() {
+        let rows = collect_rows(
+            conn.fetch(
+                "SELECT t.fingerprint, t.principal_id, t.revision, t.enabled, t.read_only,
+                        p.principal_id, p.kind, p.status,
+                        g.incarnation, g.paused, g.version
+                   FROM main.principal_identity_tokens t
+                   LEFT JOIN main.principals p ON p.principal_id = t.principal_id
+                   LEFT JOIN main.principal_identity_access g ON g.principal_id = t.principal_id
+                  WHERE t.fingerprint = ANY($1::text[])",
+                bind![fingerprints],
+                |row| {
+                    Ok(BatchIdentityTokenRow {
+                        fingerprint: row.get(0)?,
+                        principal_id: row.get(1)?,
+                        inventory_revision: row.get(2)?,
+                        enabled: row.get(3)?,
+                        read_only: row.get(4)?,
+                        p_id: row.get(5)?,
+                        p_kind: row.get(6)?,
+                        p_status: row.get(7)?,
+                        gate_incarnation: row.get(8)?,
+                        gate_paused: row.get(9)?,
+                        gate_version: row.get(10)?,
+                    })
+                },
+            )
+            .await
+            .map_err(sql_unavailable)?,
+        )?;
+        queries += 1;
+        let mut shadowed = HashSet::with_capacity(rows.len());
+        for row in rows {
+            // Any identity-token row (even disabled) shadows application keys.
+            shadowed.insert(row.fingerprint.clone());
+            if !row.enabled {
+                continue;
+            }
+            if row.p_id.is_none() || row.p_kind.as_deref() != Some("user") {
+                continue;
+            }
+            let Some(incarnation) = row.gate_incarnation else {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "human identity access gate is missing".into(),
+                ));
+            };
+            let (Some(paused), Some(gate_version)) = (row.gate_paused, row.gate_version) else {
+                return Err(ManagedStoreError::StorageFailure);
+            };
+            if row.p_status.as_deref() != Some("active") || paused {
+                continue;
+            }
+            let proof = AttestedIdentityProof::fingerprint(
+                row.principal_id,
+                incarnation,
+                gate_version,
+                row.read_only,
+                row.fingerprint.clone(),
+                row.inventory_revision,
+            );
+            fingerprint_proofs.insert(row.fingerprint, proof);
+        }
+
+        let unshadowed = fingerprints
+            .into_iter()
+            .filter(|fp| !shadowed.contains(fp))
+            .collect::<Vec<_>>();
+        if !unshadowed.is_empty() {
+            let (app_proofs, app_queries) = access_keys::resolve_application_key_proofs_batch(
+                directory_on,
+                conn,
+                &unshadowed,
+                policy,
+                registration,
+                access_key_types,
+            )
+            .await?;
+            queries += app_queries;
+            fingerprint_proofs.extend(app_proofs);
+        }
+    }
+
+    let mut current = Vec::with_capacity(proofs.len());
+    for expected in proofs {
+        let matched = match &expected.kind {
+            AttestedIdentityKind::Username {
+                namespace,
+                username,
+                ..
+            } => username_proofs
+                .get(&(namespace.clone(), username.clone()))
+                .is_some_and(|actual| actual == expected),
+            AttestedIdentityKind::Fingerprint { fingerprint, .. }
+            | AttestedIdentityKind::ApplicationKey { fingerprint, .. } => fingerprint_proofs
+                .get(fingerprint)
+                .is_some_and(|actual| actual == expected),
+        };
+        current.push(matched);
+    }
+    Ok((current, queries))
 }
 
 async fn with_membership(

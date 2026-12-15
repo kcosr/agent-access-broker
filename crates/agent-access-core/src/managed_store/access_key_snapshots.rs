@@ -77,6 +77,7 @@ impl ManagedStore {
         registration: &(dyn Fn(&str) -> Option<crate::ApplicationRegistration> + Sync),
         raw_token: &str,
     ) -> Result<(ResolutionStamp, AccessKeyResolution), ManagedStoreError> {
+        self.record_live_access_key_resolution();
         let policy = self.account_username_policy();
         let tx = self.begin(Class::Snapshot).await?;
         let result = async {

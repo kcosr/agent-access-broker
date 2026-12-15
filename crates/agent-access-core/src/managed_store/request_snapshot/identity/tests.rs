@@ -178,14 +178,14 @@ async fn clean_hit_checks_original_offset_and_elapsed_expiry_after_loading() {
     assert_eq!(live.expires_at, Some(stored));
     // Model a corrected wall clock. Elapsed time sees expiry first.
     {
-        let mut state = store.binding.requests.state.lock().unwrap();
+        let mut state = store.binding.requests.state.write().unwrap();
         let records = &mut state.view.as_mut().unwrap().records;
         Arc::get_mut(records).unwrap().origin = deadline - Duration::seconds(20);
     }
     let (_, checked_at) = store.recheck_broker_token("local").await.unwrap();
     assert!(checked_at.unwrap().read_at >= deadline - Duration::seconds(20));
     {
-        let mut state = store.binding.requests.state.lock().unwrap();
+        let mut state = store.binding.requests.state.write().unwrap();
         let records = &mut state.view.as_mut().unwrap().records;
         Arc::get_mut(records).unwrap().origin = deadline;
     }
@@ -208,7 +208,7 @@ fn instant(raw: &str) -> DateTime<Utc> {
 fn advance_to(store: &ManagedStore, raw: &str) {
     // Advance the snapshot's elapsed-time floor without advancing the host
     // clock, simulating a backwards clock step before another dispatch.
-    let mut state = store.binding.requests.state.lock().unwrap();
+    let mut state = store.binding.requests.state.write().unwrap();
     let records = &mut state.view.as_mut().unwrap().records;
     Arc::get_mut(records).unwrap().origin = instant(raw);
 }
@@ -450,4 +450,113 @@ async fn membership_renewal_schedule_updates_do_not_change_authority() {
         assert!(identity.membership_renewal.is_none());
         assert_eq!(identity.groups, ["manual"]);
     }
+}
+
+#[tokio::test]
+async fn recheck_admitted_token_fast_path_cached_caveats_and_reload_fallback() {
+    let store = microsoft().await;
+    let (admitted, timing) = lookup(&store, "bound").unwrap().unwrap();
+    let caveats = timing
+        .cached_caveats
+        .as_ref()
+        .expect("normal token caches parsed caveats");
+    assert!(caveats.caveats.read_only);
+    let expires = admitted
+        .expires_at
+        .as_deref()
+        .map(|raw| DateTime::parse_from_rfc3339(raw).unwrap().to_utc());
+
+    // 1. Same-generation O(1) recheck succeeds with zero live queries.
+    let before = store.request_snapshot_metrics();
+    assert!(
+        store
+            .recheck_admitted_broker_token(
+                timing.view_generation,
+                "bound",
+                &admitted,
+                expires,
+                timing.membership_until,
+            )
+            .await
+            .unwrap()
+    );
+    let after_fast = store.request_snapshot_metrics();
+    assert_eq!(
+        after_fast.identity_recheck_hits,
+        before.identity_recheck_hits + 1
+    );
+    assert_eq!(after_fast.live_token_lookups, before.live_token_lookups);
+
+    // 2. Clean reload bumps view_generation: transitions smoothly to full snapshot
+    //    lookup without incrementing fallback_view_changed or live lookups.
+    store.refresh_request_snapshot().await.unwrap();
+    let before_reload = store.request_snapshot_metrics();
+    assert!(
+        store
+            .recheck_admitted_broker_token(
+                timing.view_generation,
+                "bound",
+                &admitted,
+                expires,
+                timing.membership_until,
+            )
+            .await
+            .unwrap()
+    );
+    let after_reload = store.request_snapshot_metrics();
+    assert_eq!(
+        after_reload.identity_recheck_hits,
+        before_reload.identity_recheck_hits + 1
+    );
+    assert_eq!(
+        after_reload.fallback_view_changed,
+        before_reload.fallback_view_changed
+    );
+    assert_eq!(
+        after_reload.live_token_lookups,
+        before_reload.live_token_lookups
+    );
+
+    // 3. Monotonic expiry on the same clean generation denies directly without live read.
+    let (_, timing2) = lookup(&store, "bound").unwrap().unwrap();
+    let past = Some(timing2.read_at - chrono::Duration::seconds(1));
+    let before_exp = store.request_snapshot_metrics();
+    assert!(matches!(
+        store
+            .recheck_admitted_broker_token(
+                timing2.view_generation,
+                "bound",
+                &admitted,
+                past,
+                timing2.membership_until,
+            )
+            .await,
+        Err(ManagedStoreError::BrokerTokenExpired)
+    ));
+    assert_eq!(
+        store.request_snapshot_metrics().live_token_lookups,
+        before_exp.live_token_lookups
+    );
+
+    // 4. Oversized (> 4096 bytes) scopes_json parses on demand without populating cached_caveats.
+    let padding: Vec<String> = (0..300)
+        .map(|i| format!("svc-{i:04}-padding-long"))
+        .collect();
+    let big_scopes = serde_json::json!({
+        "readOnly": true,
+        "allowedExecutionContexts": ["default"],
+        "allowedServices": padding,
+    })
+    .to_string();
+    assert!(big_scopes.len() > MAX_CACHED_SCOPES_BYTES);
+    let db = store.pg_client().await;
+    db.execute(
+        "UPDATE main.broker_tokens SET scopes_json = $1 WHERE token_hash = 'bound'",
+        &[&big_scopes],
+    )
+    .await
+    .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    let (_, big_timing) = lookup(&store, "bound").unwrap().unwrap();
+    assert!(big_timing.cached_caveats.is_none());
 }

@@ -13,8 +13,14 @@ async fn mcp_application_binding_ignores_last_use_and_access_metadata() {
     change(
         &tx,
         "UPDATE main.application_access SET last_used_at='t1',connected_at='t1',
-           version=version+1,updated_at='t1',read_only=1",
+           updated_at='t1'",
         0,
+    )
+    .await;
+    change(
+        &tx,
+        "UPDATE main.application_access SET version=version+1,read_only=1",
+        1,
     )
     .await;
     rejected(
@@ -112,7 +118,7 @@ async fn oauth_registration_and_slot_edits_track_rejection_renewal_and_rewrap() 
         change(&tx, sql, 1).await;
     }
     change(&tx, "UPDATE main.oauth_slots SET updated_at='t1'", 0).await;
-    change(&tx, "DELETE FROM main.principals", 2).await;
+    change(&tx, "DELETE FROM main.principals", 4).await;
     tx.rollback().await.unwrap();
 }
 

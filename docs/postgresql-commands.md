@@ -45,15 +45,17 @@ settings apply and an aborted transaction that has lost its local settings.
 Check effective values on the actual route, including an import rehearsal.
 A local client timeout cannot immediately release a remote backend's locks.
 
-Budget up to **14 simultaneous database connections per Broker**. Each
-process has eight data connections and one each for ownership control,
-snapshot export, integrity checks, standby offers and request snapshot
+Budget up to **14 simultaneous database connections per Broker** at the
+default `[postgresql].max_data_connections = 8` (or `max_data_connections + 6`
+when tuned, up to 64 data connections). Each
+process has its ordinary data pool plus one connection each for ownership
+control, snapshot export, integrity checks, standby offers and request snapshot
 loading. A fresh connection
 probe can temporarily add one. Pools open on demand. A standby normally
 uses fewer connections and can retain idle ones after it stops serving.
 Allow for all candidates, replacement connections during outages, service
 rollouts and independent administrative commands. For example, budget
-28 connections for two Brokers before adding that extra capacity.
+28 connections for two Brokers at the default setting before adding that extra capacity.
 
 Add these sections to the complete Broker configuration. The
 [production sample](../agent-access-broker.production.sample.toml) includes
@@ -77,9 +79,9 @@ password_file = "/run/broker/database/password"
 request_snapshot_poll_interval = "5s"
 ```
 
-The [request snapshot interval](availability.md#refresh-and-size) is a
-local setting. Changing it requires a restart on that host. Candidates can
-use different intervals under one shared approval.
+The [request snapshot interval](availability.md#refresh-and-size) and
+`max_data_connections` are local settings. Changing either requires a restart
+on that host. Candidates can use different local values under one shared approval.
 
 Specify one hostname or IP address and separate database and user names.
 The port defaults to 5432. Broker rejects connection strings, inline
@@ -95,9 +97,12 @@ policy.
   The server's authentication rule determines whether it checks the
   certificate, a password or both. Check the role mapping with that rule.
 - Use `password_file` when password authentication is needed. Broker
-  removes one final LF or CRLF and preserves spaces. It rereads credentials
-  and trust files for every physical connection. During rotation, check a
-  new connection with `store verify` under the service identity.
+  removes one final LF or CRLF and preserves spaces. It rereads explicit
+  credential and trust files (`password_file`, `ca_file`, `client_cert_file`
+  and `client_key_file`) for every physical connection; when `ca_file` is
+  omitted, cleanly loaded platform roots are cached in-process for up to five
+  minutes (or until `SSL_CERT_FILE` / `SSL_CERT_DIR` changes). During rotation,
+  check a new connection with `store verify` under the service identity.
 - Limit password files to 64 KiB including any line ending. At least one
   password byte must remain. PEM private keys may be at most 1 MiB. The CA
   and client certificate files may each be at most 4 MiB. On Unix, use
@@ -286,33 +291,34 @@ before restoring access.
 ## Migrate or approve a stopped installation
 
 Back up the [database and required keys](database.md#backup-and-recovery).
-Stop all processes and disable restarts for the change. Apply only a
-supported schema progression.
+Stop all processes and disable restarts for the change.
 
 ```sh
 agent-access-broker store migrate
 ```
 
 Run this command as the schema owner with the original deployment ID.
-It verifies an existing current installation or upgrades a verified
-`001_managed_postgresql` or `002_request_snapshot_revision` installation
-to `003_request_snapshot_coverage`. Fresh initialization and SQLite
-import install all three records. The command
-refuses an uninitialized, unrecognized, incomplete, active or pending
-deployment. After an interrupted run, check the reported schema before
-proceeding.
+With the current `001_managed_postgresql` baseline, `store migrate` verifies
+an existing stopped installation without modifying the schema or snapshot
+revision. Fresh initialization and SQLite import install `001_managed_postgresql`
+directly, including `main.request_snapshot_revision` (with per-domain revision
+counters), the covered statement triggers, and the partial active-token index
+on `main.broker_tokens`. The command refuses an uninitialized, unrecognized,
+incomplete, active or pending deployment. After an interrupted run, check
+the reported schema before proceeding.
 
-This upgrade needs a maintenance window. Migration `002` adds a revision
-table and triggers. Migration `003` expands trigger coverage while keeping
-the revision row, business rows and existing deployment approval. Apply service-role grants to the new objects as well. In
-particular, the trigger functions need the writer to have `SELECT` and
-`UPDATE (revision, tag)` on `main.request_snapshot_revision`. Verify
-function execution rights and default privileges if the schema owner and
-service account differ.
+Ensure service-role grants cover the schema objects when the schema owner and
+service account differ. In particular, the trigger functions need the writer
+to have `SELECT` on `main.request_snapshot_revision` (including `singleton`)
+and `UPDATE` on `revision`, `tag`, `identities_revision`, `attested_revision`,
+`oauth_revision`, `imports_revision`, `resources_revision`,
+`credentials_revision`, and `limits_revision`, along with function execution
+rights and appropriate default privileges.
 
-The earlier executable cannot serve the upgraded schema. For a change
-from either earlier schema to this build, follow the stopped approval procedure below
-with the next configuration revision, even if the only change is the
+For an incompatible executable upgrade or a restart-only managed settings
+change (outside a [compatible patch rollout](#roll-out-a-compatible-patch) or
+an online reloadable settings change), follow the stopped approval procedure
+below with the next configuration revision, even if the only change is the
 executable. Use the new binary on every candidate. Rollback requires the
 pre-upgrade backup, matching files and earlier binary. Keep starts disabled
 until verification and approval succeed.

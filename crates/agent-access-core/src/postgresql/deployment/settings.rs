@@ -591,6 +591,8 @@ initial_password = "PRIVATE_BOOTSTRAP"
             .unwrap()
             .request_snapshot_poll_interval = std::time::Duration::from_secs(60);
         assert_eq!(baseline, local(&config));
+        config.postgresql.as_mut().unwrap().max_data_connections = 24;
+        assert_eq!(baseline, local(&config));
         assert!(
             !shared_settings(&config)
                 .unwrap()

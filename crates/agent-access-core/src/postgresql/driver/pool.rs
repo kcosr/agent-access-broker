@@ -85,13 +85,21 @@ fn build(factory: Factory, size: usize, wait: Duration) -> Pool<Factory> {
 
 impl Pools {
     pub(super) fn new(config: &PostgresqlConfig) -> Self {
+        let data_size = usize::from(config.max_data_connections).clamp(
+            usize::from(super::super::config::MIN_DATA_CONNECTIONS),
+            usize::from(super::super::config::MAX_DATA_CONNECTIONS),
+        );
+        // Keep the default 3 concurrent dials for <= 8 connections and scale
+        // smoothly up to 8 for larger data pools so failover recovery does not
+        // serialize behind 3 handshakes without stampeding PostgreSQL.
+        let dial_permits = data_size.div_ceil(3).clamp(3, 8);
         let shared = Factory {
             config: Arc::new(config.clone()),
             epoch: Arc::new(AtomicU64::new(0)),
-            connecting: Arc::new(Semaphore::new(3)),
+            connecting: Arc::new(Semaphore::new(dial_permits)),
         };
         Self {
-            data: build(shared.clone(), 8, CHECKOUT),
+            data: build(shared.clone(), data_size, CHECKOUT),
             // Keep a connection and a replacement permit out of the data queue.
             // A renewal waiting behind control work can use its remaining
             // overall budget. checkout() enforces the earlier caller deadline.
@@ -177,7 +185,7 @@ impl Pools {
         self.preload.manager().config.request_snapshot_poll_interval
     }
 
-    fn invalidate(&self, epoch: u64) {
+    pub(super) fn invalidate(&self, epoch: u64) {
         // Only the first fault of an epoch purges idle sockets. A late fault
         // on another old socket cannot tear down its replacements.
         if self

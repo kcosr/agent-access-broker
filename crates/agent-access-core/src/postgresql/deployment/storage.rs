@@ -105,6 +105,10 @@ impl DeploymentApproval {
         Self::decode(&row)
     }
 
+    pub(crate) fn decode_row(row: &tokio_postgres::Row) -> Result<Self> {
+        Self::decode(row)
+    }
+
     pub(in crate::postgresql) fn decode_authority(
         row: Option<tokio_postgres::Row>,
     ) -> Result<(Self, bool)> {

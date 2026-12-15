@@ -35,25 +35,19 @@ pub(super) async fn resolve(
         .await?
         .filter(|access| access.enabled)
         .ok_or(ManagedStoreError::AttestedIdentityDenied)?;
-    let terms = registration(&access.application_id)
-        .filter(|current| current.application_id == access.application_id)
-        .and_then(|current| current.terms)
+    let terms = access_keys::confidential_application_terms(registration, &access.application_id)
         .ok_or(ManagedStoreError::AttestedIdentityDenied)?;
     let (principal, gate) = eligible_human(conn, &record.principal_id).await?;
-    let scopes = application_access::token_scopes(&terms, access.read_only);
-    let proof = AttestedIdentityProof {
-        principal_id: record.principal_id,
-        gate_incarnation: gate.incarnation,
-        gate_version: gate.version,
-        read_only: terms.read_only || access.read_only,
-        kind: AttestedIdentityKind::ApplicationKey {
-            fingerprint: fingerprint.into(),
-            key_id: record.key_id,
-            application_id: access.application_id,
-            access_id: access.access_id,
-            access_version: access.version,
-            limits_digest: sha256_hex(scopes.to_string().as_bytes()),
-        },
-    };
+    let (scopes, proof) = access_keys::build_application_key_proof(
+        &terms,
+        record.principal_id,
+        gate.incarnation,
+        gate.version,
+        fingerprint.into(),
+        record.key_id,
+        access.access_id,
+        access.read_only,
+        access.version,
+    );
     Ok((principal, proof, Some(scopes)))
 }

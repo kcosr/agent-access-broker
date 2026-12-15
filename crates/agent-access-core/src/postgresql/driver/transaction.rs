@@ -330,6 +330,7 @@ impl Transaction {
     /// Visit a fixed preload query without buffering its result set.
     /// The visitor must bound the bytes and rows it retains. Refusal or
     /// cancellation discards this connection and ends the transaction.
+    #[cfg(test)]
     pub(crate) async fn stream<E: From<DriverError>>(
         &self,
         sql: &str,
@@ -373,6 +374,117 @@ impl Transaction {
             }
             result => self
                 .complete(lease, Action::Statement, result.map(drop))
+                .map_err(E::from),
+        }
+    }
+
+    /// Pipeline fixed preload queries in order without buffering their result
+    /// sets. Every query must return only built-in PostgreSQL column types so
+    /// row description decoding never triggers nested typeinfo queries on the
+    /// pipelined connection. The visitor receives `(query_index, row)` strictly
+    /// in query order `0..queries.len()` and must bound the bytes and rows it
+    /// retains. Any visitor refusal, server error, or cancellation seals this
+    /// transaction and discards this checkout without invalidating other pools
+    /// unless the underlying fault invalidates the pool.
+    pub(crate) async fn stream_batch<E: From<DriverError>>(
+        &self,
+        queries: &[&str],
+        mut visit: impl FnMut(usize, Row) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if self.class != Class::Preload {
+            return Err(self.reject_command().into());
+        }
+        for sql in queries {
+            if !sql::permitted(sql) {
+                return Err(self.reject_command().into());
+            }
+        }
+        let lease = self.acquire(Action::Statement, || true)?;
+        if queries.is_empty() {
+            return self
+                .complete(lease, Action::Statement, Ok(()))
+                .map_err(E::from);
+        }
+        let result = self
+            .wait(Action::Statement, async {
+                let client = lease.client();
+                let mut pending = queries
+                    .iter()
+                    .map(|sql| Box::pin(client.query_typed_raw::<&(dyn ToSql + Sync), _>(sql, [])))
+                    .collect::<Vec<_>>();
+                let mut ready: Vec<
+                    Option<std::result::Result<tokio_postgres::RowStream, tokio_postgres::Error>>,
+                > = (0..pending.len()).map(|_| None).collect();
+                // First poll sends every unnamed Parse+Bind+Describe+Execute+Sync
+                // in one pipelined burst before awaiting Query 0's RowDescription.
+                // Capture every ready result (including errors) and consume them
+                // strictly in query order 0..N so a trailing query's 25P02 error
+                // can never mask an earlier query's root failure or its pool fault.
+                std::future::poll_fn(|cx| {
+                    for (fut, slot) in pending.iter_mut().zip(ready.iter_mut()) {
+                        if let std::task::Poll::Ready(result) = fut.as_mut().poll(cx) {
+                            *slot = Some(result);
+                        }
+                    }
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                let mut batch = 0usize;
+                for (query_index, (fut, slot)) in pending.into_iter().zip(ready).enumerate() {
+                    let rows = match slot {
+                        Some(result) => result?,
+                        None => fut.await?,
+                    };
+                    let mut rows = std::pin::pin!(rows);
+                    while let Some(row) = rows.try_next().await? {
+                        if let Err(error) = visit(query_index, row) {
+                            return Ok(Some(error));
+                        }
+                        // Buffered rows may never return Pending. Give timers
+                        // and lease renewal a turn even on a single worker.
+                        batch += 1;
+                        if batch == 256 {
+                            batch = 0;
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+                Ok(None)
+            })
+            .await;
+        match result {
+            Ok(Some(error)) => {
+                // Remaining pipelined queries or rows may still be in flight.
+                // Close only this read-only checkout instead of queuing a
+                // ROLLBACK behind unread responses.
+                self.state.lock().expect("transaction state").sealed = true;
+                drop(lease);
+                Err(error)
+            }
+            Err(error) => {
+                // A SQL error on an earlier pipelined query leaves trailing
+                // queries in flight on this socket. Seal the transaction,
+                // latch the first error, and discard only this checkout unless
+                // the fault itself invalidates the pool.
+                let mut state = self.state.lock().expect("transaction state");
+                let was_sealed = state.sealed;
+                state.sealed = true;
+                let effective = if was_sealed {
+                    state.error.clone().unwrap_or(error)
+                } else {
+                    state.error.get_or_insert(error.clone());
+                    error
+                };
+                drop(state);
+                if effective.invalidates_pool() {
+                    lease.invalidate();
+                } else {
+                    drop(lease);
+                }
+                Err(effective.into())
+            }
+            Ok(None) => self
+                .complete(lease, Action::Statement, Ok(()))
                 .map_err(E::from),
         }
     }

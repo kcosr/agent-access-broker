@@ -762,6 +762,13 @@ CREATE UNIQUE INDEX idx_application_grants_confidential_access
     ON main.application_grants (access_id)
     WHERE rotates = 0;
 
+CREATE INDEX idx_broker_tokens_active_agent_invoke
+    ON main.broker_tokens (expires_at, principal_id)
+    WHERE token_class = 'agent_invoke'
+      AND revoked_at IS NULL
+      AND paused_at IS NULL
+      AND paused_by IS NULL;
+
 CREATE INDEX idx_broker_tokens_application_access
     ON main.broker_tokens (application_access_id)
     WHERE application_access_id IS NOT NULL;

@@ -530,7 +530,7 @@ async fn selected_material_checks_snapshot_time_when_wall_time_still_allows_it()
                         .unwrap();
                     assert!(f.store.snapshot_fence_current(&fence).unwrap());
                     {
-                        let mut state = f.store.binding.requests.state.lock().unwrap();
+                        let mut state = f.store.binding.requests.state.write().unwrap();
                         let records = &mut state.view.as_mut().unwrap().records;
                         Arc::get_mut(records).unwrap().origin = deadline;
                     }

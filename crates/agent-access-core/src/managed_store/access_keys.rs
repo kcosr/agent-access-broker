@@ -10,6 +10,7 @@ use crate::{
     ACCESS_KEY_MAX_TYPES, AccessKeyLifetime, AccessKeyTypes, AccountUsernamePolicy,
     ApplicationClientType, is_valid_execution_context_value, parse_access_key_lifetime,
 };
+use std::collections::HashMap;
 
 /// Every access key starts with this; 43 unpadded base64url characters of
 /// 32 random bytes follow.
@@ -1477,6 +1478,8 @@ struct KeyAccount {
     name: Option<AccountUsernameRecord>,
     owner: Owner,
     paused: Option<bool>,
+    gate_incarnation: Option<String>,
+    gate_version: Option<i64>,
     groups: Vec<String>,
     setting: PrincipalAccessKeyTypes,
     inherited: Vec<String>,
@@ -1505,7 +1508,7 @@ async fn key_accounts(
                        WHERE principal_id=p.principal_id AND decision='allow'),
                 ARRAY(SELECT access_key_type FROM main.principal_access_key_types
                        WHERE principal_id=p.principal_id AND decision='deny'),
-                held.inherited
+                held.inherited, gate.incarnation, gate.version
            FROM main.principals p
            LEFT JOIN (SELECT {names} FROM main.account_usernames) n
                   ON n.principal_id=p.principal_id
@@ -1539,6 +1542,8 @@ async fn key_accounts(
                     active: row.get::<String>(11)? == "active",
                 },
                 paused: row.get(12)?,
+                gate_incarnation: row.get(17)?,
+                gate_version: row.get(18)?,
                 groups: row.get(13)?,
                 setting,
                 inherited: row.get(16)?,
@@ -1548,25 +1553,38 @@ async fn key_accounts(
     Ok(accounts)
 }
 
+/// Shared pure-Rust predicate resolving a confidential application's active terms.
+pub(super) fn confidential_application_terms(
+    registration: &(dyn Fn(&str) -> Option<crate::ApplicationRegistration> + Sync),
+    application_id: &str,
+) -> Option<crate::ApplicationAccessTerms> {
+    registration(application_id)
+        .filter(|current| {
+            current.application_id == application_id
+                && current.client_type == ApplicationClientType::Confidential
+        })
+        .and_then(|current| current.terms)
+}
+
 /// What a resolution decides about one access key type a key carries.
-struct CarriedType<'a> {
-    id: &'a str,
+pub(super) struct CarriedType<'a> {
+    pub(super) id: &'a str,
     /// The type as the current configuration defines it, when it does.
-    configured: Option<&'a crate::AccessKeyType>,
+    pub(super) configured: Option<&'a crate::AccessKeyType>,
     /// Whether the current configuration and owner's settings permit the type.
-    eligible: bool,
+    pub(super) eligible: bool,
     /// Until when a resolution returns the type for the key: the earlier of
     /// the key's expiry and its mint time plus the type's current maximum
     /// lifetime. `None` means no deadline for an eligible type.
-    valid_until: Option<DateTime<Utc>>,
+    pub(super) valid_until: Option<DateTime<Utc>>,
     /// Whether the type lasts as long as the key does: its current maximum
     /// lifetime does not end before the key expires.
-    outlasts_key: bool,
+    pub(super) outlasts_key: bool,
 }
 
 impl CarriedType<'_> {
     /// Whether a resolution at `now` returns the type.
-    fn resolves_at(&self, now: DateTime<Utc>) -> bool {
+    pub(super) fn resolves_at(&self, now: DateTime<Utc>) -> bool {
         self.eligible && self.valid_until.is_none_or(|valid_until| valid_until > now)
     }
 
@@ -1576,6 +1594,119 @@ impl CarriedType<'_> {
     fn held_at(&self, now: DateTime<Utc>) -> bool {
         self.eligible && (self.resolves_at(now) || self.outlasts_key)
     }
+}
+
+/// Shared pure-Rust per-type eligibility and lifetime evaluation used by both
+/// live access-key resolution and the request-snapshot attested path.
+pub(super) fn evaluate_carried_types<'a>(
+    access_key_types: &'a AccessKeyTypes,
+    type_ids: &'a [String],
+    created_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+    setting: Option<&PrincipalAccessKeyTypes>,
+    mut is_inherited: impl FnMut(&str) -> bool,
+) -> Vec<CarriedType<'a>> {
+    type_ids
+        .iter()
+        .map(|id| {
+            let configured = access_key_types.get(id);
+            let allowed = {
+                let inherited = is_inherited(id);
+                setting.map_or(inherited, |s| s.decision(id, inherited).0)
+            };
+            let maximum = configured
+                .filter(|_| allowed)
+                .map(crate::AccessKeyType::maximum_lifetime_seconds);
+            let (eligible, valid_until, outlasts_key) = match maximum {
+                None => (false, None, false),
+                Some(None) => (true, expires_at, true),
+                Some(Some(seconds)) => i64::try_from(seconds)
+                    .ok()
+                    .and_then(|seconds| created_at.checked_add_signed(Duration::seconds(seconds)))
+                    .map_or((false, None, false), |limit| {
+                        (
+                            true,
+                            Some(expires_at.map_or(limit, |expires| limit.min(expires))),
+                            expires_at.is_some_and(|expires| limit >= expires),
+                        )
+                    }),
+            };
+            CarriedType {
+                id,
+                configured,
+                eligible,
+                valid_until,
+                outlasts_key,
+            }
+        })
+        .collect()
+}
+
+/// Computes the effective expiry across a key's own expiry and its eligible
+/// carried-type deadlines at `now`. Returns `None` if the key or all carried
+/// types have already expired at `now`; returns `Some(None)` if at least one
+/// eligible carried type is unbounded; otherwise `Some(Some(latest_deadline))`.
+pub(super) fn resolve_effective_expires(
+    key_expires_at: Option<DateTime<Utc>>,
+    eligible_deadlines: &[Option<DateTime<Utc>>],
+    now: DateTime<Utc>,
+) -> Option<Option<DateTime<Utc>>> {
+    if key_expires_at.is_some_and(|expires| expires <= now) {
+        return None;
+    }
+    let mut resolving = false;
+    let mut effective_expires: Option<DateTime<Utc>> = None;
+    let mut unbounded = false;
+    for &deadline in eligible_deadlines {
+        if deadline.is_some_and(|valid_until| valid_until <= now) {
+            continue;
+        }
+        resolving = true;
+        match deadline {
+            None => unbounded = true,
+            Some(valid_until) => {
+                effective_expires = Some(match effective_expires {
+                    Some(current) => current.max(valid_until),
+                    None => valid_until,
+                });
+            }
+        }
+    }
+    if !resolving {
+        return None;
+    }
+    Some((!unbounded).then_some(effective_expires).flatten())
+}
+
+/// Shared pure-Rust proof and scope derivation for forwarded Broker-tools
+/// application keys across live, batch-fallback, and request-snapshot paths.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_application_key_proof(
+    terms: &crate::ApplicationAccessTerms,
+    principal_id: String,
+    gate_incarnation: String,
+    gate_version: i64,
+    fingerprint: String,
+    key_id: String,
+    access_id: String,
+    access_read_only: bool,
+    access_version: i64,
+) -> (Value, AttestedIdentityProof) {
+    let scopes = application_access::token_scopes(terms, access_read_only);
+    let limits_digest = sha256_hex(scopes.to_string().as_bytes());
+    let proof = AttestedIdentityProof::application_key_proof(
+        principal_id,
+        gate_incarnation,
+        gate_version,
+        terms.read_only || access_read_only,
+        fingerprint,
+        key_id,
+        terms.application_id.clone(),
+        access_id,
+        access_version,
+        limits_digest,
+    );
+    (scopes, proof)
 }
 
 /// The per-type decision of a resolution, for every type `record` carries,
@@ -1588,42 +1719,14 @@ fn carried_types<'a>(
 ) -> Result<Vec<CarriedType<'a>>, ManagedStoreError> {
     let created = stored_time(&record.created_at)?;
     let expires = record.expires_at.as_deref().map(stored_time).transpose()?;
-    Ok(record
-        .access_key_types
-        .iter()
-        .map(|id| {
-            let configured = access_key_types.get(id);
-            let maximum = configured
-                .filter(|_| {
-                    account
-                        .setting
-                        .decision(id, account.inherited.contains(id))
-                        .0
-                })
-                .map(crate::AccessKeyType::maximum_lifetime_seconds);
-            let (eligible, valid_until, outlasts_key) = match maximum {
-                None => (false, None, false),
-                Some(None) => (true, expires, true),
-                Some(Some(seconds)) => i64::try_from(seconds)
-                    .ok()
-                    .and_then(|seconds| created.checked_add_signed(Duration::seconds(seconds)))
-                    .map_or((false, None, false), |limit| {
-                        (
-                            true,
-                            Some(expires.map_or(limit, |expires| limit.min(expires))),
-                            expires.is_some_and(|expires| limit >= expires),
-                        )
-                    }),
-            };
-            CarriedType {
-                id,
-                configured,
-                eligible,
-                valid_until,
-                outlasts_key,
-            }
-        })
-        .collect())
+    Ok(evaluate_carried_types(
+        access_key_types,
+        &record.access_key_types,
+        created,
+        expires,
+        Some(&account.setting),
+        |id| account.inherited.iter().any(|value| value == id),
+    ))
 }
 
 /// Evaluates a stored token against the current principal, name, groups and
@@ -1661,6 +1764,39 @@ async fn evaluate_record(
     access_key_types: &AccessKeyTypes,
     registration: &(dyn Fn(&str) -> Option<crate::ApplicationRegistration> + Sync),
     record: &AccessKeyRecord,
+    account: Option<&KeyAccount>,
+    now: DateTime<Utc>,
+) -> Result<AccessKeyResolution, ManagedStoreError> {
+    let needs_access = record.origin == AccessKeyOrigin::Application
+        && record.revoked_at.is_none()
+        && record
+            .expires_at
+            .as_deref()
+            .map(stored_time)
+            .transpose()?
+            .is_none_or(|expires| expires > now)
+        && account
+            .is_some_and(|a| a.owner.active && (a.owner.kind != "user" || a.paused == Some(false)));
+    let access = if needs_access {
+        application_access::key_access(conn, &record.key_id).await?
+    } else {
+        None
+    };
+    evaluate_record_with_access(
+        access_key_types,
+        registration,
+        record,
+        access.as_ref(),
+        account,
+        now,
+    )
+}
+
+fn evaluate_record_with_access(
+    access_key_types: &AccessKeyTypes,
+    registration: &(dyn Fn(&str) -> Option<crate::ApplicationRegistration> + Sync),
+    record: &AccessKeyRecord,
+    access: Option<&application_access::KeyAccess>,
     account: Option<&KeyAccount>,
     now: DateTime<Utc>,
 ) -> Result<AccessKeyResolution, ManagedStoreError> {
@@ -1704,18 +1840,10 @@ async fn evaluate_record(
         }
     }
     let application_terms = if record.origin == AccessKeyOrigin::Application {
-        let Some(access) = application_access::key_access(conn, &record.key_id)
-            .await?
-            .filter(|access| access.enabled)
-        else {
+        let Some(access) = access.filter(|access| access.enabled) else {
             return inactive(AccessKeyInactiveReason::Revoked);
         };
-        let Some(terms) = registration(&access.application_id)
-            .filter(|current| {
-                current.application_id == access.application_id
-                    && current.client_type == ApplicationClientType::Confidential
-            })
-            .and_then(|current| current.terms)
+        let Some(terms) = confidential_application_terms(registration, &access.application_id)
         else {
             return inactive(AccessKeyInactiveReason::NoAccessKeyType);
         };
@@ -1781,6 +1909,110 @@ async fn evaluate_record(
         key_id: record.key_id.clone(),
         expires_at: expires.map(resolution_deadline),
     })))
+}
+
+/// Set-based resolution of Broker-tools application-key proofs inside one live
+/// read snapshot transaction. Uses at most three SQL round trips regardless of
+/// batch size (one when no matching application keys exist).
+pub(super) async fn resolve_application_key_proofs_batch(
+    directory_on: bool,
+    conn: &Session,
+    fingerprints: &[String],
+    policy: &AccountUsernamePolicy,
+    registration: &(dyn Fn(&str) -> Option<crate::ApplicationRegistration> + Sync),
+    access_key_types: &AccessKeyTypes,
+) -> Result<(HashMap<String, AttestedIdentityProof>, usize), ManagedStoreError> {
+    if fingerprints.is_empty() {
+        return Ok((HashMap::new(), 0));
+    }
+    let fingerprints = fingerprints.to_vec();
+    let sql = format!(
+        "SELECT {TOKEN_COLUMNS}, broker_tools_fingerprint
+           FROM main.access_keys
+          WHERE origin = 'application' AND broker_tools_fingerprint = ANY($1::text[])"
+    );
+    let rows = collect_rows(
+        conn.fetch(&sql, bind![fingerprints], |row| {
+            Ok((token_from_row(row)?, row.get::<String>(11)?))
+        })
+        .await
+        .map_err(sql_unavailable)?,
+    )?;
+    let mut queries = 1usize;
+    let mut records = Vec::with_capacity(rows.len());
+    for (record, fingerprint) in rows {
+        records.push((fingerprint, record?));
+    }
+    if records.is_empty() {
+        return Ok((HashMap::new(), queries));
+    }
+    let key_ids = records
+        .iter()
+        .map(|(_, record)| record.key_id.clone())
+        .collect::<Vec<_>>();
+    let accesses = application_access::key_access_batch(conn, &key_ids).await?;
+    queries += 1;
+    let principal_ids = records
+        .iter()
+        .map(|(_, record)| record.principal_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let now = Utc::now();
+    let accounts = key_accounts(directory_on, conn, policy, principal_ids, now).await?;
+    queries += 1;
+
+    let mut proofs = HashMap::new();
+    for (fingerprint, record) in records {
+        let access = accesses.get(&record.key_id);
+        let account = accounts.get(&record.principal_id);
+        if !matches!(
+            evaluate_record_with_access(
+                access_key_types,
+                registration,
+                &record,
+                access,
+                account,
+                now,
+            )?,
+            AccessKeyResolution::Active(_)
+        ) {
+            continue;
+        }
+        let Some(access) = access.filter(|access| access.enabled) else {
+            continue;
+        };
+        let Some(terms) = confidential_application_terms(registration, &access.application_id)
+        else {
+            continue;
+        };
+        let Some(account) = account.filter(|a| a.owner.kind == "user" && a.owner.active) else {
+            continue;
+        };
+        let (Some(incarnation), Some(version)) =
+            (account.gate_incarnation.as_ref(), account.gate_version)
+        else {
+            return Err(ManagedStoreError::SchemaInvalid(
+                "human identity access gate is missing".into(),
+            ));
+        };
+        if account.paused != Some(false) {
+            continue;
+        }
+        let (_, proof) = build_application_key_proof(
+            &terms,
+            record.principal_id,
+            incarnation.clone(),
+            version,
+            fingerprint.clone(),
+            record.key_id,
+            access.access_id.clone(),
+            access.read_only,
+            access.version,
+        );
+        if proofs.insert(fingerprint, proof).is_some() {
+            return Err(invalid_row());
+        }
+    }
+    Ok((proofs, queries))
 }
 
 impl ManagedStore {
@@ -2279,6 +2511,7 @@ impl ManagedStore {
                 AccessKeyInactiveReason::Malformed,
             )));
         }
+        self.record_live_access_key_resolution();
         let policy = self.account_username_policy();
         let tx = self.begin(Class::Snapshot).await?;
         let result = resolve_key_in_view(

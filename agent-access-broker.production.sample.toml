@@ -142,6 +142,8 @@ tls = "verify"
 password_file = "/etc/agent-access-broker/secrets/database-password"
 # Optional on each instance. Use 1s to 1m and restart that instance after changes.
 request_snapshot_poll_interval = "5s"
+# Optional per-instance ordinary data pool limit (1 to 64; default 8). Restart after changes.
+# max_data_connections = 8
 
 # Optional on a protected backend path. Only dedicated serving proxies
 # may send the second readiness check with X-Broker-Route-Check: confirmed.
