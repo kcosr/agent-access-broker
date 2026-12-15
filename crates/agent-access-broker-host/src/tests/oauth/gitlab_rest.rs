@@ -655,3 +655,35 @@ fn gitlab_rest_alone_on_a_gitlab_oauth_connection_passes_full_config_validation(
         );
     }
 }
+
+#[tokio::test]
+async fn snapshot_oauth_gitlab_rest_uses_existing_access_during_a_cut() {
+    let gitlab = MockServer::start().await;
+    let fixture = gitlab_rest_fixture(&gitlab).await;
+    mount_consent(&gitlab, 1, 7200).await;
+    fixture.gitlab_rest_consent("connect").await;
+    let consented = gitlab.received_requests().await.unwrap().len();
+    mount_api(&gitlab, PROJECT, 1, project()).await;
+    mount_api(&gitlab, ISSUE, 1, issue()).await;
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke_gitlab("issue.view", "gitlab-existing-access", issue_inputs()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["issue"]["iid"], 7);
+    let bearer = "Bearer gitlab-access-1";
+    assert_eq!(
+        gitlab_requests(&gitlab, consented).await,
+        [
+            format!("GET {PROJECT} {bearer}"),
+            format!("GET {PROJECT} {bearer}"),
+            format!("GET {ISSUE} {bearer}"),
+        ]
+    );
+    assert!(refreshes(&gitlab, consented).await.is_empty());
+}

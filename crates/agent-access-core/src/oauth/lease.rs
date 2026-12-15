@@ -1,6 +1,7 @@
 //! An OAuth connection's access lent to one invocation as a delegated
 //! credential.
 use super::{OAuthBinding, OAuthError, OAuthLease, OAuthManager};
+use crate::postgresql::ownership::Elapsed;
 use agent_access_provider::host::{HostPort, delegated_credential, port_failure};
 use agent_access_provider::{
     DelegatedAccess, DelegatedBindingId, DelegatedCredential, DelegatedLease, ProviderError,
@@ -9,10 +10,62 @@ use agent_access_provider::{
 use async_trait::async_trait;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
+
+/// Shared by every invocation holding the same access version in this
+/// term. A reported 401 closes it immediately, even before its database
+/// write starts. Slot changes invalidate earlier checks across an await.
+#[derive(Default)]
+pub(crate) struct AccessVersion {
+    rejected: AtomicBool,
+    unconfirmed_until: AtomicI64,
+    revision: AtomicU64,
+}
+
+impl AccessVersion {
+    pub(crate) fn unconfirmed_at(&self, now: i64) -> bool {
+        self.unconfirmed_until.load(Ordering::Acquire) > now
+    }
+
+    pub(crate) fn reject(&self, expires_at: i64) {
+        self.rejected.store(true, Ordering::Release);
+        self.unconfirmed_until.store(expires_at, Ordering::Release);
+    }
+
+    pub(crate) fn changing(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// One physical presentation. Retain no bearer or refresh material.
+#[derive(Clone)]
+pub(crate) struct DispatchAccess {
+    current: Arc<AccessVersion>,
+    revision: u64,
+    service: String,
+    expires_at: i64,
+    age: Elapsed,
+    remaining: Duration,
+}
+
+impl DispatchAccess {
+    pub(crate) fn check(&self) -> Result<(), ProviderError> {
+        if self.current.rejected.load(Ordering::Acquire)
+            || self.current.revision.load(Ordering::Acquire) != self.revision
+            || self.age.elapsed() >= self.remaining
+        {
+            return Err(oauth_provider_error(&self.service, OAuthError::Stale));
+        }
+        OAuthManager::check_access_time(&self.service, self.expires_at())
+    }
+
+    pub(crate) fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+}
 
 /// Holds the manager of the runtime generation that acquired it, so a lease
 /// taken before a reload is judged by the configuration it was issued under.
@@ -27,6 +80,7 @@ pub(crate) struct ManagedOAuthLease {
 }
 
 struct LeaseState {
+    version: Arc<AccessVersion>,
     current: OAuthLease,
     /// A pending or unconfirmed rejection prevents revalidation or recovery
     /// through another clone. Never infer success from a dropped waiter.
@@ -58,11 +112,15 @@ impl ManagedOAuthLease {
         service: String,
         lease: OAuthLease,
     ) -> Result<DelegatedCredential, ProviderError> {
+        let version = manager
+            .version(&lease)
+            .map_err(|error| oauth_provider_error(&service, error))?;
         let selected = Arc::new(Self {
             manager,
             binding: delegated_binding_identity(&service, &lease),
             service,
             state: Arc::new(Mutex::new(LeaseState {
+                version,
                 current: lease,
                 rejection: None,
                 revision: 0,
@@ -95,8 +153,18 @@ impl ManagedOAuthLease {
             if delegated_binding_identity(&self.service, &lease) != self.binding {
                 return Err(self.error(OAuthError::Stale));
             }
+            let version = self
+                .manager
+                .version(&lease)
+                .map_err(|error| self.error(error))?;
+            if version.rejected.load(Ordering::Acquire) {
+                return Err(self.error(OAuthError::Stale));
+            }
+            state.version = version;
             state.current = lease;
             state.revision += 1;
+        } else if state.version.rejected.load(Ordering::Acquire) {
+            return Err(self.error(OAuthError::Stale));
         }
         Ok(())
     }
@@ -147,6 +215,7 @@ impl DelegatedLease for ManagedOAuthLease {
                 return Err(self.error(error.clone()));
             }
             state.revision += 1;
+            state.version.reject(state.current.expires_at());
             state.rejection = Some(OAuthError::CommitUnknown);
             state.current.clone()
         };
@@ -165,7 +234,13 @@ impl DelegatedLease for ManagedOAuthLease {
                 let result = timeout_at(deadline, manager.mark_access_rejected(&lease))
                     .await
                     .unwrap_or(Err(OAuthError::CommitUnknown));
-                state.lock().expect("OAuth lease").rejection = result.as_ref().err().cloned();
+                let mut state = state.lock().expect("OAuth lease");
+                if result.is_ok() {
+                    // Storage proved retirement. In-flight holders still
+                    // retain their rejection marker until they go away.
+                    state.version.unconfirmed_until.store(0, Ordering::Release);
+                }
+                state.rejection = result.as_ref().err().cloned();
                 result
             })
             .map_err(|error| {
@@ -240,6 +315,102 @@ impl DelegatedLease for ManagedOAuthLease {
 }
 
 impl OAuthManager {
+    fn version(&self, lease: &OAuthLease) -> Result<Arc<AccessVersion>, OAuthError> {
+        self.inner.store.oauth_access_version(
+            &lease.owner,
+            &lease.binding.registration,
+            &lease.access_version,
+        )
+    }
+
+    pub(super) fn ensure_not_rejected(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
+        let version = self.version(lease)?;
+        if version.rejected.load(Ordering::Acquire) {
+            if version.unconfirmed_at(super::now()) {
+                return Err(OAuthError::CommitUnknown);
+            }
+            return Err(OAuthError::Stale);
+        }
+        Ok(())
+    }
+
+    /// Check the version attached when this physical request was built.
+    /// Unlike provider revalidation this may never refresh or follow a
+    /// successor: even a same-account refresh leaves old headers stale.
+    pub(crate) async fn check_dispatch_access(
+        &self,
+        owner: &str,
+        service: &str,
+        binding: &OAuthBinding,
+        credential: &DelegatedCredential,
+        presented: &str,
+    ) -> Result<DispatchAccess, ProviderError> {
+        let check = async {
+            self.active()?;
+            let (_, profile) = self.profile(binding)?;
+            let access = credential.access();
+            if access.version() != presented || access.expires_at() <= super::now() {
+                return Err(OAuthError::Stale);
+            }
+            drop(access);
+            let current =
+                self.inner
+                    .store
+                    .oauth_access_version(owner, &binding.registration, presented)?;
+            let revision = current.revision.load(Ordering::Acquire);
+            let (slot, observed_at) = self
+                .read_for_access(owner, binding, super::AccessRead::Dispatch)
+                .await?;
+            let age = Elapsed::now();
+            self.active()?;
+            let connection = slot.connection.as_ref().ok_or(OAuthError::Stale)?;
+            let entry = connection
+                .family
+                .access
+                .get(&binding.permission_profile)
+                .ok_or(OAuthError::Stale)?;
+            let selected = super::make_lease(owner, binding, &slot, connection, entry, profile);
+            let held = credential.access();
+            if held.version() != presented
+                || selected.access_version != presented
+                || held.expires_at() != selected.expires_at
+                || held.target() != selected.target
+                || held.audience() != selected.audience
+                || credential.binding_identity() != delegated_binding_identity(service, &selected)
+            {
+                return Err(OAuthError::Stale);
+            }
+            self.validate_selected(&selected, &slot, observed_at.timestamp().max(super::now()))?;
+            let expiry = chrono::DateTime::from_timestamp(selected.expires_at, 0)
+                .ok_or(OAuthError::Stale)?;
+            let remaining = (expiry - observed_at)
+                .to_std()
+                .map_err(|_| OAuthError::Stale)?;
+            Ok(DispatchAccess {
+                current,
+                revision,
+                service: service.to_owned(),
+                expires_at: selected.expires_at,
+                age,
+                remaining,
+            })
+        };
+        let access = check
+            .await
+            .map_err(|error| oauth_provider_error(service, error))?;
+        access.check()?;
+        Ok(access)
+    }
+
+    /// Streams already have the exact expiration from the validated
+    /// presentation. Checking it must not copy a bearer for each chunk.
+    pub(crate) fn check_access_time(service: &str, expires_at: i64) -> Result<(), ProviderError> {
+        if expires_at <= super::now() {
+            return Err(oauth_provider_error(service, OAuthError::Stale));
+        }
+        Ok(())
+    }
+
     /// A late 401 must not revoke a newer connection, family, or access entry.
     pub(super) async fn mark_access_rejected(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
         self.active()?;
@@ -548,5 +719,25 @@ mod tests {
             throttled.result.as_deref(),
             Some(&serde_json::json!({"limitScope": "upstream", "service": "gmail"}))
         );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn access_expiry_retains_the_elapsed_cutoff_when_wall_time_is_behind() {
+        let guard = DispatchAccess {
+            current: Arc::default(),
+            revision: 0,
+            service: "example".into(),
+            expires_at: super::super::now() + 3_600,
+            age: Elapsed::now(),
+            remaining: Duration::from_secs(5),
+        };
+        guard.check().unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(guard.check().is_err());
     }
 }

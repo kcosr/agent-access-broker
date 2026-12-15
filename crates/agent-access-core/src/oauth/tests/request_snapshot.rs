@@ -1,0 +1,363 @@
+//! Exercise OAuth under an actual projected agent admission. Management
+//! reads and all refresh or rejection operations still need a live store.
+use super::*;
+use crate::{BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig};
+
+async fn as_agent(store: &ManagedStore, work: impl Future<Output = ()>) {
+    let key = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(key.path(), URL_SAFE_NO_PAD.encode([9u8; 32])).unwrap();
+    let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
+        hash_key_ref: format!("file:{}", key.path().display()),
+        ..Default::default()
+    })
+    .unwrap();
+    let scopes = serde_json::json!({"readOnly": false, "allowedExecutionContexts": ["default"]});
+    let token = store
+        .issue_broker_token(
+            &hasher,
+            BrokerTokenIssueRequest {
+                principal_id: "user".into(),
+                name: "oauth-snapshot".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes,
+                expires_at: None,
+                created_by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store.activate_request_snapshot().await;
+    store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(async {
+            let (identity, admission) = store
+                .resolve_broker_token_for_request(&hasher, &token.token)
+                .await
+                .unwrap();
+            store
+                .test_snapshot_credential_selection(
+                    &identity,
+                    admission.expect("agent projection"),
+                    work,
+                )
+                .await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn microsoft_linked_grant_is_bound_to_owner_service_and_presented_version_during_a_cut() {
+    let (_dir, store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    // A Broker account with a Microsoft login method can use an existing
+    // upstream OAuth grant independently of how the agent token was issued.
+    test_sql(
+        &store,
+        "INSERT INTO principal_login_methods
+        (login_method_id,principal_id,method,status,external_provider,external_subject,
+         created_at,updated_at,created_by,updated_by)
+        VALUES ('entra','user','oidc','active','microsoft','subject',
+                '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','admin')",
+    )
+    .await;
+    let requests = server.received_requests().await.unwrap().len();
+    as_agent(&store, async {
+        let _control = store.disconnect_for_test().await;
+        let binding = binding();
+        manager.check_credential("user", &binding).await.unwrap();
+        let lease = manager.acquire("user", &binding).await.unwrap();
+        let version = lease.access_version();
+        manager.validate_lease(&lease).await.unwrap();
+        let credential =
+            ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
+                .await
+                .unwrap();
+        credential.revalidate().await.unwrap();
+        let guard = manager
+            .check_dispatch_access("user", "oauth_stub", &binding, &credential, version)
+            .await
+            .unwrap();
+        guard.check().unwrap();
+        assert_eq!(guard.expires_at(), lease.expires_at());
+        for (service, presented) in [("other", version), ("oauth_stub", "another-version")] {
+            assert!(
+                manager
+                    .check_dispatch_access("user", service, &binding, &credential, presented)
+                    .await
+                    .is_err()
+            );
+        }
+
+        assert_eq!(
+            manager.check_credential("admin", &binding).await,
+            Err(OAuthError::Storage)
+        );
+        assert!(matches!(
+            manager.status("user", "stub").await,
+            Err(OAuthError::Storage)
+        ));
+        // Two separate leases may be in flight with the same access. An
+        // upstream rejection on either invalidates both before any I/O.
+        let held =
+            ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
+                .await
+                .unwrap();
+        let rejection = held.mark_rejected(version);
+        tokio::pin!(rejection);
+        assert!(futures_util::poll!(&mut rejection).is_pending());
+        assert!(guard.check().is_err());
+        assert!(rejection.await.is_err());
+        assert!(credential.revalidate().await.is_err());
+        assert!(
+            manager
+                .check_dispatch_access("user", "oauth_stub", &binding, &held, version)
+                .await
+                .is_err()
+        );
+        assert!(held.recover_after_unauthorized().await.is_err());
+    })
+    .await;
+    // No agent admission remains, even for the owner of the loaded grant.
+    assert_eq!(
+        manager.check_credential("user", &binding()).await,
+        Err(OAuthError::Storage)
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), requests);
+}
+
+#[tokio::test]
+async fn expired_access_needs_live_refresh_even_with_a_loaded_refresh_token() {
+    let (_dir, store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    expire(&manager).await;
+    let requests = server.received_requests().await.unwrap().len();
+    as_agent(&store, async {
+        let _control = store.disconnect_for_test().await;
+        // Discovery reports a refreshable grant, but cannot start a refresh.
+        manager.check_credential("user", &binding()).await.unwrap();
+        assert_eq!(
+            manager.acquire("user", &binding()).await.unwrap_err(),
+            OAuthError::Storage
+        );
+    })
+    .await;
+    assert_eq!(server.received_requests().await.unwrap().len(), requests);
+}
+
+#[tokio::test]
+async fn rejecting_the_selected_version_invalidates_the_slot_before_a_rebuild() {
+    let (_dir, store, ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    as_agent(&store, async {
+        let fingerprint = &manager.registration("stub").unwrap().fingerprint;
+        let slot = || store.snapshot_oauth(&ring, "user", "stub", fingerprint);
+        assert!(matches!(slot(), Some(Ok(_))));
+        let lease = manager.acquire("user", &binding()).await.unwrap();
+        let credential =
+            ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
+                .await
+                .unwrap();
+        credential
+            .mark_rejected(lease.access_version())
+            .await
+            .unwrap();
+        assert!(store.snapshot_agent_matches("user"));
+        assert!(slot().is_none());
+        assert_eq!(manager.validate_lease(&lease).await, Err(OAuthError::Stale));
+        assert!(
+            manager
+                .check_dispatch_access(
+                    "user",
+                    "oauth_stub",
+                    &binding(),
+                    &credential,
+                    lease.access_version()
+                )
+                .await
+                .is_err()
+        );
+
+        manager.disconnect("user", "stub").await.unwrap();
+        store.activate_request_snapshot().await;
+        let _control = store.disconnect_for_test().await;
+        assert_eq!(manager.validate_lease(&lease).await, Err(OAuthError::Stale));
+        assert_eq!(
+            manager.check_credential("user", &binding()).await,
+            Err(OAuthError::ReconnectRequired)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn retiring_a_connection_invalidates_a_send_that_already_checked_its_grant() {
+    let (_dir, store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    as_agent(&store, async {
+        let lease = manager.acquire("user", &binding()).await.unwrap();
+        let credential =
+            ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
+                .await
+                .unwrap();
+        let guard = manager
+            .check_dispatch_access(
+                "user",
+                "oauth_stub",
+                &binding(),
+                &credential,
+                lease.access_version(),
+            )
+            .await
+            .unwrap();
+        // Pause the local writer inside COMMIT. Its old value is still
+        // visible to a repeatable-read query, but the projection has been
+        // invalidated already. A fresh dispatch must order itself behind it.
+        let db = store.pg_client().await;
+        db.batch_execute(
+            "CREATE FUNCTION main.pause_disconnect() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock(1094795856, 923); RETURN NULL; END; $$;
+             CREATE CONSTRAINT TRIGGER pause_disconnect AFTER INSERT OR UPDATE ON main.oauth_slots
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION main.pause_disconnect();
+             SELECT pg_advisory_lock(1094795856, 923)",
+        )
+        .await
+        .unwrap();
+        let blocked = async |id: i32| {
+            while !db
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
+                 AND classid = 1094795856 AND objid::integer = $1 AND NOT granted)",
+                    &[&id],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        let disconnect = manager.disconnect("user", "stub");
+        tokio::pin!(disconnect);
+        tokio::select! {
+            _ = &mut disconnect => panic!("disconnect did not wait in COMMIT"),
+            _ = blocked(923) => {}
+        }
+        assert!(guard.check().is_err());
+        let binding = binding();
+        let next = manager.check_dispatch_access(
+            "user",
+            "oauth_stub",
+            &binding,
+            &credential,
+            lease.access_version(),
+        );
+        tokio::pin!(next);
+        tokio::select! {
+            _ = &mut next => panic!("the live dispatch check did not wait for the writer"),
+            _ = blocked(1) => {}
+        }
+        db.batch_execute("SELECT pg_advisory_unlock(1094795856, 923)")
+            .await
+            .unwrap();
+        disconnect.await.unwrap();
+        assert!(next.await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refresh_authorizes_only_the_new_presentation_even_before_the_next_snapshot() {
+    let (_dir, store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    successive_refreshes(&server).await;
+    as_agent(&store, async {
+        let binding = binding();
+        let credential = ManagedOAuthLease::acquire(
+            manager.clone(),
+            "oauth_stub".into(),
+            "user".into(),
+            binding.clone(),
+        )
+        .await
+        .unwrap();
+        let before = credential.access();
+        let check = async |version: &str| {
+            manager
+                .check_dispatch_access("user", "oauth_stub", &binding, &credential, version)
+                .await
+        };
+        let held = check(before.version()).await.unwrap();
+        credential.mark_rejected(before.version()).await.unwrap();
+        let after = credential.recover_after_unauthorized().await.unwrap();
+        assert_ne!(before.version(), after.version());
+        assert!(held.check().is_err());
+        assert!(check(before.version()).await.is_err());
+        let renewed = check(after.version()).await.unwrap();
+        // An out-of-order 401 for the earlier request cannot invalidate it.
+        credential.mark_rejected(before.version()).await.unwrap();
+        renewed.check().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_401_survives_all_lease_drops_and_a_live_read_of_the_old_slot() {
+    let (_dir, store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    as_agent(&store, async {
+        let binding = binding();
+        let db = store.disconnect_for_test().await;
+        {
+            let credential = ManagedOAuthLease::acquire(
+                manager.clone(),
+                "oauth_stub".into(),
+                "user".into(),
+                binding.clone(),
+            )
+            .await
+            .unwrap();
+            let access = credential.access();
+            let guard = manager
+                .check_dispatch_access(
+                    "user",
+                    "oauth_stub",
+                    &binding,
+                    &credential,
+                    access.version(),
+                )
+                .await
+                .unwrap();
+            assert!(credential.mark_rejected(access.version()).await.is_err());
+            assert!(guard.check().is_err());
+        }
+        // No guard or delegated credential still owns the rejected version.
+        assert_eq!(
+            manager.acquire("user", &binding).await.unwrap_err(),
+            OAuthError::CommitUnknown
+        );
+        db.batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+            .await
+            .unwrap();
+        // Force a fresh live lookup and release any otherwise idle markers.
+        let _other = store
+            .oauth_access_version("other", "stub", "other-version")
+            .unwrap();
+        assert_eq!(
+            manager.status("user", "stub").await.unwrap().status,
+            OAuthConnectionStatus::Ready
+        );
+        store.activate_request_snapshot().await;
+        assert_eq!(
+            manager.acquire("user", &binding).await.unwrap_err(),
+            OAuthError::CommitUnknown
+        );
+    })
+    .await;
+    // A separate request without snapshot admission sees the same marker.
+    assert_eq!(
+        manager.acquire("user", &binding()).await.unwrap_err(),
+        OAuthError::CommitUnknown
+    );
+}

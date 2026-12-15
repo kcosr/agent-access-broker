@@ -1346,3 +1346,63 @@ async fn a_wrong_site_or_a_missing_product_leaves_the_connection_ineligible() {
         connection.targets
     );
 }
+
+/// One existing consent authorizes both product gateways. Exercise each
+/// service's real multi-step proof path with PostgreSQL unreachable.
+#[tokio::test]
+async fn snapshot_oauth_jira_and_confluence_use_existing_access_during_a_cut() {
+    let atlassian = MockServer::start().await;
+    let fixture = products_fixture(&atlassian, false).await;
+    fixture.atlassian_connected(&atlassian, 1, "connect").await;
+    let consented = atlassian.received_requests().await.unwrap().len();
+    let issue = format!("{JIRA_GATEWAY}/issue/ENG-1");
+    let page = format!("{CONFLUENCE_GATEWAY}/rest/api/content/123456");
+    mount_gateway(&atlassian, &issue, 1, jira_issue()).await;
+    mount_gateway(&atlassian, &page, 1, personal_page()).await;
+    let [page_location, space_location] = mount_personal_page_location(&atlassian, 1).await;
+
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke_product(
+            "jira",
+            "issue.view",
+            "jira-existing-access",
+            json!({"issue": "ENG-1"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["key"], "ENG-1");
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke_product(
+            "confluence",
+            "page.view",
+            "confluence-existing-access",
+            json!({"pageId": "123456"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["space"], "~alice");
+    let bearer = "Bearer atlassian-access-1";
+    assert_eq!(
+        gateway_requests(&atlassian, consented).await,
+        [
+            format!("GET {issue} {bearer}"),
+            format!("GET {issue} {bearer}"),
+            format!("GET {issue} {bearer}"),
+            format!("GET {page_location} {bearer}"),
+            format!("GET {space_location} {bearer}"),
+            format!("GET {page} {bearer}"),
+            format!("GET {page_location} {bearer}"),
+            format!("GET {space_location} {bearer}"),
+        ]
+    );
+    assert_eq!(refreshes(&atlassian, consented).await, 0);
+}

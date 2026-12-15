@@ -1100,18 +1100,38 @@ invocation can join that refresh once under its original connection and
 generation. A check that completed before a revocation can still allow the
 already authorized request through. The Broker cannot recall it.
 
-A provider receives only this lease. After an explicit upstream 401 the
-Broker marks the exact rejected access version. A delayed 401 for a prior
-version leaves newer access intact. The bounded invalidation task can
-finish if its caller goes away. While its outcome is unknown the lease
-cannot recover or supply revalidated access. A provider may recover once
-per invocation, shared across lookups and execution. A
-pre-authorization lookup that fails because the connection awaits new consent,
-is being refreshed or has its refresh throttled reports that failure, with any
-retry time, instead of the concealed `scope_unresolved`.
-Cached reads only decrypt the stored snapshot; they do not rewrite or re-encrypt
-the slot. Expired consent flows are ignored for admission and pruned when a
-subsequent lifecycle change already needs to write the slot.
+For [eligible agent requests](availability.md#request-snapshots), the active
+Broker can discover and use an existing grant from memory during a brief
+PostgreSQL interruption. This includes accounts linked to Microsoft Entra.
+The snapshot holds encrypted connection records. The Broker decrypts the
+selected record for the caller and checks the registration, profile, scopes,
+audience, target and expiry. Each send must still match the access version
+used to prepare that request. A refresh cannot silently substitute a new
+token into an already prepared request.
+
+Consent, management, refresh, target discovery during acquisition and
+recovery after a rejection require PostgreSQL. An action can appear in the
+catalog because the connection can refresh, yet be unavailable during a
+database interruption if the access token already needs renewal. Reads
+leave the encrypted record unchanged. A later write prunes expired consent
+flows, which do not affect admission.
+
+A provider receives only the lease. When it reports an upstream 401, the
+Broker immediately blocks other pending sends holding the rejected version
+in the same process and records the rejection in PostgreSQL. A delayed 401
+for a prior version leaves newer access intact. The bounded invalidation
+task can finish if its caller goes away. While its outcome is unknown the
+lease cannot recover or supply revalidated access. If the write fails,
+the same owner keeps that version blocked even if all callers leave and
+a later snapshot still contains it. The block lasts until confirmed
+retirement or access expiry. Each owner tracks up to 16,384 distinct access
+versions in use or awaiting confirmation. At that limit, acquiring another
+version fails until space opens. This preserves existing rejection records.
+
+A provider may recover once per invocation, shared across lookups and
+execution. A pre-authorization lookup that fails because the connection
+awaits new consent, is being refreshed or has its refresh throttled reports
+that failure, with any retry time, instead of the concealed `scope_unresolved`.
 
 Failures known not to have consumed a refresh token preserve the family. These
 include failure to establish a connection and explicit non-consuming token

@@ -7,7 +7,7 @@ mod login_binding;
 pub(crate) mod returns;
 pub(crate) mod revocation;
 
-pub(crate) use lease::ManagedOAuthLease;
+pub(crate) use lease::{AccessVersion, DispatchAccess, ManagedOAuthLease};
 pub(crate) use login_binding::validate_config as validate_login_binding;
 use revocation::{FencedRefresh, RevocationCause};
 pub use revocation::{RemoteRevocation, oauth_revocation_signal};
@@ -431,7 +431,7 @@ fn random_secret() -> String {
     OsRng.fill_bytes(&mut raw);
     URL_SAFE_NO_PAD.encode(raw)
 }
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     // Wall-clock rollback must not extend a live process's access or browser-flow deadlines.
     // Absolute UTC expirations remain durable across restart; in-process passage uses Instant.
     static CLOCK: OnceLock<Mutex<(Instant, i64)>> = OnceLock::new();
@@ -557,6 +557,18 @@ pub(crate) struct ConnectionState {
     revalidation: ConsentRevalidation,
     family: Family,
 }
+impl ConnectionState {
+    /// Only an existing, currently usable access entry can avoid the live
+    /// acquisition path. Access-only grants can use their full lifetime.
+    fn usable_access(&self, binding: &OAuthBinding, at: i64) -> Option<&AccessEntry> {
+        let entry = self.family.access.get(&binding.permission_profile)?;
+        (entry.expires_at > at
+            && (entry.refresh_after > at || self.family.refresh_token.is_none())
+            && self.revalidation != ConsentRevalidation::Required)
+            .then_some(entry)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ConsentRevalidation {
@@ -673,6 +685,11 @@ impl Drop for LiveRefreshAttempt<'_> {
             .expect("OAuth live refresh attempts")
             .remove(&self.id);
     }
+}
+
+enum AccessRead {
+    Inspect,
+    Dispatch,
 }
 
 struct ManagerInner {
@@ -950,6 +967,37 @@ impl OAuthManager {
             .await?
             .ok_or(OAuthError::ReconnectRequired)
     }
+    /// Only credential selection, discovery and an invocation's lease
+    /// validation use the agent projection. Keep management, consent and
+    /// durable refresh decisions on their normal database transactions.
+    async fn read_for_access(
+        &self,
+        owner: &str,
+        binding: &OAuthBinding,
+        purpose: AccessRead,
+    ) -> Result<(SlotState, chrono::DateTime<Utc>), OAuthError> {
+        let registration = &binding.registration;
+        let fingerprint = &self.registration(registration)?.fingerprint;
+        if let Some(slot) =
+            self.inner
+                .store
+                .snapshot_oauth(&self.inner.ring, owner, registration, fingerprint)
+        {
+            let (slot, observed_at) = slot?;
+            return Ok((slot, observed_at));
+        }
+        let slot = match purpose {
+            AccessRead::Inspect => self.read(owner, registration).await?,
+            AccessRead::Dispatch => {
+                self.inner
+                    .store
+                    .oauth_dispatch_read(&self.inner.ring, owner, registration, fingerprint)
+                    .await?
+            }
+        };
+        Ok((slot, Utc::now()))
+    }
+
     async fn update<T>(
         &self,
         owner: &str,
@@ -1522,8 +1570,11 @@ impl OAuthManager {
     ) -> Result<(), OAuthError> {
         self.active()?;
         let (registration, profile) = self.profile(binding)?;
-        let slot = self.read(owner, &binding.registration).await?;
-        if slot.flows.values().any(|flow| flow.expires_at > now()) {
+        let (slot, observed_at) = self
+            .read_for_access(owner, binding, AccessRead::Inspect)
+            .await?;
+        let at = now().max(observed_at.timestamp());
+        if slot.flows.values().any(|flow| flow.expires_at > at) {
             return Err(OAuthError::ConsentPending);
         }
         let connection = slot
@@ -1552,11 +1603,7 @@ impl OAuthManager {
             }
             return Err(OAuthError::RefreshBusy);
         }
-        if let Some(entry) = connection.family.access.get(&binding.permission_profile)
-            && (entry.refresh_after > now()
-                || (connection.family.refresh_token.is_none() && entry.expires_at > now()))
-            && connection.revalidation != ConsentRevalidation::Required
-        {
+        if let Some(entry) = connection.usable_access(binding, at) {
             return eligible(profile, &entry.scopes, &connection.family.targets);
         }
         if connection.family.retry_not_before > now_millis() {
@@ -1574,29 +1621,41 @@ impl OAuthManager {
 
     pub async fn validate_lease(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
         self.active()?;
-        let slot = self.read(&lease.owner, &lease.binding.registration).await?;
+        let (slot, observed_at) = self
+            .read_for_access(&lease.owner, &lease.binding, AccessRead::Inspect)
+            .await?;
+        let at = now().max(observed_at.timestamp());
+        self.validate_selected(lease, &slot, at)
+    }
+
+    fn validate_selected(
+        &self,
+        lease: &OAuthLease,
+        slot: &SlotState,
+        at: i64,
+    ) -> Result<(), OAuthError> {
         let c = slot.connection.as_ref().ok_or(OAuthError::Stale)?;
-        if slot.flows.values().any(|f| f.expires_at > now())
+        let entry = c
+            .family
+            .access
+            .get(&lease.binding.permission_profile)
+            .ok_or(OAuthError::Stale)?;
+        if slot.flows.values().any(|f| f.expires_at > at)
             || consent_revalidation(c)
             || slot.generation != lease.generation
             || slot.config_fingerprint != lease.config_fingerprint
             || c.id != lease.connection_id
             || c.status != OAuthConnectionStatus::Ready
-            || lease.expires_at <= now()
-            || !c
-                .family
-                .access
-                .get(&lease.binding.permission_profile)
-                .is_some_and(|a| a.version == lease.access_version && a.targets_validated)
+            || lease.expires_at <= at
+            || entry.expires_at != lease.expires_at
+            || entry.version != lease.access_version
+            || !entry.targets_validated
         {
             return Err(OAuthError::Stale);
         }
         let (_, profile) = self.profile(&lease.binding)?;
-        eligible(
-            profile,
-            &c.family.access[&lease.binding.permission_profile].scopes,
-            &c.family.targets,
-        )
+        self.ensure_not_rejected(lease)?;
+        eligible(profile, &entry.scopes, &c.family.targets)
     }
     pub async fn acquire(
         &self,
@@ -1641,13 +1700,16 @@ impl OAuthManager {
         let binding = binding.clone();
         // The owned task retains the single-flight lock through durable commitment even if every waiter cancels.
         // It keeps the caller's invocation context, so its upstream requests trace against it.
-        self.own(async move {
-            manager
-                .acquire_inner(&owner, &binding, rejected.as_deref(), pinned.as_ref())
-                .await
-        })?
-        .await
-        .map_err(|_| OAuthError::RefreshUncertain)?
+        let lease = self
+            .own(async move {
+                manager
+                    .acquire_inner(&owner, &binding, rejected.as_deref(), pinned.as_ref())
+                    .await
+            })?
+            .await
+            .map_err(|_| OAuthError::RefreshUncertain)??;
+        self.ensure_not_rejected(&lease)?;
+        Ok(lease)
     }
     async fn acquire_inner(
         &self,
@@ -1660,8 +1722,39 @@ impl OAuthManager {
         let _guard = lock.lock().await;
         self.active()?;
         let (r, profile) = self.profile(binding)?;
+        // Never let an in-memory slot start a refresh or a discovery
+        // attempt. Rejecting an access version also requires a live read.
+        // Preserve elapsed expiry across the fallback if wall time moved.
+        let mut at = now();
+        if rejected.is_none()
+            && let Some(projected) = self.inner.store.snapshot_oauth(
+                &self.inner.ring,
+                owner,
+                &binding.registration,
+                &r.fingerprint,
+            )
+        {
+            let (slot, observed_at) = projected?;
+            at = now().max(observed_at.timestamp());
+            if let Some(c) = &slot.connection
+                && c.status == OAuthConnectionStatus::Ready
+                && c.family.attempt.is_none()
+                && !slot.flows.values().any(|flow| flow.expires_at > at)
+                && let Some(entry) = c.usable_access(binding, at)
+                && entry.targets_validated
+            {
+                if pinned
+                    .is_some_and(|(generation, id)| generation != &slot.generation || id != &c.id)
+                {
+                    return Err(OAuthError::Stale);
+                }
+                eligible(profile, &entry.scopes, &c.family.targets)?;
+                return Ok(make_lease(owner, binding, &slot, c, entry, profile));
+            }
+        }
         let slot = self.read(owner, &binding.registration).await?;
-        if slot.flows.values().any(|flow| flow.expires_at > now()) {
+        at = at.max(now());
+        if slot.flows.values().any(|flow| flow.expires_at > at) {
             return Err(OAuthError::ConsentPending);
         }
         let connection = slot
@@ -1697,11 +1790,8 @@ impl OAuthManager {
             }
             return Err(OAuthError::RefreshBusy);
         }
-        if let Some(entry) = connection.family.access.get(&binding.permission_profile)
-            && (entry.refresh_after > now()
-                || (connection.family.refresh_token.is_none() && entry.expires_at > now()))
+        if let Some(entry) = connection.usable_access(binding, at)
             && rejected != Some(entry.version.as_str())
-            && connection.revalidation != ConsentRevalidation::Required
         {
             if !entry.targets_validated {
                 return self
@@ -2542,6 +2632,7 @@ fn make_lease(
 pub(crate) mod tests {
     use super::*;
     mod login_binding_lifecycle;
+    mod request_snapshot;
     mod revocation_lifecycle;
     use crate::managed_store::oauth::{test_fixture, test_rows, test_sql};
     use crate::network::EgressProxyEnvironment;

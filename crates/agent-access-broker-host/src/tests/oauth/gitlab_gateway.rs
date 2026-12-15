@@ -1735,3 +1735,42 @@ async fn early_pack_responses_preserve_delegated_denials_and_incomplete_upload_e
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn snapshot_oauth_gitlab_git_presents_basic_access_during_a_cut() {
+    let gitlab = FakeGitlab::start();
+    let fixture = gateway_fixture(&gitlab).await;
+    connect_gitlab(&fixture).await;
+    let before = gitlab.requests().len();
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    for (index, git) in [Git::Discovery, Git::UploadPack, Git::ReceivePack]
+        .into_iter()
+        .enumerate()
+    {
+        let answer = store
+            .term()
+            .admit()
+            .unwrap()
+            .scope(fixture.git(git, &format!("gitlab-existing-access-{index}")))
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        assert_eq!(answer.body, "0000");
+    }
+    assert_eq!(
+        gitlab.routes_since(before),
+        [
+            git_route(Git::Discovery),
+            git_route(Git::UploadPack),
+            git_route(Git::ReceivePack)
+        ]
+    );
+    for seen in &gitlab.requests()[before..] {
+        assert_eq!(
+            seen.authorization.as_deref(),
+            Some(basic("oauth2", "gitlab-access-1").as_str())
+        );
+    }
+    assert_eq!(gitlab.refreshes(), 0);
+}

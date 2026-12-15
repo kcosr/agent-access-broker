@@ -76,7 +76,7 @@ pub(super) struct Row {
     pub(super) nonce: Vec<u8>,
     pub(super) ciphertext: Vec<u8>,
 }
-fn from_row(r: &Record) -> Decoded<Row> {
+pub(super) fn from_row(r: &Record) -> Decoded<Row> {
     Ok(Row {
         owner: r.get(0)?,
         registration: r.get(1)?,
@@ -159,7 +159,7 @@ pub(crate) async fn edit_stored_slot_json(
     conn.commit().await.unwrap();
 }
 
-const COLUMNS: &str =
+pub(super) const COLUMNS: &str =
     "owner_principal_id,registration_id,generation,config_fingerprint,key_id,nonce,ciphertext";
 
 /// A configured registration as activation reconciles stored slots with
@@ -393,6 +393,18 @@ pub(super) async fn active(conn: &Session, owner: &str) -> Result<(), OAuthError
     Ok(())
 }
 
+async fn read_authorized(
+    conn: &Session,
+    ring: &CredentialKeyRing,
+    owner: &str,
+    registration: &str,
+    configuration: &str,
+) -> Result<Option<SlotState>, OAuthError> {
+    check_configuration(conn, registration, configuration).await?;
+    active(conn, owner).await?;
+    Ok(read(conn, ring, owner, registration).await?)
+}
+
 /// A domain-level refusal leaves a healthy socket. Explicitly finish the
 /// session on those paths too, keeping the original reason on rollback.
 pub(super) async fn finish<T>(tx: Session, result: Result<T, OAuthError>) -> Result<T, OAuthError> {
@@ -429,7 +441,15 @@ impl ManagedStore {
             Option<SlotState>,
         ) -> Result<(Option<SlotState>, T), OAuthError>,
     ) -> Result<T, OAuthError> {
-        let tx = self.begin(Class::Exclusive).await?;
+        // This transaction owns a single slot. Its receipt and revocation
+        // work does not change any other projected identity or credential.
+        let tx = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::OAuth(
+                owner.into(),
+                registration.into(),
+            ));
         let result = async {
             check_configuration(&tx, registration, configuration).await?;
             active(&tx, owner).await?;
@@ -460,13 +480,27 @@ impl ManagedStore {
         configuration: &str,
     ) -> Result<Option<SlotState>, OAuthError> {
         let conn = self.begin(Class::Snapshot).await?;
-        let result = async {
-            check_configuration(&conn, registration, configuration).await?;
-            active(&conn, owner).await?;
-            Ok(read(&conn, ring, owner, registration).await?)
-        }
-        .await;
+        let result = read_authorized(&conn, ring, owner, registration, configuration).await;
         finish(conn, result).await
+    }
+
+    /// The final send check can miss a projection because a writer has
+    /// already invalidated the slot, but has not yet submitted its COMMIT.
+    /// Order this fallback behind that writer. A subsequent writer changes
+    /// the in-memory version guard the sender took before this read.
+    pub(crate) async fn oauth_dispatch_read(
+        &self,
+        ring: &CredentialKeyRing,
+        owner: &str,
+        registration: &str,
+        configuration: &str,
+    ) -> Result<SlotState, OAuthError> {
+        let conn = self.begin(Class::Usage).await?;
+        let result = read_authorized(&conn, ring, owner, registration, configuration).await;
+        let closed = conn.rollback().await;
+        let slot = result?.ok_or(OAuthError::ReconnectRequired)?;
+        closed.map_err(ManagedStoreError::from)?;
+        Ok(slot)
     }
     pub(crate) async fn oauth_reconcile(
         &self,
