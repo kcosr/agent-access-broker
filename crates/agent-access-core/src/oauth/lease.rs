@@ -26,23 +26,28 @@ struct Rejection {
 }
 
 impl Rejection {
-    fn finished(rx: &watch::Receiver<RejectionResult>) -> bool {
-        rx.borrow().is_some() || rx.has_changed().is_err()
-    }
-
-    /// Coalesce concurrent fresh callers. Do not start a second attempt
-    /// after a confirmed write, or share a failed attempt forever.
-    fn settlement(
+    /// Wait for the original write even when a fresh acquisition arrived
+    /// before its outcome. Preserve its own reply for the original waiter.
+    /// Confirmed retirement can also be a refusal (e.g. disconnected).
+    async fn settlement(
         &self,
+        version: &AccessVersion,
+        fresh: bool,
     ) -> (
         Option<watch::Sender<RejectionResult>>,
         watch::Receiver<RejectionResult>,
     ) {
+        let mut original = self.original.clone();
+        // Sender cancellation also ends an attempt without proving success.
+        let _ = original.wait_for(Option::is_some).await;
+
         let mut current = self.settlement.lock().expect("OAuth rejection");
-        if let Some(rx) = current.as_ref()
-            && (!Self::finished(rx) || matches!(&*rx.borrow(), Some(Ok(()))))
-        {
-            return (None, rx.clone());
+        let latest = current.as_ref().unwrap_or(&original);
+        // Sample retirement after observing completion. Registration of a
+        // new attempt and selection of the existing one are one decision.
+        let pending = latest.borrow().is_none() && latest.has_changed().is_ok();
+        if pending || !fresh || !version.unconfirmed_at(super::now()) {
+            return (None, latest.clone());
         }
         let (tx, rx) = watch::channel(None);
         *current = Some(rx.clone());
@@ -445,41 +450,28 @@ impl OAuthManager {
         let Some(rejection) = version.rejection.get() else {
             return Ok(false);
         };
-        if fresh && Rejection::finished(&rejection.original) && version.unconfirmed_at(super::now())
-        {
-            // A previous attempt ended without proof of retirement. The
-            // owner only settles that exact version. A cancelled requester
-            // cannot leave a detached refresh or a replay behind.
-            let (writer, rx) = rejection.settlement();
-            if let Some(writer) = writer {
-                let manager = self.clone();
-                let lease = lease.clone();
-                let rejected = version.clone();
-                let deadline = Instant::now() + Duration::from_secs(10);
-                drop(
-                    self.own(async move {
-                        let result = manager.record_rejection(&lease, &rejected, deadline).await;
-                        writer.send_replace(Some(result));
-                        Ok(())
-                    })
-                    .map_err(|_| OAuthError::CommitUnknown)?,
-                );
-            }
-            let result = Rejection::wait(rx).await;
-            if version.unconfirmed_at(super::now()) {
-                return Err(OAuthError::CommitUnknown);
-            }
-            result?;
-        } else {
-            let result = version.rejection_result().await;
-            if version.unconfirmed_at(super::now()) {
-                return Err(OAuthError::CommitUnknown);
-            }
-            if !fresh {
-                result?;
-            }
+        let (writer, rx) = rejection.settlement(&version, fresh).await;
+        if let Some(writer) = writer {
+            // The owner settles only this rejection. The caller must
+            // still be present to request a refresh after confirmation.
+            let manager = self.clone();
+            let lease = lease.clone();
+            let rejected = version.clone();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            drop(
+                self.own(async move {
+                    let result = manager.record_rejection(&lease, &rejected, deadline).await;
+                    writer.send_replace(Some(result));
+                    Ok(())
+                })
+                .map_err(|_| OAuthError::CommitUnknown)?,
+            );
         }
-        Ok(true)
+        let result = Rejection::wait(rx).await;
+        if version.unconfirmed_at(super::now()) {
+            return Err(OAuthError::CommitUnknown);
+        }
+        result.map(|()| true)
     }
 
     /// Check the version attached when this physical request was built.

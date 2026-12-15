@@ -433,6 +433,22 @@ async fn late_401_from_a_deactivated_manager_can_be_settled_only_under_the_origi
                 manager.join_rejection(&selected, true).await,
                 Err(OAuthError::Stale)
             );
+            // A stale reply proved the generation ended. A subsequent
+            // caller sees the same refusal without queuing another write.
+            let block = store
+                .driver()
+                .begin(crate::postgresql::driver::Class::Exclusive)
+                .await
+                .unwrap();
+            for fresh in [true, false] {
+                let wait = manager.join_rejection(&selected, fresh);
+                tokio::pin!(wait);
+                assert_eq!(
+                    futures_util::poll!(&mut wait),
+                    std::task::Poll::Ready(Err(OAuthError::Stale)),
+                );
+            }
+            block.rollback().await.unwrap();
             let next = manager.acquire("user", &binding()).await.unwrap();
             assert_ne!(selected.connection_id, next.connection_id);
             assert!(server.received_requests().await.unwrap().is_empty());
@@ -480,6 +496,51 @@ async fn late_401_from_a_deactivated_manager_can_be_settled_only_under_the_origi
             1
         );
     }
+}
+
+#[tokio::test]
+async fn a_fresh_waiter_can_settle_after_the_original_write_fails_and_peers_follow_it() {
+    use crate::postgresql::driver::Class;
+    let (_dir, store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    successive_refreshes(&server).await;
+    let selected = manager.acquire("user", &binding()).await.unwrap();
+    let credential =
+        ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), selected.clone())
+            .await
+            .unwrap();
+    let version = store
+        .oauth_access_version("user", "stub", selected.access_version())
+        .unwrap();
+    let original = version.reject(selected.expires_at()).unwrap();
+    let block = store.driver().begin(Class::Exclusive).await.unwrap();
+    let fresh = manager.join_rejection(&selected, true);
+    tokio::pin!(fresh);
+    // The acquisition began while the original writer still owned the
+    // result. Failure gives just this fresh request a chance to settle.
+    assert!(futures_util::poll!(&mut fresh).is_pending());
+    original.send_replace(Some(Err(OAuthError::Storage)));
+    assert!(futures_util::poll!(&mut fresh).is_pending());
+    let peer = manager.join_rejection(&selected, false);
+    tokio::pin!(peer);
+    assert!(futures_util::poll!(&mut peer).is_pending());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    block.rollback().await.unwrap();
+    assert_eq!(fresh.await, Ok(true));
+    assert_eq!(peer.await, Ok(true));
+    assert_eq!(manager.join_rejection(&selected, false).await, Ok(true));
+    credential.revalidate().await.unwrap();
+    assert_ne!(credential.access().version(), selected.access_version());
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/oauth/token")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
