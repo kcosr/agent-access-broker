@@ -18,8 +18,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+struct DiscoveryPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Clone, Default)]
 struct Upstream {
+    pause: Arc<Mutex<Option<DiscoveryPause>>>,
     requests: Arc<Mutex<Vec<(String, HeaderMap, Value)>>>,
     fail_calls: Arc<AtomicBool>,
     discovery_tools: Arc<Mutex<Option<Vec<Value>>>>,
@@ -57,6 +63,13 @@ async fn upstream(
         .lock()
         .unwrap()
         .push((uri.path().into(), headers, request.clone()));
+    if method == "server/discover" {
+        let pause = state.pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.arrived.send(()).unwrap();
+            pause.resume.await.unwrap();
+        }
+    }
     Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
 }
 struct Fixture {
@@ -801,3 +814,87 @@ async fn scoped_mcp_admin_warnings_do_not_block_aggregate_and_follow_publication
 
 #[path = "imports_mcp/scoped.rs"]
 mod scoped;
+
+#[tokio::test]
+async fn snapshot_imported_mcp_discovers_and_calls_with_the_selected_credential_during_a_cut() {
+    let fixture = fixture(None).await;
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let control = store.disconnect_for_test().await;
+    // TestBroker skips the managed listener. Supply its per-request admission
+    // explicitly, including a fresh one for the catalog and the invocation.
+    for (principal, service, action, expected_token) in [
+        ("alice", "one", "update", "Bearer service-one-secret"),
+        ("bob", "two", "inspect", "Bearer bob-two-secret"),
+    ] {
+        let response = store
+            .term()
+            .admit()
+            .unwrap()
+            .scope(authed_context_json_request(
+                fixture.app.clone(),
+                Method::GET,
+                "/v1/spec/catalog",
+                &format!("catalog-{principal}"),
+                &fixture.tokens[principal],
+                "internal",
+                None,
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let catalog = response_json(response).await;
+        let selected = catalog["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["service"] == service)
+            .unwrap();
+        assert!(
+            selected["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["action"] == action),
+            "{selected}"
+        );
+        let (status, body) = store
+            .term()
+            .admit()
+            .unwrap()
+            .scope(fixture.invoke(
+                principal,
+                service,
+                action,
+                "internal",
+                &format!("invoke-{principal}"),
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"]["upstreamMcp"]["structuredContent"]["ok"],
+            true
+        );
+        let requests = std::mem::take(&mut *fixture.upstream.requests.lock().unwrap());
+        assert_eq!(requests.len(), 2);
+        for ((path, headers, body), method) in
+            requests.iter().zip(["server/discover", "tools/call"])
+        {
+            assert_eq!(path, &format!("/{service}"));
+            assert_eq!(headers[AUTHORIZATION], expected_token);
+            assert_eq!(body["method"], method);
+        }
+    }
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke("charlie", "one", "inspect", "internal", "missing-personal"))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["reasonCode"], "credential_not_found");
+    assert!(fixture.upstream.requests.lock().unwrap().is_empty());
+    control
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
+}

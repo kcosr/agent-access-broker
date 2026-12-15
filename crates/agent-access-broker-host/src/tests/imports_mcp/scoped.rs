@@ -614,3 +614,104 @@ async fn scoped_imports_operator_reload_blocks_existing_sessions_and_preserves_g
         "allow"
     );
 }
+
+#[tokio::test]
+async fn snapshot_imported_scoped_http_mcp_lists_and_invokes_without_a_database_session() {
+    let fixture = fixture_http().await;
+    let session = initialize(&fixture, "bob", "one").await;
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let control = store.disconnect_for_test().await;
+    let listing = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(rpc(
+            &fixture,
+            "bob",
+            "one",
+            &session,
+            2,
+            "tools/list",
+            json!({}),
+        ))
+        .await;
+    assert!(
+        listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "read_item"),
+        "{listing}"
+    );
+    let call = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(read(&fixture, "bob", "one", &session, 3))
+        .await;
+    assert_eq!(mcp::structured(&call)["decision"], "allow", "{call}");
+    control
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
+    let requests = fixture.upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].2["method"], "tools/call");
+    assert_eq!(requests[1].1[AUTHORIZATION], "Bearer bob-one-secret");
+}
+
+#[tokio::test]
+async fn snapshot_imported_mcp_rotation_between_discovery_and_call_stops_the_second_send() {
+    let fixture = fixture(None).await;
+    let token = admin_token(&fixture).await;
+    let current = management(&fixture, &token, Method::GET, "", None).await;
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let (arrived, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *fixture.upstream.pause.lock().unwrap() = Some(DiscoveryPause { arrived, resume });
+    let invoke = store.term().admit().unwrap().scope(fixture.invoke(
+        "alice",
+        "one",
+        "update",
+        "internal",
+        "rotated-in-flight",
+    ));
+    let rotate = async {
+        waiting.await.unwrap();
+        let mut secret = versions(&current);
+        secret["token"] = json!("rotated-one");
+        management(
+            &fixture,
+            &token,
+            Method::PUT,
+            "/credentials/execution",
+            Some(secret),
+        )
+        .await;
+        store.activate_request_snapshot().await;
+        release.send(()).unwrap();
+    };
+    let ((status, body), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(invoke, rotate)
+    })
+    .await
+    .unwrap();
+    assert!(!status.is_success(), "{body}");
+    let requests = std::mem::take(&mut *fixture.upstream.requests.lock().unwrap());
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].2["method"], "server/discover");
+    assert_eq!(requests[0].1[AUTHORIZATION], "Bearer service-one-secret");
+
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke("alice", "one", "update", "internal", "after-rotation"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requests = fixture.upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].1[AUTHORIZATION], "Bearer rotated-one");
+}

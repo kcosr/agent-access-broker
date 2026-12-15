@@ -19,13 +19,12 @@ impl CredentialMaterialProofs {
 type Selected = (ExecutionCredential, CredentialMaterialFence);
 
 impl View {
-    fn material(&self, key: &loader::Key) -> Option<(Arc<EncryptedCredentialRow>, Arc<AtomicU8>)> {
-        let row = self.credentials.get(key)?;
+    fn material_proof(&self, row: &EncryptedCredentialRow) -> Option<&Arc<AtomicU8>> {
         if self.dirty_material.contains(&row.credential_id) {
             return None;
         }
         let proof = self.proofs.get(&row.credential_id)?;
-        (proof.load(Ordering::Acquire) == MATERIAL_CURRENT).then(|| (row.clone(), proof.clone()))
+        (proof.load(Ordering::Acquire) == MATERIAL_CURRENT).then_some(proof)
     }
 }
 
@@ -48,30 +47,43 @@ impl ManagedStore {
         principal: &str,
         service: &str,
         name: &str,
+        requirement: Option<&crate::imports::ImportedCredentialRequirement>,
     ) -> Result<Option<Selected>, ManagedStoreError> {
         if !self.snapshot_credential_selection(principal) {
             return Ok(None);
         }
         let key = (principal.to_owned(), service.to_owned(), name.to_owned());
-        let Some(((row, current), now)) = self
+        let Some(selection) = self
             .with_request_view(|view| {
-                if view
-                    .credentials
-                    .get(&key)
-                    .is_some_and(|row| view.dirty_material.contains(&row.credential_id))
-                {
+                if view.imports.contains(service) != requirement.is_some() {
+                    return Some(Err(ManagedStoreError::CredentialInvalid(
+                        "imported credential contract is required exactly for imported connections"
+                            .into(),
+                    )));
+                }
+                // The complete projection omits disabled credentials, which
+                // also resolve as CredentialNotFound live. An inserted row
+                // can have an unknown ID until the next refresh, so any
+                // pending material edit makes an absence inconclusive.
+                let Some(row) = view.credentials.get(&key) else {
+                    return (view.dirty_material.is_empty()
+                        && view.identities.is_active(principal))
+                    .then_some(Err(ManagedStoreError::CredentialNotFound));
+                };
+                let Some(proof) = view.material_proof(row) else {
                     self.binding
                         .requests
                         .fallbacks
                         .fetch_add(1, Ordering::Relaxed);
                     return None;
-                }
-                view.material(&key).map(|material| (material, view.now()))
+                };
+                Some(Ok(((row.clone(), proof.clone()), view.now())))
             })
             .flatten()
         else {
             return Ok(None);
         };
+        let ((row, current), now) = selection?;
         let fence = CredentialMaterialFence {
             current,
             expires_at: credential_metadata_expires_at(&row.metadata),
@@ -90,7 +102,7 @@ impl ManagedStore {
             ring,
             &row,
             accepted_profiles,
-            None,
+            requirement,
         );
         if !selectable(&fence, now.max(Utc::now()))? {
             return Ok(None);
@@ -113,10 +125,12 @@ impl ManagedStore {
             fence.name.clone(),
         );
         self.with_request_view(|view| {
-            let matches = view.material(&key).is_some_and(|(row, proof)| {
-                Arc::ptr_eq(&proof, &fence.current)
-                    && row.material_version == fence.material_version
+            let matches = view.credentials.get(&key).is_some_and(|row| {
+                row.material_version == fence.material_version
                     && row.credential_id == fence.credential_id
+                    && view
+                        .material_proof(row)
+                        .is_some_and(|proof| Arc::ptr_eq(proof, &fence.current))
             });
             if matches {
                 fence.validate_current_at(view.now())?;

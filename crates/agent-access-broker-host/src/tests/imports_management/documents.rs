@@ -683,3 +683,131 @@ async fn empty_draft_source_transition_drops_uploaded_metadata_and_gate_still_ap
     drop(app);
     broker.stop().await;
 }
+
+#[tokio::test]
+async fn snapshot_imported_openapi_presents_the_published_execution_slot_during_a_cut() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let api = wiremock::MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/items"))
+        .and(header("authorization", "Bearer synthetic-documents"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&api)
+        .await;
+    let endpoint = format!("{}/api", api.uri());
+    let mut fixture = fixture().await;
+    configure(&mut fixture, &endpoint);
+    let admin = admin_token(&fixture).await;
+    let broker = import_broker(&fixture.config).await;
+    let app = broker.app();
+    let created = create(&app, &admin, &endpoint).await;
+    let mut secret = versions(&created);
+    secret["token"] = json!("synthetic-documents");
+    let (status, slot) = request(
+        &app,
+        &admin,
+        Method::PUT,
+        "/v1/admin/imports/documents/credentials/execution",
+        Some(secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{slot}");
+    let (status, discovered) = upload(&app, &admin, &slot["result"], document(false)).await;
+    assert_eq!(status, StatusCode::OK, "{discovered}");
+    let (status, accepted) =
+        accept_preview(&app, &admin, "documents", &discovered["result"], false).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let mut enable = versions(&accepted["result"]);
+    enable["status"] = json!("enabled");
+    let (status, enabled) = request(
+        &app,
+        &admin,
+        Method::POST,
+        "/v1/admin/imports/documents/status",
+        Some(enable),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let action = enabled["result"]["service"]["actions"][0]["definition"]["action"]
+        .as_str()
+        .unwrap();
+    let runtime = broker.runtime();
+    runtime
+        .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
+            grant_id: Some("documents-alice".into()),
+            subjects: vec!["user:alice".into()],
+            execution_contexts: vec!["default".into()],
+            service: "documents".into(),
+            actions: vec![action.into()],
+            resources: ResourceSelection::default(),
+            credential_mode: "service".into(),
+            priority: None,
+            status: None,
+            description: None,
+            created_by: "admin".into(),
+        })
+        .await
+        .unwrap();
+    let store = runtime.managed_store().unwrap();
+    let agent = store
+        .issue_broker_token(
+            runtime.broker_token_hasher().unwrap(),
+            BrokerTokenIssueRequest {
+                principal_id: "alice".into(),
+                name: "documents agent".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes: json!({
+                    "allowedServices": ["documents"],
+                    "readOnly": true,
+                    "allowedExecutionContexts": ["default"],
+                }),
+                expires_at: None,
+                created_by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .token;
+    store.activate_request_snapshot().await;
+    let control = store.disconnect_for_test().await;
+    let (status, result) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(request(
+            &app,
+            &agent,
+            Method::POST,
+            &format!("/v1/invoke/documents/{action}"),
+            Some(json!({"inputs":{}})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["result"]["upstreamHttp"],
+        json!({"status":204, "body":null})
+    );
+    // Administrative tokens still require a live lookup.
+    let (status, _) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(request(
+            &app,
+            &admin,
+            Method::GET,
+            "/v1/admin/imports",
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    control
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
+}

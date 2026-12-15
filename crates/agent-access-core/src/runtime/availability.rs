@@ -468,28 +468,10 @@ impl BrokerRuntime {
         if mode == "service"
             && let Some(record) = self.imported_catalog.service(service)
         {
-            let (Some(store), Some(ring), Some(version)) = (
-                self.managed_store.as_ref(),
-                self.credential_key_ring.as_ref(),
-                record
-                    .slot_versions
-                    .get(&ImportedCredentialPurpose::Execution),
-            ) else {
-                return Err(UnavailableCredential::missing());
-            };
-            return store
-                .resolve_imported_secret(
-                    service,
-                    ImportedCredentialPurpose::Execution,
-                    version,
-                    ring,
-                    self.imported_credential_contracts
-                        .get(service)
-                        .ok_or_else(UnavailableCredential::missing)?
-                        .requirement(ImportedCredentialPurpose::Execution)
-                        .ok_or_else(UnavailableCredential::missing)?,
-                )
+            return self
+                .imported_service_credential(record, identity)
                 .await
+                .ok_or_else(UnavailableCredential::missing)?
                 .map(drop)
                 .map_err(UnavailableCredential::from_store);
         }

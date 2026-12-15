@@ -109,16 +109,6 @@ impl BrokerRuntime {
     /// both lookup phases and the gateway use. An OAuth selection cannot
     /// supply a static credential, and an unavailable selection never falls
     /// back to another method.
-    pub(super) async fn resolve_connection_token(
-        &self,
-        service: &str,
-        identity: &IdentityContext,
-    ) -> Result<ExecutionCredential, ProviderError> {
-        self.resolve_connection_token_with_fence(service, identity)
-            .await
-            .map(|(credential, _)| credential)
-    }
-
     pub(super) async fn resolve_connection_token_with_fence(
         &self,
         service: &str,

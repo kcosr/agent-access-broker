@@ -929,7 +929,7 @@ fn bounded_json<T: Serialize + ?Sized>(value: &T, max: usize) -> Result<String, 
     }
     Ok(json)
 }
-fn invalid_data() -> ManagedStoreError {
+pub(super) fn invalid_data() -> ManagedStoreError {
     ManagedStoreError::SchemaInvalid("imported service records are invalid".into())
 }
 fn db_version(value: u64) -> Result<i64, ManagedStoreError> {
@@ -1167,9 +1167,12 @@ pub(crate) async fn service_record(
     Ok(load_records(conn, Some(service)).await?.remove(service))
 }
 
-fn decode_service(row: &Record, service: &str) -> Result<ImportedServiceRecord, ManagedStoreError> {
+pub(super) fn decode_definition(
+    service: &str,
+    json: &str,
+) -> Result<ImportedServiceDefinition, ManagedStoreError> {
     let crate::ObjectOnly(definition): crate::ObjectOnly<ImportedServiceDefinition> =
-        serde_json::from_str(&row.get::<String>(1)?).map_err(|_| invalid_data())?;
+        serde_json::from_str(json).map_err(|_| invalid_data())?;
     // Evolving adapter/config validation must not make retained records unreadable.
     // The runtime marks unsupported records unavailable. Administrators can retire them.
     if service == "broker"
@@ -1178,6 +1181,11 @@ fn decode_service(row: &Record, service: &str) -> Result<ImportedServiceRecord, 
     {
         return Err(invalid_data());
     }
+    Ok(definition)
+}
+
+fn decode_service(row: &Record, service: &str) -> Result<ImportedServiceRecord, ManagedStoreError> {
+    let definition = decode_definition(service, &row.get::<String>(1)?)?;
     let accepted_metadata = row
         .get::<Option<String>>(8)?
         .map(|json| {
@@ -1389,14 +1397,38 @@ impl ManagedStore {
         let (kind, plaintext) = self
             .imported_secret_plaintext(service, purpose, expected_material_version, ring)
             .await?;
-        let secret = if kind == "bearer_token" {
-            serde_json::json!({"token": plaintext})
-        } else {
-            serde_json::from_str(&plaintext)
-                .map_err(|_| ManagedStoreError::CredentialDecryptFailed)?
-        };
-        requirement.validate_stored_secret(&kind, &secret)?;
-        super::execution_credential_from_secret(&kind, secret)
+        imported_execution_credential(&kind, plaintext, requirement)
+    }
+
+    /// Resolve only the execution slot selected by a published HTTP import.
+    /// Management, command execution and adapter construction continue to
+    /// use live reads, including for discovery and transport credentials.
+    pub(crate) async fn resolve_imported_agent_slot(
+        &self,
+        principal: &str,
+        record: &ImportedServiceRecord,
+        ring: &CredentialKeyRing,
+        requirement: &crate::imports::ImportedCredentialRequirement,
+    ) -> Result<ExecutionCredential, ManagedStoreError> {
+        let purpose = ImportedCredentialPurpose::Execution;
+        let version = record
+            .slot_versions
+            .get(&purpose)
+            .ok_or(ManagedStoreError::CredentialNotFound)?;
+        if self.snapshot_credential_selection(principal)
+            && let Some(row) = self.snapshot_import_execution(record)?
+        {
+            let plaintext = decrypt(ring, &row)?;
+            return imported_execution_credential(&row.credential_kind, plaintext, requirement);
+        }
+        self.resolve_imported_secret(
+            &record.definition.service,
+            purpose,
+            version,
+            ring,
+            requirement,
+        )
+        .await
     }
 
     /// A service-owned slot as a command import receives it, decrypted at
@@ -1450,6 +1482,20 @@ impl ManagedStore {
         conn.finish(result).await
     }
 }
+fn imported_execution_credential(
+    kind: &str,
+    plaintext: String,
+    requirement: &crate::imports::ImportedCredentialRequirement,
+) -> Result<ExecutionCredential, ManagedStoreError> {
+    let secret = if kind == "bearer_token" {
+        serde_json::json!({"token": plaintext})
+    } else {
+        serde_json::from_str(&plaintext).map_err(|_| ManagedStoreError::CredentialDecryptFailed)?
+    };
+    requirement.validate_stored_secret(kind, &secret)?;
+    super::execution_credential_from_secret(kind, secret)
+}
+
 async fn secret_row(
     conn: &Session,
     service: &str,
@@ -1465,7 +1511,7 @@ async fn secret_rows(conn: &Session) -> Result<Vec<SecretRow>, ManagedStoreError
             .map_err(sql_unavailable)?,
     )
 }
-fn secret_from_row(row: &Record) -> Decoded<SecretRow> {
+pub(super) fn secret_from_row(row: &Record) -> Decoded<SecretRow> {
     Ok(SecretRow {
         service: row.get(0)?,
         purpose: row.get(1)?,
@@ -2602,6 +2648,75 @@ mod tests {
                 .is_none()
         );
     }
+    #[tokio::test]
+    async fn snapshot_imported_execution_slot_requires_the_published_contract_and_versions() {
+        let (_temp, _config, store, ring) = fixture().await;
+        let draft = store
+            .create_imported_service(definition(), "admin", accept)
+            .await
+            .unwrap()
+            .catalog;
+        let provisioned = store
+            .write_imported_secret_for_test(slot(&draft, "previous"), &ring, |catalog, _| {
+                accept(catalog)
+            })
+            .await
+            .unwrap()
+            .catalog;
+        let mut request = update(&provisioned);
+        request.actions.push(action());
+        request.status = ImportedServiceStatus::Enabled;
+        let enabled = store
+            .update_imported_service(request, accept)
+            .await
+            .unwrap()
+            .catalog;
+        let record = &enabled.services[0];
+        store.activate_request_snapshot().await;
+        assert_eq!(store.snapshot_import_current(record), Some(true));
+        let ciphertext = store.snapshot_import_execution(record).unwrap().unwrap();
+        assert_eq!(decrypt(&ring, &ciphertext).unwrap(), "previous");
+
+        // A stale adapter cannot obtain any execution slot, even when the
+        // encrypted row still has the same material version.
+        for slot in [
+            ImportedCredentialPurpose::Execution,
+            ImportedCredentialPurpose::Transport,
+        ] {
+            let mut stale = record.clone();
+            stale.slot_versions.insert(slot, "other".into());
+            assert!(matches!(
+                store.snapshot_import_execution(&stale),
+                Err(ManagedStoreError::VersionConflict)
+            ));
+        }
+        let mut stale = record.clone();
+        stale.definition.endpoint.push_str("/other");
+        assert_eq!(store.snapshot_import_current(&stale), Some(false));
+        let mut stale = record.clone();
+        stale.version += 1;
+        assert_eq!(store.snapshot_import_current(&stale), Some(false));
+        let mut stale = record.clone();
+        stale.status = ImportedServiceStatus::Disabled;
+        assert_eq!(store.snapshot_import_current(&stale), Some(false));
+
+        let rotated = store
+            .write_imported_secret_for_test(slot(&enabled, "successor"), &ring, |catalog, _| {
+                accept(catalog)
+            })
+            .await
+            .unwrap()
+            .catalog;
+        assert!(store.snapshot_import_current(record).is_none());
+        store.activate_request_snapshot().await;
+        assert_eq!(store.snapshot_import_current(record), Some(false));
+        let replacement = store
+            .snapshot_import_execution(&rotated.services[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(decrypt(&ring, &replacement).unwrap(), "successor");
+    }
+
     #[tokio::test]
     async fn secrets_are_service_owned_encrypted_versioned_and_retained_in_key_inventory() {
         let (_temp, _config, store, ring) = fixture().await;
