@@ -189,7 +189,7 @@ mod tests {
         let rejected = ("person".into(), "app".into(), "rejected".into());
         let marker = registry.capture(rejected.clone()).unwrap();
         let expiry = crate::oauth::now() + 600;
-        marker.reject(expiry);
+        drop(marker.reject(expiry).unwrap());
         drop(marker);
         let mut active = Vec::new();
         {

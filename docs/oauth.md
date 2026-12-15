@@ -1118,10 +1118,12 @@ flows, which do not affect admission.
 
 A provider receives only the lease. When it reports an upstream 401, the
 Broker immediately blocks other pending sends holding the rejected version
-in the same process and records the rejection in PostgreSQL. A delayed 401
-for a prior version leaves newer access intact. The bounded invalidation
-task can finish if its caller goes away. While its outcome is unknown the
-lease cannot recover or supply revalidated access. If the write fails,
+in the same process and records the rejection in PostgreSQL. Concurrent
+401s for that version share one write. Calls still selecting or revalidating
+access can wait for the write and share one refresh under the same consent.
+A delayed 401 for a prior version leaves newer access intact. The bounded
+invalidation task can finish if its caller goes away. While its outcome is
+unknown the lease cannot recover or supply revalidated access. If the write fails,
 the same owner keeps that version blocked even if all callers leave and
 a later snapshot still contains it. The block lasts until confirmed
 retirement or access expiry. Each owner tracks up to 16,384 distinct access

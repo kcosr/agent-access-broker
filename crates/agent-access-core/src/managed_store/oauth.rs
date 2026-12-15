@@ -502,6 +502,28 @@ impl ManagedStore {
         closed.map_err(ManagedStoreError::from)?;
         Ok(slot)
     }
+    /// A refusal can occur before reading the slot. Check only the old
+    /// generation's existence under the ownership guard, without requiring
+    /// an active user or opening a disabled account's credential material.
+    pub(crate) async fn oauth_generation_ended(
+        &self,
+        owner: &str,
+        registration: &str,
+        generation: &str,
+    ) -> Result<bool, ManagedStoreError> {
+        let tx = self.begin(Class::Usage).await?;
+        let ended = tx
+            .fetch_one(
+                "SELECT NOT EXISTS(SELECT FROM oauth_slots
+                 WHERE owner_principal_id=$1 AND registration_id=$2 AND generation=$3)",
+                bind![owner, registration, generation],
+                |row| row.get(0),
+            )
+            .await;
+        tx.rollback().await?;
+        Ok(ended?)
+    }
+
     pub(crate) async fn oauth_reconcile(
         &self,
         ring: &CredentialKeyRing,

@@ -11,28 +11,59 @@ use async_trait::async_trait;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
+
+type RejectionResult = Option<Result<(), OAuthError>>;
 
 /// Shared by every invocation holding the same access version in this
 /// term. A reported 401 closes it immediately, even before its database
 /// write starts. Slot changes invalidate earlier checks across an await.
 #[derive(Default)]
 pub(crate) struct AccessVersion {
-    rejected: AtomicBool,
+    rejection: OnceLock<watch::Receiver<RejectionResult>>,
     unconfirmed_until: AtomicI64,
     revision: AtomicU64,
 }
 
 impl AccessVersion {
+    #[cfg(test)]
+    pub(crate) fn revision_for_test(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     pub(crate) fn unconfirmed_at(&self, now: i64) -> bool {
         self.unconfirmed_until.load(Ordering::Acquire) > now
     }
 
-    pub(crate) fn reject(&self, expires_at: i64) {
-        self.rejected.store(true, Ordering::Release);
-        self.unconfirmed_until.store(expires_at, Ordering::Release);
+    fn rejected(&self) -> bool {
+        self.rejection.get().is_some()
+    }
+
+    /// One durable rejection per version. A concurrent invoker may join the
+    /// write before refreshing. A sender dropped without a result is never
+    /// treated as success.
+    pub(crate) fn reject(&self, expires_at: i64) -> Option<watch::Sender<RejectionResult>> {
+        let mut writer = None;
+        self.rejection.get_or_init(|| {
+            let (tx, rx) = watch::channel(None);
+            self.unconfirmed_until.store(expires_at, Ordering::Release);
+            writer = Some(tx);
+            rx
+        });
+        writer
+    }
+
+    async fn rejection_result(&self) -> Result<(), OAuthError> {
+        let mut rx = self.rejection.get().expect("rejected access").clone();
+        let result = rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| OAuthError::CommitUnknown)?
+            .clone();
+        result.ok_or(OAuthError::CommitUnknown)?
     }
 
     pub(crate) fn changing(&self) {
@@ -53,7 +84,7 @@ pub(crate) struct DispatchAccess {
 
 impl DispatchAccess {
     pub(crate) fn check(&self) -> Result<(), ProviderError> {
-        if self.current.rejected.load(Ordering::Acquire)
+        if self.current.rejected()
             || self.current.revision.load(Ordering::Acquire) != self.revision
             || self.age.elapsed() >= self.remaining
         {
@@ -157,13 +188,13 @@ impl ManagedOAuthLease {
                 .manager
                 .version(&lease)
                 .map_err(|error| self.error(error))?;
-            if version.rejected.load(Ordering::Acquire) {
+            if version.rejected() {
                 return Err(self.error(OAuthError::Stale));
             }
             state.version = version;
             state.current = lease;
             state.revision += 1;
-        } else if state.version.rejected.load(Ordering::Acquire) {
+        } else if state.version.rejected() {
             return Err(self.error(OAuthError::Stale));
         }
         Ok(())
@@ -206,7 +237,7 @@ impl DelegatedLease for ManagedOAuthLease {
     }
 
     async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
-        let lease = {
+        let (lease, rejected, writer) = {
             let mut state = self.state.lock().expect("OAuth lease");
             if state.current.access_version() != version {
                 return Ok(());
@@ -215,9 +246,9 @@ impl DelegatedLease for ManagedOAuthLease {
                 return Err(self.error(error.clone()));
             }
             state.revision += 1;
-            state.version.reject(state.current.expires_at());
+            let writer = state.version.reject(state.current.expires_at());
             state.rejection = Some(OAuthError::CommitUnknown);
-            state.current.clone()
+            (state.current.clone(), state.version.clone(), writer)
         };
         // Register before the first await. The host deadline bounds this
         // caller's wait. The owner has its own bounded storage budget and
@@ -231,15 +262,14 @@ impl DelegatedLease for ManagedOAuthLease {
         let task = self
             .manager
             .own(async move {
-                let result = timeout_at(deadline, manager.mark_access_rejected(&lease))
-                    .await
-                    .unwrap_or(Err(OAuthError::CommitUnknown));
+                let result = if let Some(writer) = writer {
+                    let result = manager.record_rejection(&lease, &rejected, deadline).await;
+                    writer.send_replace(Some(result.clone()));
+                    result
+                } else {
+                    rejected.rejection_result().await
+                };
                 let mut state = state.lock().expect("OAuth lease");
-                if result.is_ok() {
-                    // Storage proved retirement. In-flight holders still
-                    // retain their rejection marker until they go away.
-                    state.version.unconfirmed_until.store(0, Ordering::Release);
-                }
                 state.rejection = result.as_ref().err().cloned();
                 result
             })
@@ -325,13 +355,28 @@ impl OAuthManager {
 
     pub(super) fn ensure_not_rejected(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
         let version = self.version(lease)?;
-        if version.rejected.load(Ordering::Acquire) {
+        if version.rejected() {
             if version.unconfirmed_at(super::now()) {
                 return Err(OAuthError::CommitUnknown);
             }
             return Err(OAuthError::Stale);
         }
         Ok(())
+    }
+
+    /// Wait only while selecting or revalidating access, when the caller
+    /// can still build a new presentation. A sealed request always fails
+    /// immediately on a rejected version.
+    pub(super) async fn join_rejection(&self, lease: &OAuthLease) -> Result<bool, OAuthError> {
+        let version = self.version(lease)?;
+        if !version.rejected() {
+            return Ok(false);
+        }
+        let result = version.rejection_result().await;
+        if version.unconfirmed_at(super::now()) {
+            return Err(OAuthError::CommitUnknown);
+        }
+        result.map(|()| true)
     }
 
     /// Check the version attached when this physical request was built.
@@ -409,6 +454,39 @@ impl OAuthManager {
             return Err(oauth_provider_error(service, OAuthError::Stale));
         }
         Ok(())
+    }
+
+    async fn record_rejection(
+        &self,
+        lease: &OAuthLease,
+        rejected: &AccessVersion,
+        deadline: Instant,
+    ) -> Result<(), OAuthError> {
+        let result = timeout_at(deadline, self.mark_access_rejected(lease))
+            .await
+            .unwrap_or(Err(OAuthError::CommitUnknown));
+        // A late 401 can arrive after disconnect, replacement or
+        // principal disablement. Stale can also mean this manager
+        // was retired while the grant survived. Only forget an
+        // unconfirmed marker on proof that the generation ended.
+        // Keep the original refusal even if that read fails.
+        let retired = match result {
+            Ok(()) => true,
+            Err(OAuthError::Stale | OAuthError::Principal) if self.active().is_ok() => {
+                let ended = self.inner.store.oauth_generation_ended(
+                    &lease.owner,
+                    &lease.binding.registration,
+                    &lease.generation,
+                );
+                matches!(timeout_at(deadline, ended).await, Ok(Ok(true)))
+            }
+            _ => false,
+        };
+        if retired {
+            // In-flight holders still retain their rejection marker.
+            rejected.unconfirmed_until.store(0, Ordering::Release);
+        }
+        result
     }
 
     /// A late 401 must not revoke a newer connection, family, or access entry.
@@ -547,6 +625,25 @@ mod tests {
             HostPort::DelegatedLease.permits(&error.decision(), reason.standard().unwrap()),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_rejection_writer_never_signals_success_or_reopens_the_version() {
+        let access = AccessVersion::default();
+        let expiry = super::super::now() + 600;
+        let writer = access.reject(expiry).unwrap();
+        let waiter = access.rejection_result();
+        tokio::pin!(waiter);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert!(access.reject(expiry).is_none());
+        drop(writer);
+        assert_eq!(waiter.await, Err(OAuthError::CommitUnknown));
+        assert_eq!(
+            access.rejection_result().await,
+            Err(OAuthError::CommitUnknown)
+        );
+        assert!(access.unconfirmed_at(expiry - 1));
+        assert!(access.rejected());
     }
 
     #[test]

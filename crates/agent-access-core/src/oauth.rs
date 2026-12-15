@@ -1625,7 +1625,11 @@ impl OAuthManager {
             .read_for_access(&lease.owner, &lease.binding, AccessRead::Inspect)
             .await?;
         let at = now().max(observed_at.timestamp());
-        self.validate_selected(lease, &slot, at)
+        let result = self.validate_selected(lease, &slot, at);
+        if matches!(result, Err(OAuthError::CommitUnknown)) && self.join_rejection(lease).await? {
+            return Err(OAuthError::Stale);
+        }
+        result
     }
 
     fn validate_selected(
@@ -1695,19 +1699,32 @@ impl OAuthManager {
     ) -> Result<OAuthLease, OAuthError> {
         self.active()?;
         self.profile(binding)?;
-        let manager = self.clone();
-        let owner = owner.to_owned();
-        let binding = binding.clone();
-        // The owned task retains the single-flight lock through durable commitment even if every waiter cancels.
-        // It keeps the caller's invocation context, so its upstream requests trace against it.
-        let lease = self
-            .own(async move {
+        // Keep the invocation context and the per-connection lock through
+        // durable commitment even if every waiter cancels.
+        let select = async |rejected: Option<String>, pinned: Option<(String, String)>| {
+            let manager = self.clone();
+            let owner = owner.to_owned();
+            let binding = binding.clone();
+            self.own(async move {
                 manager
                     .acquire_inner(&owner, &binding, rejected.as_deref(), pinned.as_ref())
                     .await
             })?
             .await
-            .map_err(|_| OAuthError::RefreshUncertain)??;
+            .map_err(|_| OAuthError::RefreshUncertain)?
+        };
+        let recovering = rejected.is_some();
+        let mut lease = select(rejected, pinned).await?;
+        if !recovering {
+            if !self.join_rejection(&lease).await? {
+                return Ok(lease);
+            }
+            // A peer rejected this version during selection. Join a single
+            // refresh after the rejection is durable, under the original
+            // consent. Never follow a replacement.
+            let pin = (lease.generation.clone(), lease.connection_id.clone());
+            lease = select(Some(lease.access_version.clone()), Some(pin)).await?;
+        }
         self.ensure_not_rejected(&lease)?;
         Ok(lease)
     }

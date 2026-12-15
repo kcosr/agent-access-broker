@@ -361,3 +361,141 @@ async fn an_unconfirmed_401_survives_all_lease_drops_and_a_live_read_of_the_old_
         OAuthError::CommitUnknown
     );
 }
+
+#[tokio::test]
+async fn concurrent_401s_selection_and_revalidation_join_one_rejection_and_one_refresh() {
+    use crate::postgresql::driver::Class;
+
+    let (_dir, store, _ring, manager, server) = fixture().await;
+    connected(&manager, &server).await;
+    successive_refreshes(&server).await;
+    as_agent(&store, async {
+        let selected = manager.acquire("user", &binding()).await.unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..6 {
+            sent.push(
+                ManagedOAuthLease::from_selected(
+                    manager.clone(),
+                    "oauth_stub".into(),
+                    selected.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let waiting = ManagedOAuthLease::from_selected(
+            manager.clone(),
+            "oauth_stub".into(),
+            selected.clone(),
+        )
+        .await
+        .unwrap();
+        let binding = binding();
+        let version = selected.access_version();
+        let guard = manager
+            .check_dispatch_access("user", "oauth_stub", &binding, &waiting, version)
+            .await
+            .unwrap();
+        let block = store.driver().begin(Class::Exclusive).await.unwrap();
+        let recoveries = futures_util::future::join_all(sent.iter().map(|credential| async move {
+            credential.mark_rejected(version).await.unwrap();
+            credential.recover_after_unauthorized().await.unwrap()
+        }));
+        let revalidate = waiting.revalidate();
+        let acquire = manager.acquire("user", &binding);
+        tokio::pin!(recoveries, revalidate, acquire);
+        assert!(futures_util::poll!(&mut recoveries).is_pending());
+        assert!(guard.check().is_err());
+        assert!(futures_util::poll!(&mut revalidate).is_pending());
+        assert!(futures_util::poll!(&mut acquire).is_pending());
+        tokio::task::yield_now().await;
+        assert!(futures_util::poll!(&mut acquire).is_pending());
+        assert!(server.received_requests().await.unwrap().is_empty());
+        block.rollback().await.unwrap();
+
+        let (recovered, acquired, revalidated) = tokio::join!(recoveries, acquire, revalidate);
+        revalidated.unwrap();
+        let next = waiting.access();
+        assert_ne!(next.version(), version);
+        assert_eq!(acquired.unwrap().access_version(), next.version());
+        assert!(recovered.into_iter().all(|access| access == next));
+        assert!(guard.check().is_err());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|req| req.url.path() == "/oauth/token")
+                .count(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_rejection_releases_the_marker_only_when_the_slot_generation_ended() {
+    for (change, ended, expected) in [
+        ("disconnect", true, OAuthError::Stale),
+        ("replacement", true, OAuthError::Stale),
+        ("disable", true, OAuthError::Principal),
+        ("inactive_manager", false, OAuthError::Stale),
+        ("unavailable_principal", false, OAuthError::Principal),
+        ("different_registration", false, OAuthError::Stale),
+    ] {
+        let (_dir, store, _ring, manager, server) = fixture().await;
+        connected(&manager, &server).await;
+        let lease = manager.acquire("user", &binding()).await.unwrap();
+        let credential =
+            ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
+                .await
+                .unwrap();
+        match change {
+            "disconnect" => {
+                manager.disconnect("user", "stub").await.unwrap();
+            }
+            "replacement" => {
+                manager.disconnect("user", "stub").await.unwrap();
+                connected(&manager, &server).await;
+            }
+            "disable" => {
+                store.set_principal_enabled("user", false).await.unwrap();
+            }
+            "inactive_manager" => manager.deactivate(),
+            // Simulate a refusal without removing the old slot. Status or
+            // configuration alone is insufficient evidence of retirement.
+            "unavailable_principal" => {
+                test_sql(
+                    &store,
+                    "UPDATE principals SET status='disabled' WHERE principal_id='user'",
+                )
+                .await
+            }
+            "different_registration" => test_sql(
+                &store,
+                "UPDATE oauth_registrations SET fingerprint='other' WHERE registration_id='stub'",
+            )
+            .await,
+            _ => unreachable!(),
+        }
+        let error = credential
+            .mark_rejected(lease.access_version())
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, expected.code(), "{change}");
+        let status = manager.ensure_not_rejected(&lease);
+        if ended {
+            assert_eq!(status, Err(OAuthError::Stale), "{change}");
+        } else {
+            assert_eq!(status, Err(OAuthError::CommitUnknown), "{change}");
+        }
+        drop(credential);
+        let _other = store
+            .oauth_access_version("other", "stub", "other-version")
+            .unwrap();
+        assert_eq!(
+            manager.ensure_not_rejected(&lease).is_ok(),
+            ended,
+            "{change}"
+        );
+    }
+}
