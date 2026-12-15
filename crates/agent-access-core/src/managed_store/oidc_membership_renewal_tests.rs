@@ -2657,6 +2657,71 @@ async fn attempt_start_rechecks_eligibility_and_records_the_interval() {
 /// under a new version and clears failures; one not newer keeps the stored
 /// evidence but still succeeds.
 #[tokio::test]
+async fn renewal_invalidates_only_the_affected_principal() {
+    let fixture = fixture(true).await;
+    let method = renewable_alice(&fixture, -2800).await;
+    succeeded(
+        fixture
+            .sign_in(OTHER_USER, "bob", &[GROUP_A], -10, None)
+            .await,
+    );
+    let store = &fixture.store;
+    let hasher = hasher();
+    let issue = async |id: &str| {
+        store
+            .issue_broker_token(
+                &hasher,
+                BrokerTokenIssueRequest {
+                    principal_id: id.into(),
+                    name: "test".into(),
+                    token_class: BrokerTokenClass::AgentInvoke,
+                    scopes: json!({"readOnly":false,"allowedExecutionContexts":["default"]}),
+                    expires_at: None,
+                    created_by: "test".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .token
+    };
+    let alice = issue("alice").await;
+    let bob = issue("bob").await;
+    let check = async |token: &str| {
+        store
+            .resolve_broker_token_for_request(&hasher, token)
+            .await
+            .unwrap()
+    };
+    store.refresh_request_snapshot().await.unwrap();
+    let start = fixture.start(&method, 0).await;
+    // An attempt records only its start. It cannot change either projection.
+    let (before, admission) = check(&alice).await;
+    assert!(admission.is_some());
+    assert_eq!(before.policy_groups, ["team-a"]);
+    assert!(check(&bob).await.1.is_some());
+    committed(
+        fixture
+            .commit(
+                &start.fence,
+                1,
+                renewed(fixture.now, &[GROUP_B]),
+                Some("refresh-2"),
+            )
+            .await,
+    );
+    let (live, admission) = check(&alice).await;
+    assert!(admission.is_none());
+    assert_eq!(live.policy_groups, ["team-b"]);
+    assert_ne!(before.membership_renewal, live.membership_renewal);
+    assert!(check(&bob).await.1.is_some());
+
+    store.refresh_request_snapshot().await.unwrap();
+    let (current, admission) = check(&alice).await;
+    assert!(admission.is_some());
+    assert_eq!(current, live);
+}
+
+#[tokio::test]
 async fn successful_renewals_replace_or_keep_evidence_and_rotate_the_token() {
     let fixture = fixture(true).await;
     let method = renewable_alice(&fixture, -2800).await;

@@ -280,8 +280,15 @@ async fn public_exchanges_keep_each_grant_and_store_only_keyed_rotation_material
     assert_ne!(tokens[0].grant_id, tokens[1].grant_id);
     assert_eq!(tokens[0].access.access_id, tokens[1].access.access_id);
     assert_eq!(tokens[1].access.live_token_count, 2);
+    store.refresh_request_snapshot().await.unwrap();
     for token in &tokens {
-        assert!(resolves(&store, &token.token).await.is_ok());
+        let live = resolves(&store, &token.token).await.unwrap();
+        let (projected, admission) = store
+            .resolve_broker_token_for_request(&hasher(), &token.token)
+            .await
+            .unwrap();
+        assert!(admission.is_some());
+        assert_eq!(projected, live);
         assert_eq!(token.replaced_tokens, 0);
         assert!(token.evicted_grant.is_none());
         let refresh = token.refresh_token.as_deref().unwrap();
@@ -1202,12 +1209,25 @@ async fn settings_changes_advance_the_version_once_and_end_live_tokens() {
 
     // Read-only: the live token ends, and the next one carries the ceiling
     // although the application's level is read and write.
+    store.refresh_request_snapshot().await.unwrap();
+    let (projected, admission) = store
+        .resolve_broker_token_for_request(&hasher(), &minted.token)
+        .await
+        .unwrap();
+    assert!(admission.is_some());
+    assert_eq!(projected.scopes, minted.record.scopes);
     let (_, after) = update(None, Some(true), 1).await.unwrap();
     assert_eq!(
         (after.version, after.read_only, after.live_token_count),
         (2, true, 0)
     );
     assert_eq!(after.updated_by, "admin");
+    assert!(matches!(
+        store
+            .resolve_broker_token_for_request(&hasher(), &minted.token)
+            .await,
+        Err(ManagedStoreError::BrokerTokenRevoked)
+    ));
     assert!(matches!(
         resolves(&store, &minted.token).await,
         Err(ManagedStoreError::BrokerTokenRevoked)

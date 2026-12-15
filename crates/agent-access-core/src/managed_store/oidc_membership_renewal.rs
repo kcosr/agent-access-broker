@@ -1590,7 +1590,14 @@ impl ManagedStore {
             } => Some(normalized_timestamp(parse_time(next_attempt_after)?)),
             _ => None,
         };
-        let tx = self.begin(Class::Exclusive).await?;
+        // fence_holds verifies the method belongs to this principal before
+        // replacing any evidence or renewal metadata for that method.
+        let tx = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Principal(
+                request.fence.principal_id.clone(),
+            ));
         let result = self
             .stage_membership_renewal_commit(&tx, request, now_time, next_attempt_after)
             .await;

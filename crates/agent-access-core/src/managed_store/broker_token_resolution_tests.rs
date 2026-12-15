@@ -53,6 +53,26 @@ async fn broker_token_resolution_reads_membership_once_and_keeps_policy_groups_d
     assert_eq!(identity.groups, ["local", "mapped"]);
     assert_eq!(identity.policy_groups, ["mapped"]);
 
+    // An agent token issued to this same Microsoft account is preloaded.
+    // The browser session keeps using the live path.
+    let agent = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    let (result, reads) =
+        count_token_reads(store.resolve_broker_token_for_request(&hasher, &agent.token)).await;
+    let (from_view, admission) = result.unwrap();
+    assert_eq!(reads, 0);
+    assert!(admission.unwrap().membership_until.is_some());
+    assert_eq!(from_view.groups, identity.groups);
+    assert_eq!(from_view.policy_groups, identity.policy_groups);
+    assert_eq!(from_view.membership_renewal, identity.membership_renewal);
+    let (session, reads) =
+        count_token_reads(store.resolve_broker_token_for_request(&hasher, &login.session.token))
+            .await;
+    assert!(session.unwrap().1.is_none());
+    assert_eq!(reads, 2);
+
     // A new check must drop expired evidence from both lists.
     store
         .pg_client()
@@ -438,7 +458,8 @@ async fn broker_token_request_snapshot_first_use_and_recheck_match_live_authorit
             .recheck_broker_token(&limited.record.token_hash)
             .await
             .unwrap()
-            .1.is_some()
+            .1
+            .is_some()
     );
     store
         .revoke_broker_token(&limited.record.token_id, "admin")
@@ -503,7 +524,15 @@ async fn broker_token_request_snapshot_misses_keep_live_checks_and_never_mint_pr
         .await
         .unwrap();
     store.refresh_request_snapshot().await.unwrap();
-    for token in [admin, management, application] {
+    let (resolved, reads) =
+        count_token_reads(store.resolve_broker_token_for_request(&hasher, &application.token))
+            .await;
+    let (identity, proof) = resolved.unwrap();
+    assert!(proof.is_some());
+    assert_eq!(reads, 0);
+    assert_eq!(identity.token_id, application.record.token_id);
+    assert_eq!(identity.scopes, application.record.scopes);
+    for token in [admin, management] {
         let (resolved, reads) =
             count_token_reads(store.resolve_broker_token_for_request(&hasher, &token.token)).await;
         let (identity, proof) = resolved.unwrap();
