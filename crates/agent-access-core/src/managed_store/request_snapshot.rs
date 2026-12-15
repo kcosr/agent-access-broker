@@ -155,6 +155,7 @@ impl Cache {
     pub(super) fn observe_writer(&self, revision: Revision) {
         let mut state = self.state.lock().expect("request snapshot");
         if state.latest.is_some_and(|expected| expected != revision) {
+            self.oauth_dispatch.changing(&Change::All);
             state.epoch += 1;
             state.latest = Some(revision);
             let previous = state.view.take();

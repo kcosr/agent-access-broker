@@ -223,6 +223,12 @@ impl ManagedStore {
             .lock()
             .expect("credential proofs")
             .register_view(&records);
+        // A first publication or an unexplained revision can supersede
+        // access checked on the live path before the snapshot was ready.
+        // Known local edits already invalidated their specific bindings.
+        if state.latest != Some(records.revision) {
+            self.binding.requests.oauth_dispatch.changing(&Change::All);
+        }
         let generation = epoch + 1;
         state.epoch = generation;
         state.latest = Some(records.revision);
@@ -379,6 +385,7 @@ impl Cache {
         {
             return false;
         }
+        self.oauth_dispatch.changing(&Change::All);
         state.latest = Some(observed);
         state.epoch += 1;
         let previous = state.view.take();

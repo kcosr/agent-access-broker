@@ -275,3 +275,41 @@ async fn concurrent_preparation_cannot_hide_a_replaced_tag_at_the_same_revision(
     store.refresh_request_snapshot().await.unwrap();
     assert_eq!(published(&store).unwrap().revision, observed);
 }
+
+#[tokio::test]
+async fn only_unexplained_revisions_fence_unrelated_delegated_sends() {
+    let store = store().await;
+    let db = store.pg_client().await;
+    let change = "UPDATE main.request_snapshot_revision
+                     SET revision = revision + 1, tag = gen_random_uuid()";
+    let access = store
+        .oauth_access_version("alice", "registration", "version")
+        .unwrap();
+
+    // An operation could already have selected its access on a live miss.
+    let before = access.revision_for_test();
+    store.refresh_request_snapshot().await.unwrap();
+    assert_ne!(access.revision_for_test(), before);
+
+    let before = access.revision_for_test();
+    change_limit(&store, "jira").await;
+    store.check_snapshot().await.unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    assert_eq!(access.revision_for_test(), before);
+
+    // The poll, an ordered writer, or a full load can each be the first
+    // observer. A dispatch checked before the change must stop in every case.
+    db.batch_execute(change).await.unwrap();
+    store.check_snapshot().await.unwrap();
+    assert_ne!(access.revision_for_test(), before);
+    let before = access.revision_for_test();
+    db.batch_execute(change).await.unwrap();
+    change_limit(&store, "gitlab").await;
+    assert_ne!(access.revision_for_test(), before);
+    let before = access.revision_for_test();
+    store.check_snapshot().await.unwrap();
+    assert_eq!(access.revision_for_test(), before);
+    db.batch_execute(change).await.unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    assert_ne!(access.revision_for_test(), before);
+}
