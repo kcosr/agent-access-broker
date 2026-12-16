@@ -1475,7 +1475,7 @@ enum AdminIdentityTokenCommand {
         #[arg(long)]
         identity_token_file: Option<PathBuf>,
         /// Read the principal's exact token from this variable, separate from administrator login.
-        #[arg(long, value_name = "NAME", value_parser = parse_identity_token_env)]
+        #[arg(long, value_name = "NAME")]
         identity_token_env: Option<String>,
         #[arg(long)]
         identity_token_stdin: bool,
@@ -12627,14 +12627,6 @@ async fn run_admin_command(ctx: &CliContext<'_>, command: &AdminCommand) -> Resu
     }
 }
 
-fn parse_identity_token_env(name: &str) -> Result<String, &'static str> {
-    if agent_access_provider::is_env_name(name) {
-        Ok(name.to_owned())
-    } else {
-        Err("expected a variable name matching [A-Z_][A-Z0-9_]*")
-    }
-}
-
 async fn run_admin_identity_token_command(
     ctx: &CliContext<'_>,
     command: &AdminIdentityTokenCommand,
@@ -12658,6 +12650,16 @@ async fn run_admin_identity_token_command(
             identity_token_env,
             identity_token_stdin,
         } => {
+            // A value parser would echo the argument if the operator expanded the token by mistake.
+            if let Some(name) = identity_token_env
+                && !agent_access_provider::is_env_name(name)
+            {
+                clap::Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    "--identity-token-env requires a variable name matching [A-Z_][A-Z0-9_]*",
+                )
+                .exit();
+            }
             // Preserve exact bearer bytes: trimming changes the proxy's fingerprint.
             let token = require_cli_input(read_exact_secret_source(
                 "identity token",

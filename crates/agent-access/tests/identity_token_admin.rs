@@ -222,8 +222,11 @@ async fn invalid_identity_token_env_stops_before_the_request() {
         }
         let output = cmd.output().unwrap();
         assert_eq!(output.status.code(), Some(status));
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("synthetic-value"));
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("synthetic-value"));
+        for stream in [&output.stdout, &output.stderr] {
+            let message = String::from_utf8_lossy(stream);
+            assert!(!message.contains("synthetic-value"));
+            assert!(!message.contains(name));
+        }
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }

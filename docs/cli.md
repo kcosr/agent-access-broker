@@ -851,8 +851,8 @@ exact UTF-8 token. The Broker rejects a trailing newline. For
 and set it to the token itself. An unset or empty variable fails the import.
 Global `--token-env` authenticates the administrator independently. Only
 `reveal` returns the stored secret. All commands use an administration
-credential. Auditors can inspect and list. Revealing or changing a token
-requires the administrator role. See
+credential. Auditors can inspect and list. Revealing a token or making any
+change requires the administrator role. See
 [managed identity](managed-identity.md) for lifecycle and
 [access path controls](managed-identity.md#access-path-controls).
 
