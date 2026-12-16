@@ -12656,7 +12656,7 @@ async fn run_admin_identity_token_command(
             {
                 clap::Error::raw(
                     clap::error::ErrorKind::ValueValidation,
-                    "--identity-token-env requires a variable name matching [A-Z_][A-Z0-9_]*",
+                    "--identity-token-env requires a variable name matching [A-Z_][A-Z0-9_]*\n",
                 )
                 .exit();
             }
