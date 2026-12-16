@@ -35,6 +35,7 @@ struct Lease {
     recovered: AtomicBool,
     recoveries: AtomicUsize,
     rejected: Mutex<Vec<String>>,
+    rejection_failure: Option<ProviderError>,
 }
 
 impl Lease {
@@ -46,6 +47,7 @@ impl Lease {
             recovered: AtomicBool::new(false),
             recoveries: AtomicUsize::new(0),
             rejected: Mutex::default(),
+            rejection_failure: None,
         })
     }
 
@@ -79,8 +81,12 @@ impl DelegatedLease for Lease {
             None => Ok(()),
         }
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.rejected.lock().unwrap().push(version.to_owned());
+        if let Some(failure) = &self.rejection_failure {
+            tokio::task::yield_now().await;
+            return Err(failure.clone());
+        }
         Ok(())
     }
     async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
@@ -1570,6 +1576,28 @@ async fn project_listing_reserves_replay_before_the_last_budgeted_page() {
     assert!(result.result["nextPageToken"].is_string());
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
     assert!(lease.rejected().is_empty());
+}
+
+#[tokio::test]
+async fn project_listing_rejection_failure_stops_recovery_and_replay() {
+    let server = MockServer::start().await;
+    let [_, failure, _] = lease_failures();
+    let mut lease = Lease::new(CLOUD_ID);
+    Arc::get_mut(&mut lease).unwrap().rejection_failure = Some(failure.clone());
+    let credential = delegated_credential(lease.clone());
+    Mock::given(path(format!("{GATEWAY}/project/search")))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+
+    let error = provider(&server)
+        .invoke_checked(listing_request(&credential, json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(error, failure);
+    assert_eq!(lease.rejected(), ["v1"]);
+    assert_eq!(lease.recoveries.load(Ordering::SeqCst), 0);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -37,6 +37,7 @@ async fn permit_personal_issuance(fixture: &AuditFixture) {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let (status, body) = fixture.request(Method::POST, &fixture.admin,
         "/v1/admin/policy/grants",
@@ -104,46 +105,53 @@ async fn token_issuance_owner_completes_once_after_waiter_cancellation() {
             .await
             .unwrap();
         let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let waiter = tokio::spawn(committed_token_issuance(
             state,
             context,
             operation,
             target,
             personal,
-            move |store, catalog, environment| {
+            move |store, catalog, environment| async move {
                 let scopes = json!({"allowedExecutionContexts":["default"],"readOnly":true});
                 let token = if personal {
-                    store.issue_self_agent_token_with_catalog(
-                        &hasher,
-                        SelfAgentTokenIssueRequest {
-                            principal_id: "alice".into(),
-                            name: "cancelled-owner".into(),
-                            scopes,
-                            expires_at: None,
-                            created_by: "alice".into(),
-                        },
-                        &environment,
-                        catalog.as_ref(),
-                    )?
+                    store
+                        .issue_self_agent_token_with_catalog(
+                            &hasher,
+                            SelfAgentTokenIssueRequest {
+                                principal_id: "alice".into(),
+                                name: "cancelled-owner".into(),
+                                scopes,
+                                expires_at: None,
+                                created_by: "alice".into(),
+                            },
+                            &environment,
+                            catalog.as_ref(),
+                        )
+                        .await?
                 } else {
-                    store.issue_broker_token_with_catalog(
-                        &hasher,
-                        BrokerTokenIssueRequest {
-                            principal_id: "alice".into(),
-                            name: "cancelled-owner".into(),
-                            scopes,
-                            token_class: BrokerTokenClass::AgentInvoke,
-                            expires_at: None,
-                            created_by: "admin".into(),
-                        },
-                        catalog.as_ref(),
-                    )?
+                    store
+                        .issue_broker_token_with_catalog(
+                            &hasher,
+                            BrokerTokenIssueRequest {
+                                principal_id: "alice".into(),
+                                name: "cancelled-owner".into(),
+                                scopes,
+                                token_class: BrokerTokenClass::AgentInvoke,
+                                expires_at: None,
+                                created_by: "admin".into(),
+                            },
+                            catalog.as_ref(),
+                        )
+                        .await?
                 };
                 committed_tx
                     .send((token.record.token_id.clone(), token.token.clone()))
                     .unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), release_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 Ok(token)
             },
             |token| json!(token),
@@ -174,6 +182,7 @@ async fn token_issuance_owner_completes_once_after_waiter_cancellation() {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         release_tx.send(()).unwrap();
         let events = tokio::time::timeout(Duration::from_secs(10), async {
@@ -218,7 +227,10 @@ async fn token_issuance_owner_completes_once_after_waiter_cancellation() {
             .managed_store()
             .unwrap()
             .clone();
-        let tokens = store.list_self_agent_tokens("alice", true, true).unwrap();
+        let tokens = store
+            .list_self_agent_tokens("alice", true, true)
+            .await
+            .unwrap();
         assert_eq!(
             tokens
                 .iter()
@@ -237,6 +249,7 @@ async fn token_issuance_owner_completes_once_after_waiter_cancellation() {
                         .unwrap(),
                     &secret
                 )
+                .await
                 .is_ok()
         );
     }
@@ -298,7 +311,10 @@ async fn token_issuance_audit_failures_preserve_commit_and_withhold_secret_on_ev
                 .managed_store()
                 .unwrap()
                 .clone();
-            let tokens = store.list_self_agent_tokens("alice", true, true).unwrap();
+            let tokens = store
+                .list_self_agent_tokens("alice", true, true)
+                .await
+                .unwrap();
             assert_eq!(
                 tokens
                     .iter()
@@ -352,7 +368,7 @@ async fn token_issuance_owner_rejects_a_stale_snapshot_before_insertion() {
         "admin.tokens.issue",
         None,
         false,
-        move |_, _, _| {
+        move |_, _, _| async move {
             entered_owner.store(true, Ordering::SeqCst);
             panic!("stale token issuance must not enter its store write")
         },
@@ -415,9 +431,11 @@ async fn browser_token_issuance_under_toml_ignores_dormant_groups_and_honors_acc
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .add_group("alice", "dormant-writers", "admin")
+        .await
         .unwrap();
     let session = fixture
         .browser_request(Method::GET, "/v1/auth/session", None)
@@ -463,6 +481,7 @@ async fn browser_token_issuance_under_toml_ignores_dormant_groups_and_honors_acc
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let session = fixture
         .browser_request(Method::GET, "/v1/auth/session", None)
@@ -495,6 +514,7 @@ async fn browser_token_issuance_under_toml_ignores_dormant_groups_and_honors_acc
     assert_eq!(
         store
             .list_self_agent_tokens("alice", true, true)
+            .await
             .unwrap()
             .iter()
             .filter(|token| token.name.starts_with("toml-"))

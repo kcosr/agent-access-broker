@@ -79,7 +79,7 @@ async fn declared_inputs_persist_in_both_stores_and_are_searchable() {
         let (audit, path) = audit_config_for(kind, "audit-inputs-persist");
         let mut config = base_fake_config();
         config.audit = Some(audit);
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
 
         let response = invoke(&runtime, "allowed", "echo", echo("TEST", "zephyr hello")).await;
         assert_eq!(response.status, 200, "{kind:?}");
@@ -146,7 +146,7 @@ async fn inputs_are_recorded_from_descriptor_resolution_on() {
     let (audit, path) = audit_config_for(crate::AuditStoreType::Jsonl, "audit-inputs-denials");
     let mut config = base_fake_config();
     config.audit = Some(audit);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     // No grant covers the project: denied after the descriptor is resolved.
     let response = invoke(&runtime, "ungranted", "echo", echo("OTHER", "hello")).await;
     assert_eq!(response.envelope.decision, Decision::Deny);
@@ -181,8 +181,9 @@ async fn provider_errors_keep_declared_inputs() {
     let (audit, path) = audit_config_for(crate::AuditStoreType::Jsonl, "audit-inputs-error");
     let mut config = base_fake_config();
     config.audit = Some(audit);
-    let runtime =
-        BrokerRuntime::with_providers(config, vec![Arc::new(FailingEchoProvider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::new(FailingEchoProvider)])
+        .await
+        .unwrap();
 
     let response = invoke(&runtime, "failed", "echo", echo("TEST", "hello")).await;
     assert_eq!(

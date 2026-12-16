@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { openOAuthWindow } from "./support/oauth-window";
 import { releaseTestRoot } from "./support/test-root";
 import type { OAuthConnectionTarget } from "../src/types";
@@ -116,10 +116,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [execution_context]
 allowed_values = ["internal"]
 default_context = "internal"
@@ -194,10 +191,7 @@ default = { requests = 1000, window = "1m" }
 });
 
 test.afterAll(async ({}, testInfo) => {
-  if (broker?.pid && broker.exitCode === null) {
-    const stopped = once(broker, "exit"); broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000); await stopped; clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   if (issuerServer) await new Promise<void>((resolve) => issuerServer.close(() => resolve()));
   await testInfo.attach("broker-log", { body: logs.join(""), contentType: "text/plain" });
   await releaseTestRoot(root, testInfo, logs.join(""));
@@ -292,7 +286,8 @@ test("server-default discovery and group-granted personal connections need no cr
   await expect(dialog).not.toBeVisible();
   await page.getByRole("button", { name: "Enable", exact: true }).click();
   await page.getByRole("alertdialog", { name: "Enable metrics?", exact: true }).getByRole("button", { name: "Enable service" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
+  await expect(page.getByRole("button", { name: "Disable", exact: true })).toBeVisible();
   expect(calls.some((call) => call.method === "tools/list")).toBe(true);
   expect(calls.every((call) => call.account === "discovery")).toBe(true);
 

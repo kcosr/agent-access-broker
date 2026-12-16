@@ -10,10 +10,10 @@ use agent_access_core::*;
 mod credentials;
 mod documents;
 
-fn admin_token(fixture: &Fixture) -> String {
-    admin_token_for(fixture, "admin")
+async fn admin_token(fixture: &Fixture) -> String {
+    admin_token_for(fixture, "admin").await
 }
-fn admin_token_for(fixture: &Fixture, principal: &str) -> String {
+async fn admin_token_for(fixture: &Fixture, principal: &str) -> String {
     fixture
         .runtime
         .managed_store()
@@ -29,6 +29,7 @@ fn admin_token_for(fixture: &Fixture, principal: &str) -> String {
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -94,8 +95,8 @@ async fn accept_preview(
 
 #[tokio::test]
 async fn admin_import_flow_is_versioned_explicit_and_persistent() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let mut definition = definition();
@@ -197,7 +198,7 @@ async fn admin_import_flow_is_versioned_explicit_and_persistent() {
         .0,
         StatusCode::BAD_REQUEST
     );
-    let restarted = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let restarted = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     let record = restarted.imported_catalog().service("toolbox").unwrap();
     assert_eq!(record.status, ImportedServiceStatus::Enabled);
     assert_eq!(record.actions.len(), 1);
@@ -236,8 +237,8 @@ async fn admin_import_flow_is_versioned_explicit_and_persistent() {
 
 #[tokio::test]
 async fn refresh_quarantines_changed_tools_and_accept_requires_grant_confirmation() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let record = fixture
         .runtime
         .imported_catalog()
@@ -269,6 +270,7 @@ async fn refresh_quarantines_changed_tools_and_accept_requires_grant_confirmatio
             },
             |_| Ok(()),
         )
+        .await
         .unwrap();
     let broker = TestBroker::start_config(&fixture.config.clone()).await;
     let app = broker.app();
@@ -358,8 +360,8 @@ async fn refresh_quarantines_changed_tools_and_accept_requires_grant_confirmatio
 
 #[tokio::test]
 async fn import_restoration_requires_confirmation_and_retired_tools_get_new_identity() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     for suffix in ["actions/inspect/status", "status"] {
@@ -458,13 +460,14 @@ async fn import_restoration_requires_confirmation_and_retired_tools_get_new_iden
 
 #[tokio::test]
 async fn deleted_grants_do_not_block_restoration_or_appear_in_import_preview() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     for grant in fixture
         .runtime
         .managed_store()
         .unwrap()
         .policy_grants()
+        .await
         .unwrap()
     {
         fixture
@@ -474,6 +477,7 @@ async fn deleted_grants_do_not_block_restoration_or_appear_in_import_preview() {
                 expected_version: grant.version,
                 updated_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
     let broker = import_broker(&fixture.config).await;
@@ -524,13 +528,14 @@ async fn deleted_grants_do_not_block_restoration_or_appear_in_import_preview() {
 /// has. Preview, discovery and acceptance read that one inventory.
 #[tokio::test]
 async fn import_confirmation_counts_disabled_managed_grants_once() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     for grant in fixture
         .runtime
         .managed_store()
         .unwrap()
         .policy_grants()
+        .await
         .unwrap()
     {
         fixture
@@ -540,6 +545,7 @@ async fn import_confirmation_counts_disabled_managed_grants_once() {
                 expected_version: grant.version,
                 updated_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
     fixture
@@ -557,6 +563,7 @@ async fn import_confirmation_counts_disabled_managed_grants_once() {
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
@@ -655,8 +662,8 @@ async fn import_confirmation_counts_disabled_managed_grants_once() {
 
 #[tokio::test]
 async fn discovery_reports_adapter_outcomes_and_host_preparation_failures_apart() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let current = detail(&app, &token, "observability").await;
@@ -693,14 +700,17 @@ async fn discovery_reports_adapter_outcomes_and_host_preparation_failures_apart(
     // The execution secret's key has left the ring, so the host cannot read
     // the discovery credential and the adapter never runs. Management keeps
     // reporting that store failure as deny.
-    rusqlite::Connection::open(&fixture.config.managed_store.as_ref().unwrap().path)
-        .unwrap()
-        .execute(
-            "UPDATE imported_secret_material SET key_id = 'retired-key' \
+    agent_access_core::postgresql::test_support::test_client(
+        fixture.config.postgresql.as_ref().unwrap(),
+    )
+    .await
+    .execute(
+        "UPDATE imported_secret_material SET key_id = 'retired-key' \
              WHERE service = 'observability' AND purpose = 'execution'",
-            [],
-        )
-        .unwrap();
+        &[],
+    )
+    .await
+    .unwrap();
     let (status, failed) = discover().await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
     assert_eq!(failed["decision"], "deny", "{failed}");
@@ -733,8 +743,8 @@ async fn discovery_reports_adapter_outcomes_and_host_preparation_failures_apart(
 /// `config_validation_failed`.
 #[tokio::test]
 async fn discovery_holds_adapters_to_the_verification_contract() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let mut current = detail(&app, &token, "observability").await;
@@ -810,8 +820,8 @@ async fn openapi_discovery_throttling_stays_an_upstream_rate_limit() {
     let server = MockServer::start().await;
     let api = format!("{}/api", server.uri());
     let document = format!("{}/definition.json", server.uri());
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let mut config = fixture.config.clone();
     config.imports.allowed_kinds.push("openapi_http".into());
     config
@@ -839,7 +849,7 @@ async fn openapi_discovery_throttling_stays_an_upstream_rate_limit() {
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
     // A runtime started on the same store loads the published import.
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     for retry_after in [Some("30"), None] {
         let throttle = || async {
@@ -912,8 +922,8 @@ async fn openapi_discovery_throttling_stays_an_upstream_rate_limit() {
 
 #[tokio::test]
 async fn import_management_requires_admin_and_gate_off_preserves_cleanup() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let mut config = fixture.config.clone();
     config.imports.enabled = false;
     let broker = TestBroker::start_config(&config).await;
@@ -978,6 +988,7 @@ async fn import_management_requires_admin_and_gate_off_preserves_cleanup() {
             .managed_store()
             .unwrap()
             .policy_grants()
+            .await
             .unwrap()
             .len(),
         3
@@ -986,8 +997,8 @@ async fn import_management_requires_admin_and_gate_off_preserves_cleanup() {
 
 #[tokio::test]
 async fn personal_discovery_rotation_invalidates_preview_without_service_edit() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let current = detail(&app, &token, "observability").await;
@@ -1006,7 +1017,7 @@ async fn personal_discovery_rotation_invalidates_preview_without_service_edit() 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{changed}");
-    let put = |token: &str| {
+    let put = async |token: &str| {
         let runtime = broker.runtime();
         runtime
             .managed_store()
@@ -1029,9 +1040,10 @@ async fn personal_discovery_rotation_invalidates_preview_without_service_edit() 
                     .unwrap()
                     .unwrap(),
             )
+            .await
             .unwrap()
     };
-    put("admin-discovery-one");
+    put("admin-discovery-one").await;
     let (status, discovered) = request(
         &app,
         &token,
@@ -1041,7 +1053,7 @@ async fn personal_discovery_rotation_invalidates_preview_without_service_edit() 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{discovered}");
-    put("admin-discovery-two");
+    put("admin-discovery-two").await;
     assert_eq!(
         accept_preview(&app, &token, "observability", &discovered["result"], true)
             .await
@@ -1072,8 +1084,9 @@ async fn personal_discovery_rotation_invalidates_preview_without_service_edit() 
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    let other_admin = admin_token_for(&fixture, "alice");
+    let other_admin = admin_token_for(&fixture, "alice").await;
     let current = detail(&app, &other_admin, "observability").await;
     let mut edit = versions(&current);
     edit["definition"] = current["service"]["definition"].clone();
@@ -1103,8 +1116,8 @@ async fn personal_discovery_rotation_invalidates_preview_without_service_edit() 
 
 #[tokio::test]
 async fn imported_service_metadata_follows_the_reviewed_definition() {
-    let fixture = fixture();
-    let user_manage_token = |runtime: &BrokerRuntime, principal: &str| {
+    let fixture = fixture().await;
+    let user_manage_token = async |runtime: &BrokerRuntime, principal: &str| {
         runtime
             .managed_store()
             .unwrap()
@@ -1119,26 +1132,25 @@ async fn imported_service_metadata_follows_the_reviewed_definition() {
                     created_by: "admin".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let metadata = |runtime: BrokerRuntime| {
-        let alice = user_manage_token(&runtime, "alice");
-        let bob = user_manage_token(&runtime, "bob");
-        async move {
-            let broker = import_broker(runtime.config()).await;
-            let app = broker.app();
-            let (status, options) =
-                request(&app, &alice, Method::GET, "/v1/tokens/options", None).await;
-            assert_eq!(status, StatusCode::OK, "{options}");
-            let (status, targets) =
-                request(&app, &bob, Method::GET, "/v1/credentials/targets", None).await;
-            assert_eq!(status, StatusCode::OK, "{targets}");
-            // The router holds the broker state; release it before stopping.
-            drop(app);
-            broker.stop().await;
-            (options["result"].clone(), targets["result"].clone())
-        }
+    let metadata = async |runtime: BrokerRuntime| {
+        let alice = user_manage_token(&runtime, "alice").await;
+        let bob = user_manage_token(&runtime, "bob").await;
+        let broker = import_broker(runtime.config()).await;
+        let app = broker.app();
+        let (status, options) =
+            request(&app, &alice, Method::GET, "/v1/tokens/options", None).await;
+        assert_eq!(status, StatusCode::OK, "{options}");
+        let (status, targets) =
+            request(&app, &bob, Method::GET, "/v1/credentials/targets", None).await;
+        assert_eq!(status, StatusCode::OK, "{targets}");
+        // The router holds the broker state; release it before stopping.
+        drop(app);
+        broker.stop().await;
+        (options["result"].clone(), targets["result"].clone())
     };
 
     let (options, targets) = metadata(fixture.runtime.clone()).await;
@@ -1170,8 +1182,10 @@ async fn imported_service_metadata_follows_the_reviewed_definition() {
         .managed_store()
         .unwrap()
         .update_imported_service(reviewed, |_| Ok(()))
+        .await
         .unwrap();
-    let (options, targets) = metadata(BrokerRuntime::new(fixture.config.clone()).unwrap()).await;
+    let (options, targets) =
+        metadata(BrokerRuntime::new(fixture.config.clone()).await.unwrap()).await;
     let service = &options["services"][0];
     assert_eq!(service["displayName"], "Reviewed observations");
     assert_eq!(service["actions"][0]["readOnly"], false);

@@ -151,16 +151,16 @@ function AffectedGrantsCheck({ count, checked, onChange, disabled }: { count: nu
 export function ImportEditor(props: ImportEditorProps) {
   const { data, availableKinds } = props;
   const old = data?.service.definition;
-  // Until the administrator picks one, follow the operator's kinds (they may still be loading).
-  const [chosen, setKind] = useState<string | null>(null);
-  const kind = chosen ?? old?.adapterKind ?? (availableKinds.includes("mcp_http") ? "mcp_http" : availableKinds[0] ?? "");
+  // A refetch may change the options, but only the administrator can switch
+  // adapters and replace a draft that is already open.
+  const [kind, setKind] = useState(() => old?.adapterKind ?? (availableKinds.includes("mcp_http") ? "mcp_http" : availableKinds[0] ?? ""));
   const families = [...new Set(availableKinds.map((value) => isOpenApiImport(value) ? "openapi" : value))];
   const family = isOpenApiImport(kind) ? "openapi" : kind;
   const kindPicker = (disabled: boolean) => (
     <Field label="Import type" hint={old ? "The import type is fixed after creation." : undefined}>
       <Select value={family} disabled={disabled || Boolean(old)} onChange={(event) => setKind(event.target.value === "openapi" ? availableKinds.includes(OPENAPI_ACTIONS_KIND) ? OPENAPI_ACTIONS_KIND : OPENAPI_GATEWAY_KIND : event.target.value)}>
         {!kind ? <option value="">No import types enabled</option> : null}
-        {old && !families.includes(family) ? <option value={family}>{isOpenApiImport(kind) ? "OpenAPI / Swagger" : kind} (unavailable)</option> : null}
+        {kind && !families.includes(family) ? <option value={family} disabled>{isOpenApiImport(kind) ? "OpenAPI / Swagger" : kind} (unavailable)</option> : null}
         {families.map((value) => (
           <option key={value} value={value}>
             {value === "openapi" ? "OpenAPI / Swagger" : adapterLabel(value)}
@@ -178,6 +178,7 @@ function McpImportForm({
   principal,
   data,
   authentication: groups,
+  availableKinds,
   operatorEnabled = true,
   onClose,
   onSave,
@@ -240,7 +241,7 @@ function McpImportForm({
   const shown = save.attempted ? issues : {};
   const blocked =
     !kind ||
-    (!old && !operatorEnabled) ||
+    (!old && (!operatorEnabled || !availableKinds.includes(kind))) ||
     (!shared && !personal) ||
     (Boolean(authError) && !retainedMissingRegistration) ||
     (discovery === "execution" && !shared) ||
@@ -671,6 +672,7 @@ function OpenApiImportForm({
  */
 function CommandImportForm({
   data,
+  availableKinds,
   commandImports = [],
   operatorEnabled = true,
   onClose,
@@ -708,7 +710,7 @@ function CommandImportForm({
     if (!command) issues.command = "Choose an approved command.";
   }
   const shown = save.attempted ? issues : {};
-  const blocked = (!old && (!operatorEnabled || !commandImports.length)) || (affected.length > 0 && !confirmed);
+  const blocked = (!old && (!operatorEnabled || !availableKinds.includes(COMMAND_KIND) || !commandImports.length || !approved)) || (affected.length > 0 && !confirmed);
   const modes = accepted ? accepted.credential : undefined;
   // The credential the manifest declares, once a discovery has read it: the
   // accepted one, else the pending preview's; null declares none.

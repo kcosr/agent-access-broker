@@ -49,6 +49,7 @@ mod node_identity;
 pub mod oauth;
 mod object_only;
 pub mod output_schema;
+pub mod postgresql;
 mod resource_policy;
 mod runtime;
 mod sqlite_support;
@@ -568,6 +569,7 @@ pub struct ErrorBody {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, remote = "Self")]
 pub struct BrokerConfig {
+    pub postgresql: Option<postgresql::config::PostgresqlConfig>,
     #[serde(default)]
     pub deployment: DeploymentConfig,
     #[serde(default)]
@@ -702,6 +704,8 @@ impl ConfiguredExecutionContexts {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentConfig {
+    /// Feedback from a dedicated proxy on an isolated backend path.
+    pub route_check: Option<postgresql::config::RouteCheckConfig>,
     #[serde(default = "default_environment")]
     pub environment: String,
     #[serde(default)]
@@ -718,6 +722,7 @@ impl Default for DeploymentConfig {
     fn default() -> Self {
         Self {
             environment: default_environment(),
+            route_check: None,
             allow_production_anonymous: false,
             enable_fake_service: false,
             node_id: None,
@@ -906,11 +911,26 @@ pub struct CredentialConfig {
 pub struct ManagedStoreConfig {
     #[serde(rename = "type")]
     pub kind: String,
-    pub path: String,
+    /// Missing only during explicit offline provisioning.
+    pub deployment_id: Option<uuid::Uuid>,
+    #[serde(default = "initial_revision")]
+    pub configuration_revision: i64,
+    #[serde(default = "initial_revision")]
+    pub key_set_revision: i64,
     #[serde(default)]
     pub require_registered_principal_for_invocation: bool,
-    #[serde(default)]
-    pub auto_migrate: bool,
+}
+
+fn initial_revision() -> i64 {
+    1
+}
+
+impl ManagedStoreConfig {
+    /// Call only during explicit init or import before ordinary validation.
+    /// Persist the returned identity in the installation settings before serving.
+    pub fn provision_id(&mut self) -> uuid::Uuid {
+        *self.deployment_id.get_or_insert_with(uuid::Uuid::new_v4)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1755,6 +1775,24 @@ pub fn parse_broker_config_raw(
         source,
     };
     let mut document = toml::de::DeTable::parse(raw).map_err(parse_error)?;
+    if let Some(store) = document.get_ref().get("managed_store")
+        && let toml::de::DeValue::Table(fields) = store.get_ref()
+        && (fields.contains_key("path") || fields.contains_key("auto_migrate"))
+    {
+        return Err(ConfigError::Invalid { errors: vec![
+            "Replace managed_store.path and auto_migrate with type = \"postgresql\" and [postgresql]. Run store import-sqlite on a stopped source copy, then set managed_store.deployment_id.".to_owned()
+        ] });
+    }
+    if let Some(connection) = document.get_ref().get("postgresql")
+        && let toml::de::DeValue::Table(fields) = connection.get_ref()
+        && ["url", "password", "options"]
+            .iter()
+            .any(|key| fields.contains_key(*key))
+    {
+        return Err(ConfigError::Invalid { errors: vec![
+            "postgresql requires individual connection fields. Use password_file for password authentication.".to_owned()
+        ] });
+    }
     let providers = document.get_mut().remove("providers");
     let mut config = BrokerConfig::deserialize(toml::de::Deserializer::from(document)).map_err(
         |mut error| {
@@ -2607,14 +2645,41 @@ fn validate_managed_sections(config: &BrokerConfig, errors: &mut Vec<String>) {
         }
     }
 
-    if let Some(managed_store) = &config.managed_store {
-        if managed_store.kind != "sqlite" {
-            errors.push("managed_store.type must be sqlite".to_string());
+    if let Some(store) = &config.managed_store {
+        if store.kind != "postgresql" {
+            errors.push(
+                "managed_store.type must be postgresql. Use store import-sqlite for SQLite data"
+                    .into(),
+            );
         }
-        match Path::new(&managed_store.path) {
-            path if path.is_absolute() => {}
-            _ => errors.push("managed_store.path must be absolute".to_string()),
+        if store.deployment_id.is_none_or(|id| id.is_nil()) {
+            errors.push("managed_store.deployment_id must be the nonzero UUID from store init or store import-sqlite".into());
         }
+        if store.configuration_revision <= 0 || store.key_set_revision <= 0 {
+            errors.push(
+                "managed_store.configuration_revision and key_set_revision must be positive".into(),
+            );
+        }
+        if config.postgresql.is_none() {
+            errors.push("managed_store requires [postgresql]".into());
+        }
+    } else {
+        if config.postgresql.is_some() {
+            errors.push("postgresql requires [managed_store]".into());
+        }
+        if config.deployment.route_check.is_some() {
+            errors.push("deployment.route_check requires [managed_store]".into());
+        }
+    }
+    if let Some(database) = &config.postgresql
+        && let Err(error) = database.validate(config.deployment.environment == "production")
+    {
+        errors.extend_from_slice(error.errors());
+    }
+    if let Some(check) = &config.deployment.route_check
+        && let Err(error) = check.validate()
+    {
+        errors.extend_from_slice(error.errors());
     }
 
     if let Some(encryption) = &config.credential_encryption {
@@ -4700,11 +4765,6 @@ fn validate_audit(config: &BrokerConfig, errors: &mut Vec<String>) {
         errors.push("audit.path must be non-empty".to_string());
     } else if Path::new(&audit.path).file_name().is_none() {
         errors.push("audit.path must name a file".to_string());
-    } else if let Some(managed_store) = &config.managed_store
-        && audit_file_identity_key(Path::new(&audit.path))
-            == audit_file_identity_key(Path::new(&managed_store.path))
-    {
-        errors.push("audit.path must not be the managed_store.path database".to_string());
     }
     match (audit.kind, audit.rotate_bytes) {
         (AuditStoreType::Sqlite, Some(_)) => {

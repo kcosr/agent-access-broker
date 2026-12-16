@@ -501,7 +501,7 @@ async fn issue_comment_denies_a_success_echo_from_another_project() {
 async fn read_only_broker_token_can_view_an_issue_but_cannot_send_a_write() {
     let (fixture, [token]) = SonarFixture::start_configured(
         &["issue.view", COMMENT, TRANSITION],
-        |directory, config| {
+        async |directory, config| {
             issue_fixture_tokens(
                 directory,
                 config,
@@ -515,6 +515,7 @@ async fn read_only_broker_token_can_view_an_issue_but_cannot_send_a_write() {
                     }),
                 )],
             )
+            .await
         },
     )
     .await;

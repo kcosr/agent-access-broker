@@ -103,13 +103,16 @@ impl GitlabCredential {
         presented: &Presented,
         replay: Option<T>,
     ) -> Result<T, GitlabBackendError> {
-        self.mark_rejected(presented)?;
+        self.mark_rejected(presented).await?;
         self.recover_rejected(replay).await
     }
 
     /// Mark the exact version immediately when a resource response is 401,
     /// even if consuming that response subsequently exhausts a body budget.
-    pub(crate) fn mark_rejected(&self, presented: &Presented) -> Result<(), GitlabBackendError> {
+    pub(crate) async fn mark_rejected(
+        &self,
+        presented: &Presented,
+    ) -> Result<(), GitlabBackendError> {
         let (Material::Delegated { credential, .. }, Some(version)) =
             (&self.0, presented.version.as_deref())
         else {
@@ -117,6 +120,7 @@ impl GitlabCredential {
         };
         credential
             .mark_rejected(version)
+            .await
             .map_err(GitlabBackendError::Credential)
     }
 

@@ -63,13 +63,16 @@ Sections fall into three categories:
 | Category | Sections | Behavior when absent |
 | --- | --- | --- |
 | Mandatory | `identity`, `policy`, `limits` | parse error; an omitted `[limits]` is reported as its missing `upload_spool_dir` |
-| Optional | `execution_context`, `managed_store`, `credential_encryption`, `broker_tokens`, `audit` | feature-specific behavior described below; audit is disabled without `[audit]` |
+| Optional | `execution_context`, `managed_store`, `postgresql`, `credential_encryption`, `broker_tokens`, `audit` | feature-specific behavior described below. Audit is disabled without `[audit]` |
 | Defaulted | `deployment`, `network`, `credentials`, `imports`, `command_imports`, `oauth`, `applications`, `access_key_types`, `usernames`, `local_socket`, `management`, `browser_auth`, `portal`, `mcp`, `providers`, `gateways`, `attribution` | filled with built-in defaults |
 
 ### Conditional requirements
 
 These cross-section rules are enforced by validation (not by the parser):
 
+- Configure `[managed_store]` and `[postgresql]` together. Managed data
+  requires `[credential_encryption]`. A static installation can omit both
+  store sections. Local audit is independent.
 - A `broker_tokens` identity source requires both `[managed_store]` and
   `[broker_tokens]`.
 - Any `[credentials.connections]` entry requires both `[managed_store]` and
@@ -177,6 +180,68 @@ enable_fake_service = false          # default
   `node_id` explicitly wherever host names are not stable (containers) or not
   unique. Reload rejects a change to the effective node ID with
   `config_admission_failed`; it requires a restart.
+
+### Readiness and optional route checks
+
+For a managed deployment, run each host against the same writable PostgreSQL
+database and deployment ID. A new process gets a fresh holder ID. The
+human-readable `node_id` has no role in election. PostgreSQL serializes
+claims for one lease, so two running Brokers need no peer list, site
+designation or application quorum. The serving Broker renews a 30-second
+lease about every five seconds. It retries transient renewal failures
+within the current lease. If renewal still fails, it stops admitting
+work before expiry. A clean service stop can release the lease early.
+After an unclean loss, a compatible standby can claim once the lease
+expires and conflicting database locks clear. Returning hosts
+compete on the same terms, with no automatic return to a preferred host.
+
+Use the **main listener** for these probes. Route all client and gateway
+traffic only to a backend returning HTTP 200 on `GET /v1/readyz`.
+Continue checking backups when they return 503. During a brief PostgreSQL
+interruption, the owner can remain ready for requests it can authorize
+locally while requests that need the database return 503. See the
+[availability guide](availability.md) for outage behavior and the limits
+on new requests and transfers. Restrict direct connections and route
+through the balancer. `GET /v1/healthz` can remain healthy on a
+standby or during a database outage. Use that endpoint for process
+liveness. During a switch an operation can fail, and a commit
+can have an unknown outcome. The Broker reconnects for subsequent work.
+It never resumes a lost stream or replays a request during takeover.
+Clients must reinitialize HTTP MCP sessions. Rate limits and local audit
+history stay on the original process or host.
+
+A routing outage alone does not stop the owner renewing while it still has
+database access. To move traffic manually, stop the isolated Broker. To
+permit automatic handoff on loss of backend probe traffic, configure
+`[deployment.route_check]` on **every** host. It is disabled by default
+and requires a managed store. The example addresses are documentation IPs.
+See the [availability guide](availability.md) for the load balancer
+configuration and handoff checks.
+
+```toml
+[deployment.route_check]
+proxy_peers = ["192.0.2.8", "192.0.2.9"]
+```
+
+Use a protected backend path. Supply distinct unicast IP addresses of the
+load balancers as seen on the actual connection. Never trust forwarded
+headers. Strip `X-Broker-Route-Check` from incoming client requests.
+The balancer must complete an ordinary readiness exchange, then send
+another `GET /v1/readyz` with exactly one `X-Broker-Route-Check: confirmed`
+header, even when the first reply was 503. Keep both exchanges going for
+unready servers, for example every two seconds. The logic assumes only
+the trusted balancer can add this marker.
+
+Three consecutive confirmations one to four seconds apart can qualify
+a standby to offer takeover through PostgreSQL. An owner that has served
+for at least 20 seconds and has gone 20 seconds without confirmation can
+yield to a recently confirmed standby. The standby gets a brief preference
+to claim. The database lease remains authoritative. This signal can
+detect loss of the proxy-to-backend route. It cannot detect a broken
+client-facing route if the same balancer keeps completing both exchanges.
+Test both directions before enabling it. Updating an existing peer list
+requires a local restart. Enabling or disabling route checks changes
+shared settings and requires [stopped approval](#managed-configuration-changes).
 
 ## `[network]`
 
@@ -407,9 +472,10 @@ rate waiting, preparation, execution and verification; admission does not restar
 it. It does not change REST/stdio's own deadlines. `protocol_timeout_ms` bounds
 protocol/identity phases, discovery and completed-response
 delivery; keepalives do not extend these deadlines. Session storage is ephemeral.
-Restart or changes to `[mcp]` (except the two presentation defaults), `[identity]`,
-`[execution_context]`, `[broker_tokens]`, `[managed_store]`, or trusted-proxy
-configuration invalidate sessions. Other reloads preserve sessions while each
+Restart, ownership changes or changes to `[mcp]` (except the two presentation
+defaults), `[identity]`, `[execution_context]`, `[broker_tokens]`, the deployment
+ID, configuration revision, key set revision or trusted-proxy configuration
+invalidate sessions. Other reloads preserve sessions while each
 request uses current authentication and policy. Presentation-default changes
 apply on the next request; admitted operations retain their selection. A schema
 default change invalidates a discovery cursor only when its effective schema
@@ -844,28 +910,158 @@ A secret reference is either:
 
 ### `[managed_store]`
 
+Use [PostgreSQL 16 or later](postgresql-commands.md) for managed data.
+Enable it by providing both sections below, plus the encryption key ring
+and the rest of your Broker configuration. Omit the example UUID during
+first initialization or import to have the store command generate one.
+
 ```toml
 [managed_store]
-type = "sqlite"                                       # must be sqlite
-path = "/var/lib/agent-access-broker/managed.sqlite3" # absolute
-require_registered_principal_for_invocation = false   # default
-auto_migrate = false                                  # default
+type = "postgresql"
+deployment_id = "f1360199-2eaa-4b21-8918-3ce4748932af"
+configuration_revision = 1
+key_set_revision = 1
+require_registered_principal_for_invocation = false
+
+[postgresql]
+host = "db.example.test"
+port = 5432
+database = "broker"
+user = "broker_service"
+tls = "verify"
+ca_file = "/etc/broker/db-roots.pem"
+password_file = "/run/broker/database-password"
+request_snapshot_poll_interval = "5s"  # optional, per instance
+# max_data_connections = 8             # optional, per instance (1-64)
+# client_cert_file = "/run/broker/db-client.pem"
+# client_key_file = "/run/broker/db-client-key.pem"
 ```
 
-- `type` must be `sqlite`; `path` must be absolute.
-- `auto_migrate = false` is fail-closed: the database and current schema must
-  already exist and reloads never migrate. Set `auto_migrate = true` only for
-  an intentional startup that initializes an empty store or applies pending
-  forward migrations to a recognized, supported migration-ledger prefix. Back up
-  existing state first, then return it to `false` after migration. Databases
-  predating the supported baseline, unknown migrations, checksum mismatches, and
-  schema drift are rejected without modification. See the
-  [schema model](database.md#schema-model) and
-  [upgrade runbook](operator-guide.md#upgrade-and-rollback).
-- During `serve` and reload admission, `path` participates in the broker's
-  single-node state-lock set. The broker locks a sibling
-  `<database-file>.agent-access.lock` file before opening or migrating the
-  SQLite database.
+- `type` must be `postgresql`. Remove the old managed-store `path` and
+  `auto_migrate` fields. For a new deployment use `store init`. To transfer
+  existing managed data, follow the [SQLite import procedure](postgresql-commands.md)
+  with a stopped source copy and an empty PostgreSQL target. Normal startup
+  and reload never initialize, migrate or approve an unknown store.
+- `deployment_id` must match the store's nonzero UUID. Save the ID after
+  successful initialization or import and use it on every host. Give each
+  independent deployment its own UUID. Do not reuse a sample UUID.
+- `configuration_revision` and `key_set_revision` are positive integers
+  defaulting to 1. Follow the [approval rules](#managed-configuration-changes)
+  below. A local reload generation can advance independently.
+- `require_registered_principal_for_invocation` defaults to `false`.
+  Preserve your current access policy when importing.
+
+### `[postgresql]`
+
+| Field | Meaning |
+| --- | --- |
+| `host` | One DNS name or IP address for the writable endpoint, including when a virtual IP fronts it |
+| `port` | TCP port 1–65535, default 5432 |
+| `database`, `user` | Required nonempty names without control characters |
+| `tls` | `verify` by default and mandatory in production. Verify the certificate chain and host name or IP address. Use `on` for encryption without server authentication or `off` for plaintext only in isolated non-production tests |
+| `ca_file` | Optional PEM trust bundle for `verify`. This replaces platform roots for this database connection |
+| `client_cert_file`, `client_key_file` | Optional client certificate chain in PEM, leaf first, and one corresponding unencrypted PEM private key. Set both together with TLS enabled |
+| `password_file` | File containing the password if required by server authentication. One final LF or CRLF is removed. Other whitespace is significant |
+| `request_snapshot_poll_interval` | How often this instance checks the request snapshot revision. Optional, default `"5s"`. Use a whole-number duration from `"1s"` through `"1m"` inclusive |
+| `max_data_connections` | Maximum concurrent PostgreSQL connections in this instance's ordinary data pool. Optional, default `8` (valid range `1` through `64`). Dedicated control, preload, export, integrity and route-offer pools stay isolated at one connection each |
+
+Connection strings, driver option strings and inline passwords are
+rejected. Use readable regular files. On Unix, stage passwords and private
+keys as single-link files owned by the service account with mode `0400` or
+`0600`. Symlink projections require a protected local copy for those files.
+Keep the password file within 65,536 bytes and the password nonempty
+after stripping its line ending. The private key limit is 1 MiB and each
+certificate or CA bundle limit is 4 MiB.
+New physical connections read replacement files at the same paths.
+Check rotation with `store verify` under the service account. Changes to
+the connection settings themselves require a restart. Database credentials
+and trust are independent of HTTP egress proxy and TLS configuration.
+
+#### Request snapshot checks
+
+Each eligible Broker, including a standby, loads an in-memory view of
+accounts, local and Microsoft group memberships, service limits and
+encrypted credentials, OAuth slots, import secrets and resource attributes.
+It indexes direct and application-issued agent tokens by their keyed hashes.
+See [request eligibility](availability.md#request-snapshots) for which
+lookups the owner can answer locally.
+A standby must win ownership and verify its staged view before using it.
+Neither polling nor loading renews a lease or extends a token or
+credential deadline.
+
+In steady state each poll checks one revision row. At the default `"5s"`,
+two Brokers make about 24 checks per minute in total, even without client
+traffic. A longer interval reduces these checks but can leave a standby
+more work at promotion. Changes made through the owner invalidate affected
+data locally without waiting for a poll. Startup, promotion, edits, retries
+and periodic full reads can add database traffic.
+
+Each instance schedules a full refresh 240–270 seconds after the start
+of the last successful full load, even when the revision stays the same.
+The view expires at five minutes. Matching polls cannot extend that
+deadline. When a view is missing, stale or incomplete, Broker uses
+guarded database reads for the affected requests.
+
+Polls and full reads share one dedicated connection per process,
+separate from lease renewal. Budget up to `max_data_connections + 6`
+connections per Broker including the readiness probe (14 at the default
+`max_data_connections = 8`, or 28 for a pair at default), plus
+[replacement and rollout capacity](postgresql-commands.md#prepare-the-endpoint).
+
+Use a quoted duration. `config validate` rejects bare numbers, fractions,
+zero and values outside the range. Reload compares effective durations,
+so omitting the field is equivalent to `"5s"` and `"60s"` equals `"1m"`.
+To change the interval, restart only that instance. Hosts can use different
+intervals under the same deployment approval without changing either
+revision.
+
+### Managed configuration changes
+
+Broker compares the deployment UUID, approved settings and exact installed
+build before serving. `broker-settings-v1` fingerprints typed values after
+defaults, including enabled listener modes, the body cap, identity and
+policy, provider and gateway settings, rate limits, audit policy, egress
+routes, trust roots, key IDs and compatibility versions. It excludes
+database-managed rows, host identifiers, local bind addresses, connection
+credentials, the request snapshot poll interval and local file paths.
+A different local file must still supply the required role and material.
+Run `store` commands with the same environment and listener flags used
+by `serve`. Put the flags before the store subcommand.
+The [command reference](postgresql-commands.md) covers
+verification, protected reports and deployment changes.
+
+| Change | Procedure |
+| --- | --- |
+| Replace a listener certificate at its existing paths | Reload with the current shared revisions. Both TLS identities must validate |
+| Change a reloadable shared setting under an unchanged build | Stage exactly the next `configuration_revision` on all hosts. Submit an authorized reload to the serving Broker. Reload or restart standby processes with that same target and verify the approved deployment |
+| Rotate shared secrets | Stage consistent protected files and environment values, increase `key_set_revision`, and advance `configuration_revision` once. Verify retained keys can decrypt existing data |
+| Change only a tested, bidirectionally compatible release | Follow the exact two-build admission and retirement procedure. Keep the settings and key set fixed during the rollout |
+| Change shared settings that require restart, or change the build and shared settings together | Stop all processes and inhibit automatic starts. Stage the next configuration revision, review `store verify --candidate --report FILE`, then run `store approve --expected-approval FILE` and verify before starting |
+
+Use the stopped procedure for a change to the audit backend, listener
+modes, CLI body cap, local socket policy or route check enablement.
+Toggling the portal or adding, renaming or removing commands also changes
+the set of measured artifacts and requires the stopped procedure.
+Changing only the node ID, database connection options for the same
+deployment, local socket path under an unchanged policy or the local
+route check peer list requires a restart with the existing approval.
+
+Secret fields contribute their role and version, never their plaintext or
+an unkeyed password hash. Deliver the same secret versions to every host
+and verify them through your deployment process. An unchanged version
+cannot detect mismatched secret bytes. Keep the Broker executable,
+portal files and command programs immutable while serving. Broker checks
+their measured contents at admission and reload. A stale standby remains
+ineligible even if the lease expires. Starting it never changes approval.
+
+An approval may precede reconciliation of managed data. A successor must
+finish any pending work under the exact approved settings before serving.
+After an interrupted change, inspect the recorded approval before acting.
+Authenticated `GET /v1/admin/config/status` reports the serving lease
+generation, approved and applied configuration revisions, key set and
+admission revisions, renewal age and reconciliation state. Static
+deployments return `ownership: null`. `GET /v1/admin/store/status` identifies
+the deployment by `location.type` and `location.deploymentId`.
 
 ### `[broker_tokens]`
 
@@ -1193,9 +1389,11 @@ static_dir = "/var/lib/agent-access-broker/portal"
 
 - The current portal requires `mount_path = "/ui"`.
 - `static_dir` is required and absolute when `portal.enabled = true`. Its
-  canonical directory is the asset boundary: internal symlinks are supported,
-  but files or SPA/index fallbacks resolving outside it return 404. The root
-  directory itself may be a symlink.
+  canonical directory is the asset boundary. For a managed deployment, use
+  a dedicated immutable directory of regular files with `index.html`.
+  The root itself may be a symlink. Nested symlinks and special files fail
+  build admission. Changing portal enablement needs a
+  [stopped approval](#managed-configuration-changes).
 - Portal responses include no-sniff, deny-frame, self-only content-security, and
   cache headers; hashed assets are cacheable, while `index.html` is not.
 - The app is theme-tokenized with CSS variables and persists a local preference
@@ -1236,9 +1434,13 @@ mode = "disabled"                        # disabled | create_if_empty
   `user` principal with DB role `admin` only when the principal table is empty.
   It requires browser local password login and a literal `initial_password`
   that passes the configured local password length and principal-id checks.
-  Generate a unique password; configuration validation rejects the published
-  placeholder literals. The generated local password method always requires
-  password reset on first login.
+  Generate a unique, high-entropy random password. Configuration validation
+  rejects the published placeholder literals. The deployment settings
+  comparison excludes the password, but the local `configHash` in
+  administrator status and reload records fingerprints the entire TOML
+  file, including any literal password. Protect the file and those records.
+  Reset the password on first login, remove the bootstrap fields and apply
+  the [next configuration revision](#managed-configuration-changes).
   Use this mode only for controlled first deployment or local development; do
   not expose a fresh broker to an untrusted network before the initial password
   is reset.
@@ -2842,7 +3044,8 @@ durability = "write"           # write | sync_data | sync_all; default
   portal's Audit and Activity pages; JSONL records are not queryable through
   the broker.
 - `path` may be relative. Its parent directory is created owner-only on
-  startup, and it must not resolve to the `managed_store.path` database.
+  startup. Each host needs a private audit path. After takeover, earlier
+  records remain with the host that wrote them.
 - `rotate_bytes` is valid only with `type = "jsonl"`, where it defaults to
   100 MiB; setting it with `type = "sqlite"` fails validation.
 - `rotate_bytes`, `retention_days`, `queue_capacity`, and
@@ -3038,10 +3241,10 @@ to config `identity.token_file`, global `--token-file`, and
 `AGENT_ACCESS_TOKEN_FILE`; `~user` and unrelated file arguments are not
 expanded.
 
-`agent-access-broker config validate` is also an offline schema/configuration
-check. It does not acquire managed-store, audit, or upload-spool state locks and
-does not fail merely because a live broker currently owns those runtime locks.
-`serve` startup and reload admission perform the runtime lock checks.
+`agent-access-broker config validate` is an offline configuration check. It
+does not contact PostgreSQL or acquire local audit or upload-spool locks.
+Use `store verify` for the database checks. Startup and reload admission
+perform the local lock checks.
 
 Both sample configs (`agent-access-broker.sample.toml` and
 `agent-access.sample.toml`) pass the in-crate `sample_configs_validate` test.
@@ -3380,7 +3583,7 @@ access key type added later is never added to a saved setting.
 A resolution answer is at most 64 KiB, and a key carries at most 16 access
 key types. The largest answer these limits allow, 16 types with 64-byte IDs
 for a subject with a 256-byte name and 256 groups with 128-byte IDs, is
-35,956 bytes including a 64-byte application ID, so no configuration is refused
+36,126 bytes including a 64-byte application ID, so no configuration is refused
 for the size of its answers.
 
 ## Usernames
@@ -3613,7 +3816,7 @@ LANG = "C.UTF-8"
 | Key | Rule |
 | --- | --- |
 | `<name>` | `^[a-z][a-z0-9_-]{0,62}$` |
-| `path` | Absolute executable path. A missing or non-executable file only warns, so binaries can be replaced without stopping the Broker |
+| `path` | Absolute executable path. Managed build admission requires an executable regular file |
 | `timeout` | `s`, `m` or `h` syntax, 1 second to 10 minutes; covers the concurrency wait, process execution and download validation/decode/hash. `describe` runs within the lesser of this and the 60-second discovery deadline |
 | `max_output_bytes` | 1 to `limits.max_upstream_response_bytes` for JSON actions and `verify`; `describe` uses the 16 MiB manifest limit |
 | `max_download_bytes` | Optional positive decoded file cap D, with no default. When present, D must not exceed `limits.max_download_bytes`, and derived stdout cap `4 * ceil(D / 3) + 16384` must not exceed `limits.max_upstream_response_bytes`; checked arithmetic and platform conversions must fit. Omission disables download capability |
@@ -3621,7 +3824,7 @@ LANG = "C.UTF-8"
 | `working_dir` | Absolute path |
 | `network` | `inherit` passes the Broker's egress proxy route, its `NO_PROXY` entries, and the `[network.outbound_tls]` trust mode with the configured `ca_certificate` path, never certificates; `none` passes nothing. Neither restricts what the command can reach |
 | `log_stderr` | Opt-in for including up to 4 KiB of escaped stderr in failure logs. The Broker cannot redact secrets a command prints, so validation warns while it is on |
-| `env` | The process environment besides the network variables, at most 64 entries; keys match `^[A-Za-z_][A-Za-z0-9_]*$`, values have no NUL and at most 4 KiB. Not for secrets |
+| `env` | The process environment besides network variables, up to 64 entries. Keys match `^[A-Za-z_][A-Za-z0-9_]*$`. Values have no NUL and at most 4 KiB. Managed deployments compare these literal values across hosts. Never put secrets here |
 
 The sample download setting requires a global upstream response cap of at least
 11,201,196 bytes. Limits are rejected rather than clamped or raised. With no
@@ -3636,13 +3839,16 @@ Every process starts with an empty environment plus `env`. With `network =
 `http_proxy`, `NO_PROXY`, `no_proxy`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` or
 `NODE_EXTRA_CA_CERTS`, which the Broker sets from its egress settings (the
 trust variables to the configured `ca_certificate` path, for the trust modes
-that use it); use `network = "none"` to supply your own. `config validate`, startup and reload stay offline and never run a
-command; they report warnings for missing executables, enabled `log_stderr`, and
-entries no allowed `command` kind can use. Removing an entry makes its imports
-unavailable but keeps their records, grants and credentials. Running processes
-finish under the settings that started them; a reload that changes or removes
-an entry fails the command's calls still waiting for a slot with
-`service_action_denied`, without starting a process.
+that use it). Use `network = "none"` to supply your own. Keep `env` free of
+secrets because these values participate in the shared settings digest.
+Validation, startup and reload never run a command. A missing executable
+produces a configuration warning and blocks managed build admission.
+Adding, removing or renaming an entry needs a
+[stopped approval](#managed-configuration-changes). Removing an entry
+makes its imports unavailable but keeps their records, grants and credentials.
+Ordinary changes to existing command settings can use a configuration
+reload. Already started processes retain their settings. Queued calls for
+a changed entry fail with `service_action_denied` before creating a process.
 
 Each run starts `<path> describe`, `invoke` or `verify` in its own process
 group with stdin, stdout and stderr piped; request data travels only on stdin.

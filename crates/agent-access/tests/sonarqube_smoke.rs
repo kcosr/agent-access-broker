@@ -1,9 +1,14 @@
 //! Production Broker admission and HTTP transport against a synthetic SonarQube Server.
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker, RunningBroker};
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
     ConfiguredExecutionContexts, EXECUTION_CONTEXT_HEADER, ManagedResourceCatalog, ManagedStore,
-    ManagedStoreConfig, ManagedStoreOpenMode, PolicyConfig, PrincipalRole, PrincipalWriteRequest,
+    PolicyConfig, PrincipalRole, PrincipalWriteRequest,
 };
 use agent_access_provider::REQUEST_ID_HEADER;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -45,12 +50,14 @@ struct SonarFixture {
 
 impl SonarFixture {
     async fn start(actions: &[&str]) -> Self {
-        Self::start_configured(actions, |_, _| ()).await.0
+        Self::start_configured(actions, async |_, _| (None, ()))
+            .await
+            .0
     }
 
     async fn start_configured<T>(
         actions: &[&str],
-        configure: impl FnOnce(&FixtureDir, &mut toml::Value) -> T,
+        configure: impl AsyncFnOnce(&FixtureDir, &mut toml::Value) -> (Option<ManagedFixture>, T),
     ) -> (Self, T) {
         let server = MockServer::start().await;
         let application = IsolatedBroker::new(
@@ -170,9 +177,9 @@ path = {audit}
             audit = toml_string(directory.join("audit.jsonl").display()),
         );
         let mut document: toml::Value = toml::from_str(&document).unwrap();
-        let configured = configure(directory, &mut document);
+        let (pg, configured) = configure(directory, &mut document).await;
         let broker = application
-            .config_document(toml::to_string(&document).unwrap())
+            .managed_document(pg.as_ref(), toml::to_string(&document).unwrap())
             .start()
             .await
             .unwrap_or_else(|error| panic!("{error:#}"));
@@ -265,19 +272,20 @@ fn secret_ref(directory: &FixtureDir, name: &str, value: &str) -> String {
     toml_string(format!("file:{}", path.display()))
 }
 
-fn issue_fixture_tokens<const N: usize>(
+async fn issue_fixture_tokens<const N: usize>(
     directory: &FixtureDir,
     config: &mut toml::Value,
     principal: &str,
     tokens: [(&str, Value); N],
-) -> [String; N] {
-    let (store, contexts, hasher) = configure_managed_token_store(directory, config);
+) -> (Option<ManagedFixture>, [String; N]) {
+    let (pg, contexts, hasher) = configure_managed_token_store(directory, config).await;
+    let store = pg.store();
     let subject = format!("user:{principal}");
     config["policy"]["grants"]
         .as_array_mut()
         .unwrap()
         .retain(|grant| grant["subjects"][0].as_str() == Some(subject.as_str()));
-    create_fixture_principal(&store, &contexts, principal, PrincipalRole::User);
+    create_fixture_principal(&store, &contexts, principal, PrincipalRole::User).await;
 
     let policy: PolicyConfig = config["policy"].clone().try_into().unwrap();
     let catalog = ManagedResourceCatalog {
@@ -285,29 +293,38 @@ fn issue_fixture_tokens<const N: usize>(
         resource_groups: policy.resource_groups,
         ..Default::default()
     };
-    tokens.map(|(name, scopes)| {
-        store
-            .issue_broker_token_with_catalog(
-                &hasher,
-                BrokerTokenIssueRequest {
-                    principal_id: principal.into(),
-                    name: name.into(),
-                    token_class: BrokerTokenClass::AgentInvoke,
-                    scopes,
-                    expires_at: None,
-                    created_by: "test".into(),
-                },
-                Some(&catalog),
-            )
-            .unwrap()
-            .token
-    })
+    let mut issued = Vec::with_capacity(N);
+    for (name, scopes) in tokens {
+        issued.push(
+            store
+                .issue_broker_token_with_catalog(
+                    &hasher,
+                    BrokerTokenIssueRequest {
+                        principal_id: principal.into(),
+                        name: name.into(),
+                        token_class: BrokerTokenClass::AgentInvoke,
+                        scopes,
+                        expires_at: None,
+                        created_by: "test".into(),
+                    },
+                    Some(&catalog),
+                )
+                .await
+                .unwrap()
+                .token,
+        );
+    }
+    (Some(pg), issued.try_into().unwrap())
 }
 
-fn configure_managed_token_store(
+async fn configure_managed_token_store(
     directory: &FixtureDir,
     config: &mut toml::Value,
-) -> (ManagedStore, ConfiguredExecutionContexts, BrokerTokenHasher) {
+) -> (
+    ManagedFixture,
+    ConfiguredExecutionContexts,
+    BrokerTokenHasher,
+) {
     let hash_key = directory
         .secret_file("token-hash-key", URL_SAFE_NO_PAD.encode([41_u8; 32]))
         .unwrap();
@@ -315,12 +332,6 @@ fn configure_managed_token_store(
         .secret_file("encryption-key", URL_SAFE_NO_PAD.encode([42_u8; 32]))
         .unwrap();
     let hash_ref = format!("file:{}", hash_key.display());
-    let store_config = ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory.join("broker-tokens.sqlite").display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: true,
-    };
 
     config["identity"]["authority"] = "managed".into();
     config["identity"]["sources"] = toml::Value::try_from(json!([{
@@ -334,11 +345,8 @@ fn configure_managed_token_store(
         (
             "managed_store",
             json!({
-                "type": store_config.kind,
-                "path": store_config.path,
-                "auto_migrate": store_config.auto_migrate,
-                "require_registered_principal_for_invocation":
-                    store_config.require_registered_principal_for_invocation
+                "type": "postgresql",
+                "require_registered_principal_for_invocation": true
             }),
         ),
         ("broker_tokens", json!({"hash_key_ref": hash_ref})),
@@ -358,17 +366,16 @@ fn configure_managed_token_store(
 
     let contexts = config["execution_context"].clone().try_into().unwrap();
     let contexts = ConfiguredExecutionContexts::from_config(Some(&contexts)).unwrap();
-    let store =
-        ManagedStore::open(&store_config, &contexts, ManagedStoreOpenMode::Startup).unwrap();
+    let pg = ManagedFixture::new().await;
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: hash_ref,
         ..Default::default()
     })
     .unwrap();
-    (store, contexts, hasher)
+    (pg, contexts, hasher)
 }
 
-fn create_fixture_principal(
+async fn create_fixture_principal(
     store: &ManagedStore,
     contexts: &ConfiguredExecutionContexts,
     principal: &str,
@@ -389,6 +396,7 @@ fn create_fixture_principal(
             },
             contexts,
         )
+        .await
         .unwrap();
 }
 

@@ -226,7 +226,7 @@ impl SqliteAuditStorage {
 
     /// Commits `rows` in one `BEGIN IMMEDIATE` transaction.
     fn write_rows(&mut self, rows: &[PreparedRow]) -> rusqlite::Result<()> {
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        self.conn.prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
         let result = rows
             .iter()
             .try_for_each(|row| insert_row(&self.conn, row, &row.audit_id))
@@ -239,12 +239,15 @@ impl SqliteAuditStorage {
     fn commit(&self) -> rusqlite::Result<()> {
         #[cfg(test)]
         self.before_test_commit()?;
-        self.conn.execute_batch("COMMIT")
+        self.conn.prepare_cached("COMMIT")?.execute([]).map(|_| ())
     }
 
     fn rollback_if_open<T>(&self, result: &rusqlite::Result<T>) {
         if result.is_err() && !self.conn.is_autocommit() {
-            let _ = self.conn.execute_batch("ROLLBACK");
+            let _ = self
+                .conn
+                .prepare_cached("ROLLBACK")
+                .and_then(|mut stmt| stmt.execute([]));
         }
     }
 

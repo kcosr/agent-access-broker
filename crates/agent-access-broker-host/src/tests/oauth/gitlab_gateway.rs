@@ -50,6 +50,7 @@ struct Seen {
     target: String,
     authorization: Option<String>,
     body_bytes: usize,
+    revoked_initial_refresh: bool,
 }
 
 /// Holds the next matching request until the test releases it.
@@ -330,6 +331,9 @@ fn respond(state: &Mutex<GitlabState>, request: Incoming) -> Reply {
             target: request.target.clone(),
             authorization: request.headers.get("authorization").cloned(),
             body_bytes: request.body.len(),
+            revoked_initial_refresh: path == "/oauth/revoke"
+                && form.get("token_type_hint").map(String::as_str) == Some("refresh_token")
+                && form.get("token").map(String::as_str) == Some("gitlab-refresh-1"),
         });
         match (request.method.as_str(), path.as_str()) {
             ("POST", "/oauth/token") if grant == Some("refresh_token") => state.hold_refresh.take(),
@@ -598,12 +602,13 @@ async fn gateway_fixture(gitlab: &FakeGitlab) -> OAuthFixture {
             attributes: Default::default(),
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
-    git_grant(&fixture, "alice");
+    git_grant(&fixture, "alice").await;
     fixture
 }
 
-fn git_grant(fixture: &OAuthFixture, principal: &str) {
+async fn git_grant(fixture: &OAuthFixture, principal: &str) {
     fixture
         .runtime
         .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
@@ -622,6 +627,7 @@ fn git_grant(fixture: &OAuthFixture, principal: &str) {
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
 }
 
@@ -981,6 +987,85 @@ async fn pack_posts_answered_401_are_not_replayed() {
     );
 }
 
+#[tokio::test]
+async fn discovery_rejection_failure_stops_recovery_and_replay() {
+    let gitlab = FakeGitlab::start();
+    let fixture = gateway_fixture(&gitlab).await;
+    connect_gitlab(&fixture).await;
+    gitlab.revoke_access();
+    let mut held = gitlab.hold(|state| &mut state.hold_git);
+    let discovery = tokio::spawn(send_git(
+        fixture.broker.gateway_app(),
+        git_request(
+            &fixture.agent_token,
+            Git::Discovery,
+            "gitlab-discovery-after-disconnect",
+        ),
+    ));
+    held.arrived().await;
+    fixture
+        .runtime
+        .oauth_manager()
+        .unwrap()
+        .disconnect("alice", "gitlab")
+        .await
+        .unwrap();
+    let before_release = gitlab.requests().len();
+    held.release();
+
+    let answer = discovery.await.unwrap();
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    assert_eq!(answer.reason(), "credential_invalid");
+    assert!(!answer.headers.contains_key(WWW_AUTHENTICATE));
+    assert!(gitlab.routes_since(before_release).is_empty());
+    assert_eq!(gitlab.refreshes(), 0);
+}
+
+/// Disconnect while GitLab is processing the request. The late 401 cannot
+/// invalidate the old slot. Its known outcome must still reach the client
+/// and audit, with no recovery or replay of the pack POST.
+#[tokio::test]
+async fn pack_401_survives_rejection_failure_after_disconnect() {
+    let gitlab = FakeGitlab::start();
+    let fixture = gateway_fixture(&gitlab).await;
+    connect_gitlab(&fixture).await;
+    gitlab.revoke_access();
+    let mut held = gitlab.hold(|state| &mut state.hold_git);
+    let request_id = "gitlab-git-pack-after-disconnect";
+    let fetch = tokio::spawn(send_git(
+        fixture.broker.gateway_app(),
+        git_request(&fixture.agent_token, Git::UploadPack, request_id),
+    ));
+    held.arrived().await;
+    fixture
+        .runtime
+        .oauth_manager()
+        .unwrap()
+        .disconnect("alice", "gitlab")
+        .await
+        .unwrap();
+    let before_release = gitlab.requests().len();
+    held.release();
+    fetch.await.unwrap().assert_reconnect(&format!(
+        "GitLab rejected the connected account's access and the Git request was not replayed; retry, and if it is rejected again, reconnect it {PORTAL}"
+    ));
+    assert!(gitlab.routes_since(before_release).is_empty());
+    assert_eq!(gitlab.refreshes(), 0);
+
+    fixture
+        .runtime
+        .shutdown_audit(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let record = read_audit_records(&fixture.audit_path)
+        .into_iter()
+        .rfind(|record| record["agentRequestId"] == request_id)
+        .unwrap();
+    assert_eq!(record["decision"], "deny");
+    assert_eq!(record["reasonCode"], "credential_invalid");
+    assert_eq!(record["upstreamStatus"], 401);
+}
+
 /// GitLab revokes earlier tokens on every refresh. A refresh by another
 /// request while a Git request is in flight makes GitLab reject that
 /// request's access: ref discovery recovers with the successor, without a
@@ -1083,17 +1168,22 @@ async fn refresh_uncertain_and_unconnected_accounts_answer_403_naming_the_portal
         gitlab.routes_since(before)[..2],
         [git_route(Git::Discovery), REFRESH]
     );
-    let started = std::time::Instant::now();
-    while gitlab
-        .routes_since(before)
-        .iter()
-        .filter(|route| *route == "POST /oauth/revoke")
-        .count()
-        < 2
-    {
-        assert!(started.elapsed() < Duration::from_secs(20));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // Discovery rejected the exact access version before recovery. Only
+    // the predecessor refresh token remains known after the failed refresh.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !gitlab.requests()[before..]
+            .iter()
+            .any(|request| request.revoked_initial_refresh)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the predecessor refresh token is revoked");
+    assert_eq!(
+        gitlab.routes_since(before),
+        [git_route(Git::Discovery), REFRESH, "POST /oauth/revoke"]
+    );
     let before = gitlab.requests().len();
     for (git, request_id) in [
         (Git::Discovery, "gitlab-git-uncertain-again"),
@@ -1196,6 +1286,7 @@ async fn a_service_account_token_on_the_connection_is_presented_as_basic() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let robot = store
         .issue_broker_token(
@@ -1209,6 +1300,7 @@ async fn a_service_account_token_on_the_connection_is_presented_as_basic() {
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     store
@@ -1226,8 +1318,9 @@ async fn a_service_account_token_on_the_connection_is_presented_as_basic() {
             },
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
-    git_grant(&fixture, "robot");
+    git_grant(&fixture, "robot").await;
     gitlab.state().accepted.insert("robot-token".into());
 
     let answer = fixture
@@ -1641,4 +1734,43 @@ async fn early_pack_responses_preserve_delegated_denials_and_incomplete_upload_e
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn snapshot_oauth_gitlab_git_presents_basic_access_during_a_cut() {
+    let gitlab = FakeGitlab::start();
+    let fixture = gateway_fixture(&gitlab).await;
+    connect_gitlab(&fixture).await;
+    let before = gitlab.requests().len();
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    for (index, git) in [Git::Discovery, Git::UploadPack, Git::ReceivePack]
+        .into_iter()
+        .enumerate()
+    {
+        let answer = store
+            .term()
+            .admit()
+            .unwrap()
+            .scope(fixture.git(git, &format!("gitlab-existing-access-{index}")))
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        assert_eq!(answer.body, "0000");
+    }
+    assert_eq!(
+        gitlab.routes_since(before),
+        [
+            git_route(Git::Discovery),
+            git_route(Git::UploadPack),
+            git_route(Git::ReceivePack)
+        ]
+    );
+    for seen in &gitlab.requests()[before..] {
+        assert_eq!(
+            seen.authorization.as_deref(),
+            Some(basic("oauth2", "gitlab-access-1").as_str())
+        );
+    }
+    assert_eq!(gitlab.refreshes(), 0);
 }

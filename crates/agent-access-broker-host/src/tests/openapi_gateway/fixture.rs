@@ -571,7 +571,7 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub async fn start(upstream: &Upstream, configure: impl FnOnce(&mut BrokerConfig)) -> Self {
-        let mut seed = super::super::imports_foundation::fixture();
+        let mut seed = super::super::imports_foundation::fixture().await;
         seed.config
             .imports
             .allowed_kinds
@@ -597,13 +597,13 @@ impl Fixture {
             },
         );
         configure(&mut seed.config);
-        let admin = issue(&seed, "admin", BrokerTokenClass::Admin, json!({}));
+        let admin = issue(&seed, "admin", BrokerTokenClass::Admin, json!({})).await;
         let agent = issue(
             &seed,
             "alice",
             BrokerTokenClass::AgentInvoke,
             json!({"allowedServices":[SERVICE],"allowedExecutionContexts":["default"],"readOnly":false}),
-        );
+        ).await;
         let broker = TestBroker::start_with(
             TestBroker::config_builder(&seed.config)
                 .gateway_listener()
@@ -693,16 +693,16 @@ impl Fixture {
             .header(HOST, GATEWAY_HOST)
             .header(REQUEST_ID_HEADER, id)
     }
-    pub fn issue_agent(&self, read_only: bool) -> String {
-        self.issue_agent_for("alice", read_only)
+    pub async fn issue_agent(&self, read_only: bool) -> String {
+        self.issue_agent_for("alice", read_only).await
     }
-    pub fn issue_agent_for(&self, principal: &str, read_only: bool) -> String {
+    pub async fn issue_agent_for(&self, principal: &str, read_only: bool) -> String {
         issue(
             &self.seed,
             principal,
             BrokerTokenClass::AgentInvoke,
             json!({"allowedServices":[SERVICE],"allowedExecutionContexts":["default"],"readOnly":read_only}),
-        )
+        ).await
     }
     pub async fn admin_request(
         &self,
@@ -1061,7 +1061,7 @@ impl Fixture {
 pub(super) fn versions(current: &Value) -> Value {
     json!({"expectedVersion":current["service"]["version"],"expectedCatalogRevision":current["catalogRevision"]})
 }
-fn issue(
+async fn issue(
     seed: &super::super::imports_foundation::Fixture,
     principal: &str,
     class: BrokerTokenClass,
@@ -1081,6 +1081,7 @@ fn issue(
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }

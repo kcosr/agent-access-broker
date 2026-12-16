@@ -12840,6 +12840,10 @@ fn mutation_readback_error(
     mapped
 }
 
+fn is_transfer_refusal(error: &ProviderError) -> bool {
+    error.reason_code().host_port() == Some(agent_access_provider::host::HostPort::ManagedTransfer)
+}
+
 fn mutation_backend_error(
     error: GitlabBackendError,
     stage: MutationVerificationStage,
@@ -12850,6 +12854,14 @@ fn mutation_backend_error(
             stage, locators,
         )
         .with_internal_diagnostic_code(InternalDiagnosticCode::DraftPositionShapeInvalid.as_str()),
+        GitlabBackendError::Credential(error) if is_transfer_refusal(&error) => {
+            let receipt = if stage == MutationVerificationStage::MutationResponse {
+                MutationReceipt::not_applied()
+            } else {
+                unverified_receipt(stage, locators)
+            };
+            error.with_mutation_receipt(receipt)
+        }
         // Every later request, such as the readback, follows a write GitLab
         // accepted. Whatever stops it leaves that write unverified: a 401,
         // 403 or 404 rejects only the readback, an unsent or unprepared
@@ -14216,6 +14228,9 @@ impl PlainWrite {
     /// - a rejection, or a failure before anything was sent: no receipt.
     pub(crate) fn failed(&self, error: GitlabBackendError) -> ProviderError {
         match error {
+            GitlabBackendError::Credential(error) if is_transfer_refusal(&error) => {
+                error.with_mutation_receipt(MutationReceipt::not_applied())
+            }
             GitlabBackendError::NotSent { timed_out } => mutation_not_sent(timed_out),
             GitlabBackendError::NoResponse { .. }
             | GitlabBackendError::HttpStatus(300..=399 | 500..=599) => {
@@ -14481,18 +14496,25 @@ pub fn mutation_verification_failed(
     verification_stage: MutationVerificationStage,
     safe_locators: MutationSafeLocators,
 ) -> ProviderError {
-    let stage = serde_json::to_value(verification_stage)
-        .expect("mutation verification stage is serializable");
     ProviderError::error(
         ReasonCode::MutationVerificationFailed,
         "upstream mutation could not be fully verified",
     )
-    .with_mutation_receipt(MutationReceipt::applied_unverified(
+    .with_mutation_receipt(unverified_receipt(verification_stage, safe_locators))
+}
+
+fn unverified_receipt(
+    verification_stage: MutationVerificationStage,
+    safe_locators: MutationSafeLocators,
+) -> MutationReceipt {
+    let stage = serde_json::to_value(verification_stage)
+        .expect("mutation verification stage is serializable");
+    MutationReceipt::applied_unverified(
         stage
             .as_str()
             .expect("mutation verification stage serializes as a string"),
         serde_json::to_value(safe_locators).expect("mutation safe locators are serializable"),
-    ))
+    )
 }
 
 pub fn position_input_invalid(input_category: PositionInputCategory) -> ProviderError {

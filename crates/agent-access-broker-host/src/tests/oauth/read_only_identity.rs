@@ -129,6 +129,7 @@ async fn read_only_identity_refuses_a_write_before_leasing_the_callers_oauth_acc
             attributes: Default::default(),
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     fixture
         .runtime
@@ -148,6 +149,7 @@ async fn read_only_identity_refuses_a_write_before_leasing_the_callers_oauth_acc
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     // Connect alice with access that expires before the test invokes.
     fixture.connect_expiring("", 1).await;
@@ -166,7 +168,7 @@ async fn read_only_identity_refuses_a_write_before_leasing_the_callers_oauth_acc
         "Authorization",
         format!("Bearer {}", fixture.agent_token).parse().unwrap(),
     );
-    let alice = fixture.runtime.resolve_identity(&headers).unwrap();
+    let alice = fixture.runtime.resolve_identity(&headers).await.unwrap();
     let invoke = |read_only: bool, action: &str| {
         fixture.runtime.invoke(
             GovernedOperationContext {

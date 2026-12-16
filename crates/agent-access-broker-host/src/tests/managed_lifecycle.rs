@@ -1,0 +1,771 @@
+//! Commission the real supervisor. Domain fixtures elsewhere retain their
+//! own single term and therefore cannot exercise these role transitions.
+
+use super::*;
+use agent_access_core::postgresql::{
+    deployment::DeploymentApproval, driver::Driver, test_support::Database,
+};
+
+struct Barrier(Arc<crate::state::McpBlockingBarrier>);
+
+impl Drop for Barrier {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+async fn probe(app: &Router, route: &str) -> StatusCode {
+    admin_request(app.clone(), Method::GET, route, None, None)
+        .await
+        .status()
+}
+
+async fn wait_ready(app: &Router) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while probe(app, "/v1/readyz").await != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a matching active readiness sweep");
+}
+
+async fn status(app: &Router) -> Value {
+    let reply = admin_request(
+        app.clone(),
+        Method::GET,
+        "/v1/admin/config/status",
+        Some("ownership-status"),
+        Some("admin-token"),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    response_json(reply).await["result"].clone()
+}
+
+pub(crate) struct Site {
+    config_path: PathBuf,
+    id: uuid::Uuid,
+    db: Database,
+    audit: PathBuf,
+}
+
+impl Site {
+    pub(crate) async fn new() -> Self {
+        let config_path = temp_path("ownership.toml");
+        let audit = temp_path("ownership.audit.sqlite");
+        let token = temp_path("ownership.service-token");
+        let spool = temp_path("ownership.spool");
+        let db = Database::new().await;
+        let id = uuid::Uuid::new_v4();
+        std::fs::write(&token, "service-token").unwrap();
+        write_reload_config_with_managed_store(&config_path, &audit, &token, &spool, &db, id);
+        Self {
+            config_path,
+            id,
+            db,
+            audit,
+        }
+    }
+
+    pub(crate) async fn start(&self) -> TestBroker {
+        tokio::time::timeout(
+            Duration::from_secs(40),
+            TestBroker::start_with(
+                TestBroker::builder_at(&self.config_path)
+                    .body_hard_cap(4096)
+                    .initialize_managed(),
+            ),
+        )
+        .await
+        .expect("the commissioned broker publishes")
+    }
+
+    async fn approval(&self) -> DeploymentApproval {
+        DeploymentApproval::inspect(&Driver::new(self.db.config()), self.id)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn request_snapshot_poll_interval_reload_compares_effective_durations() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let original = site.approval().await;
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace(
+            "[postgresql]",
+            "[postgresql]\nrequest_snapshot_poll_interval = \"5s\"",
+        )
+    });
+    let equivalent = broker.running().reload().await.unwrap();
+    assert!(equivalent.is_success(), "{equivalent:?}");
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace(
+            "request_snapshot_poll_interval = \"5s\"",
+            "request_snapshot_poll_interval = \"1m\"",
+        )
+    });
+    let denied = broker.running().reload().await.unwrap();
+    assert!(!denied.is_success(), "{denied:?}");
+    assert_eq!(denied.reason_code(), Some("config_admission_failed"));
+    let reason = denied.message().unwrap();
+    assert!(reason.contains("request_snapshot_poll_interval") && reason.contains("restart"));
+    assert_eq!(site.approval().await, original);
+    assert_eq!(
+        broker
+            .state()
+            .current()
+            .runtime
+            .config()
+            .postgresql
+            .as_ref()
+            .unwrap()
+            .request_snapshot_poll_interval,
+        Duration::from_secs(5)
+    );
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn max_data_connections_reload_accepts_default_and_requires_restart_on_change() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let original = site.approval().await;
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("[postgresql]", "[postgresql]\nmax_data_connections = 8")
+    });
+    let equivalent = broker.running().reload().await.unwrap();
+    assert!(equivalent.is_success(), "{equivalent:?}");
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("max_data_connections = 8", "max_data_connections = 16")
+    });
+    let denied = broker.running().reload().await.unwrap();
+    assert!(!denied.is_success(), "{denied:?}");
+    assert_eq!(denied.reason_code(), Some("config_admission_failed"));
+    assert!(denied.message().unwrap().contains("restart"));
+    assert_eq!(site.approval().await, original);
+    assert_eq!(
+        broker
+            .state()
+            .current()
+            .runtime
+            .config()
+            .postgresql
+            .as_ref()
+            .unwrap()
+            .max_data_connections,
+        8
+    );
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn only_an_approved_reconciled_target_is_published_and_ready() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let before = status(&app).await;
+    assert_eq!(before["ownership"]["role"], "serving");
+    assert_eq!(before["ownership"]["generation"], 1);
+    assert_eq!(before["ownership"]["approvedConfigurationRevision"], 1);
+    assert_eq!(before["ownership"]["appliedConfigurationRevision"], 1);
+    let state = broker.state();
+    let first = state.current();
+    let term = first.runtime.managed_store().unwrap().term().clone();
+    assert!(
+        !before
+            .to_string()
+            .contains(&term.id().holder_id.to_string())
+    );
+    let old = term.admit().unwrap();
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("value = \"TEST\"", "value = \"NEXT\"")
+    });
+    let denied = broker.running().reload().await.unwrap();
+    assert!(!denied.is_success(), "{denied:?}");
+    assert_eq!(denied.reason_code(), Some("config_admission_failed"));
+    assert!(
+        denied
+            .message()
+            .unwrap()
+            .contains("deployment approval refused")
+    );
+    assert!(old.can_dispatch());
+    assert_eq!(site.approval().await.configuration_revision, 1);
+    assert!(
+        !read_audit_records(&site.audit)
+            .iter()
+            .any(|record| { record["action"] == "config.reload" && record["decision"] == "allow" })
+    );
+
+    let barrier = Barrier(Arc::default());
+    *state.application_reconciliation_barrier.lock().unwrap() = Some(barrier.0.clone());
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("configuration_revision = 1", "configuration_revision = 2")
+    });
+    let reload = tokio::spawn(admin_request(
+        app.clone(),
+        Method::POST,
+        "/v1/admin/config/reload",
+        Some("ownership-change"),
+        Some("admin-token"),
+    ));
+    tokio::time::timeout(Duration::from_secs(20), barrier.0.reached.notified())
+        .await
+        .expect("pending target reaches reconciliation");
+    let pending = site.approval().await;
+    assert!(pending.pending);
+    assert_eq!(pending.configuration_revision, 2);
+    assert_eq!(state.current().generation, 1);
+    assert!(!old.can_commit());
+    assert!(!old.can_dispatch());
+    assert_eq!(probe(&app, "/v1/healthz").await, StatusCode::OK);
+    assert_eq!(
+        probe(&app, "/v1/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        probe(&app, "/v1/admin/config/status").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let business =
+        invoke_fake_project(app.clone(), "127.0.0.1:41000", "pending-denied", "TEST").await;
+    assert_eq!(business.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response_json(business).await["result"],
+        serde_json::json!({"executionState": "not_dispatched", "retrySafe": true})
+    );
+    drop(barrier);
+    let accepted = reload.await.unwrap();
+    let code = accepted.status();
+    let body = response_json(accepted).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(!old.can_dispatch());
+    drop(old);
+    let published = state.current();
+    assert!(!Arc::ptr_eq(
+        &first.readiness_cache,
+        &published.readiness_cache
+    ));
+    assert!(published.verified_material_at().unwrap() > first.verified_material_at().unwrap());
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    drop(published);
+    let after = status(&app).await;
+    assert_eq!(after["generation"], 2);
+    assert_eq!(after["ownership"]["generation"], 1);
+    assert_eq!(after["ownership"]["appliedConfigurationRevision"], 2);
+    assert_eq!(after["ownership"]["approvedConfigurationRevision"], 2);
+    assert_eq!(after["ownership"]["reconciliation"], "complete");
+    assert!(!site.approval().await.pending);
+    let before = invoke_fake_project(app.clone(), "127.0.0.1:41000", "old-denied", "TEST").await;
+    assert_eq!(before.status(), StatusCode::FORBIDDEN);
+    let after = invoke_fake_project(app.clone(), "127.0.0.1:41001", "new-allowed", "NEXT").await;
+    assert_eq!(after.status(), StatusCode::OK);
+    drop((before, after, app, state, first));
+    let report = broker.stop().await;
+    assert!(report.is_clean(), "{report:?}");
+    assert!(!term.serving());
+}
+
+#[tokio::test]
+async fn reload_refuses_missing_or_replaced_encryption_keys_before_approval() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let snapshot = broker.state().current();
+    let store = snapshot.runtime.managed_store().unwrap();
+    let permit = store.term().admit().unwrap();
+    // Creating a human also writes an encrypted identity token. No
+    // provider or imported service needs to be enabled to retain a key.
+    store
+        .create_principal(
+            agent_access_core::PrincipalWriteRequest {
+                principal_id: "alice".to_owned(),
+                kind: "user".to_owned(),
+                role: agent_access_core::PrincipalRole::User,
+                self_service_enabled: None,
+                display_name: None,
+                email: None,
+                external_subject: None,
+                created_by: "admin".to_owned(),
+                agent_token_issuance: Default::default(),
+            },
+            &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.active_credential_key_ids().await.unwrap(),
+        ["fixture"]
+    );
+    let original = std::fs::read_to_string(&site.config_path).unwrap();
+    let next = original
+        .replace("configuration_revision = 1", "configuration_revision = 2")
+        .replace("key_set_revision = 1", "key_set_revision = 2");
+    let key_path = site.config_path.with_extension("identity-key");
+    let key = std::fs::read(&key_path).unwrap();
+    for (candidate, reason) in [
+        (
+            next.replace("\"fixture\"", "\"replacement\""),
+            "encryption key is missing: fixture",
+        ),
+        (next.clone(), "material changed for referenced key fixture"),
+    ] {
+        std::fs::write(&site.config_path, candidate).unwrap();
+        std::fs::write(
+            &key_path,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([25_u8; 32]),
+        )
+        .unwrap();
+        let result = broker.running().reload().await.unwrap();
+        assert!(!result.is_success(), "{result:?}");
+        assert!(result.message().unwrap().contains(reason), "{result:?}");
+        let approval = site.approval().await;
+        assert_eq!(approval.configuration_revision, 1);
+        assert!(!approval.pending);
+        assert!(permit.can_dispatch());
+        assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+        assert!(snapshot.verified_material_at().is_some());
+    }
+    // The same change with the correct bytes can be approved and served.
+    std::fs::write(&key_path, key).unwrap();
+    let result = broker.running().reload().await.unwrap();
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(site.approval().await.configuration_revision, 2);
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    drop((app, permit, snapshot));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_lost_integrity_reader_during_reload_can_recover_in_the_pending_revision() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let barrier = Barrier(Arc::default());
+    *broker
+        .state()
+        .application_reconciliation_barrier
+        .lock()
+        .unwrap() = Some(barrier.0.clone());
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("configuration_revision = 1", "configuration_revision = 2")
+            .replace("value = \"TEST\"", "value = \"NEXT\"")
+    });
+    let reload = tokio::spawn(admin_request(
+        app.clone(),
+        Method::POST,
+        "/v1/admin/config/reload",
+        Some("reader-disconnected"),
+        Some("admin-token"),
+    ));
+    tokio::time::timeout(Duration::from_secs(20), barrier.0.reached.notified())
+        .await
+        .expect("approval precedes the final integrity scan");
+    assert!(site.approval().await.pending);
+    let holder = agent_access_core::postgresql::test_support::test_client(site.db.config()).await;
+    holder
+        .batch_execute(
+            "BEGIN; SET LOCAL idle_in_transaction_session_timeout='30s';
+             LOCK TABLE main.credential_secret_material IN ACCESS EXCLUSIVE MODE",
+        )
+        .await
+        .unwrap();
+    drop(barrier);
+    // Interrupt only the connection actually waiting for this fixture's
+    // table. The one-slot integrity reader must be replaced for a retry.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(row) = holder
+                .query_opt(
+                    "SELECT pg_terminate_backend(pid) FROM pg_locks
+                     WHERE relation='main.credential_secret_material'::regclass AND NOT granted
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                    &[],
+                )
+                .await
+                .unwrap()
+            {
+                assert!(row.get::<_, bool>(0));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("observed and interrupted the first scan");
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    let response = reload.await.unwrap();
+    let code = response.status();
+    let body = response_json(response).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let after = status(&app).await;
+    assert_eq!(after["generation"], 2);
+    assert_eq!(after["ownership"]["generation"], 1);
+    assert_eq!(after["ownership"]["appliedConfigurationRevision"], 2);
+    assert!(!site.approval().await.pending);
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    drop(app);
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_streamed_response_holds_its_term_and_prevents_an_early_release() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    let snap = broker.state().current();
+    let term = snap.runtime.managed_store().unwrap().term().clone();
+    let response =
+        invoke_fake_project(app.clone(), "127.0.0.1:41003", "held-response", "TEST").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(term.outstanding() > 0);
+    let shutdown = tokio::spawn(broker.stop());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while term.serving() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stop closes admission");
+    assert!(!shutdown.is_finished());
+    assert_eq!(
+        probe(&app, "/v1/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(term.outstanding() > 0);
+    drop((response, app, snap));
+    let report = shutdown.await.unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(term.outstanding(), 0);
+}
+
+#[tokio::test]
+async fn a_blocked_surrender_shares_the_absolute_service_shutdown_deadline() {
+    use agent_access_core::postgresql::{ownership::OwnershipError, test_support::test_client};
+
+    let site = Site::new().await;
+    let broker = TestBroker::builder_at(&site.config_path)
+        .body_hard_cap(4096)
+        .shutdown_timeout(Duration::from_millis(300))
+        .initialize_managed()
+        .start()
+        .await
+        .unwrap();
+    let term = broker
+        .reloadable_state()
+        .current()
+        .runtime
+        .managed_store()
+        .unwrap()
+        .term()
+        .clone();
+    let holder = test_client(site.db.config()).await;
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM main.broker_ownership FOR UPDATE")
+        .await
+        .unwrap();
+    broker.shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(3), broker.join())
+        .await
+        .expect("a pending guard cannot stall service shutdown indefinitely");
+    assert!(matches!(
+        result.unwrap_err().downcast_ref::<OwnershipError>(),
+        Some(OwnershipError::IncompleteDrain)
+    ));
+    assert!(term.admit().is_err());
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    let generation: i64 = holder
+        .query_one(
+            "SELECT generation FROM main.broker_ownership WHERE holder_id IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(generation, term.id().generation);
+}
+
+#[tokio::test]
+async fn probes_do_not_scan_encrypted_tables_and_a_failed_sweep_closes_readiness() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let holder = agent_access_core::postgresql::test_support::test_client(site.db.config()).await;
+    holder
+        .batch_execute(
+            "BEGIN; SET LOCAL idle_in_transaction_session_timeout='30s';
+         LOCK TABLE main.credential_secret_material IN ACCESS EXCLUSIVE MODE",
+        )
+        .await
+        .unwrap();
+
+    // Expire the cheap dependency check. Fetching even an empty encrypted
+    // table here would wait for the lock and fail the one-second check.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let replies = futures_util::future::join_all((0..32).map(|_| probe(&app, "/v1/readyz"))).await;
+    assert!(
+        replies.iter().all(|reply| *reply == StatusCode::OK),
+        "{replies:?}"
+    );
+
+    // A full pass waits for the lock. A single failed lock wait is not
+    // evidence of bad ciphertext and cannot discard the previous result.
+    let runtime = broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    let generation = store.integrity_generation();
+    let (full, cheap) = tokio::join!(runtime.managed_integrity(), probe(&app, "/v1/readyz"));
+    assert!(full.is_err());
+    assert_eq!(cheap, StatusCode::OK);
+    assert_eq!(store.integrity_generation(), generation);
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    holder.batch_execute("ROLLBACK").await.unwrap();
+
+    // A known schema error closes readiness immediately, including hits
+    // in the cheap cache. Recovery requires a successful background pass.
+    holder
+        .batch_execute("CREATE TABLE main.unexpected_material (id bigint PRIMARY KEY)")
+        .await
+        .unwrap();
+    assert!(runtime.managed_integrity().await.is_err());
+    assert!(store.integrity_generation() > generation);
+    assert_eq!(
+        probe(&app, "/v1/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(probe(&app, "/v1/healthz").await, StatusCode::OK);
+    holder
+        .batch_execute("DROP TABLE main.unexpected_material")
+        .await
+        .unwrap();
+    wait_ready(&app).await;
+    assert_eq!(status(&app).await["ownership"]["generation"], 1);
+    drop((app, runtime));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn import_publication_keeps_the_verified_settings_and_keys_ready() {
+    let site = Site::new().await;
+    let hash = site.config_path.with_extension("token-key");
+    std::fs::write(
+        &hash,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([77_u8; 32]),
+    )
+    .unwrap();
+    edit_reload_config(&site.config_path, |raw| {
+        let mut config: toml::Table = toml::from_str(&raw).unwrap();
+        let imports: toml::Table = toml::from_str(&format!(
+            r#"
+[identity]
+mode = "required"
+authority = "managed"
+
+[[identity.sources]]
+name = "broker"
+type = "broker_tokens"
+header = "Authorization"
+scheme = "Bearer"
+
+[broker_tokens]
+hash_key_ref = "file:{}"
+
+[management]
+enabled = true
+
+[policy]
+authority = "managed"
+default_decision = "deny"
+
+[imports]
+enabled = true
+allowed_kinds = ["mcp_http"]
+allowed_endpoints = ["https://synthetic.invalid/mcp"]
+"#,
+            hash.display()
+        ))
+        .unwrap();
+        config.extend(imports);
+        toml::to_string(&config).unwrap()
+    });
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let state = broker.state();
+    let first = state.current();
+    let completed = first.verified_material_at().unwrap();
+    let store = first.runtime.managed_store().unwrap();
+    let permit = store.term().admit().unwrap();
+    // The import writer rechecks the actor inside its own transaction.
+    permit
+        .scope(
+            store.create_principal(
+                PrincipalWriteRequest {
+                    principal_id: "admin".into(),
+                    kind: "user".into(),
+                    role: agent_access_core::PrincipalRole::Admin,
+                    self_service_enabled: None,
+                    agent_token_issuance: Default::default(),
+                    display_name: None,
+                    email: None,
+                    external_subject: None,
+                    created_by: "test".into(),
+                },
+                &agent_access_core::ConfiguredExecutionContexts::from_config(
+                    first.runtime.config().execution_context.as_ref(),
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    permit
+        .scope(
+            state.imported_service_mutation(first.clone(), |runtime| async move {
+                let mut definition = super::imports_foundation::definition();
+                definition.adapter_kind = "mcp_http".into();
+                let draft = super::imports_foundation::publish_draft(&runtime, definition).await?;
+                Ok((draft, ()))
+            }),
+        )
+        .await
+        .unwrap();
+    let next = state.current();
+    assert!(!Arc::ptr_eq(&first, &next));
+    assert!(
+        next.runtime
+            .imported_catalog()
+            .service("observability")
+            .is_some()
+    );
+    assert_eq!(next.verified_material_at(), Some(completed));
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    drop((first, next, permit, state, app));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn same_term_recovery_keeps_the_scan_timestamp_without_an_extra_connection() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let runtime = broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    let term = store.term().clone();
+    let original = term.id();
+    let holder = agent_access_core::postgresql::test_support::test_client(site.db.config()).await;
+    // Reconnect still runs schema admission. Only the material scan can
+    // be reused. No new connection may start during the recoveries.
+    let completed = broker.state().current().verified_material_at().unwrap();
+    holder
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT 0")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .driver()
+            .probe()
+            .await
+            .unwrap_err()
+            .is_connection_limit()
+    );
+    for _ in 0..2 {
+        let old = term.admit().unwrap();
+        term.reconfirm();
+        assert!(!old.can_dispatch());
+        wait_ready(&app).await;
+        assert!(term.serving());
+        assert!(!old.can_dispatch());
+        assert!(term.admission_generation() > old.generation());
+        assert_eq!(
+            broker.state().current().verified_material_at(),
+            Some(completed)
+        );
+        assert_eq!(
+            broker.runtime().managed_store().unwrap().term().id(),
+            original
+        );
+    }
+    holder
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
+    store.driver().probe().await.unwrap();
+    drop((app, runtime));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn single_data_connection_host_serves_startup_admin_writes_and_reloads() {
+    let site = Site::new().await;
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("[postgresql]", "[postgresql]\nmax_data_connections = 1")
+    });
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+
+    let runtime = broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    assert_eq!(status(&app).await["ownership"]["generation"], 1);
+
+    // Exercise admin HTTP reads + store mutations + background snapshot worker
+    // under a 1-connection ordinary data pool (verifying no store/host path
+    // holds two ordinary data checkouts simultaneously).
+    store
+        .create_principal(
+            agent_access_core::PrincipalWriteRequest {
+                principal_id: "single-conn-user".into(),
+                kind: "user".into(),
+                display_name: None,
+                email: None,
+                external_subject: None,
+                created_by: "admin".into(),
+                role: agent_access_core::PrincipalRole::User,
+                self_service_enabled: None,
+                agent_token_issuance: Default::default(),
+            },
+            &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let principals = admin_request(
+        app.clone(),
+        Method::GET,
+        "/v1/admin/principals",
+        Some("single-conn-list"),
+        Some("admin-token"),
+    )
+    .await;
+    assert_eq!(principals.status(), StatusCode::OK);
+    let body = response_json(principals).await;
+    assert!(body["result"].to_string().contains("single-conn-user"));
+
+    store
+        .upsert_principal_service_limit(agent_access_core::PrincipalServiceLimitWriteRequest {
+            principal_id: "single-conn-user".into(),
+            service: "gitlab".into(),
+            actor: "admin".into(),
+            limit: agent_access_core::InvocationLimit::new(15, 60).unwrap(),
+        })
+        .await
+        .unwrap();
+    let limit = store
+        .principal_service_limit("single-conn-user", "gitlab")
+        .await
+        .unwrap()
+        .expect("saved limit");
+    assert_eq!(limit.requests, 15);
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+
+    drop((app, runtime));
+    assert!(broker.stop().await.is_clean());
+}

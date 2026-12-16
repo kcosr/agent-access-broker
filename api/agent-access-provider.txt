@@ -72,6 +72,7 @@ impl core::panic::unwind_safe::UnwindSafe for agent_access_provider::host::Contr
 #[non_exhaustive] pub enum agent_access_provider::host::HostPort
 pub agent_access_provider::host::HostPort::AdmittedOperation
 pub agent_access_provider::host::HostPort::DelegatedLease
+pub agent_access_provider::host::HostPort::ManagedTransfer
 impl agent_access_provider::host::HostPort
 pub fn agent_access_provider::host::HostPort::permits(self, &agent_access_provider::Decision, agent_access_provider::ReasonCode) -> bool
 impl core::clone::Clone for agent_access_provider::host::HostPort
@@ -209,8 +210,9 @@ impl<'a> !core::panic::unwind_safe::RefUnwindSafe for agent_access_provider::hos
 impl<'a> !core::panic::unwind_safe::UnwindSafe for agent_access_provider::host::ScopeRequestParts<'a>
 pub struct agent_access_provider::host::TransportClient
 impl agent_access_provider::host::TransportClient
-pub fn agent_access_provider::host::TransportClient::into_parts(self) -> (reqwest::async_impl::client::Client, agent_access_provider::EgressRoute)
 pub fn agent_access_provider::host::TransportClient::new(reqwest::async_impl::client::Client, agent_access_provider::EgressRoute) -> Self
+pub fn agent_access_provider::host::TransportClient::route(&self) -> &agent_access_provider::EgressRoute
+pub fn agent_access_provider::host::TransportClient::with_authority(self, alloc::sync::Arc<dyn agent_access_provider::host::TransferAuthority>) -> Self
 impl core::clone::Clone for agent_access_provider::host::TransportClient
 pub fn agent_access_provider::host::TransportClient::clone(&self) -> agent_access_provider::host::TransportClient
 impl core::fmt::Debug for agent_access_provider::host::TransportClient
@@ -239,6 +241,12 @@ impl core::marker::Unpin for agent_access_provider::host::UpstreamClientFactoryE
 impl core::marker::UnsafeUnpin for agent_access_provider::host::UpstreamClientFactoryError
 impl !core::panic::unwind_safe::RefUnwindSafe for agent_access_provider::host::UpstreamClientFactoryError
 impl !core::panic::unwind_safe::UnwindSafe for agent_access_provider::host::UpstreamClientFactoryError
+pub trait agent_access_provider::host::OutboundTransfer: core::marker::Send + core::marker::Sync
+pub fn agent_access_provider::host::OutboundTransfer::can_continue(&self) -> bool
+pub fn agent_access_provider::host::OutboundTransfer::check_dispatch(&self) -> core::result::Result<(), agent_access_provider::ProviderError>
+pub fn agent_access_provider::host::OutboundTransfer::interrupted<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub trait agent_access_provider::host::TransferAuthority: core::marker::Send + core::marker::Sync
+pub fn agent_access_provider::host::TransferAuthority::start<'life0, 'life1, 'async_trait>(&'life0 self, core::option::Option<&'life1 str>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::sync::Arc<dyn agent_access_provider::host::OutboundTransfer>, agent_access_provider::ProviderError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub trait agent_access_provider::host::UpstreamClientFactory: core::marker::Send + core::marker::Sync
 pub fn agent_access_provider::host::UpstreamClientFactory::build_client(&self, &agent_access_provider::host::ClientTransportSpec<'_>) -> core::result::Result<agent_access_provider::host::TransportClient, agent_access_provider::host::UpstreamClientFactoryError>
 pub fn agent_access_provider::host::admitted_inputs(&agent_access_provider::AdmittedRequest) -> alloc::sync::Arc<serde_json::value::Value>
@@ -1831,6 +1839,7 @@ pub agent_access_provider::ReasonCode::LocalPasswordNotEnabled
 pub agent_access_provider::ReasonCode::LocatorInvalid
 pub agent_access_provider::ReasonCode::LookupFailed
 pub agent_access_provider::ReasonCode::ManagedStoreMigrationRequired
+pub agent_access_provider::ReasonCode::ManagedStoreOutcomeUnknown
 pub agent_access_provider::ReasonCode::ManagedStoreUnavailable
 pub agent_access_provider::ReasonCode::ManagementDenied
 pub agent_access_provider::ReasonCode::MicrosoftObjectIdRequired
@@ -2434,6 +2443,8 @@ impl core::default::Default for agent_access_provider::AttachmentLimitsConfig
 pub fn agent_access_provider::AttachmentLimitsConfig::default() -> Self
 impl core::fmt::Debug for agent_access_provider::AttachmentLimitsConfig
 pub fn agent_access_provider::AttachmentLimitsConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for agent_access_provider::AttachmentLimitsConfig
+pub fn agent_access_provider::AttachmentLimitsConfig::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for agent_access_provider::AttachmentLimitsConfig
 pub fn agent_access_provider::AttachmentLimitsConfig::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for agent_access_provider::AttachmentLimitsConfig
@@ -3173,7 +3184,7 @@ impl agent_access_provider::DelegatedCredential
 pub fn agent_access_provider::DelegatedCredential::access(&self) -> agent_access_provider::DelegatedAccess
 pub fn agent_access_provider::DelegatedCredential::access_for(&self, &str, &str) -> core::result::Result<agent_access_provider::DelegatedAccess, agent_access_provider::DelegatedAccessError>
 pub fn agent_access_provider::DelegatedCredential::binding_identity(&self) -> agent_access_provider::DelegatedBindingId
-pub fn agent_access_provider::DelegatedCredential::mark_rejected(&self, &str) -> core::result::Result<(), agent_access_provider::ProviderError>
+pub async fn agent_access_provider::DelegatedCredential::mark_rejected(&self, &str) -> core::result::Result<(), agent_access_provider::ProviderError>
 pub async fn agent_access_provider::DelegatedCredential::recover_after_unauthorized(&self) -> core::result::Result<agent_access_provider::DelegatedAccess, agent_access_provider::ProviderError>
 pub async fn agent_access_provider::DelegatedCredential::revalidate(&self) -> core::result::Result<(), agent_access_provider::ProviderError>
 pub async fn agent_access_provider::DelegatedCredential::revalidated_access_for(&self, &str, &str) -> core::result::Result<agent_access_provider::DelegatedAccess, agent_access_provider::DelegatedAccessError>
@@ -3734,6 +3745,8 @@ pub fn agent_access_provider::MediaTypePolicyConfig::default() -> Self
 impl core::fmt::Debug for agent_access_provider::MediaTypePolicyConfig
 pub fn agent_access_provider::MediaTypePolicyConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for agent_access_provider::MediaTypePolicyConfig
+impl serde_core::ser::Serialize for agent_access_provider::MediaTypePolicyConfig
+pub fn agent_access_provider::MediaTypePolicyConfig::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for agent_access_provider::MediaTypePolicyConfig
 pub fn agent_access_provider::MediaTypePolicyConfig::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for agent_access_provider::MediaTypePolicyConfig
@@ -5023,6 +5036,8 @@ impl core::default::Default for agent_access_provider::SearchLimitsConfig
 pub fn agent_access_provider::SearchLimitsConfig::default() -> Self
 impl core::fmt::Debug for agent_access_provider::SearchLimitsConfig
 pub fn agent_access_provider::SearchLimitsConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for agent_access_provider::SearchLimitsConfig
+pub fn agent_access_provider::SearchLimitsConfig::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for agent_access_provider::SearchLimitsConfig
 pub fn agent_access_provider::SearchLimitsConfig::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for agent_access_provider::SearchLimitsConfig
@@ -5542,6 +5557,7 @@ pub const agent_access_provider::VALIDATION_MESSAGE_MAX_PARTS: usize
 pub static agent_access_provider::GIT_REPOSITORY_RESOURCE: agent_access_provider::ResourceTypeDescriptor
 pub trait agent_access_provider::BackendConfig: core::any::Any + core::fmt::Debug + core::marker::Send + core::marker::Sync
 pub fn agent_access_provider::BackendConfig::build(&self, &agent_access_provider::BuildContext<'_>) -> core::result::Result<alloc::sync::Arc<dyn agent_access_provider::Provider>, agent_access_provider::ProviderBuildError>
+pub fn agent_access_provider::BackendConfig::deployment_settings(&self) -> serde_json::value::Value
 pub fn agent_access_provider::BackendConfig::descriptor(&self) -> agent_access_provider::ServiceDescriptor
 pub fn agent_access_provider::BackendConfig::egress_proxies(&self) -> alloc::vec::Vec<(alloc::string::String, &agent_access_provider::EgressProxyConfig)>
 pub fn agent_access_provider::BackendConfig::kind(&self) -> &'static str
@@ -5553,11 +5569,12 @@ impl agent_access_provider::ContinuationStage for agent_access_provider::ScopeRe
 pub trait agent_access_provider::DelegatedLease: core::marker::Send + core::marker::Sync + 'static
 pub fn agent_access_provider::DelegatedLease::access(&self) -> agent_access_provider::DelegatedAccess
 pub fn agent_access_provider::DelegatedLease::binding_identity(&self) -> agent_access_provider::DelegatedBindingId
-pub fn agent_access_provider::DelegatedLease::mark_rejected(&self, &str) -> core::result::Result<(), agent_access_provider::ProviderError>
+pub fn agent_access_provider::DelegatedLease::mark_rejected<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), agent_access_provider::ProviderError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn agent_access_provider::DelegatedLease::recover_after_unauthorized<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<agent_access_provider::DelegatedAccess, agent_access_provider::ProviderError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn agent_access_provider::DelegatedLease::revalidate<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), agent_access_provider::ProviderError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub trait agent_access_provider::GatewayConfig: core::fmt::Debug + core::marker::Send + core::marker::Sync
 pub fn agent_access_provider::GatewayConfig::build(&self, &agent_access_provider::GatewayServiceContext) -> core::result::Result<alloc::sync::Arc<dyn agent_access_provider::GatewayProtocol>, agent_access_provider::ProviderBuildError>
+pub fn agent_access_provider::GatewayConfig::deployment_settings(&self) -> serde_json::value::Value
 pub fn agent_access_provider::GatewayConfig::descriptor(&self, &agent_access_provider::GatewayServiceContext) -> agent_access_provider::ServiceDescriptor
 pub fn agent_access_provider::GatewayConfig::validate(&self, &agent_access_provider::GatewayServiceContext, &mut alloc::vec::Vec<alloc::string::String>)
 pub trait agent_access_provider::GatewayProtocol: core::fmt::Debug + core::marker::Send + core::marker::Sync
@@ -5908,6 +5925,7 @@ struct agent_access_provider::presentation::SelectedContent: named fields, priva
 struct agent_access_provider::presentation::UnresolvedBodyField: unit, non-exhaustive
 trait agent_access_provider::BackendConfig: dyn-compatible
 trait agent_access_provider::BackendConfig::build: required fn
+trait agent_access_provider::BackendConfig::deployment_settings: required fn
 trait agent_access_provider::BackendConfig::descriptor: required fn
 trait agent_access_provider::BackendConfig::egress_proxies: required fn
 trait agent_access_provider::BackendConfig::kind: required fn
@@ -5922,6 +5940,7 @@ trait agent_access_provider::DelegatedLease::recover_after_unauthorized: require
 trait agent_access_provider::DelegatedLease::revalidate: required fn
 trait agent_access_provider::GatewayConfig: dyn-compatible
 trait agent_access_provider::GatewayConfig::build: required fn
+trait agent_access_provider::GatewayConfig::deployment_settings: required fn
 trait agent_access_provider::GatewayConfig::descriptor: required fn
 trait agent_access_provider::GatewayConfig::validate: required fn
 trait agent_access_provider::GatewayProtocol: dyn-compatible
@@ -5965,6 +5984,12 @@ trait agent_access_provider::RedirectAuthorizer::authorize: required fn
 trait agent_access_provider::StableSigningKey: dyn-compatible
 trait agent_access_provider::StableSigningKey::hmac_base64url: required fn
 trait agent_access_provider::continuation::sealed::Stage: dyn-compatible
+trait agent_access_provider::host::OutboundTransfer: dyn-compatible
+trait agent_access_provider::host::OutboundTransfer::can_continue: required fn
+trait agent_access_provider::host::OutboundTransfer::check_dispatch: required fn
+trait agent_access_provider::host::OutboundTransfer::interrupted: required fn
+trait agent_access_provider::host::TransferAuthority: dyn-compatible
+trait agent_access_provider::host::TransferAuthority::start: required fn
 trait agent_access_provider::host::UpstreamClientFactory: dyn-compatible
 trait agent_access_provider::host::UpstreamClientFactory::build_client: required fn
 trait agent_access_provider::presentation::EmbeddedBodyCodec: dyn-compatible

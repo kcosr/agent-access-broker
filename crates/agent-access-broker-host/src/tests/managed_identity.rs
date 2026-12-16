@@ -1,8 +1,8 @@
 use super::*;
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    CredentialEncryptionConfig, CredentialEncryptionKeyConfig, ManagedStore, ManagedStoreConfig,
-    TrustedCallerConfig, TrustedCallerContextMode,
+    CredentialEncryptionConfig, CredentialEncryptionKeyConfig, ManagedStore, TrustedCallerConfig,
+    TrustedCallerContextMode,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
@@ -103,12 +103,8 @@ async fn fixture_serving(configure: impl FnOnce(&mut BrokerConfig), served: Serv
         scheme: "Bearer".into(),
         principals: vec![],
     }];
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: dir.path().join("store.sqlite").display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, true);
     config.credential_encryption = Some(CredentialEncryptionConfig {
         active_key: "test".into(),
         keys: vec![CredentialEncryptionKeyConfig {
@@ -130,7 +126,7 @@ async fn fixture_serving(configure: impl FnOnce(&mut BrokerConfig), served: Serv
     // Managed grant subjects must exist before the final runtime validates them.
     let mut bootstrap_config = config.clone();
     bootstrap_config.policy.grants.clear();
-    let runtime = BrokerRuntime::new(bootstrap_config).unwrap();
+    let runtime = BrokerRuntime::new(bootstrap_config).await.unwrap();
     let store = runtime.managed_store().unwrap().clone();
     for principal in ["alice", "admin"] {
         store
@@ -148,6 +144,7 @@ async fn fixture_serving(configure: impl FnOnce(&mut BrokerConfig), served: Serv
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
@@ -161,11 +158,13 @@ async fn fixture_serving(configure: impl FnOnce(&mut BrokerConfig), served: Serv
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let (broker, app) = start_serving(&config, served).await;
     let runtime = broker.runtime();
     let raw = store
         .reveal_identity_token("alice", runtime.credential_key_ring().unwrap())
+        .await
         .unwrap();
     let hash = format!("sha256:{:x}", Sha256::digest(raw.as_bytes()));
     let hasher = BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
@@ -181,6 +180,7 @@ async fn fixture_serving(configure: impl FnOnce(&mut BrokerConfig), served: Serv
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     let contexts = config.execution_context.as_ref().map_or_else(
@@ -198,7 +198,7 @@ async fn fixture_serving(configure: impl FnOnce(&mut BrokerConfig), served: Serv
                 expires_at: None,
                 created_by: "test".into(),
             },
-        )
+        ).await
         .unwrap()
         .token;
     Fixture {
@@ -283,6 +283,7 @@ async fn managed_identity_ingress_rejects_spoofing_and_management_escalation() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     for path in ["/v1/admin/principals", "/v1/tokens", "/v1/credentials"] {
         assert_eq!(
@@ -342,9 +343,10 @@ async fn managed_identity_pause_and_remove_are_live_and_explicit_token_remains_a
         .set_identity_access_paused(
             "alice",
             true,
-            f.store.identity_access("alice").unwrap().version,
+            f.store.identity_access("alice").await.unwrap().version,
             "test",
         )
+        .await
         .unwrap();
     assert_eq!(
         request(
@@ -379,9 +381,10 @@ async fn managed_identity_pause_and_remove_are_live_and_explicit_token_remains_a
         .set_identity_access_paused(
             "alice",
             false,
-            f.store.identity_access("alice").unwrap().version,
+            f.store.identity_access("alice").await.unwrap().version,
             "test",
         )
+        .await
         .unwrap();
     assert_eq!(
         request(
@@ -397,7 +400,7 @@ async fn managed_identity_pause_and_remove_are_live_and_explicit_token_remains_a
         .status(),
         StatusCode::OK
     );
-    f.store.remove_identity_token("alice").unwrap();
+    f.store.remove_identity_token("alice").await.unwrap();
     assert_eq!(
         request(
             &f,
@@ -557,9 +560,10 @@ async fn managed_identity_http_mcp_authenticates_without_bearer_and_rechecks_pau
             .set_identity_access_paused(
                 "alice",
                 true,
-                f.store.identity_access("alice").unwrap().version,
+                f.store.identity_access("alice").await.unwrap().version,
                 "test",
             )
+            .await
             .unwrap();
         let response = f
             .app
@@ -578,20 +582,24 @@ async fn managed_identity_http_mcp_authenticates_without_bearer_and_rechecks_pau
 async fn managed_identity_queued_rotation_rejects_retired_runtime_generation() {
     let f = fixture().await;
     let ring = f.runtime.credential_key_ring().unwrap().clone();
-    let original = f.store.reveal_identity_token("alice", &ring).unwrap();
+    let original = f.store.reveal_identity_token("alice", &ring).await.unwrap();
     let state = f.broker.as_ref().unwrap().state();
     let snapshot = state.current();
     let state_locks = Arc::clone(&snapshot.state_locks);
     let guard = state.policy_mutation_lock.lock().await;
     let attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let attempted_write = attempted.clone();
-    let queued = state.token_store_call_from_snapshot(snapshot, move |runtime| {
+    let queued = state.token_store_call_from_snapshot(snapshot, move |runtime| async move {
         attempted_write.store(true, Ordering::SeqCst);
-        runtime.managed_store().unwrap().set_identity_token(
-            "alice",
-            &uuid::Uuid::new_v4().to_string(),
-            runtime.credential_key_ring().unwrap(),
-        )
+        runtime
+            .managed_store()
+            .unwrap()
+            .set_identity_token(
+                "alice",
+                &uuid::Uuid::new_v4().to_string(),
+                runtime.credential_key_ring().unwrap(),
+            )
+            .await
     });
     tokio::pin!(queued);
     assert!(matches!(
@@ -615,7 +623,7 @@ async fn managed_identity_queued_rotation_rejects_retired_runtime_generation() {
     ));
     assert!(!attempted.load(Ordering::SeqCst));
     assert_eq!(
-        f.store.reveal_identity_token("alice", &ring).unwrap(),
+        f.store.reveal_identity_token("alice", &ring).await.unwrap(),
         original
     );
 }
@@ -626,20 +634,27 @@ async fn managed_identity_cancelled_waiter_keeps_reload_fence_until_write_finish
     let state = f.broker.as_ref().unwrap().state();
     let snapshot = state.current();
     let (started, started_rx) = tokio::sync::oneshot::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
     let expected = uuid::Uuid::new_v4().to_string();
     let replacement = expected.clone();
     let owner = state.clone();
     let waiter = tokio::spawn(async move {
         owner
-            .token_store_call_from_snapshot(snapshot, move |runtime| {
+            .token_store_call_from_snapshot(snapshot, move |runtime| async move {
                 let _ = started.send(());
-                release_rx.recv().unwrap();
-                runtime.managed_store().unwrap().set_identity_token(
-                    "alice",
-                    &replacement,
-                    runtime.credential_key_ring().unwrap(),
-                )
+                tokio::time::timeout(Duration::from_secs(10), release_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                runtime
+                    .managed_store()
+                    .unwrap()
+                    .set_identity_token(
+                        "alice",
+                        &replacement,
+                        runtime.credential_key_ring().unwrap(),
+                    )
+                    .await
             })
             .await
     });
@@ -657,6 +672,7 @@ async fn managed_identity_cancelled_waiter_keeps_reload_fence_until_write_finish
     assert_eq!(
         f.store
             .reveal_identity_token("alice", f.runtime.credential_key_ring().unwrap())
+            .await
             .unwrap(),
         expected
     );
@@ -1126,6 +1142,7 @@ async fn trusted_caller_browser_login_and_session_work_without_proxy_headers() {
                 actor: "admin".into(),
             },
         )
+        .await
         .unwrap();
     let login = f
         .app
@@ -1200,8 +1217,8 @@ async fn managed_git_fixture(token_free: bool, default_context: bool) -> Fixture
             let mut gateway = test_git_gateway_config();
             gateway.allow_forwarded_identity = token_free;
             config.gateways.insert("gitlab_git".into(), gateway);
-            let upstream_token = PathBuf::from(&config.managed_store.as_ref().unwrap().path)
-                .with_file_name("git-upstream-token");
+            let upstream_token =
+                PathBuf::from(&config.limits.upload_spool_dir).with_file_name("git-upstream-token");
             std::fs::write(&upstream_token, "synthetic-git-upstream-token").unwrap();
             config.credentials.service.insert(
                 "gitlab_git".into(),
@@ -1537,7 +1554,7 @@ async fn managed_git_push_fixture_with(
             gateway.protocol_fields.get_mut("git").unwrap()["allow_push"] =
                 toml::Value::Boolean(true);
             config.gateways.insert("gitlab_git".into(), gateway);
-            let dir = PathBuf::from(&config.managed_store.as_ref().unwrap().path)
+            let dir = PathBuf::from(&config.limits.upload_spool_dir)
                 .parent()
                 .unwrap()
                 .to_path_buf();
@@ -1627,10 +1644,19 @@ async fn git_request_as(
 const UPLOAD_PACK_REFS: &str = "/sip/service.git/info/refs?service=git-upload-pack";
 const RECEIVE_PACK_REFS: &str = "/sip/service.git/info/refs?service=git-receive-pack";
 
-fn update_identity_token(f: &Fixture, update: agent_access_core::IdentityTokenSettingsUpdate) {
-    let revision = f.store.identity_token_metadata("alice").unwrap().revision;
+async fn update_identity_token(
+    f: &Fixture,
+    update: agent_access_core::IdentityTokenSettingsUpdate,
+) {
+    let revision = f
+        .store
+        .identity_token_metadata("alice")
+        .await
+        .unwrap()
+        .revision;
     f.store
         .update_identity_token_settings("alice", update, revision)
+        .await
         .unwrap();
 }
 
@@ -1659,7 +1685,8 @@ async fn read_only_fingerprint_fetches_but_push_is_refused_before_the_pack_body(
             enabled: None,
             read_only: Some(true),
         },
-    );
+    )
+    .await;
     let response = git_request(
         &f,
         Method::GET,
@@ -1777,7 +1804,8 @@ async fn read_only_fingerprint_probe_is_refused_like_its_push() {
             enabled: None,
             read_only: Some(true),
         },
-    );
+    )
+    .await;
     for (request_id, body) in [
         (
             "git-read-only-push",
@@ -1827,7 +1855,8 @@ async fn read_only_push_refusal_reaches_a_client_still_sending_its_pack() {
             enabled: None,
             read_only: Some(true),
         },
-    );
+    )
+    .await;
     let address = f.broker.as_ref().unwrap().running().gateway_addr().unwrap();
     let (mut reader, mut writer) = connect_to(address).await;
     let request = push_request_bytes(
@@ -1877,7 +1906,8 @@ async fn disabled_identity_token_is_an_unknown_fingerprint_on_git() {
             enabled: Some(false),
             read_only: None,
         },
-    );
+    )
+    .await;
     let response = git_request(
         &f,
         Method::GET,
@@ -1897,7 +1927,8 @@ async fn disabled_identity_token_is_an_unknown_fingerprint_on_git() {
             enabled: Some(true),
             read_only: None,
         },
-    );
+    )
+    .await;
     let response = git_request(
         &f,
         Method::GET,

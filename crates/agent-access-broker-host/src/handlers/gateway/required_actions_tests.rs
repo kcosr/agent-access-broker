@@ -3,7 +3,7 @@ use agent_access_core::{
     CreateResourceRequest, ManagedPolicyGrantCreateRequest, ManagedPolicyGrantStatusRequest,
 };
 
-fn managed_required_action_fixture(audit_path: &Path) -> (Arc<ReloadableState>, String) {
+async fn managed_required_action_fixture(audit_path: &Path) -> (Arc<ReloadableState>, String) {
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = format!("https://{}", reserved.local_addr().unwrap());
     let (state, _) = managed_gateway_body_fixture("repo.push", None, |config| {
@@ -25,7 +25,8 @@ fn managed_required_action_fixture(audit_path: &Path) -> (Arc<ReloadableState>, 
             .get_mut("git")
             .unwrap()["deny_ref_patterns"] =
             toml::Value::Array(vec![toml::Value::String("refs/heads/main".into())]);
-    });
+    })
+    .await;
     drop(reserved);
     let snapshot = state.current();
     let runtime = &snapshot.runtime;
@@ -43,6 +44,7 @@ fn managed_required_action_fixture(audit_path: &Path) -> (Arc<ReloadableState>, 
             attributes: Default::default(),
             created_by: "test".into(),
         })
+        .await
         .unwrap();
     let issued = runtime.managed_store().unwrap().issue_broker_token(
         runtime.broker_token_hasher().unwrap(), agent_access_core::BrokerTokenIssueRequest {
@@ -50,7 +52,7 @@ fn managed_required_action_fixture(audit_path: &Path) -> (Arc<ReloadableState>, 
             token_class: agent_access_core::BrokerTokenClass::AgentInvoke,
             scopes: json!({"readOnly":false,"allowedExecutionContexts":["default"],"allowedServices":["gitlab_git"]}),
             expires_at: None, created_by: "test".into(),
-        }).unwrap();
+        }).await.unwrap();
     let authorization = format!(
         "Basic {}",
         BASE64.encode(format!("agent-access:{}", issued.token))
@@ -58,7 +60,7 @@ fn managed_required_action_fixture(audit_path: &Path) -> (Arc<ReloadableState>, 
     (state, authorization)
 }
 
-fn add_required_grant(runtime: &BrokerRuntime, id: &str, action: &str) {
+async fn add_required_grant(runtime: &BrokerRuntime, id: &str, action: &str) {
     runtime
         .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
             grant_id: Some(id.into()),
@@ -76,16 +78,18 @@ fn add_required_grant(runtime: &BrokerRuntime, id: &str, action: &str) {
             description: None,
             created_by: "test".into(),
         })
+        .await
         .unwrap();
 }
 
-fn disable_required_grant(runtime: &BrokerRuntime, id: &str) {
+async fn disable_required_grant(runtime: &BrokerRuntime, id: &str) {
     runtime
         .disable_managed_policy_grant(ManagedPolicyGrantStatusRequest {
             grant_id: id.into(),
             expected_version: 1,
             updated_by: "test".into(),
         })
+        .await
         .unwrap();
 }
 
@@ -132,11 +136,11 @@ async fn gateway_required_actions_use_policy_published_during_complete_prefix_re
     ] {
         let temp = test_temp_dir();
         let audit_path = temp.join("prefix-policy.jsonl");
-        let (state, authorization) = managed_required_action_fixture(&audit_path);
+        let (state, authorization) = managed_required_action_fixture(&audit_path).await;
         let runtime = state.current().runtime.clone();
-        add_required_grant(&runtime, "push", "repo.push");
+        add_required_grant(&runtime, "push", "repo.push").await;
         if matches!(edit, "remove-tag" | "disable-resource") {
-            add_required_grant(&runtime, "tag", "repo.tag.create");
+            add_required_grant(&runtime, "tag", "repo.tag.create").await;
         }
         let before = runtime.policy_generation();
         let reached = Arc::new(tokio::sync::Notify::new());
@@ -161,12 +165,12 @@ async fn gateway_required_actions_use_policy_published_during_complete_prefix_re
             .await
             .unwrap();
         match edit {
-            "add-tag" => add_required_grant(&runtime, "tag", "repo.tag.create"),
+            "add-tag" => add_required_grant(&runtime, "tag", "repo.tag.create").await,
             "replace-push-with-tag" => {
-                disable_required_grant(&runtime, "push");
-                add_required_grant(&runtime, "tag", "repo.tag.create");
+                disable_required_grant(&runtime, "push").await;
+                add_required_grant(&runtime, "tag", "repo.tag.create").await;
             }
-            "remove-tag" => disable_required_grant(&runtime, "tag"),
+            "remove-tag" => disable_required_grant(&runtime, "tag").await,
             "disable-resource" => {
                 runtime
                     .patch_managed_resource(agent_access_core::PatchResourceRequest {
@@ -181,6 +185,7 @@ async fn gateway_required_actions_use_policy_published_during_complete_prefix_re
                         attributes: Default::default(),
                         updated_by: "test".into(),
                     })
+                    .await
                     .unwrap();
             }
             _ => unreachable!(),
@@ -232,9 +237,9 @@ async fn gateway_required_actions_use_policy_published_during_complete_prefix_re
 async fn gateway_structurally_incomplete_inventory_never_asserts_supplemental_authority() {
     let temp = test_temp_dir();
     let audit_path = temp.join("incomplete.jsonl");
-    let (state, authorization) = managed_required_action_fixture(&audit_path);
+    let (state, authorization) = managed_required_action_fixture(&audit_path).await;
     let runtime = state.current().runtime.clone();
-    add_required_grant(&runtime, "push", "repo.push");
+    add_required_grant(&runtime, "push", "repo.push").await;
     // The valid earlier tag command is not an actionable inventory until every
     // command and the terminating flush are structurally valid.
     for suffix in [b"".as_slice(), b"zzzz", b"0008bad\n0000"] {
@@ -272,11 +277,11 @@ async fn gateway_branch_probe_and_tag_keep_admitted_policy_after_preparation() {
     for kind in ["branch", "probe", "tag"] {
         let temp = test_temp_dir();
         let audit_path = temp.join("admitted.jsonl");
-        let (state, authorization) = managed_required_action_fixture(&audit_path);
+        let (state, authorization) = managed_required_action_fixture(&audit_path).await;
         let runtime = state.current().runtime.clone();
-        add_required_grant(&runtime, "push", "repo.push");
+        add_required_grant(&runtime, "push", "repo.push").await;
         if kind == "tag" {
-            add_required_grant(&runtime, "tag", "repo.tag.create");
+            add_required_grant(&runtime, "tag", "repo.tag.create").await;
         }
         let generation = runtime.policy_generation();
         let barrier = Arc::new(McpAdmissionBarrier {
@@ -310,9 +315,9 @@ async fn gateway_branch_probe_and_tag_keep_admitted_policy_after_preparation() {
         timeout(Duration::from_secs(10), barrier.reached.notified())
             .await
             .unwrap();
-        disable_required_grant(&runtime, "push");
+        disable_required_grant(&runtime, "push").await;
         if kind == "tag" {
-            disable_required_grant(&runtime, "tag");
+            disable_required_grant(&runtime, "tag").await;
         }
         barrier.release.add_permits(1);
         let response = timeout(Duration::from_secs(10), pending)

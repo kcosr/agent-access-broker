@@ -43,7 +43,11 @@ pub(crate) async fn get(
         return *response;
     }
     let target = Some(json!({"principal": principal}));
-    match management_store_call(&context, move |store| store.identity_access(&principal)).await {
+    match management_store_call(&context, move |store| async move {
+        store.identity_access(&principal).await
+    })
+    .await
+    {
         Ok(record) => management_success_response(&context, operation, target, record).await,
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
@@ -100,13 +104,10 @@ pub(crate) async fn patch(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
-        let after = store.set_identity_access_paused(
-            &principal,
-            body.paused,
-            body.expected_version,
-            &actor,
-        )?;
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
+        let after = store
+            .set_identity_access_paused(&principal, body.paused, body.expected_version, &actor)
+            .await?;
         // The version-checked transition determines the exact previous state.
         let previous_paused = if after.version == body.expected_version {
             after.paused
@@ -140,7 +141,7 @@ impl From<(Value, Value)> for IdentityMutationOutcome {
 /// The owner holds a shutdown-drain lease from before it is spawned until its
 /// store work and completion audit are done, so shutdown waits for it before
 /// the audit writers close.
-pub(crate) async fn committed_identity_mutation<F, T>(
+pub(crate) async fn committed_identity_mutation<F, T, Fut>(
     state: AppState,
     context: ManagementContext,
     operation: &'static str,
@@ -148,20 +149,22 @@ pub(crate) async fn committed_identity_mutation<F, T>(
     mutate: F,
 ) -> Response
 where
-    F: FnOnce(ManagedStore) -> Result<T, ManagedStoreError> + Send + 'static,
+    F: FnOnce(ManagedStore) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, ManagedStoreError>> + Send + 'static,
     T: Into<IdentityMutationOutcome> + Send + 'static,
 {
     let context = Arc::new(context);
     let owner_context = context.clone();
     let owner_target = target.clone();
     let lease = state.reloadable.application_owners.register();
-    let owner = tokio::spawn(async move {
+    let owner = crate::state::spawn_with_permit(async move {
         let _lease = lease;
         let context = owner_context;
-        let outcome = management_token_store_call(&state, &context, move |store, _, _| {
-            mutate(store).map(Into::into)
-        })
-        .await;
+        let outcome =
+            management_token_store_call(&state, &context, move |store, _, _| async move {
+                mutate(store).await.map(Into::into)
+            })
+            .await;
         match outcome {
             Ok(IdentityMutationOutcome::Committed(result, completion)) => {
                 management_committed_write_audit_completion(&context, operation, Some(completion))

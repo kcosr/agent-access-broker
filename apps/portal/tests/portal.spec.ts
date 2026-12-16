@@ -1,5 +1,4 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, setLookupFailure, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -57,7 +56,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async ({}, testInfo) => {
-  await stopBroker();
+  if (broker) await stopBroker(broker);
   await releaseTestRoot(tempDir, testInfo);
 });
 
@@ -2070,11 +2069,8 @@ test("an identity store outage keeps the signed-in account and Retry reuses its 
   expect(Boolean(original)).toBe(true);
 
   // Fail the use record written by the real Broker on each token lookup.
-  const { DatabaseSync } = await import("node:sqlite");
-  const store = new DatabaseSync(path.join(tempDir, "managed-store.sqlite3"), { timeout: 5_000 });
+  setLookupFailure(tempDir, true);
   try {
-    store.exec(`CREATE TRIGGER fail_session_lookup BEFORE UPDATE OF last_used_at ON broker_tokens
-                BEGIN SELECT RAISE(ABORT, 'synthetic lookup failure'); END;`);
     const change = page.waitForResponse(baseUrl + "/v1/auth/local/password/change");
     await page.getByRole("button", { name: "Update password", exact: true }).click();
     expect((await change).status()).toBe(503);
@@ -2088,8 +2084,7 @@ test("an identity store outage keeps the signed-in account and Retry reuses its 
     await expect(page.getByText("Couldn’t connect to the broker", { exact: true })).toBeVisible();
     expect(await sessionCookie() === original).toBe(true);
   } finally {
-    store.exec("DROP TRIGGER IF EXISTS fail_session_lookup");
-    store.close();
+    setLookupFailure(tempDir, false);
   }
 
   const recovered = page.waitForResponse(baseUrl + "/v1/auth/session");
@@ -3172,11 +3167,8 @@ username_namespace = "managed_linux"
 context_mode = "fixed"
 execution_context = "default"
 
-[managed_store]
-type = "sqlite"
-path = ${tomlString(path.join(root, "managed-store.sqlite3"))}
+${managedSettings(root)}
 require_registered_principal_for_invocation = false
-auto_migrate = true
 
 [execution_context]
 allowed_values = ["default", "internal", "external"]
@@ -3295,25 +3287,12 @@ window = "1m"
 `;
 }
 
-async function stopBroker() {
-  if (!broker || broker.exitCode !== null) return;
-  broker.kill("SIGTERM");
-  const timeout = delay(5_000).then(() => {
-    if (broker && broker.exitCode === null) broker.kill("SIGKILL");
-  });
-  await Promise.race([once(broker, "exit"), timeout]);
-}
-
 function base64UrlByte(value: number) {
   return Buffer.from(Array(32).fill(value)).toString("base64url");
 }
 
 function tomlString(value: string) {
   return JSON.stringify(value);
-}
-
-function delay(ms: number) {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
 test("managed issuance policy controls new tokens while inherited reads and existing lifecycle remain live", async ({ page, browser }, testInfo) => {
@@ -3448,7 +3427,7 @@ test("mixed group contexts and registry reload preserve a personal draft for exp
     const configPath = path.join(tempDir, "broker.toml");
     const config = await fs.readFile(configPath, "utf8");
     expect(config).toContain('allowed_values = ["default", "internal", "external"]');
-    await fs.writeFile(configPath, config.replace('allowed_values = ["default", "internal", "external"]', 'allowed_values = ["default", "internal", "external", "future"]'));
+    await fs.writeFile(configPath, config.replace("configuration_revision = 1", "configuration_revision = 2").replace('allowed_values = ["default", "internal", "external"]', 'allowed_values = ["default", "internal", "external", "future"]'));
     await browserManagementRequest(page, "/v1/admin/config/reload", { method: "POST" });
     await addGrant("future");
     await browserManagementRequest(page, `/v1/admin/groups/${readers}`, { method: "PATCH", body: { agentTokenIssuance: { mode: "read_only", allowedExecutionContexts: ["external", "future"] } } });
@@ -3467,3 +3446,53 @@ test("mixed group contexts and registry reload preserve a personal draft for exp
     expect(records[0].scopes).toEqual({ readOnly: true, allowedExecutionContexts: ["external"] });
   } finally { await userContext.close(); }
 });
+
+for (const [status, outage] of [
+  [502, "empty"], [502, "proxy HTML"],
+  [503, "empty"], [503, "proxy HTML"], [503, "Broker JSON"],
+  [504, "empty"], [504, "proxy HTML"],
+] as const) {
+  test(`handoff with ${outage} ${status} keeps the cookie and recovers without replaying a change`, async ({ page }) => {
+    await signInAsAdmin(page);
+    await page.goto(`${baseUrl}/ui/account`);
+    const current = page.getByLabel("Current password", { exact: true });
+    await current.fill(updatedAdminPassword);
+    await page.getByLabel("New password", { exact: true }).fill("unused-new-password");
+    await page.getByLabel("Confirm new password", { exact: true }).fill("unused-new-password");
+    const sessionUrl = baseUrl + "/v1/auth/session";
+    const sessionCookie = async () => (await page.context().cookies(sessionUrl))
+      .find(cookie => cookie.name === "aab_session")?.value;
+    const original = await sessionCookie();
+    expect(Boolean(original)).toBe(true);
+
+    // Real login, cookie and recovery. Intercept only the unavailable interval.
+    const failed = (reasonCode: string) => outage === "Broker JSON"
+      ? { status, json: { ok: false, reasonCode, error: { message: "Store unavailable" } } }
+      : { status, contentType: "text/html", body: outage === "empty" ? "" : "<html>Private proxy details</html>" };
+    let writes = 0;
+    await page.route(baseUrl + "/v1/auth/local/password/change", route => {
+      writes++;
+      return route.fulfill(failed("managed_store_outcome_unknown"));
+    });
+    await page.getByRole("button", { name: "Update password", exact: true }).click();
+    await expect(page.locator("form").getByRole("alert")).toContainText(
+      outage === "Broker JSON" ? "Check the current state" : `temporarily unavailable (HTTP ${status})`
+    );
+    await expect(current).toBeVisible();
+    expect(writes).toBe(1);
+
+    await page.route(sessionUrl, route => route.fulfill(failed("managed_store_unavailable")));
+    await page.reload();
+    await expect(page.getByText("Couldn’t connect to the broker", { exact: true })).toBeVisible();
+    await expect(page.getByText("Private proxy details")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toHaveCount(0);
+    expect(await sessionCookie() === original).toBe(true);
+    await page.unroute(sessionUrl);
+    const recovered = page.waitForResponse(sessionUrl);
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    expect((await recovered).status()).toBe(200);
+    await expect(current).toBeVisible();
+    expect(await sessionCookie() === original).toBe(true);
+    expect(writes).toBe(1);
+  });
+}

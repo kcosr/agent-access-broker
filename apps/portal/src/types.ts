@@ -694,7 +694,19 @@ export type ConfigReloadAttempt = {
   message?: string | null;
 };
 
+export type OwnershipStatus = {
+  role: "serving";
+  generation: number;
+  approvedConfigurationRevision: number;
+  appliedConfigurationRevision: number;
+  keySetRevision: number;
+  admissionRevision: number;
+  lastRenewalAgeMs: number;
+  reconciliation: "complete" | "pending";
+};
+
 export type ConfigStatusResult = {
+  ownership: OwnershipStatus | null;
   microsoftDirectory: { enabled: boolean; failingMappings: number };
   microsoftEnrollment: { available: boolean; tenantId: string | null };
   generation: number;
@@ -717,7 +729,7 @@ export type ApplicationTokensOutcome =
   | { status: "reconciled"; applications: { applicationId: string; reason: string; revokedTokens: number }[] }
   | { status: "failed" };
 
-export type ConfigReloadResult = ConfigStatusResult & {
+export type ConfigReloadResult = Omit<ConfigStatusResult, "ownership" | "microsoftDirectory" | "microsoftEnrollment"> & {
   previousGeneration: number;
   previousConfigHash: string;
   applicationTokens?: ApplicationTokensOutcome;

@@ -440,10 +440,22 @@ mod tests {
             HostPort::DelegatedLease,
             ProviderError::error(ReasonCode::ConcurrencyLimited, "refresh busy"),
         );
+        let unavailable = port_failure(
+            HostPort::DelegatedLease,
+            ProviderError::error(ReasonCode::ManagedStoreUnavailable, "storage unavailable"),
+        );
+        let unknown = port_failure(
+            HostPort::DelegatedLease,
+            ProviderError::error(ReasonCode::ManagedStoreOutcomeUnknown, "commit unknown"),
+        );
+        let invalid = port_failure(
+            HostPort::DelegatedLease,
+            ProviderError::error(ReasonCode::OperationFailed, "invalid storage"),
+        );
         let state = ProviderError::from(ProviderStateError::Missing);
         let authority = ProviderError::from(AuthorityMismatch::NotSearch);
         for phase in PHASES {
-            for error in [&busy, &state, &authority] {
+            for error in [&busy, &state, &authority, &unavailable, &invalid, &unknown] {
                 assert_eq!(hook(phase).check_failure(error), Ok(()), "{error:?}");
             }
         }

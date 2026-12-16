@@ -97,7 +97,7 @@ impl ConfluenceProviderConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfluenceContentConfig {
     #[serde(default)]
@@ -145,6 +145,32 @@ pub static CONFLUENCE_BACKEND: BackendRegistration = BackendRegistration::new(
 .with_domain_reasons(&[&UPDATE_CONFLICT]);
 
 impl BackendConfig for ConfluenceProviderConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            tenant_host,
+            cloud_id,
+            egress_proxy: _,
+            allowed_upstream_hosts,
+            attachments,
+            content,
+            search,
+            listing,
+            content_access,
+            content_search,
+        } = self;
+        serde_json::json!({
+            "tenant_host": tenant_host,
+            "cloud_id": cloud_id,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+            "attachments": attachments,
+            "content": content,
+            "search": search,
+            "listing": listing,
+            "content_access": content_access,
+            "content_search": content_search,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         "confluence"
     }

@@ -111,6 +111,7 @@ export function useCatalogServices() {
     services,
     catalog: catalog.data ?? null,
     imports: imports.data ?? null,
+    importsQuery: imports,
     managers: managers.data ?? [],
     loading: (catalog.isPending && catalog.fetchStatus !== "idle") || (imports.isPending && imports.fetchStatus !== "idle"),
     fetching: queries.some((query) => query.isFetching),

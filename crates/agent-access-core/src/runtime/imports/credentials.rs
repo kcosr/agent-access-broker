@@ -337,9 +337,11 @@ mod tests {
             unreachable!("offline fixture never discovers")
         }
     }
-    #[test]
-    fn publication_and_projections_use_the_prepared_contract_without_adapter_calls() {
-        let mut runtime = BrokerRuntime::new(crate::runtime::tests::base_fake_config()).unwrap();
+    #[tokio::test]
+    async fn publication_and_projections_use_the_prepared_contract_without_adapter_calls() {
+        let mut runtime = BrokerRuntime::new(crate::runtime::tests::base_fake_config())
+            .await
+            .unwrap();
         let mut config = (*runtime.config).clone();
         config.providers = crate::ProvidersConfig::new(Arc::new(
             Arc::try_unwrap(crate::tests::test_backend_registry())
@@ -389,6 +391,7 @@ mod tests {
         let before = CONTRACT_CALLS.load(Ordering::SeqCst);
         let prepared = runtime
             .prepare_imported_service_change(&record, None)
+            .await
             .unwrap();
         assert_eq!(CONTRACT_CALLS.load(Ordering::SeqCst), before + 1);
         let runtime = runtime

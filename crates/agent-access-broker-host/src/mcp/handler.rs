@@ -41,7 +41,7 @@ pub(super) struct Handler {
 pub(super) enum PreparedDiscovery {
     List(Result<ListToolsResult, ErrorData>),
     Helper(Result<CallToolResult, ErrorData>),
-    /// Visibility was resolved in the bounded blocking identity worker. The
+    /// Visibility was resolved by the bounded identity worker. The
     /// HTTP edge adds live state asynchronously before the SDK can dispatch it.
     ServiceDetail(DiscoveredService),
 }
@@ -65,13 +65,13 @@ impl Handler {
             .identity
             .has_read_only_agent_access())
     }
-    fn catalog(request: &Admitted) -> ApiCatalog {
+    async fn catalog(request: &Admitted) -> ApiCatalog {
         let mut catalog = agent_access_core::empty_catalog(json!({}));
-        catalog.services = request.snapshot.runtime.api_services_for_mcp_view(
-            &request.identity,
-            &request.context,
-            &request.view,
-        );
+        catalog.services = request
+            .snapshot
+            .runtime
+            .api_services_for_mcp_view(&request.identity, &request.context, &request.view)
+            .await;
         mcp::apply_output_content_preference(&mut catalog, request.preferred_output_content_format);
         catalog
     }
@@ -94,11 +94,11 @@ impl Handler {
             )
         })
     }
-    pub(super) fn validate_view(request: &Admitted) -> Result<(), ErrorData> {
-        let catalog = Self::catalog(request);
+    pub(super) async fn validate_view(request: &Admitted) -> Result<(), ErrorData> {
+        let catalog = Self::catalog(request).await;
         Self::registry(request, &catalog).map(|_| ())
     }
-    pub(super) fn prepare_discovery(
+    pub(super) async fn prepare_discovery(
         &self,
         request: &Admitted,
         message: &Value,
@@ -111,6 +111,7 @@ impl Handler {
                 Some(PreparedDiscovery::List(match params {
                     Ok(params) => {
                         self.tools(request, params.as_ref().and_then(|p| p.cursor.as_deref()))
+                            .await
                     }
                     Err(_) => Err(ErrorData::invalid_params(
                         "Invalid discovery parameters",
@@ -123,13 +124,13 @@ impl Handler {
                     .as_str()
                     .is_some_and(mcp::is_helper) =>
             {
-                let prepare = || -> Result<PreparedDiscovery, ErrorData> {
+                let prepare = async {
                     let params =
                         serde_json::from_value::<CallToolRequestParams>(message["params"].clone())
                             .map_err(|_| {
                                 ErrorData::invalid_params("Invalid discovery parameters", None)
                             })?;
-                    let catalog = Self::catalog(request);
+                    let catalog = Self::catalog(request).await;
                     let registry = Self::registry(request, &catalog)?;
                     let Some(ToolTarget::Helper(helper)) = registry.resolve(&params.name) else {
                         return Err(ErrorData::invalid_params(
@@ -151,7 +152,7 @@ impl Handler {
                         ))));
                     }
                     if *helper == mcp::HelperKind::ServicesDescribe {
-                        let detail = || {
+                        let detail = async {
                             let service = arguments
                                 .get("service")
                                 .and_then(Value::as_str)
@@ -160,9 +161,10 @@ impl Handler {
                                 .snapshot
                                 .runtime
                                 .service_capabilities(&request.identity, &request.context, service)
+                                .await
                                 .ok_or("Service is not visible or does not exist")
                         };
-                        return Ok(match detail() {
+                        return Ok(match detail.await {
                             Ok(service) => PreparedDiscovery::ServiceDetail(service),
                             Err(message) => PreparedDiscovery::Helper(Ok(output::message(
                                 message,
@@ -170,7 +172,7 @@ impl Handler {
                             ))),
                         });
                     }
-                    Ok(PreparedDiscovery::Helper(Ok(match self.helper(request, &catalog, &registry, helper.as_str(), arguments) {
+                    Ok(PreparedDiscovery::Helper(Ok(match self.helper(request, &catalog, &registry, helper.as_str(), arguments).await {
                         Ok(value) if *helper == mcp::HelperKind::ResourceAccessDescribe => output::resource_access_result(value, limit, request.include_text_copy),
                         Ok(value) => output::result(value, false, limit, request.include_text_copy).unwrap_or_else(|_| output::message(
                             "Discovery result exceeds MCP response limit; use narrower discovery", request.include_text_copy,
@@ -179,17 +181,21 @@ impl Handler {
                         Err(message) => output::message(message, request.include_text_copy),
                     })))
                 };
-                Some(prepare().unwrap_or_else(|error| PreparedDiscovery::Helper(Err(error))))
+                Some(
+                    prepare
+                        .await
+                        .unwrap_or_else(|error| PreparedDiscovery::Helper(Err(error))),
+                )
             }
             _ => None,
         }
     }
-    fn tools(
+    async fn tools(
         &self,
         request: &Admitted,
         cursor: Option<&str>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let catalog = Self::catalog(request);
+        let catalog = Self::catalog(request).await;
         let registry = Self::registry(request, &catalog)?;
         let mut definitions = registry.definitions();
         definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -297,7 +303,7 @@ impl Handler {
         Ok(result)
     }
     /// Runs a helper whose arguments the caller has already validated.
-    fn helper(
+    async fn helper(
         &self,
         request: &Admitted,
         catalog: &ApiCatalog,
@@ -309,7 +315,9 @@ impl Handler {
         let service = args.get("service").and_then(Value::as_str);
         let prefix = args.get("prefix").and_then(Value::as_str);
         if name == "services_list" {
-            let mut services = runtime.visible_services(&request.identity, &request.context);
+            let mut services = runtime
+                .visible_services(&request.identity, &request.context)
+                .await;
             if let Some(selected) = request.view.service() {
                 services.retain(|service| service.service == selected);
             }
@@ -325,6 +333,7 @@ impl Handler {
             "resource_access_describe" => {
                 let discovery = runtime
                     .service_discovery(&request.identity, &request.context, service)
+                    .await
                     .ok_or("Service is not visible or does not exist")?;
                 let page = discovery.resource_access(&ResourceAccessQuery {
                     action: args
@@ -358,6 +367,7 @@ impl Handler {
             "actions_list" => {
                 let discovery = runtime
                     .agent_service_discovery(&request.identity, &request.context, service)
+                    .await
                     .ok_or("Service is not visible or does not exist")?;
                 serde_json::to_value(discovery.actions(
                     args.get("resource").and_then(Value::as_str),
@@ -369,6 +379,7 @@ impl Handler {
             "actions_describe" => {
                 let capabilities = runtime
                     .service_capabilities(&request.identity, &request.context, service)
+                    .await
                     .ok_or("Service is not visible or does not exist")?;
                 let name = args
                     .get("action")
@@ -473,6 +484,28 @@ impl ServerHandler for Handler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let request = self.admitted(&context)?;
+        // The SDK does not propagate task locals from the HTTP handler.
+        // Re-enter the original registration before catalog work, queue
+        // admission or any independently supervised invocation.
+        match request.managed.clone() {
+            Some(owner) if owner.can_dispatch() => {
+                owner.scope(self.call_admitted_tool(params, request)).await
+            }
+            Some(_) => Err(ErrorData::internal_error(
+                "MCP request owner unavailable",
+                None,
+            )),
+            None => self.call_admitted_tool(params, request).await,
+        }
+    }
+}
+
+impl Handler {
+    async fn call_admitted_tool(
+        &self,
+        params: CallToolRequestParams,
+        request: Admitted,
+    ) -> Result<CallToolResponse, ErrorData> {
         if let Some(PreparedDiscovery::Helper(result)) = request.prepared_discovery.as_deref() {
             *request.delivery_started.lock().unwrap() = Some(Instant::now());
             return result.clone().map(Into::into);
@@ -483,8 +516,8 @@ impl ServerHandler for Handler {
         let name = params.name.clone();
         let (catalog, _registry, target) = tokio::time::timeout(
             Duration::from_millis(request.snapshot.runtime.config().mcp.protocol_timeout_ms),
-            tokio::task::spawn_blocking(move || {
-                let catalog = Self::catalog(&owned);
+            crate::state::spawn_with_permit(async move {
+                let catalog = Self::catalog(&owned).await;
                 let registry = Self::registry(&owned, &catalog)?;
                 let target = registry.resolve(&name).cloned().ok_or_else(|| {
                     ErrorData::invalid_params(
@@ -618,11 +651,11 @@ impl ServerHandler for Handler {
         };
         let (send, mut receive) = tokio::sync::oneshot::channel();
         let (accepted, acknowledgement) = tokio::sync::oneshot::channel();
-        // Identity resolution may use spawn_blocking internally. The admission
+        // The admission
         // task owns the response lease until that work actually ends, even if its
         // protocol waiter disappears. Its transport token reaches the tracked
         // admission owner; an abandoned result cannot start provider work.
-        tokio::spawn(
+        crate::state::spawn_with_permit(
             async move {
                 let _registration = registration;
                 let admitted = lifetime
@@ -685,7 +718,7 @@ impl ServerHandler for Handler {
             }
             .instrument(request.http_span.clone()),
         );
-        // Initial identity work can be blocking and must keep its leases even
+        // Initial identity work may still be in progress and keeps its leases
         // after the protocol deadline. End this timer at the explicit phase
         // boundary; rate waiting has the owner's operation-deadline outcome.
         let initial_result = if let Some(deadline) = waiter_lifetime.initial_admission_deadline() {
@@ -750,7 +783,7 @@ impl ServerHandler for Handler {
         // supervised operation's final audit, even when the SDK waiter disappears.
         let cancellation = request.cancellation.clone();
         let owner_control = control.clone();
-        let owner = tokio::spawn(
+        let owner = crate::state::spawn_with_permit(
             async move {
                 let _cancellation = cancellation;
                 let response = invoke_admitted_json(&state, admitted, invoke, owner_control).await;

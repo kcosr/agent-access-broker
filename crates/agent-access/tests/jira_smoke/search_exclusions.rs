@@ -23,7 +23,7 @@ async fn start(server: &MockServer, shape: GrantShape) -> (RunningBroker, Tokens
         JiraAccess::AnonymousService,
     ))
     .unwrap();
-    let tokens = access::configure(
+    let (pg, tokens) = access::configure(
         &application,
         &mut document,
         "jira",
@@ -31,7 +31,8 @@ async fn start(server: &MockServer, shape: GrantShape) -> (RunningBroker, Tokens
         ["PROJ", "OTHER"],
         &["search"],
         shape,
-    );
+    )
+    .await;
     document["providers"]["jira"]
         .as_table_mut()
         .unwrap()
@@ -48,7 +49,7 @@ async fn start(server: &MockServer, shape: GrantShape) -> (RunningBroker, Tokens
         .push(format!("{}/**", server.uri()));
     let gateway = server.uri();
     let broker = application
-        .config_document(toml::to_string(&document).unwrap())
+        .managed_document(&pg, toml::to_string(&document).unwrap())
         .provider_fixture(
             "jira",
             ProviderFixture::factory(move |context| {

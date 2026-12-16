@@ -37,6 +37,7 @@ async fn gmail_browser_connect_read_refresh_disconnect_and_denied_effects() {
         .oauth_manager()
         .unwrap()
         .status("alice", "google")
+        .await
         .unwrap();
     assert_eq!(status.subject_id.as_deref(), Some("google-sub-alice"));
     assert_eq!(status.display_name.as_deref(), Some("alice@example.test"));
@@ -177,6 +178,7 @@ async fn gmail_other_principals_never_borrow_the_connected_mailbox() {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         let token = store
             .issue_broker_token(
@@ -190,6 +192,7 @@ async fn gmail_other_principals_never_borrow_the_connected_mailbox() {
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token;
         (runtime.config().clone(), token)
@@ -290,6 +293,7 @@ async fn gmail_partial_consent_missing_refresh_and_callback_replay_fail_closed()
                 .oauth_manager()
                 .unwrap()
                 .status("alice", "google")
+                .await
                 .unwrap()
                 .connection_id
                 .is_none()
@@ -457,6 +461,7 @@ async fn gmail_resource_selections_fail_validation_and_preview() {
             excluded_resource_ids: vec![],
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     let error = runtime
         .validate_managed_policy_grant_create(agent_access_core::ManagedPolicyGrantCreateRequest {
@@ -472,6 +477,7 @@ async fn gmail_resource_selections_fail_validation_and_preview() {
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap_err();
     assert!(
         format!("{error:?}").contains("resource_selection_unsupported"),

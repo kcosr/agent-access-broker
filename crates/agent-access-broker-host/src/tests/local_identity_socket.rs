@@ -62,6 +62,7 @@ impl SocketFixture {
         let store = runtime.managed_store().unwrap();
         store
             .set_account_username("alice", &name, "admin")
+            .await
             .unwrap()
             .unwrap();
         store
@@ -72,6 +73,7 @@ impl SocketFixture {
                     .unwrap(),
                 runtime.credential_key_ring().unwrap(),
             )
+            .await
             .unwrap();
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let path = directory.path().join("local.sock");
@@ -714,28 +716,35 @@ async fn reachable_store_refusals_keep_their_wire_code_and_audit_principal() {
                         &agent_access_core::AccountUsernameSetting::ManualNone,
                         "admin",
                     )
+                    .await
                     .unwrap()
                     .unwrap();
             }
             "identity_token_unavailable" => {
-                store.remove_identity_token("alice").unwrap();
+                store.remove_identity_token("alice").await.unwrap();
             }
             "principal_disabled" => {
-                store.set_principal_enabled("alice", false).unwrap();
+                store.set_principal_enabled("alice", false).await.unwrap();
             }
             "identity_access_paused" => {
-                let version = store.identity_access("alice").unwrap().version;
+                let version = store.identity_access("alice").await.unwrap().version;
                 store
                     .set_identity_access_paused("alice", true, version, "admin")
+                    .await
                     .unwrap();
             }
             "identity_access_missing" => {
-                rusqlite::Connection::open(&socket.fixture.store_path)
-                    .unwrap()
+                socket
+                    .fixture
+                    .database
+                    .store()
+                    .pg_client()
+                    .await
                     .execute(
                         "DELETE FROM principal_identity_access WHERE principal_id = 'alice'",
-                        [],
+                        &[],
                     )
+                    .await
                     .unwrap();
             }
             "account_username_awaiting_confirmation" | "account_username_reserved" => {
@@ -767,12 +776,13 @@ async fn reachable_store_refusals_keep_their_wire_code_and_audit_principal() {
                             },
                             &contexts,
                         )
+                        .await
                         .unwrap();
-                    store.add_group("alice", &group, "admin").unwrap();
+                    store.add_group("alice", &group, "admin").await.unwrap();
                 }
             }
             "unavailable" => {
-                rusqlite::Connection::open(&socket.fixture.store_path).unwrap().execute("UPDATE principal_identity_tokens SET ciphertext = X'00' WHERE principal_id = 'alice'", []).unwrap();
+                socket.fixture.database.store().pg_client().await.execute("UPDATE principal_identity_tokens SET ciphertext = decode('00','hex') WHERE principal_id = 'alice'", &[]).await.unwrap();
             }
             _ => unreachable!(),
         }
@@ -806,7 +816,10 @@ async fn reachable_store_refusals_keep_their_wire_code_and_audit_principal() {
             )
         );
         if expected == "group_limit_exceeded" {
-            store.remove_group("alice", "local-group-256").unwrap();
+            store
+                .remove_group("alice", "local-group-256")
+                .await
+                .unwrap();
             assert_eq!(socket.raw(LOCAL_REQUEST).await.0, 200);
         }
         socket.stop().await;

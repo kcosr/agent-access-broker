@@ -395,7 +395,7 @@ impl HttpJiraBackend {
                 validate_jira_body_response(&response, self.limits.max_upstream_response_bytes);
             let trace = take_upstream_trace(&mut response);
             if status == 401 && presented.is_delegated() {
-                credential.mark_rejected(&presented, "Jira")?;
+                credential.mark_rejected(&presented, "Jira").await?;
             }
             let body = read_bounded_body_with_budget(
                 response,

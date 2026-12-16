@@ -1477,11 +1477,6 @@ type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
 
-[managed_store]
-type = "sqlite"
-path = "{dir}/store.sqlite"
-auto_migrate = true
-
 [credential_encryption]
 active_key = "k1"
 
@@ -1532,19 +1527,16 @@ async fn managed_conformance() -> ManagedConformance {
         .unwrap();
     }
     let server = MockServer::start().await;
-    let config = parse_broker_config_raw(
+    let mut config = parse_broker_config_raw(
         "managed-conformance.toml",
         &managed_toml(&server.uri(), dir.path(), "managed"),
         &registry(),
     )
     .unwrap();
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     validate_broker_config(&config).unwrap();
-    let store = agent_access_core::ManagedStore::open(
-        config.managed_store.as_ref().unwrap(),
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     for principal in ["admin", "alice"] {
         store
             .create_principal(
@@ -1561,6 +1553,7 @@ async fn managed_conformance() -> ManagedConformance {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
@@ -1574,10 +1567,11 @@ async fn managed_conformance() -> ManagedConformance {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let broker = TestBroker::start_config(&config).await;
     let runtime = broker.runtime();
-    let issue = |principal: &str, class, scopes: Value| {
+    let issue = async |principal: &str, class, scopes: Value| {
         store
             .issue_broker_token(
                 runtime.broker_token_hasher().unwrap(),
@@ -1590,6 +1584,7 @@ async fn managed_conformance() -> ManagedConformance {
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
@@ -1597,12 +1592,14 @@ async fn managed_conformance() -> ManagedConformance {
         "admin",
         agent_access_core::BrokerTokenClass::Admin,
         json!({}),
-    );
+    )
+    .await;
     let agent_token = issue(
         "alice",
         agent_access_core::BrokerTokenClass::AgentInvoke,
         json!({"readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    )
+    .await;
     ManagedConformance {
         dir,
         app: broker.app(),
@@ -1660,13 +1657,28 @@ impl ManagedConformance {
             .await;
     }
 
-    /// Everything the broker persisted or logged, as bytes.
-    fn persisted(&self) -> Vec<u8> {
-        ["store.sqlite", "store.sqlite-wal", "audit.jsonl"]
-            .iter()
-            .filter_map(|name| std::fs::read(self.dir.path().join(name)).ok())
-            .flatten()
-            .collect()
+    /// Check the current managed rows and the complete audit file. PostgreSQL
+    /// represents bytea values as hex strings in the JSON projection.
+    async fn persisted(&self) -> Vec<u8> {
+        let mut bytes = std::fs::read(self.dir.path().join("audit.jsonl")).unwrap();
+        let runtime = self._broker.runtime();
+        let client = runtime.managed_store().unwrap().pg_client().await;
+        let tables = client
+            .query(
+                "SELECT quote_ident(tablename) FROM pg_catalog.pg_tables WHERE schemaname='main'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(!tables.is_empty());
+        for table in tables {
+            let name: String = table.get(0);
+            let sql = format!("SELECT row_to_json(t)::text FROM main.{name} t");
+            for row in client.query(&sql, &[]).await.unwrap() {
+                bytes.extend_from_slice(row.get::<_, &str>(0).as_bytes());
+            }
+        }
+        bytes
     }
 }
 
@@ -1676,9 +1688,9 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
         .any(|window| window == needle.as_bytes())
 }
 
-#[test]
-fn private_attributes_need_managed_policy() {
-    let config = parse_broker_config_raw(
+#[tokio::test]
+async fn private_attributes_need_managed_policy() {
+    let mut config = parse_broker_config_raw(
         "managed-conformance.toml",
         &managed_toml(
             "https://conformance.example.test",
@@ -1688,6 +1700,8 @@ fn private_attributes_need_managed_policy() {
         &registry(),
     )
     .unwrap();
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     assert!(
         validation_errors(&config).iter().any(|error| error
             == "conformance.endpoint.ping private resource attributes require managed policy"),
@@ -1808,9 +1822,18 @@ async fn conformance_private_attributes_reach_only_the_authorized_invocation() {
     fixture.server.verify().await;
 
     // Keys are encrypted at rest and never audited.
-    let persisted = fixture.persisted();
+    let persisted = fixture.persisted().await;
     assert!(!persisted.is_empty());
     for key in [ENDPOINT_KEY, REPLACED_KEY] {
         assert!(!contains(&persisted, key), "{key} persisted in plaintext");
+        let encoded = key
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert!(
+            !contains(&persisted, &encoded),
+            "{key} persisted as unencrypted bytes"
+        );
     }
 }

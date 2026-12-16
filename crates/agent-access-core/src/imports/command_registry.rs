@@ -15,6 +15,10 @@
 //! drained. Shutdown closes the registry, which fails waiting calls and calls
 //! not yet registered, asks every live supervisor to kill its process group,
 //! and waits until each has released its permit.
+use crate::ManagedStore;
+use crate::postgresql::ownership::{Permit, Transfer};
+use agent_access_provider::host::{HostPort, port_failure};
+use agent_access_provider::{ProviderError, ReasonCode};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,6 +40,9 @@ pub enum CommandAcquireError {
     /// The Broker is shutting down; the call must not start a process.
     #[error("command registry is closed")]
     Closed,
+    /// The request lost its original managed authority before the grant.
+    #[error("command owner is unavailable")]
+    OwnerUnavailable,
     /// The call's deadline passed while it waited for a permit.
     #[error("no command permit was available before the deadline")]
     DeadlineExceeded,
@@ -53,6 +60,7 @@ pub struct CommandRegistryClosed;
 #[derive(Clone, Default)]
 pub struct CommandRegistry {
     inner: Arc<RegistryInner>,
+    store: Option<ManagedStore>,
 }
 
 #[derive(Default)]
@@ -141,6 +149,13 @@ impl CommandRegistry {
         Self::default()
     }
 
+    /// A reload shares the budgets with the old generation. Each runtime
+    /// supplies its own store binding when authorizing a process launch.
+    pub(crate) fn with_store(mut self, store: Option<ManagedStore>) -> Self {
+        self.store = store;
+        self
+    }
+
     /// Whether `other` is this same registry.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
@@ -164,6 +179,12 @@ impl CommandRegistry {
         limit: usize,
         deadline: tokio::time::Instant,
     ) -> Result<CommandPermit, CommandAcquireError> {
+        let owner = self
+            .store
+            .as_ref()
+            .map(|store| store.term().admit())
+            .transpose()
+            .map_err(|_| CommandAcquireError::OwnerUnavailable)?;
         let mut pending = {
             let mut state = self.state();
             if state.closed {
@@ -176,7 +197,7 @@ impl CommandRegistry {
             let budget = state.budgets.entry(command.to_owned()).or_default();
             if budget.waiters.is_empty() && budget.in_use < limit {
                 budget.in_use += 1;
-                return Ok(CommandPermit::new(self.clone(), command));
+                return Ok(CommandPermit::new(self.clone(), command, owner));
             }
             let (grant, receiver) = oneshot::channel();
             budget.waiters.push_back(Waiter { id, limit, grant });
@@ -191,11 +212,25 @@ impl CommandRegistry {
             .receiver
             .as_mut()
             .expect("a pending permit has its receiver");
-        let outcome = tokio::time::timeout_at(deadline, receiver).await;
+        let grant = tokio::time::timeout_at(deadline, receiver);
+        let outcome = if let Some(owner) = &owner {
+            // Only an interruptible wait. A grant still requires a fresh
+            // guarded check after all request and credential preparation.
+            let wait = owner
+                .start_transfer()
+                .map_err(|_| CommandAcquireError::OwnerUnavailable)?;
+            tokio::select! {
+                biased;
+                () = wait.cancelled() => return Err(CommandAcquireError::OwnerUnavailable),
+                result = grant => result,
+            }
+        } else {
+            grant.await
+        };
         match outcome {
             Ok(Ok(())) => {
                 pending.receiver = None;
-                Ok(CommandPermit::new(self.clone(), command))
+                Ok(CommandPermit::new(self.clone(), command, owner))
             }
             // Closing dropped the queued grant.
             Ok(Err(_)) => {
@@ -339,6 +374,8 @@ impl Drop for PendingPermit<'_> {
 /// have been dropped.
 pub struct CommandPermit {
     unit: Arc<CommandBudgetUnit>,
+    owner: Option<Permit>,
+    launch: Option<Transfer>,
 }
 
 struct CommandBudgetUnit {
@@ -359,13 +396,52 @@ pub struct CommandBudgetLease {
 }
 
 impl CommandPermit {
-    fn new(registry: CommandRegistry, command: &str) -> Self {
+    fn new(registry: CommandRegistry, command: &str, owner: Option<Permit>) -> Self {
         Self {
+            owner,
+            launch: None,
             unit: Arc::new(CommandBudgetUnit {
                 registry,
                 command: command.to_owned(),
             }),
         }
+    }
+
+    /// The host refused or interrupted the process under its original
+    /// permission. A command adapter passes this failure through unchanged,
+    /// adding the receipt for its actual spawn state.
+    pub fn owner_unavailable() -> ProviderError {
+        Self::authority_failure(ReasonCode::ManagedStoreUnavailable)
+    }
+
+    fn authority_failure(reason: ReasonCode) -> ProviderError {
+        port_failure(
+            HostPort::ManagedTransfer,
+            ProviderError::error(reason, "command owner unavailable"),
+        )
+    }
+
+    /// Confirm this one launch after the queue and final credential reads.
+    /// A registration for an old request cannot acquire a newer term, even
+    /// when the caller resumes the permit outside its original task.
+    pub async fn authorize_launch(
+        mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, ProviderError> {
+        if let Some(store) = &self.unit.registry.store {
+            let owner = self.owner.as_ref().ok_or_else(Self::owner_unavailable)?;
+            let launch = tokio::time::timeout_at(deadline, owner.scope(store.start_transfer()))
+                .await
+                .map_err(|_| {
+                    ProviderError::error(
+                        ReasonCode::UpstreamTimeout,
+                        "The tool did not start in time.",
+                    )
+                })?
+                .map_err(|error| Self::authority_failure(error.reason_code()))?;
+            self.launch = Some(launch);
+        }
+        Ok(self)
     }
 
     /// The command whose budget this permit belongs to.
@@ -431,6 +507,31 @@ pub struct LiveCommandProcess {
 }
 
 impl LiveCommandProcess {
+    /// Final synchronous check immediately before spawning. A budget
+    /// permit alone never authorizes a managed process.
+    pub fn can_spawn(&self) -> bool {
+        self.permit
+            .as_ref()
+            .is_some_and(|permit| match (&permit.owner, &permit.launch) {
+                (Some(owner), Some(launch)) => launch.belongs_to(owner) && launch.can_dispatch(),
+                (None, None) => permit.unit.registry.store.is_none(),
+                _ => false,
+            })
+    }
+
+    /// The supervisor keeps the transfer through kill, pipe drain and reap.
+    /// Once suspended, a transfer cannot be revived by another generation.
+    pub async fn interrupted(&self) {
+        match self
+            .permit
+            .as_ref()
+            .and_then(|permit| permit.launch.as_ref())
+        {
+            Some(launch) => launch.cancelled().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// The command whose budget this process draws from.
     pub fn command(&self) -> &str {
         self.permit.as_ref().map_or("", CommandPermit::command)

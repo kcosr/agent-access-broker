@@ -86,49 +86,66 @@ async fn execute(
     }
     let key_ring = context.snapshot.runtime.credential_key_ring().cloned();
     if matches!(action, "set" | "generate" | "remove") {
-        return committed_identity_mutation(state, context, operation, target, move |store| {
-            let require_ring = || {
-                key_ring.as_ref().ok_or_else(|| {
-                    ManagedStoreError::EncryptionKeyMissing("identity token key ring".into())
-                })
-            };
-            let metadata = match action {
-                "set" => store.set_identity_token(
-                    &principal,
-                    token.as_deref().expect("set body"),
-                    require_ring()?,
-                )?,
-                "generate" => store.set_identity_token(
-                    &principal,
-                    &uuid::Uuid::new_v4().to_string(),
-                    require_ring()?,
-                )?,
-                "remove" => store.remove_identity_token(&principal)?,
-                _ => unreachable!("inventory mutation"),
-            };
-            let completion = json!({"principal": principal,
+        return committed_identity_mutation(
+            state,
+            context,
+            operation,
+            target,
+            move |store| async move {
+                let require_ring = || {
+                    key_ring.as_ref().ok_or_else(|| {
+                        ManagedStoreError::EncryptionKeyMissing("identity token key ring".into())
+                    })
+                };
+                let metadata = match action {
+                    "set" => {
+                        store
+                            .set_identity_token(
+                                &principal,
+                                token.as_deref().expect("set body"),
+                                require_ring()?,
+                            )
+                            .await?
+                    }
+                    "generate" => {
+                        store
+                            .set_identity_token(
+                                &principal,
+                                &uuid::Uuid::new_v4().to_string(),
+                                require_ring()?,
+                            )
+                            .await?
+                    }
+                    "remove" => store.remove_identity_token(&principal).await?,
+                    _ => unreachable!("inventory mutation"),
+                };
+                let completion = json!({"principal": principal,
                 "after": {"configured": metadata.configured, "enabled": metadata.enabled,
                     "readOnly": metadata.read_only, "revision": metadata.revision}});
-            Ok((json!(metadata), completion))
-        })
+                Ok((json!(metadata), completion))
+            },
+        )
         .await;
     }
-    let result =
-        management_token_store_call(&state, &context, move |store, _catalog, _environment| {
+    let result = management_token_store_call(
+        &state,
+        &context,
+        move |store, _catalog, _environment| async move {
             let require_ring = || {
                 key_ring.as_ref().ok_or_else(|| {
                     ManagedStoreError::EncryptionKeyMissing("identity token key ring".into())
                 })
             };
             match action {
-                "inspect" => Ok(json!(store.identity_token_metadata(&principal)?)),
-                "reveal" => {
-                    Ok(json!({"token":store.reveal_identity_token(&principal,require_ring()?)?}))
-                }
+                "inspect" => Ok(json!(store.identity_token_metadata(&principal).await?)),
+                "reveal" => Ok(
+                    json!({"token":store.reveal_identity_token(&principal,require_ring()?).await?}),
+                ),
                 _ => unreachable!("known inventory operation"),
             }
-        })
-        .await;
+        },
+    )
+    .await;
     let mut response = match result {
         Ok(value) if preflight => {
             management_pre_audited_success_response(&context, operation, target, value)
@@ -231,14 +248,15 @@ pub(crate) async fn patch(
     {
         return *response;
     }
-    committed_identity_mutation(state, context, operation, target, move |store| {
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
         let update = IdentityTokenSettingsUpdate {
             enabled: body.enabled,
             read_only: body.read_only,
         };
         // The store reads both states inside its transaction.
-        let (before, after) =
-            store.update_identity_token_settings(&principal, update, body.expected_revision)?;
+        let (before, after) = store
+            .update_identity_token_settings(&principal, update, body.expected_revision)
+            .await?;
         let completion = json!({"principal": after.principal_id,
             "before": settings(&before), "after": settings(&after)});
         Ok((json!(after), completion))

@@ -10,7 +10,7 @@ async fn fixture_http() -> Fixture {
     // changed read schema without spuriously quarantining the unchanged write.
     let store = fixture.runtime.managed_store().unwrap();
     for service in ["one", "two"] {
-        let catalog = store.imported_catalog().unwrap();
+        let catalog = store.imported_catalog().await.unwrap();
         let record = catalog.service(service).unwrap();
         let actions = record
             .actions
@@ -38,6 +38,7 @@ async fn fixture_http() -> Fixture {
                 },
                 |_| Ok(()),
             )
+            .await
             .unwrap();
     }
     let mut config = fixture.runtime.config().clone();
@@ -133,7 +134,7 @@ async fn read(fixture: &Fixture, principal: &str, service: &str, session: &str, 
     )
     .await
 }
-fn admin_token(fixture: &Fixture) -> String {
+async fn admin_token(fixture: &Fixture) -> String {
     fixture
         .runtime
         .managed_store()
@@ -150,6 +151,7 @@ fn admin_token(fixture: &Fixture) -> String {
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -394,7 +396,7 @@ async fn scoped_imports_advertise_wrapper_schemas_only_when_selected_with_identi
 #[tokio::test]
 async fn scoped_imports_refresh_quarantine_same_id_review_and_replacement_recheck_grants() {
     let fixture = fixture_http().await;
-    let admin = admin_token(&fixture);
+    let admin = admin_token(&fixture).await;
     let alice = initialize(&fixture, "alice", "one").await;
     let bob = initialize(&fixture, "bob", "one").await;
     assert_eq!(
@@ -530,7 +532,7 @@ async fn scoped_imports_operator_reload_blocks_existing_sessions_and_preserves_g
         .clone();
     let stored_revision = fixture.runtime.import_catalog_revision();
     let store = fixture.runtime.managed_store().unwrap();
-    let grants = serde_json::to_value(store.policy_grants().unwrap()).unwrap();
+    let grants = serde_json::to_value(store.policy_grants().await.unwrap()).unwrap();
 
     for gate in ["endpoint", "kind", "service", "imports"] {
         let mut config = base_config.clone();
@@ -595,7 +597,7 @@ async fn scoped_imports_operator_reload_blocks_existing_sessions_and_preserves_g
             "{gate} must fail before contacting upstream"
         );
         assert_eq!(
-            serde_json::to_value(store.policy_grants().unwrap()).unwrap(),
+            serde_json::to_value(store.policy_grants().await.unwrap()).unwrap(),
             grants
         );
         let current = state.current();
@@ -611,4 +613,105 @@ async fn scoped_imports_operator_reload_blocks_existing_sessions_and_preserves_g
         mcp::structured(&read(&fixture, "alice", "one", &session, 35).await)["decision"],
         "allow"
     );
+}
+
+#[tokio::test]
+async fn snapshot_imported_scoped_http_mcp_lists_and_invokes_without_a_database_session() {
+    let fixture = fixture_http().await;
+    let session = initialize(&fixture, "bob", "one").await;
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let control = store.disconnect_for_test().await;
+    let listing = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(rpc(
+            &fixture,
+            "bob",
+            "one",
+            &session,
+            2,
+            "tools/list",
+            json!({}),
+        ))
+        .await;
+    assert!(
+        listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "read_item"),
+        "{listing}"
+    );
+    let call = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(read(&fixture, "bob", "one", &session, 3))
+        .await;
+    assert_eq!(mcp::structured(&call)["decision"], "allow", "{call}");
+    control
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
+    let requests = fixture.upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].2["method"], "tools/call");
+    assert_eq!(requests[1].1[AUTHORIZATION], "Bearer bob-one-secret");
+}
+
+#[tokio::test]
+async fn snapshot_imported_mcp_rotation_between_discovery_and_call_stops_the_second_send() {
+    let fixture = fixture(None).await;
+    let token = admin_token(&fixture).await;
+    let current = management(&fixture, &token, Method::GET, "", None).await;
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let (arrived, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *fixture.upstream.pause.lock().unwrap() = Some(DiscoveryPause { arrived, resume });
+    let invoke = store.term().admit().unwrap().scope(fixture.invoke(
+        "alice",
+        "one",
+        "update",
+        "internal",
+        "rotated-in-flight",
+    ));
+    let rotate = async {
+        waiting.await.unwrap();
+        let mut secret = versions(&current);
+        secret["token"] = json!("rotated-one");
+        management(
+            &fixture,
+            &token,
+            Method::PUT,
+            "/credentials/execution",
+            Some(secret),
+        )
+        .await;
+        store.activate_request_snapshot().await;
+        release.send(()).unwrap();
+    };
+    let ((status, body), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(invoke, rotate)
+    })
+    .await
+    .unwrap();
+    assert!(!status.is_success(), "{body}");
+    let requests = std::mem::take(&mut *fixture.upstream.requests.lock().unwrap());
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].2["method"], "server/discover");
+    assert_eq!(requests[0].1[AUTHORIZATION], "Bearer service-one-secret");
+
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke("alice", "one", "update", "internal", "after-rotation"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requests = fixture.upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].1[AUTHORIZATION], "Bearer rotated-one");
 }

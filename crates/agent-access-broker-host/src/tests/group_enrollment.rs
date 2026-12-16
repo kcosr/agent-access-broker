@@ -164,6 +164,7 @@ async fn group_enrollment_rejects_null_and_non_boolean_settings() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     for value in [Value::Null, json!("true"), json!(1), json!([]), json!({})] {
         for method in [Method::POST, Method::PATCH] {
@@ -194,10 +195,11 @@ async fn group_enrollment_rejects_null_and_non_boolean_settings() {
         .managed_store()
         .unwrap()
         .clone();
-    assert!(store.group("invalid").is_err());
+    assert!(store.group("invalid").await.is_err());
     assert!(
         !store
             .group("onboarding")
+            .await
             .unwrap()
             .auto_enroll_new_microsoft_users
     );
@@ -220,6 +222,7 @@ async fn group_enrollment_requires_admin_write_authority() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -232,6 +235,7 @@ async fn group_enrollment_requires_admin_write_authority() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let auditor = store
         .issue_broker_token(
@@ -245,6 +249,7 @@ async fn group_enrollment_requires_admin_write_authority() {
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     for token in [&fixture.alice, &fixture.bob, &auditor] {
@@ -266,10 +271,11 @@ async fn group_enrollment_requires_admin_write_authority() {
             assert_eq!(status, StatusCode::FORBIDDEN, "{result}");
         }
     }
-    assert!(store.group("denied").is_err());
+    assert!(store.group("denied").await.is_err());
     assert!(
         !store
             .group("onboarding")
+            .await
             .unwrap()
             .auto_enroll_new_microsoft_users
     );
@@ -291,6 +297,7 @@ async fn group_enrollment_browser_edits_require_csrf() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     for (method, path, body) in [
         (
@@ -344,6 +351,7 @@ async fn group_enrollment_browser_edits_require_csrf() {
     assert!(
         !store
             .group("onboarding")
+            .await
             .unwrap()
             .auto_enroll_new_microsoft_users
     );
@@ -376,6 +384,7 @@ async fn group_enrollment_preflight_failure_prevents_write_and_completion_failur
                         },
                         &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
                     )
+                    .await
                     .unwrap();
             }
             let connection =
@@ -407,11 +416,12 @@ async fn group_enrollment_preflight_failure_prevents_write_and_completion_failur
                 assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
                 assert_eq!(result["reasonCode"], "audit_unavailable");
                 if is_create {
-                    assert!(store.group("onboarding").is_err());
+                    assert!(store.group("onboarding").await.is_err());
                 } else {
                     assert!(
                         !store
                             .group("onboarding")
+                            .await
                             .unwrap()
                             .auto_enroll_new_microsoft_users
                     );
@@ -422,6 +432,7 @@ async fn group_enrollment_preflight_failure_prevents_write_and_completion_failur
                 assert!(
                     store
                         .group("onboarding")
+                        .await
                         .unwrap()
                         .auto_enroll_new_microsoft_users
                 );
@@ -470,7 +481,7 @@ async fn group_enrollment_mutation_owner_completes_audit_after_waiter_cancellati
         .await
         .unwrap();
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let waiter = tokio::spawn(committed_group_mutation(
         crate::state::AppState {
             reloadable: fixture.state.clone(),
@@ -478,24 +489,30 @@ async fn group_enrollment_mutation_owner_completes_audit_after_waiter_cancellati
         context,
         operation,
         target,
-        move |store, environment| {
-            let result = store.create_group_with_effect(
-                GroupWriteRequest {
-                    agent_token_issuance: agent_access_core::GroupAgentTokenIssuanceSetting::new(
-                        agent_access_core::AgentTokenIssuanceMode::ReadOnly,
-                        vec!["default".into()],
-                    )
-                    .unwrap(),
-                    group_id: "onboarding".into(),
-                    display_name: None,
-                    description: None,
-                    auto_enroll_new_microsoft_users: true,
-                    created_by: "admin".into(),
-                },
-                environment.contexts(),
-            )?;
+        move |store, environment| async move {
+            let result = store
+                .create_group_with_effect(
+                    GroupWriteRequest {
+                        agent_token_issuance:
+                            agent_access_core::GroupAgentTokenIssuanceSetting::new(
+                                agent_access_core::AgentTokenIssuanceMode::ReadOnly,
+                                vec!["default".into()],
+                            )
+                            .unwrap(),
+                        group_id: "onboarding".into(),
+                        display_name: None,
+                        description: None,
+                        auto_enroll_new_microsoft_users: true,
+                        created_by: "admin".into(),
+                    },
+                    environment.contexts(),
+                )
+                .await?;
             committed_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
             Ok(result)
         },
     ));
@@ -520,6 +537,7 @@ async fn group_enrollment_mutation_owner_completes_audit_after_waiter_cancellati
             },
             runtime.execution_context_registry(),
         )
+        .await
         .unwrap();
     release_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -564,7 +582,7 @@ async fn group_enrollment_mutation_owner_completes_audit_after_waiter_cancellati
 #[tokio::test]
 async fn group_enrollment_toml_projection_is_false_and_flag_writes_are_rejected() {
     let token_path = temp_path("group-enrollment-toml-admin-token");
-    let store_path = temp_path("group-enrollment-toml-store.sqlite");
+
     let audit_path = temp_path("group-enrollment-toml.audit.sqlite");
     std::fs::write(&token_path, "synthetic-admin-token").unwrap();
     let mut config = fake_config(audit_path.to_str().unwrap());
@@ -594,12 +612,8 @@ async fn group_enrollment_toml_projection_is_false_and_flag_writes_are_rejected(
         allow_classless_admin_identities: true,
         ..Default::default()
     };
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     let broker = TestBroker::start_config(&config).await;
     let snapshot = broker.state().current();
     let store = snapshot.runtime.managed_store().unwrap();
@@ -619,6 +633,7 @@ async fn group_enrollment_toml_projection_is_false_and_flag_writes_are_rejected(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     for (path, is_list) in [
         ("/v1/admin/groups", true),
@@ -724,11 +739,12 @@ async fn group_enrollment_toml_projection_is_false_and_flag_writes_are_rejected(
         records[0]["providerAudit"]["management"]["target"]["externalGroupId"],
         external_id
     );
-    assert!(store.group("new-linked").is_err());
-    assert!(store.group("new-default").is_err());
+    assert!(store.group("new-linked").await.is_err());
+    assert!(store.group("new-default").await.is_err());
     assert!(
         !store
             .group("onboarding")
+            .await
             .unwrap()
             .auto_enroll_new_microsoft_users
     );

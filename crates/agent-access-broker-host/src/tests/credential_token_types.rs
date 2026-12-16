@@ -66,9 +66,9 @@ struct Setup {
     admin: String,
 }
 
-fn setup() -> Setup {
+async fn setup() -> Setup {
     let hash_key_path = temp_path("token-types-hash-key");
-    let store_path = temp_path("token-types-store.sqlite");
+
     let audit_path = temp_path("token-types.audit.jsonl");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([47_u8; 32])).unwrap();
 
@@ -89,13 +89,8 @@ fn setup() -> Setup {
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management.enabled = true;
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
@@ -149,12 +144,7 @@ fn setup() -> Setup {
         })
         .collect();
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     for (principal, kind) in [
         ("alice", "user"),
         ("admin", "user"),
@@ -175,6 +165,7 @@ fn setup() -> Setup {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
@@ -188,10 +179,11 @@ fn setup() -> Setup {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, token_class: BrokerTokenClass| {
+    let issue = async |principal: &str, token_class: BrokerTokenClass| {
         store
             .issue_broker_token(
                 &hasher,
@@ -204,12 +196,13 @@ fn setup() -> Setup {
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
     Setup {
-        alice: issue("alice", BrokerTokenClass::UserManage),
-        admin: issue("admin", BrokerTokenClass::Admin),
+        alice: issue("alice", BrokerTokenClass::UserManage).await,
+        admin: issue("admin", BrokerTokenClass::Admin).await,
         config,
     }
 }
@@ -326,7 +319,7 @@ const ROBOT_GIT: &str = "/v1/admin/principals/robot/credentials/connections/git"
 
 #[tokio::test]
 async fn targets_and_lists_offer_each_accepted_profile_with_its_label_and_form() {
-    let setup = setup();
+    let setup = setup().await;
     let fixture = Fixture::start(&setup.config).await;
 
     // People: one accepted Git profile, and Jira's labeled site token.
@@ -378,7 +371,7 @@ async fn targets_and_lists_offer_each_accepted_profile_with_its_label_and_form()
 
 #[tokio::test]
 async fn a_put_chooses_among_several_accepted_profiles_and_refuses_others() {
-    let setup = setup();
+    let setup = setup().await;
     let fixture = Fixture::start(&setup.config).await;
     let admin = setup.admin.as_str();
     const CHOOSE: &str = "credential profile is required: the connection accepts git-bearer-token, git-basic-api-token";
@@ -434,6 +427,7 @@ async fn a_put_chooses_among_several_accepted_profiles_and_refuses_others() {
         fixture
             .store()
             .list_credentials(Some("robot"))
+            .await
             .unwrap()
             .is_empty()
     );
@@ -516,7 +510,7 @@ async fn a_put_chooses_among_several_accepted_profiles_and_refuses_others() {
 
 #[tokio::test]
 async fn kind_changes_keep_tokens_and_unaccepted_rows_stay_retained_until_accepted() {
-    let setup = setup();
+    let setup = setup().await;
     let admin = setup.admin.as_str();
     let alice = setup.alice.as_str();
     let fixture = Fixture::start(&setup.config).await;
@@ -548,6 +542,7 @@ async fn kind_changes_keep_tokens_and_unaccepted_rows_stay_retained_until_accept
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         let list = fixture
             .ok(
@@ -583,6 +578,7 @@ async fn kind_changes_keep_tokens_and_unaccepted_rows_stay_retained_until_accept
             },
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap()
         .credential_id;
     let retained = |list: &Value| {

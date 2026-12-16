@@ -4,6 +4,62 @@ This document is the canonical testing guide for Agent Access Broker. CLI comman
 syntax is documented in `docs/cli.md`; provider behavior is documented in
 `docs/providers.md` and the linked provider-specific references.
 
+## Local PostgreSQL fixtures
+
+For managed-store tests, install PostgreSQL 16 or later with its server
+tools and OpenSSL. Run as an ordinary user with a writable temporary
+directory and loopback networking. The Rust fixtures look for `initdb`,
+`pg_ctl` and `postgres` on `PATH` or in `AGENT_ACCESS_TEST_PG_BIN`. Set
+that variable to the absolute directory containing all three tools.
+If they are already on `PATH`, this checks the version and exercises a
+private server through the real schema checks.
+
+```bash
+export AGENT_ACCESS_TEST_PG_BIN="$(dirname "$(command -v postgres)")"
+"$AGENT_ACCESS_TEST_PG_BIN/postgres" --version
+cargo test --locked -p agent-access-core --lib postgresql::schema::tests::fresh_store_is_explicit_once_and_refuses_a_live_migration -- --exact
+```
+
+For [request snapshots](availability.md#request-snapshots), exercise both
+the live and preloaded paths against private databases. The worker tests
+hold a commit in PostgreSQL, cancel the calling future and verify that
+only an ordered receipt check permits a new publication. Dispatch tests
+hold the live lookup tables while making requests. Other tests disconnect
+the private PostgreSQL server after publishing a snapshot. They exercise
+Microsoft group evidence, native lookups and invocation, delegated access,
+imported HTTP operations and credential changes. The corresponding live
+controls still require PostgreSQL.
+
+```bash
+cargo test --locked -p agent-access-core --lib request_snapshot
+cargo test --locked -p agent-access-core --lib dispatch_tests
+cargo test --locked -p agent-access-core --lib native_snapshot_tests
+cargo test --locked -p agent-access-broker-host --lib snapshot
+cargo test --locked -p agent-access-core --lib postgresql::schema::tests
+```
+
+If available, `pg_config --bindir` can help locate the directory.
+A client-only installation can have `pg_config` without the server
+executables. Each managed fixture owns its temporary server and
+credentials. No installed service, persistent database or login is needed.
+
+The real-Broker portal specs, listener TLS smoke and local demo launchers
+use Python 3 and [the PostgreSQL helper](../scripts/local_postgresql.py).
+It also checks `pg_config --bindir` when the tools are missing from `PATH`.
+Install the `libpq` client library for the portal lookup fault, demo audit
+seeder and release preflight. The fixtures generate a trust root, TLS
+certificate, SCRAM password and deployment UUID. The harness runs
+`store init` with the listener settings used by `serve`, then waits for
+`/v1/readyz`. Mocked API specs can use their static asset servers. Local
+SQLite audit and SQLite import tests still use isolated files.
+
+Core `postgresql::schema::tests` covers explicit initialization, schema and
+ledger drift, constraints, integrity and restricted runtime permissions.
+`postgresql::import::tests` exercises a stopped SQLite source, including
+rejection of unsupported ledgers, uncheckpointed WAL and broken links.
+It verifies that partially imported targets stay ineligible to serve.
+For operator rehearsals use the [database command guide](postgresql-commands.md).
+
 ## Test Taxonomy
 
 The repository uses seven test categories:
@@ -14,7 +70,8 @@ The repository uses seven test categories:
   `#[ignore]`-gated because it sends real signals to isolated child processes.
   It is required separately on Unix and not applicable on non-Unix platforms.
 - The native listener TLS smoke starts a separately built production Broker
-  executable on isolated loopback ports. It requires Node.js and OpenSSL on Unix,
+  executable on isolated loopback ports. It requires Node.js and the
+  [PostgreSQL fixtures](#local-postgresql-fixtures) on Unix,
   uses synthetic certificates, and does not obtain protocol features from Cargo
   test dependencies.
 - The portal Playwright e2e harness is deterministic and local, but it runs
@@ -125,15 +182,12 @@ policy. These tests use synthetic Jira responses.
 
 Username and access-key tests run against the managed store alone
 (`managed_store::account_usernames::tests`, `managed_store::access_keys::tests`).
-They cover migration `040_access_keys` from the previous schema; the two
-modes of a person's name: a name derived at account creation, preserved through
-email edits and mode switches, and set or taken away by
-hand; a local or Microsoft sign-in naming a person in `from_email` mode
-who holds no name
-(`managed_store::tests::microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name`);
-the fill of missing names, including a population larger than one batch in
-which nobody can be named, walked in bounded steps; the first holder keeping
-a name under concurrent creation and across a second connection, collisions
+They cover names derived at account creation, preserved through email edits
+and mode switches, or set and removed manually. Local or Microsoft sign-in
+can assign a missing name in `from_email` mode
+(`managed_store::tests::microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name`).
+Tests cover bounded batches even when nobody can be named, the first holder
+keeping a name under concurrent creation across two connections, collisions
 between a person's name and a service-account ID in either order, reserved
 and listed names, confirmation of one account, and incarnation changes. Token
 tests cover the secret's shape and stored hash, portal and administrator
@@ -143,7 +197,7 @@ configuration, the five-minute last-used interval with a refused write, and
 that no broker-token path accepts an access key, including planted matching
 hashes in live Broker/browser rows and in the static identity map
 (`runtime::access_keys::tests`). Key list tests traverse tied timestamps and
-empty filtered pages, and bound SQLite VM work against a large expired history.
+empty filtered pages, and check bounded work against a large expired history.
 Concurrent portal/administrator mints share the 100-live-key account cap,
 revocation releases a slot, and expired history does not consume it. They also cover a person's paused identity access, both
 reservation lists against service accounts, and refusal of the access-key
@@ -294,8 +348,8 @@ token issued for a person.
 
 Further access key and username cases: in core,
 `managed_store::account_usernames::tests::two_connections_racing_for_one_name_give_it_to_exactly_one_holder`
-opens two stores on one database file, each with its own connection, and
-starts them together, people against people and a person against a service
+runs concurrent transactions against the same PostgreSQL deployment,
+people against people and a person against a service
 account's ID, at creation and by hand;
 `managed_store::access_keys::tests` covers each type a listed key carries
 and whether the key still holds it, the account-level problem that is the
@@ -368,7 +422,7 @@ hash admission survives reload. CLI redirect tests
 use two origins for JSON, upload, and download requests. Gateway caching tests
 combine a real TLS upstream and two Broker tokens with an RFC-aware cache-storage
 fixture. Management tests assert no-store on each token issuance route and
-exercise a real SQLite failure without exposing its diagnostic in HTTP output.
+exercise a real managed-store failure without exposing its diagnostic in HTTP output.
 Snapshot tests confirm prepared operations may finish after revocation while
 fresh requests fail; delegated OAuth/private-resource fences retain separate
 coverage.
@@ -712,6 +766,9 @@ and npm 11.16.0; these pins record reproducible validation, not minimum supporte
 versions. Commands below run locally. An available configured
 [build service](../AGENTS.md#build-service) can wrap the Cargo commands instead.
 
+Set up the [local PostgreSQL fixtures](#local-postgresql-fixtures) before
+running the Rust workspace or real-service browser suite.
+
 Install the tested cargo-nextest version before running the Rust suite:
 
 ```bash
@@ -725,8 +782,9 @@ after one minute and times out after five minutes; the tests' own assertions
 about deadlines and shutdown still apply. Each test gets its own process;
 fixtures retain private directories, ports, and subprocess cleanup.
 
-The Cargo test profile optimizes the `argon2`, `blake2`, and `libsqlite3-sys`
-dependencies. Password tests still use the production Argon2id parameters of
+The development profile optimizes `sha2` so measuring a large debug executable
+stays practical. The test profile also optimizes `argon2`, `blake2` and
+`libsqlite3-sys`. Password tests still use the production Argon2id parameters of
 64 MiB and three passes. SQLite keeps its normal durability and actual-database
 schema and integrity checks, and workspace crates retain debug assertions.
 
@@ -886,10 +944,11 @@ node scripts/verify-listener-tls.mjs \
   --output-dir /absolute/new-or-empty/listener-tls-evidence
 ```
 
-The `--broker` path is required; `--output-dir` is optional. Use a freshly built
-executable from the candidate revision. The harness uses Node.js built-ins and
-the `openssl` executable to create a temporary private CA and server identities;
-it needs no npm packages, external services or live credentials. Its signal
+The `--broker` path is required and `--output-dir` is optional. Use a freshly built
+executable from the candidate revision. The harness uses Node.js built-ins,
+`openssl`, Python 3 and PostgreSQL 16+ server tools to create temporary
+identities and a private database. It needs no npm packages, external services
+or live credentials. Its signal
 tests require Unix and it rejects Windows instead of silently skipping them.
 
 The smoke covers the independent main/gateway HTTP and HTTPS combinations,
@@ -987,8 +1046,19 @@ npm --prefix apps/portal run test:e2e
 The prebuilt broker must include every server change the portal under test
 relies on; use a fresh build when a change touches both.
 
+The session outage cases in `portal.spec.ts` exercise real login and recovery.
+One test temporarily revokes the PostgreSQL role's token update permission
+on its private server. Seven more intercept the outage interval to simulate
+empty and HTML responses with HTTP 502, 503 and 504, and a structured
+Broker 503 error. They check that the browser keeps its original
+cookie, sends the failed change once and retries only the session read when
+the user chooses **Retry**. The simulated responses cover the portal's
+behavior without starting a load balancer or switching between Brokers.
+
 Each real-Broker spec keeps its Broker state in a private `aab-*` directory
-under the OS temporary directory (`TMPDIR`). Teardown stops the Broker and the
+under the OS temporary directory (`TMPDIR`). Treat retained directories as
+sensitive because they include the private database and credential files.
+Teardown stops the Broker, the private PostgreSQL server and the
 spec's fixture servers, then deletes the directory if setup and the spec's tests
 passed. After a failure it keeps the directory, prints the path, and writes the
 Broker's output to its `broker.log` where the spec records that output. If the
@@ -1110,7 +1180,7 @@ They use in-process or stubbed components and require no upstream credentials.
 
 Teams unit tests cover simple/native payloads, size/depth limits, supported URLs,
 exact-origin allowlists, redirects, response/status handling, and safe errors.
-Core resource-attribute tests cover migration, encryption/AAD, atomic rollback,
+Core resource-attribute tests cover PostgreSQL storage, encryption/AAD, atomic rollback,
 version races, disabled-secret readiness, and rewrap. Broker management tests cover
 admin-only reveal, CSRF, no-store, and audit failure before decryption. These tests
 make no live Workflow calls; rendering and final delivery need a separately
@@ -1155,7 +1225,7 @@ and administrator routes, authenticated identity before job proof, and
 verification status and timestamps after upstream denials or invalid proofs.
 
 CloudBees CI coverage includes deterministic provider, policy/config,
-managed-store migration, typed CLI parser/lowering, and an in-process Broker
+managed-store persistence, typed CLI parser/lowering, and an in-process Broker
 smoke with a stubbed controller and the real CLI. The smoke drives artifact,
 console-log, and test-report downloads through typed CLI, JSON send, direct
 HTTP, and stdio MCP, including raw metadata and local output files. It verifies
@@ -1414,12 +1484,11 @@ duplicate, malformed, unknown, wrong-type and invalid mode/list combinations;
 whole-object replacement, omission/defaults, set-reordering no-ops and upserts
 that preserve existing pairs.
 
-Use real schema-033 upgrade fixtures for migration 034. Verify configured-order
-registries, the absent-registry `default`, inactive owners, grants absent, byte
-preservation of all token rows, atomic seed failure, concurrent initializers and
-no reseeding. Retain migration 033 coverage with real schema-032 fixtures for
-false backfill, invalid rows, unrevoked collisions, rollback, previous-binary
-revocation recovery and revoked-collision preservation. Test staged introduction
+For a SQLite import, verify configured-order registries, the absent-registry
+`default`, inactive owners, principals with no grants and preservation of
+token rows. Use a complete source ledger through
+`046_microsoft_membership_lifetime`. Earlier ledgers must fail the source
+check before any transfer. Test staged introduction
 of an explicit registry; retirement must check all principals and, under managed
 identity, disabled as well as active groups. TOML dormant groups must not block
 retirement. Switching back must reject both startup and reload until the
@@ -1580,7 +1649,7 @@ These tests do not validate deployment mounts or a production OS-account setup.
 
 Trusted username acceptance is Broker standalone coverage using controlled callers:
 exercise direct and relayed aggregate/service MCP, strict field parsing and route
-rejection, binding and shared-gate administration, migration preservation, and
+rejection, binding and shared-gate administration, import preservation, and
 session/final-admission races. Include username operation without inventory,
 fingerprint and ordinary-token regressions, all MCP trailer rejection, stale
 session pruning at the cap, and completion of already admitted work. Path-control
@@ -1630,8 +1699,8 @@ username notice starts with the first recorded release. The Microsoft enrollment
 Playwright fixture covers the notice on portal entry and after affected keys are gone.
 
 Microsoft precreation tests use these same deterministic fixtures. Core
-`managed_store/microsoft_enrollment_tests.rs` covers the `035` to `036` upgrade
-without email/group backfill, canonical matching, CRUD/version conflicts,
+`managed_store/microsoft_enrollment_tests.rs` covers canonical matching,
+CRUD/version conflicts,
 disabled reservations, atomic creation and login rollback, preserved account
 state, display-name refresh, initial-group assignment and competing identities.
 `group_auto_enrollment_tests.rs` covers the first-Microsoft-sign-in rule for
@@ -1646,8 +1715,8 @@ after completion-audit failure. The API test
 `principal_creation_id_contract_projects_into_catalog_openapi_and_send` checks
 the same conditional input contract across all three projections.
 Application access is covered at four levels. Core
-`managed_store/application_access_tests.rs` exercises migration 037 from the
-previous schema, the request, code, refresh and revocation transactions, the
+`managed_store/application_access_tests.rs` exercises the request, code,
+refresh and revocation transactions, the
 settings version, the principal-disable trigger, idle expiry, the live-token
 bound, retention and that no raw secret reaches the database or `Debug`
 output; `lib_tests.rs` covers `[applications]` validation and client-secret
@@ -1705,13 +1774,9 @@ query, application and Broker settings. `tests/mcp/trusted_user.rs` checks
 the distinct defaults for a relayed application token and forwarded
 identities.
 
-Core `managed_store/application_access_tests.rs` covers migration 041.
-`managed_store/application_grants_tests.rs` upgrades a migration-041 store
-with live credentials, a restricted access and an outstanding first exchange.
-It also checks re-approval, immutable credential links and grant checks in
-status and key resolution alongside normal Broker-token admission. Its
-migration 043 case preserves existing grant client bindings and pending
-exchanges.
+Core `managed_store/application_grants_tests.rs` checks re-approval,
+immutable credential links and grant checks in status and key resolution
+alongside normal Broker-token admission.
 `managed_store/application_access_key_tests.rs` covers both resource choices,
 mint ordering, fixed expiry and dynamic type deadlines,
 independent key caps under concurrent inserts, lifecycle and retention,
@@ -1794,10 +1859,7 @@ the finite bounds and `"never"`. Core store tests cover the last-quarter
 renewal point over several periods, the distinction between overage and a
 complete list without expiry, and deadlines across mode changes and restarts.
 Core store tests
-(`managed_store/oidc_membership_renewal_tests.rs`) upgrade a `030` store to
-`031` with rows unchanged, reject prior-schema and validator drift (including
-the `030` group setting and the `029` identity-token invariant) and keep the
-old schema after a failed migration, and decrypt a frozen golden renewal record
+(`managed_store/oidc_membership_renewal_tests.rs`) decrypt a frozen golden renewal record
 whose every bound column fails readiness when tampered with; never regenerate
 it. They also cover sign-in recording (token or `not_issued`, keeping the
 attempt interval, and a JIT account's record committed or rolled back with its
@@ -1825,12 +1887,9 @@ rechecks identity after a wait; supersedes renewals on sign-in, reload and
 unlink; keeps a renewal running past the request's wait; covers cancellation,
 graceful drain and forced shutdown reporting; asserts with sentinel values that
 logs and audit never carry tokens or Microsoft's error text; and applies group
-changes Microsoft reports. `src/tests/state_lock_lifetime.rs` covers each
-entry point that runs a blocking managed-store write: token-store,
-managed-policy, current-policy, import, management, and the snapshot store call
-that local password, browser-session and OIDC flow writes use. Each write keeps
-its snapshot's state locks after runtime shutdown drops its owner; the snapshot
-store call keeps them even after a reload has published a replacement. Portal Vitest tests (`unit/microsoft-membership.test.ts`) cover the
+changes Microsoft reports. `src/tests/state_lock_lifetime.rs` cancels the
+waiting task while each managed operation is in progress and checks that
+only the operation's completion releases its local state locks. Portal Vitest tests (`unit/microsoft-membership.test.ts`) cover the
 administrator status line and the person's own Account line for every renewal
 state, missing credentials and nullable deadlines. The mocked Playwright
 Account test in `tests/local-sign-in.spec.ts` checks the upgrade reminder at
@@ -1858,8 +1917,7 @@ databases and files:
   probe (`sqlite_support/lock_probe.rs`) re-runs the test binary to read SQLite's
   `-shm` dead-man-switch and database shared locks with `fcntl(F_GETLK)` from
   another process, proving that startup, reload admission beside a live
-  generation, and recovery's permission repair keep them; the same probe covers
-  managed-store startup and reload opens and `restrict_sqlite_files`. An online
+  generation, and recovery's permission repair keep them. An online
   backup from another process while the writer appends leaves the live database
   intact and every acknowledged record in a later backup. Fault
   injection (a test-only commit-failure hook and `max_page_count` for a full
@@ -2791,7 +2849,7 @@ Portal browser coverage exercises the normalize-then-save flow, stale-response a
 version protection, standalone space-key/all editing and saved-identity edits.
 Browser URL tests additionally cover saving the original content link, correcting
 or clearing it without changing identity or coverage, and rejecting a different
-target. Core and real management-route tests cover migration 039, persistence,
+target. Core and real management-route tests cover persistence,
 version conflicts, unchanged metadata on rejection and omission of URL/title
 values from audit snapshots. CLI tests verify set, preserve and clear request
 bodies. These are offline checks; no saved-link test verifies a live redirect.
@@ -3110,8 +3168,7 @@ and is revoked), late successors that two managers on one store deliver after
 the other presumed the refresh lost or finished its revocation, a dead
 process's refresh attempt, replacing consent, principal disablement, changed or
 disabled registrations, and dialects that report `not_requested`.
-`managed_store::oauth_revocation::tests` cover migration `028` from a schema-027
-store with its ledger row and structural validator, key readiness, the
+`managed_store::oauth_revocation::tests` cover key readiness, the
 used-key inventory and rewrap, and the frozen golden revocation record.
 
 `cargo test -p agent-access-gitlab --lib access::` covers GitLab REST with
@@ -3318,7 +3375,7 @@ real CLI upload command and Broker with only the API endpoint allowlisted. It
 checks exact-byte filename/length/digest receipts, Basic/form calls through
 CLI and HTTP/stdio MCP, rejected malformed/duplicate/oversized replacements,
 changed-action quarantine, stale acceptance, and retained-source discovery after
-restart and deletion of the caller's file. Core storage tests cover migration,
+restart and deletion of the caller's file. Core storage tests cover PostgreSQL
 transaction rollback, stale preparation, source retention and empty-draft source
 changes; host router tests cover administrator/CSRF admission and request caps.
 

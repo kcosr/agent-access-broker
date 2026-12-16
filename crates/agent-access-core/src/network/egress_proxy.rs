@@ -29,6 +29,22 @@ pub struct EgressProxyEnvironment {
 }
 
 impl EgressProxyEnvironment {
+    /// Compare effective selections after precedence and parsing. Neither
+    /// raw environment strings nor proxy credentials leave this module.
+    pub(crate) fn deployment_routes(&self) -> serde_json::Value {
+        let route = |target: &ProxyTarget| {
+            serde_json::json!({
+                "origin": target.sanitized_origin(),
+                "authenticated": target.credentials.is_some(),
+            })
+        };
+        serde_json::json!({
+            "http": self.http_proxy.as_ref().map(route),
+            "https": self.https_proxy.as_ref().map(route),
+            "bypass": self.no_proxy_entries(),
+        })
+    }
+
     pub fn from_process_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|name| match std::env::var(name) {
             Ok(value) => Ok(Some(value)),

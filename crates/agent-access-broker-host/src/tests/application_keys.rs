@@ -28,6 +28,7 @@ async fn key_apps() -> Apps {
     let store = apps.store();
     store
         .set_account_username("alice", "alice", "admin")
+        .await
         .unwrap()
         .unwrap();
     super::super::access_key_resolve::allow_access_key_types(
@@ -35,7 +36,8 @@ async fn key_apps() -> Apps {
         &apps.fixture.state.current().runtime,
         "alice",
         &["inference"],
-    );
+    )
+    .await;
     apps
 }
 
@@ -71,6 +73,7 @@ async fn consent_lists_current_registered_types_without_gating_on_key_standing()
             &agent_access_core::AccountUsernameSetting::ManualNone,
             "admin",
         )
+        .await
         .unwrap()
         .unwrap();
     let (status, body) = apps.inspect(&request).await;
@@ -199,14 +202,19 @@ async fn removing_a_confidential_sign_in_revokes_its_application_key_as_well() {
     );
 
     assert_eq!(introspect(&apps, key).await, json!({"active": false}));
-    let key_revoked = rusqlite::Connection::open(&apps.fixture.store_path)
-        .unwrap()
-        .query_row(
-            "SELECT revoked_at IS NOT NULL FROM access_keys WHERE application_grant_id = ?1",
-            [grant_id],
-            |row| row.get::<_, bool>(0),
+    let key_revoked = apps
+        .fixture
+        .database
+        .store()
+        .pg_client()
+        .await
+        .query_one(
+            "SELECT revoked_at IS NOT NULL FROM access_keys WHERE application_grant_id = $1",
+            &[&grant_id],
         )
-        .unwrap();
+        .await
+        .unwrap()
+        .get::<_, bool>(0);
     assert!(key_revoked);
     assert_eq!(
         apps.invoke(connected["access_token"].as_str().unwrap())
@@ -263,31 +271,34 @@ async fn key_mint_standing_and_type_refusals_are_distinct_from_a_disabled_person
     let connected = apps.connect().await;
     let refresh = connected["refresh_token"].as_str().unwrap();
     let store = apps.store();
-    let version = store.identity_access("alice").unwrap().version;
+    let version = store.identity_access("alice").await.unwrap().version;
     store
         .set_identity_access_paused("alice", true, version, "admin")
+        .await
         .unwrap();
     assert_eq!(
         mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await,
         (StatusCode::BAD_REQUEST, json!({"error": "access_denied"}))
     );
     assert_eq!(apps.refresh(refresh).await.0, StatusCode::OK);
-    store.set_principal_enabled("alice", false).unwrap();
+    store.set_principal_enabled("alice", false).await.unwrap();
     assert_eq!(
         mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await,
         (StatusCode::BAD_REQUEST, json!({"error": "invalid_grant"}))
     );
-    store.set_principal_enabled("alice", true).unwrap();
-    let version = store.identity_access("alice").unwrap().version;
+    store.set_principal_enabled("alice", true).await.unwrap();
+    let version = store.identity_access("alice").await.unwrap().version;
     store
         .set_identity_access_paused("alice", false, version, "admin")
+        .await
         .unwrap();
     super::super::access_key_resolve::allow_access_key_types(
         &store,
         &apps.fixture.state.current().runtime,
         "alice",
         &[],
-    );
+    )
+    .await;
     assert_eq!(
         mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await,
         (StatusCode::BAD_REQUEST, json!({"error": "access_denied"}))
@@ -321,6 +332,7 @@ async fn every_username_and_group_standing_refusal_leaves_the_connection_usable(
                         &agent_access_core::AccountUsernameSetting::ManualNone,
                         "admin",
                     )
+                    .await
                     .unwrap()
                     .unwrap();
             }
@@ -350,13 +362,14 @@ async fn every_username_and_group_standing_refusal_leaves_the_connection_usable(
                             },
                             &contexts,
                         )
+                        .await
                         .unwrap();
-                    store.add_group("alice", &group_id, "admin").unwrap();
+                    store.add_group("alice", &group_id, "admin").await.unwrap();
                 }
             }
             _ => unreachable!(),
         }
-        let db = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
+        let db = apps.fixture.database.store().pg_client().await;
         for resource in [
             APPLICATION_ACCESS_KEY_RESOURCE,
             APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE,
@@ -367,8 +380,10 @@ async fn every_username_and_group_standing_refusal_leaves_the_connection_usable(
                 "{standing}"
             );
             let count: i64 = db
-                .query_row("SELECT count(*) FROM access_keys", [], |row| row.get(0))
-                .unwrap();
+                .query_one("SELECT count(*) FROM access_keys", &[])
+                .await
+                .unwrap()
+                .get(0);
             assert_eq!(count, 0, "{standing}");
         }
         // Neither refusal consumes the refresh grant or ends its connection.
@@ -378,7 +393,7 @@ async fn every_username_and_group_standing_refusal_leaves_the_connection_usable(
         assert_eq!(status, StatusCode::OK, "{standing}: {body}");
         assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 2);
         if standing == "groups" {
-            store.remove_group("alice", "group-256").unwrap();
+            store.remove_group("alice", "group-256").await.unwrap();
             assert_eq!(
                 mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE)
                     .await
@@ -394,16 +409,16 @@ async fn a_failed_key_mint_audit_keeps_one_committed_key_and_withholds_its_secre
     let apps = key_apps().await;
     let connected = apps.connect().await;
     let refresh = connected["refresh_token"].as_str().unwrap();
-    let db = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
-    let key_ids = || {
-        db.prepare("SELECT key_id FROM access_keys ORDER BY key_id")
+    let db = apps.fixture.database.store().pg_client().await;
+    let key_ids = async || {
+        db.query("SELECT key_id FROM access_keys ORDER BY key_id", &[])
+            .await
             .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
     };
-    assert!(key_ids().is_empty());
+    assert!(key_ids().await.is_empty());
     let audit = rusqlite::Connection::open(&apps.fixture.audit_path).unwrap();
     audit
         .execute_batch(
@@ -416,7 +431,7 @@ async fn a_failed_key_mint_audit_keeps_one_committed_key_and_withholds_its_secre
         mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body, json!({"error": "server_error"}));
-    let committed = key_ids();
+    let committed = key_ids().await;
     assert_eq!(committed.len(), 1);
     audit
         .execute_batch("DROP TRIGGER fail_application_key_audit")
@@ -429,7 +444,7 @@ async fn a_failed_key_mint_audit_keeps_one_committed_key_and_withholds_its_secre
     assert!(agent_access_core::is_access_key(
         body["access_token"].as_str().unwrap()
     ));
-    let current = key_ids();
+    let current = key_ids().await;
     assert_eq!(current.len(), 2);
     assert!(current.contains(&committed[0]));
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 3);
@@ -464,6 +479,7 @@ async fn full_key_cap_is_429_token_limit_and_broker_refresh_still_works() {
                     },
                 },
             )
+            .await
             .unwrap()
             .unwrap();
     }
@@ -558,6 +574,7 @@ async fn registration_type_validation_rejects_reload_without_changing_live_keys(
             snapshot
                 .runtime
                 .resolve_access_key(key)
+                .await
                 .unwrap()
                 .is_active()
         );
@@ -565,65 +582,87 @@ async fn registration_type_validation_rejects_reload_without_changing_live_keys(
 }
 
 #[tokio::test]
-async fn keys_follow_published_registration_even_when_reconciliation_fails() {
-    for remove in [false, true] {
-        let apps = key_apps().await;
-        let connected = apps.connect().await;
-        let (_, minted) = mint_key(
-            &apps,
-            connected["refresh_token"].as_str().unwrap(),
-            APPLICATION_ACCESS_KEY_RESOURCE,
-        )
-        .await;
-        let key = minted["access_token"].as_str().unwrap();
-        let mut config = apps.config.clone();
-        if remove {
-            config.applications.clear();
-        } else {
-            config.applications.get_mut(APP).unwrap().connect = ApplicationConnectLevel::None;
-        }
-        let barrier = hold_reconciliation(&apps);
-        stage_config(&apps, &config);
-        let writer = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
-        let (outcome, ()) = tokio::join!(apps.fixture._broker.running().reload(), async {
-            barrier.reached.notified().await;
-            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-            barrier.release();
-        });
-        writer.execute_batch("ROLLBACK").unwrap();
-        let outcome = outcome.unwrap();
-        assert!(outcome.is_success(), "{outcome:?}");
-        assert_eq!(
-            outcome.result()["applicationTokens"],
-            json!({"status": "failed"})
-        );
-        let answer = serde_json::to_value(
-            apps.fixture
-                .state
-                .current()
-                .runtime
-                .resolve_access_key(key)
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(answer["active"], false);
-        assert_eq!(answer["reason"], "no_access_key_type");
-        let revoked: i64 = writer
-            .query_row(
-                "SELECT count(*) FROM access_keys WHERE revoked_at IS NOT NULL",
-                [],
-                |row| row.get(0),
+async fn keys_can_only_follow_a_registration_after_reconciliation() {
+    for fail in [false, true] {
+        for remove in [false, true] {
+            let apps = key_apps().await;
+            let connected = apps.connect().await;
+            let (_, minted) = mint_key(
+                &apps,
+                connected["refresh_token"].as_str().unwrap(),
+                APPLICATION_ACCESS_KEY_RESOURCE,
             )
-            .unwrap();
-        assert_eq!(revoked, 0);
-        let outcome = apps.fixture._broker.running().reload().await.unwrap();
-        assert!(outcome.is_success(), "{outcome:?}");
-        assert_eq!(
-            outcome.result()["applicationTokens"]["applications"][0]["revokedTokens"],
-            2
-        );
-        let audit = application_audit(&apps, "applications.tokens.reconciled");
-        assert_eq!(audit.last().unwrap()["revokedTokens"], 2);
+            .await;
+            let key = minted["access_token"].as_str().unwrap();
+            let mut config = apps.config.clone();
+            if remove {
+                config.applications.clear();
+            } else {
+                config.applications.get_mut(APP).unwrap().connect = ApplicationConnectLevel::None;
+            }
+            let generation = apps.fixture.state.current().generation;
+            stage_config(&apps, &config);
+            if fail {
+                let barrier = hold_reconciliation(&apps);
+                let writer = apps.fixture.database.store().pg_client().await;
+                let (outcome, ()) = tokio::join!(apps.fixture._broker.running().reload(), async {
+                    barrier.reached.notified().await;
+                    writer
+                        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(1094795856, 1)")
+                        .await
+                        .unwrap();
+                    barrier.release();
+                });
+                writer.batch_execute("ROLLBACK").await.unwrap();
+                let outcome = outcome.unwrap();
+                assert!(!outcome.is_success(), "{outcome:?}");
+                assert_eq!(outcome.reason_code(), Some("config_admission_failed"));
+                assert!(
+                    outcome
+                        .message()
+                        .unwrap()
+                        .contains("deployment reconciliation pending")
+                );
+                let snapshot = apps.fixture.state.current();
+                assert_eq!(snapshot.generation, generation);
+                assert!(apps.fixture.database.store().term().admit().is_err());
+                assert!(snapshot.runtime.resolve_access_key(key).await.is_err());
+                assert!(!format!("{outcome:?}").contains(key));
+                let audit = application_audit(&apps, "applications.tokens.reconciled");
+                assert_eq!(audit.last().unwrap()["reason"], "reconciliation_failed");
+                // The new approval requires fresh activation. The failed transaction
+                // neither published the new registration nor partially revoked keys.
+                let revoked: i64 = writer
+                    .query_one(
+                        "SELECT count(*) FROM access_keys WHERE revoked_at IS NOT NULL",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                assert_eq!(revoked, 0);
+                continue;
+            }
+            let outcome = apps.fixture._broker.running().reload().await.unwrap();
+            assert!(outcome.is_success(), "{outcome:?}");
+            assert_eq!(
+                outcome.result()["applicationTokens"]["applications"][0]["revokedTokens"],
+                2
+            );
+            let audit = application_audit(&apps, "applications.tokens.reconciled");
+            assert_eq!(audit.last().unwrap()["revokedTokens"], 2);
+            assert!(
+                !apps
+                    .fixture
+                    .state
+                    .current()
+                    .runtime
+                    .resolve_access_key(key)
+                    .await
+                    .unwrap()
+                    .is_active()
+            );
+        }
     }
 }
 
@@ -651,7 +690,7 @@ async fn introspection_reports_only_current_client_owned_status_and_writes_no_us
     let broker = connected["access_token"].as_str().unwrap();
     let count_audits = || read_audit_records(&apps.fixture.audit_path).len();
     let before = count_audits();
-    let access = apps.store().list_application_access("alice").unwrap();
+    let access = apps.store().list_application_access("alice").await.unwrap();
     for (token, token_use) in [(key, "access_key"), (broker, "broker")] {
         let body = introspect(&apps, token).await;
         assert_eq!(body.as_object().unwrap().len(), 3);
@@ -663,28 +702,35 @@ async fn introspection_reports_only_current_client_owned_status_and_writes_no_us
         assert_eq!(introspect(&apps, token).await, json!({"active": false}));
     }
     assert_eq!(
-        apps.store().list_application_access("alice").unwrap(),
+        apps.store().list_application_access("alice").await.unwrap(),
         access
     );
-    let used: i64 = rusqlite::Connection::open(&apps.fixture.store_path)
-        .unwrap()
-        .query_row(
+    let used: i64 = apps
+        .fixture
+        .database
+        .store()
+        .pg_client()
+        .await
+        .query_one(
             "SELECT count(*) FROM access_keys WHERE last_used_at IS NOT NULL",
-            [],
-            |row| row.get(0),
+            &[],
         )
-        .unwrap();
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(used, 0);
     assert_eq!(count_audits(), before);
-    let version = apps.store().identity_access("alice").unwrap().version;
+    let version = apps.store().identity_access("alice").await.unwrap().version;
     apps.store()
         .set_identity_access_paused("alice", true, version, "admin")
+        .await
         .unwrap();
     assert_eq!(introspect(&apps, key).await, json!({"active": false}));
     assert_eq!(introspect(&apps, broker).await["active"], true);
-    let version = apps.store().identity_access("alice").unwrap().version;
+    let version = apps.store().identity_access("alice").await.unwrap().version;
     apps.store()
         .set_identity_access_paused("alice", false, version, "admin")
+        .await
         .unwrap();
     assert_eq!(introspect(&apps, key).await["active"], true);
     assert_eq!(apps.revoke(key).await, StatusCode::OK);
@@ -772,11 +818,12 @@ async fn introspection_returns_unavailable_when_the_store_cannot_read_the_token(
     let apps = key_apps().await;
     let connected = apps.connect().await;
     // A malformed persisted scope makes the ordinary stored-token reader fail.
-    let db = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
+    let db = apps.fixture.database.store().pg_client().await;
     db.execute(
         "UPDATE broker_tokens SET scopes_json = 'invalid' WHERE application_access_id IS NOT NULL",
-        [],
+        &[],
     )
+    .await
     .unwrap();
     let (status, headers, body) = apps
         .form(

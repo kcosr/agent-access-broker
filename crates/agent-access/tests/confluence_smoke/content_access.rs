@@ -2,6 +2,7 @@
 //! mixed tree. These tests establish transport enforcement, not live Cloud shapes.
 use super::search_access::{self as access, GrantShape, Tokens};
 use super::*;
+use crate::managed_fixture::ManagedBroker;
 use serde_json::{Value, json};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path_regex};
 
@@ -35,7 +36,7 @@ async fn start_with_content_resource(
     let mut document: toml::Value =
         toml::from_str(&confluence_document(application.directory(), ACTIONS)).unwrap();
     let lookup = document["credentials"]["lookup"].clone();
-    let tokens = access::configure(
+    let (pg, tokens) = access::configure(
         &application,
         &mut document,
         "confluence",
@@ -43,7 +44,8 @@ async fn start_with_content_resource(
         ["ENG", "OPS"],
         ACTIONS,
         GrantShape::Finite,
-    );
+    )
+    .await;
     // The issued tokens retain live resource references. Change the first
     // reference into a folder ceiling, while the grant can remain space-wide.
     document["policy"]["resources"][0]["resource_type"] = "confluence_content".into();
@@ -88,7 +90,7 @@ async fn start_with_content_resource(
         .push(format!("{}/**", server.uri()));
     let gateway = server.uri();
     let broker = application
-        .config_document(toml::to_string(&document).unwrap())
+        .managed_document(&pg, toml::to_string(&document).unwrap())
         .provider_fixture(
             "confluence",
             ProviderFixture::factory(move |context| {

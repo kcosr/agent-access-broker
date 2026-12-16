@@ -86,6 +86,7 @@ async fn export_scope_is_explicit_and_point_generation_covers_all_outcomes() {
         resolver
             .store
             .access_key(&resolver.alice.record.key_id)
+            .await
             .unwrap()
             .unwrap()
             .last_used_at
@@ -94,6 +95,7 @@ async fn export_scope_is_explicit_and_point_generation_covers_all_outcomes() {
     resolver
         .store
         .revoke_access_key(&resolver.robot.record.key_id, None, "admin")
+        .await
         .unwrap();
     for (key, active) in [
         (&resolver.alice.key[..], true),

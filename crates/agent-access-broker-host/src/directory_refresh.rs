@@ -28,6 +28,10 @@ pub(crate) struct DirectoryWorker {
     restart: AtomicBool,
     #[cfg(test)]
     pub(crate) pass_finished: Notify,
+    #[cfg(test)]
+    calendar: Mutex<Option<(Instant, Option<Duration>)>>,
+    #[cfg(test)]
+    waiting: Notify,
     sequence: Mutex<(u64, i64)>,
 }
 
@@ -44,15 +48,63 @@ fn provider(snapshot: &RuntimeSnapshot) -> Option<&Arc<MicrosoftOidcProviderRunt
 }
 
 impl DirectoryWorker {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some((now, _)) = *self.calendar.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
+    }
+
+    // Control only this timer. Advancing Tokio's clock by an hour would
+    // also expire the real PostgreSQL owner's lease and pending network I/O.
+    #[cfg(test)]
+    pub(crate) fn pause_timer(&self) {
+        *self.calendar.lock().unwrap() = Some((Instant::now(), None));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn advance_timer(&self, expected_delay: Duration, advance: Duration) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting = self.waiting.notified();
+                {
+                    let mut calendar = self.calendar.lock().unwrap();
+                    let (now, pending) = calendar.as_mut().expect("directory timer not paused");
+                    if let Some(delay) = pending.take() {
+                        assert_eq!(delay, expected_delay);
+                        *now += advance;
+                        self.wake.notify_one();
+                        return;
+                    }
+                }
+                waiting.await;
+            }
+        })
+        .await
+        .expect("directory timer did not wait for its next pass");
+    }
+
     // Seed from the database before issuing the generation's first ticket.
-    pub(crate) fn next_sequence(
+    pub(crate) async fn next_sequence(
         &self,
         store: &ManagedStore,
         generation: u64,
     ) -> Result<i64, ManagedStoreError> {
+        // Never suspend with the process cursor locked. Another refresh
+        // may finish seeding this generation while storage is being read.
+        let needs_seed = self.sequence.lock().unwrap().0 != generation;
+        let floor = if needs_seed {
+            Some(store.directory_sequence_max().await?)
+        } else {
+            None
+        };
         let mut cursor = self.sequence.lock().unwrap();
-        if cursor.0 != generation {
-            cursor.1 = cursor.1.max(store.directory_sequence_max()?);
+        if generation < cursor.0 {
+            return Err(ManagedStoreError::VersionConflict);
+        }
+        if let Some(floor) = floor {
+            cursor.1 = cursor.1.max(floor);
             cursor.0 = generation;
         }
         cursor.1 = cursor.1.checked_add(1).ok_or_else(|| {
@@ -83,11 +135,13 @@ impl DirectoryWorker {
         let Some(mut task) = self.task.lock().unwrap().take() else {
             return true;
         };
-        if tokio::time::timeout(timeout, &mut task).await.is_err() {
-            task.abort();
-            return false;
+        match tokio::time::timeout(timeout, &mut task).await {
+            Ok(result) => result.is_ok(),
+            Err(_) => {
+                task.abort();
+                false
+            }
         }
-        true
     }
 }
 
@@ -114,7 +168,7 @@ async fn run(state: Weak<ReloadableState>, wake: Arc<Notify>, stop: Cancellation
         }
         let idle = if let Some(p) = provider(&snapshot) {
             let interval = Duration::from_secs(p.config().directory_refresh_interval_seconds());
-            let now = Instant::now();
+            let now = active.directory_refresh.now();
             let due = last.map_or(now, |(at, outcome)| {
                 if outcome == RefreshOutcome::MicrosoftUnavailable {
                     at + interval.min(Duration::from_secs(300))
@@ -125,7 +179,7 @@ async fn run(state: Weak<ReloadableState>, wake: Arc<Notify>, stop: Cancellation
             if due <= now {
                 let outcome = tokio::select! {
                     () = stop.cancelled() => return,
-                    outcome = refresh_accounts(&active, snapshot.clone()) => outcome,
+                    outcome = snapshot.worker_pass(refresh_accounts(&active, snapshot.clone())) => outcome.unwrap_or(RefreshOutcome::SnapshotChanged),
                 };
                 last = match outcome {
                     RefreshOutcome::SnapshotChanged
@@ -133,12 +187,22 @@ async fn run(state: Weak<ReloadableState>, wake: Arc<Notify>, stop: Cancellation
                     {
                         None
                     }
-                    RefreshOutcome::MicrosoftUnavailable => Some((Instant::now(), outcome)),
+                    RefreshOutcome::MicrosoftUnavailable => {
+                        Some((active.directory_refresh.now(), outcome))
+                    }
                     _ => Some((now, outcome)),
                 };
                 #[cfg(test)]
                 active.directory_refresh.pass_finished.notify_one();
                 continue;
+            }
+            #[cfg(test)]
+            if let Some((clock, pending)) =
+                active.directory_refresh.calendar.lock().unwrap().as_mut()
+                && *clock == now
+            {
+                *pending = Some(due - now);
+                active.directory_refresh.waiting.notify_one();
             }
             due - now
         } else {
@@ -185,11 +249,11 @@ pub(crate) async fn read_mappings(
     // read. Only the tenant-wide timer stops on an application-token failure.
     let timer = group.is_none();
     let mappings = snapshot
-        .managed_store_call(move |store| {
+        .managed_store_call(move |store| async move {
             if let Some(id) = group.as_ref() {
-                store.group(id)?;
+                store.group(id).await?;
             }
-            store.directory_mappings(group.as_deref(), true)
+            store.directory_mappings(group.as_deref(), true).await
         })
         .await?;
     let mut reads = Vec::new();
@@ -203,11 +267,11 @@ pub(crate) async fn read_mappings(
         let generation = snapshot.generation;
         let binding_id = mapping.binding_id.clone();
         let ticket = state
-            .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+            .token_store_call_from_snapshot(snapshot.clone(), move |runtime| async move {
                 let store = runtime
                     .managed_store()
                     .ok_or(ManagedStoreError::VersionConflict)?;
-                match store.external_group_binding(&binding_id) {
+                match store.external_group_binding(&binding_id).await {
                     Ok(binding) if binding.status == "active" => (),
                     Ok(_) | Err(ManagedStoreError::ExternalGroupBindingNotFound) => {
                         return Ok(None);
@@ -215,7 +279,10 @@ pub(crate) async fn read_mappings(
                     Err(error) => return Err(error),
                 }
                 Ok(Some((
-                    serving.directory_refresh.next_sequence(store, generation)?,
+                    serving
+                        .directory_refresh
+                        .next_sequence(store, generation)
+                        .await?,
                     clock.now().to_rfc3339_opts(SecondsFormat::Secs, true),
                 )))
             })
@@ -341,11 +408,11 @@ async fn commit_mappings(
     let state = state.clone();
     let snapshot = snapshot.clone();
     let lease = state.application_owners.register();
-    tokio::spawn(
+    crate::state::spawn_with_permit(
         async move {
             let _lease = lease;
             let (applied, reads) = state
-                .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+                .token_store_call_from_snapshot(snapshot.clone(), move |runtime| async move {
                     let applied = runtime
                         .managed_store()
                         .ok_or(ManagedStoreError::VersionConflict)?
@@ -354,7 +421,8 @@ async fn commit_mappings(
                             &pass.reads,
                             &disputed,
                             &clock.now().to_rfc3339_opts(SecondsFormat::Secs, true),
-                        )?;
+                        )
+                        .await?;
                     Ok((applied, pass.reads))
                 })
                 .await?;
@@ -411,12 +479,13 @@ async fn refresh_accounts_inner(
     let generation = provider.provider_generation();
     let clock = provider.clock_arc();
     let (start, accounts) = match state
-        .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+        .token_store_call_from_snapshot(snapshot.clone(), move |runtime| async move {
             let start = clock.now().to_rfc3339_opts(SecondsFormat::Secs, true);
             let accounts = runtime
                 .managed_store()
                 .ok_or(ManagedStoreError::VersionConflict)?
-                .microsoft_directory_accounts(generation, &start)?;
+                .microsoft_directory_accounts(generation, &start)
+                .await?;
             Ok((start, accounts))
         })
         .await
@@ -527,7 +596,9 @@ async fn refresh_accounts_inner(
                         && !disputed
                         && allow_by_id.load(Ordering::Relaxed) =>
                     {
-                        Some(provider.directory_user(&account.object_id).await)
+                        provider
+                            .buffered_directory_user(&account.object_id, allow_by_id)
+                            .await
                     }
                     other => other,
                 };
@@ -581,7 +652,7 @@ async fn refresh_accounts_inner(
         let snapshot = snapshot.clone();
         let start = start.clone();
         let principal_id = account.principal_id.clone();
-        let owner = tokio::spawn(
+        let owner = crate::state::spawn_with_permit(
             async move {
                 let _lease = lease;
                 apply_and_audit(&state, &snapshot, generation, account, user, start, by_id).await
@@ -624,7 +695,7 @@ async fn apply_and_audit(
 ) -> Result<(), ManagedStoreError> {
     let principal_id = account.principal_id.clone();
     let change = state
-        .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+        .token_store_call_from_snapshot(snapshot.clone(), move |runtime| async move {
             runtime
                 .managed_store()
                 .ok_or(ManagedStoreError::VersionConflict)?
@@ -635,6 +706,7 @@ async fn apply_and_audit(
                     &start,
                     by_id,
                 )
+                .await
         })
         .await?;
     if let Some(change) = change {

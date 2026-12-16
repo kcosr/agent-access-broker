@@ -126,6 +126,14 @@ impl TeamsConfig {
 }
 
 impl BackendConfig for TeamsConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            allowed_upstream_hosts,
+            egress_proxy: _,
+        } = self;
+        serde_json::json!({"allowed_upstream_hosts": allowed_upstream_hosts})
+    }
+
     fn kind(&self) -> &'static str {
         "teams"
     }
@@ -263,6 +271,9 @@ impl NotificationTransport for HttpTransport {
             // reqwest's error string can contain the entire signed URL.
             match error {
                 // Nothing reached the Workflow, so repeating the send is safe.
+                UpstreamError::Authorization(failure) => {
+                    failure.with_mutation_receipt(MutationReceipt::not_applied())
+                }
                 UpstreamError::NotSent { .. } | UpstreamError::NotAllowed => {
                     ProviderError::error(error.reason_code(), "Teams notification request was not sent")
                         .with_mutation_receipt(MutationReceipt::not_applied())

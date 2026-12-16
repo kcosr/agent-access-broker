@@ -1,11 +1,13 @@
 //! Real Git smart-HTTP regression coverage. Requires `git` (including http-backend)
 //! and `ssh-keygen` for an isolated signed-tag fixture.
 //! All repositories, credentials, configuration, listeners, and TLS trust are test-owned.
+#[path = "support/postgresql.rs"]
+mod postgresql;
 use agent_access_broker_host::test_support::IsolatedBroker;
 use agent_access_broker_host::{AssemblyIdentity, BrokerComposition};
 use agent_access_core::{
-    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig, ManagedStore,
-    ManagedStoreConfig, ManagedStoreOpenMode, PrincipalRole, PrincipalWriteRequest,
+    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
+    PrincipalRole, PrincipalWriteRequest, postgresql::test_support::ManagedFixture,
 };
 use base64::{
     Engine as _,
@@ -115,7 +117,8 @@ async fn git_http_gateway_child() {
     git(&other_repo, &["config", "http.receivepack", "true"]);
 
     let origin = GitOrigin::start(root);
-    let (config_path, tokens) = broker_config(root, origin.address);
+    let database = ManagedFixture::new().await;
+    let (config_path, tokens) = broker_config(root, origin.address, &database).await;
     let token = &tokens.push_only;
     let read_only_token = &tokens.read_only;
     // A downstream assembly explicitly selects the Git gateway module and
@@ -129,6 +132,7 @@ async fn git_http_gateway_child() {
     )
     .unwrap()
     .config_path(config_path)
+    .with_managed_fixture(database.handle())
     .gateway_listener()
     .expect("loopback gateway listener")
     .start()
@@ -808,7 +812,11 @@ fn assert_missing_ref(repo: &Path, reference: &str) {
     );
 }
 
-fn broker_config(root: &Path, origin: SocketAddr) -> (PathBuf, TestTokens) {
+async fn broker_config(
+    root: &Path,
+    origin: SocketAddr,
+    database: &ManagedFixture,
+) -> (PathBuf, TestTokens) {
     for (name, value) in [
         ("hash-key", URL_SAFE_NO_PAD.encode([17_u8; 32])),
         ("encryption-key", URL_SAFE_NO_PAD.encode([19_u8; 32])),
@@ -843,10 +851,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+{store}
 [broker_tokens]
 hash_key_ref = {hash}
 [credential_encryption]
@@ -912,7 +917,7 @@ max_concurrent_requests_per_principal = 1
 type = "jsonl"
 path = {audit}
 "#,
-            store = quoted_path("managed.sqlite"),
+            store = postgresql::document(database),
             hash = reference("hash-key"),
             encryption = quoted_path("encryption-key"),
             upstream = reference("upstream-token"),
@@ -923,18 +928,7 @@ path = {audit}
     )
     .unwrap();
     private_permissions(&path);
-    // Seed the store the configuration names before the broker locks it.
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: root.join("managed.sqlite").display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -950,13 +944,14 @@ path = {audit}
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", root.join("hash-key").display()),
         ..Default::default()
     })
     .unwrap();
-    let issue = |name: &str, read_only: bool, actions: Option<Vec<&str>>| {
+    let issue = async |name: &str, read_only: bool, actions: Option<Vec<&str>>| {
         let mut scopes = json!({"allowedServices": ["git"], "readOnly":read_only,"allowedExecutionContexts": ["default"]});
         if let Some(actions) = actions {
             scopes["serviceRestrictions"] = json!({"git": {"actions": actions}});
@@ -973,21 +968,23 @@ path = {audit}
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
     (
         path,
         TestTokens {
-            push_only: issue("push only", false, Some(vec!["repo.fetch", "repo.push"])),
-            read_only: issue("read only", true, None),
+            push_only: issue("push only", false, Some(vec!["repo.fetch", "repo.push"])).await,
+            read_only: issue("read only", true, None).await,
             both_actions: issue(
                 "both actions",
                 false,
                 Some(vec!["repo.fetch", "repo.push", "repo.tag.create"]),
-            ),
-            follow_grants: issue("follow grants", false, None),
-            tag_only: issue("tag only", false, Some(vec!["repo.tag.create"])),
+            )
+            .await,
+            follow_grants: issue("follow grants", false, None).await,
+            tag_only: issue("tag only", false, Some(vec!["repo.tag.create"])).await,
         },
     )
 }

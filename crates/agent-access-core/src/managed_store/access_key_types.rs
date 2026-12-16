@@ -72,6 +72,19 @@ impl PrincipalAccessKeyTypes {
         Ok(Self { allow, deny })
     }
 
+    /// Both detailed settings and resolution pages apply the same precedence.
+    pub(super) fn decision(&self, id: &str, inherited: bool) -> (bool, AccessKeyTypeSource) {
+        if self.deny.iter().any(|denied| denied == id) {
+            (false, AccessKeyTypeSource::Account)
+        } else if self.allow.iter().any(|allowed| allowed == id) {
+            (true, AccessKeyTypeSource::Account)
+        } else if inherited {
+            (true, AccessKeyTypeSource::Groups)
+        } else {
+            (false, AccessKeyTypeSource::None)
+        }
+    }
+
     /// Refuses a setting that names an access key type `configured` does not
     /// define: a setting never refers to a type a later configuration could
     /// introduce.
@@ -186,20 +199,18 @@ fn invalid_stored() -> ManagedStoreError {
 }
 
 /// The stored setting of the account `principal_id`.
-pub(super) fn principal_setting(
-    conn: &Connection,
+pub(super) async fn principal_setting(
+    conn: &Session,
     principal_id: &str,
 ) -> Result<PrincipalAccessKeyTypes, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT access_key_type, decision FROM principal_access_key_types
-             WHERE principal_id = ?1 ORDER BY access_key_type",
-        )
-        .map_err(sql_unavailable)?;
+    let statement = "SELECT access_key_type, decision FROM principal_access_key_types
+             WHERE principal_id = $1 ORDER BY access_key_type";
     let rows: Vec<(String, String)> = collect_rows(
-        statement
-            .query_map([principal_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(sql_unavailable)?,
+        conn.fetch(statement, bind![principal_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .await
+        .map_err(sql_unavailable)?,
     )?;
     let (mut allow, mut deny) = (Vec::new(), Vec::new());
     for (access_key_type, decision) in rows {
@@ -213,19 +224,15 @@ pub(super) fn principal_setting(
 }
 
 /// The stored setting of the group `group_id`.
-pub(super) fn group_setting(
-    conn: &Connection,
+pub(super) async fn group_setting(
+    conn: &Session,
     group_id: &str,
 ) -> Result<GroupAccessKeyTypes, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT access_key_type FROM group_access_key_types
-             WHERE group_id = ?1 ORDER BY access_key_type",
-        )
-        .map_err(sql_unavailable)?;
+    let statement = "SELECT access_key_type FROM group_access_key_types
+             WHERE group_id = $1 ORDER BY access_key_type";
     let allow = collect_rows(
-        statement
-            .query_map([group_id], |row| row.get(0))
+        conn.fetch(statement, bind![group_id], |row| row.get(0))
+            .await
             .map_err(sql_unavailable)?,
     )?;
     GroupAccessKeyTypes::new(allow).map_err(|_| invalid_stored())
@@ -233,29 +240,31 @@ pub(super) fn group_setting(
 
 /// Replaces an account's setting, when `setting` differs from the stored
 /// one, and returns the change. The caller's transaction owns the write.
-pub(super) fn replace_principal_setting(
-    conn: &Connection,
+pub(super) async fn replace_principal_setting(
+    conn: &Session,
     principal_id: &str,
     setting: &PrincipalAccessKeyTypes,
     configured: &AccessKeyTypes,
 ) -> Result<Option<AccessKeyTypesChange<PrincipalAccessKeyTypes>>, ManagedStoreError> {
     setting.validate(configured)?;
-    let previous = principal_setting(conn, principal_id)?;
+    let previous = principal_setting(conn, principal_id).await?;
     if previous == *setting {
         return Ok(None);
     }
     conn.execute(
-        "DELETE FROM principal_access_key_types WHERE principal_id = ?1",
-        [principal_id],
+        "DELETE FROM principal_access_key_types WHERE principal_id = $1",
+        bind![principal_id],
     )
+    .await
     .map_err(sql_unavailable)?;
     for (decision, access_key_types) in [("allow", &setting.allow), ("deny", &setting.deny)] {
         for access_key_type in access_key_types {
             conn.execute(
                 "INSERT INTO principal_access_key_types (principal_id, access_key_type, decision)
-                 VALUES (?1, ?2, ?3)",
-                params![principal_id, access_key_type, decision],
+                 VALUES ($1, $2, $3)",
+                bind![principal_id, access_key_type, decision],
             )
+            .await
             .map_err(sql_unavailable)?;
         }
     }
@@ -267,27 +276,29 @@ pub(super) fn replace_principal_setting(
 
 /// Replaces a group's setting, when `setting` differs from the stored one,
 /// and returns the change. The caller's transaction owns the write.
-pub(super) fn replace_group_setting(
-    conn: &Connection,
+pub(super) async fn replace_group_setting(
+    conn: &Session,
     group_id: &str,
     setting: &GroupAccessKeyTypes,
     configured: &AccessKeyTypes,
 ) -> Result<Option<AccessKeyTypesChange<GroupAccessKeyTypes>>, ManagedStoreError> {
     setting.validate(configured)?;
-    let previous = group_setting(conn, group_id)?;
+    let previous = group_setting(conn, group_id).await?;
     if previous == *setting {
         return Ok(None);
     }
     conn.execute(
-        "DELETE FROM group_access_key_types WHERE group_id = ?1",
-        [group_id],
+        "DELETE FROM group_access_key_types WHERE group_id = $1",
+        bind![group_id],
     )
+    .await
     .map_err(sql_unavailable)?;
     for access_key_type in &setting.allow {
         conn.execute(
-            "INSERT INTO group_access_key_types (group_id, access_key_type) VALUES (?1, ?2)",
-            params![group_id, access_key_type],
+            "INSERT INTO group_access_key_types (group_id, access_key_type) VALUES ($1, $2)",
+            bind![group_id, access_key_type],
         )
+        .await
         .map_err(sql_unavailable)?;
     }
     Ok(Some(AccessKeyTypesChange {
@@ -299,15 +310,17 @@ pub(super) fn replace_group_setting(
 /// Applies `write` to an account, when one is given, and reports the
 /// setting before and after: equal when nothing was written. `report`
 /// false, without a write, reads nothing and reports nothing.
-pub(super) fn write_principal_setting(
-    conn: &Connection,
+pub(super) async fn write_principal_setting(
+    conn: &Session,
     principal_id: &str,
     write: Option<AccessKeyTypesWrite<'_, PrincipalAccessKeyTypes>>,
     report: bool,
 ) -> Result<Option<AccessKeyTypesChange<PrincipalAccessKeyTypes>>, ManagedStoreError> {
     match write {
         Some(write) => Ok(Some(
-            match replace_principal_setting(conn, principal_id, write.setting, write.configured)? {
+            match replace_principal_setting(conn, principal_id, write.setting, write.configured)
+                .await?
+            {
                 Some(change) => change,
                 None => AccessKeyTypesChange {
                     previous: write.setting.clone(),
@@ -316,7 +329,7 @@ pub(super) fn write_principal_setting(
             },
         )),
         None if report => {
-            let current = principal_setting(conn, principal_id)?;
+            let current = principal_setting(conn, principal_id).await?;
             Ok(Some(AccessKeyTypesChange {
                 previous: current.clone(),
                 current,
@@ -329,15 +342,15 @@ pub(super) fn write_principal_setting(
 /// Applies `write` to a group, when one is given, and reports the setting
 /// before and after: equal when nothing was written. `report` false,
 /// without a write, reads nothing and reports nothing.
-pub(super) fn write_group_setting(
-    conn: &Connection,
+pub(super) async fn write_group_setting(
+    conn: &Session,
     group_id: &str,
     write: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
     report: bool,
 ) -> Result<Option<AccessKeyTypesChange<GroupAccessKeyTypes>>, ManagedStoreError> {
     match write {
         Some(write) => Ok(Some(
-            match replace_group_setting(conn, group_id, write.setting, write.configured)? {
+            match replace_group_setting(conn, group_id, write.setting, write.configured).await? {
                 Some(change) => change,
                 None => AccessKeyTypesChange {
                     previous: write.setting.clone(),
@@ -346,7 +359,7 @@ pub(super) fn write_group_setting(
             },
         )),
         None if report => {
-            let current = group_setting(conn, group_id)?;
+            let current = group_setting(conn, group_id).await?;
             Ok(Some(AccessKeyTypesChange {
                 previous: current.clone(),
                 current,
@@ -360,25 +373,44 @@ pub(super) fn write_group_setting(
 /// access key type. The account's `deny` means no and its `allow` means yes;
 /// an access key type in neither is allowed when at least one active managed
 /// group the account belongs to under the key membership rule allows it.
-pub(super) fn policy_at_conn(
+pub(super) async fn policy_at_conn(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     configured: &AccessKeyTypes,
     principal_id: &str,
 ) -> Result<AccessKeyTypePolicy, ManagedStoreError> {
-    let setting = principal_setting(conn, principal_id)?;
+    policy_at(
+        directory_on,
+        conn,
+        configured,
+        principal_id,
+        &normalized_now_string(),
+    )
+    .await
+}
+
+pub(super) async fn policy_at(
+    directory_on: bool,
+    conn: &Session,
+    configured: &AccessKeyTypes,
+    principal_id: &str,
+    resolved_at: &str,
+) -> Result<AccessKeyTypePolicy, ManagedStoreError> {
+    let setting = principal_setting(conn, principal_id).await?;
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT e.access_key_type, e.group_id FROM group_access_key_types e
+    let statement = &format!(
+        "SELECT e.access_key_type, e.group_id FROM group_access_key_types e
          JOIN ({}) held USING(group_id) ORDER BY e.access_key_type, e.group_id",
-            super::key_groups_sql(directory_on)
-        ))
-        .map_err(sql_unavailable)?;
+        super::key_groups_sql(directory_on)
+    );
     let rows: Vec<(String, String)> = collect_rows(
-        statement
-            .query_map(rusqlite::named_params! {":principal":principal_id, ":now":normalized_now_string(), ":directory_on":directory_on}, |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(sql_unavailable)?,
+        conn.fetch(
+            statement,
+            bind![resolved_at, directory_on, principal_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .await
+        .map_err(sql_unavailable)?,
     )?;
     for (access_key_type, group_id) in rows {
         groups.entry(access_key_type).or_default().push(group_id);
@@ -387,14 +419,11 @@ pub(super) fn policy_at_conn(
         .iter()
         .map(|access_key_type| {
             let id = &access_key_type.id;
-            let (allowed, source, group_ids) = if setting.deny.contains(id) {
-                (false, AccessKeyTypeSource::Account, Vec::new())
-            } else if setting.allow.contains(id) {
-                (true, AccessKeyTypeSource::Account, Vec::new())
-            } else if let Some(group_ids) = groups.remove(id) {
-                (true, AccessKeyTypeSource::Groups, group_ids)
+            let (allowed, source) = setting.decision(id, groups.contains_key(id));
+            let group_ids = if source == AccessKeyTypeSource::Groups {
+                groups.remove(id).unwrap_or_default()
             } else {
-                (false, AccessKeyTypeSource::None, Vec::new())
+                Vec::new()
             };
             AccessKeyTypeDecision {
                 access_key_type: id.clone(),
@@ -409,61 +438,66 @@ pub(super) fn policy_at_conn(
 
 impl ManagedStore {
     /// The stored setting of the account `principal_id`.
-    pub fn principal_access_key_types(
+    pub async fn principal_access_key_types(
         &self,
         principal_id: &str,
     ) -> Result<PrincipalAccessKeyTypes, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        principal_by_id_without_groups(&tx, principal_id)?;
-        let setting = principal_setting(&tx, principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(setting)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            principal_by_id_without_groups(&tx, principal_id).await?;
+            let setting = principal_setting(&tx, principal_id).await?;
+            Ok(setting)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// The stored setting of every group that allows something, by group
     /// ID. A group that is not listed allows nothing.
-    pub fn group_access_key_types(
+    pub async fn group_access_key_types(
         &self,
     ) -> Result<BTreeMap<String, GroupAccessKeyTypes>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let mut statement = conn
-            .prepare(
-                "SELECT group_id, access_key_type FROM group_access_key_types
-                 ORDER BY group_id, access_key_type",
-            )
-            .map_err(sql_unavailable)?;
-        let rows: Vec<(String, String)> = collect_rows(
-            statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(sql_unavailable)?,
-        )?;
-        let mut settings: BTreeMap<String, GroupAccessKeyTypes> = BTreeMap::new();
-        for (group_id, access_key_type) in rows {
-            settings
-                .entry(group_id)
-                .or_default()
-                .allow
-                .push(access_key_type);
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let statement = "SELECT group_id, access_key_type FROM group_access_key_types
+                 ORDER BY group_id, access_key_type";
+            let rows: Vec<(String, String)> = collect_rows(
+                conn.fetch(statement, bind![], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .await
+                    .map_err(sql_unavailable)?,
+            )?;
+            let mut settings: BTreeMap<String, GroupAccessKeyTypes> = BTreeMap::new();
+            for (group_id, access_key_type) in rows {
+                settings
+                    .entry(group_id)
+                    .or_default()
+                    .allow
+                    .push(access_key_type);
+            }
+            Ok(settings)
         }
-        Ok(settings)
+        .await;
+        conn.finish(result).await
     }
 
     /// What `principal_id` may hold now, with where each decision comes
     /// from.
-    pub fn access_key_type_policy(
+    pub async fn access_key_type_policy(
         &self,
         configured: &AccessKeyTypes,
         principal_id: &str,
     ) -> Result<AccessKeyTypePolicy, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        principal_by_id_without_groups(&tx, principal_id)?;
-        let policy = policy_at_conn(self.microsoft_directory, &tx, configured, principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(policy)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            principal_by_id_without_groups(&tx, principal_id).await?;
+            let policy =
+                policy_at_conn(self.microsoft_directory, &tx, configured, principal_id).await?;
+            Ok(policy)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// The access key types that saved settings name and `configured` does
@@ -474,24 +508,22 @@ impl ManagedStore {
     /// operator's explicit step. Every account's and every group's
     /// references are found, disabled ones included. A key that carries
     /// the type refuses nothing: it only stops holding it.
-    pub fn access_key_types_still_referenced(
+    pub async fn access_key_types_still_referenced(
         &self,
         configured: &AccessKeyTypes,
     ) -> Result<Vec<AccessKeyTypeStillReferenced>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
         let mut found = BTreeMap::<String, AccessKeyTypeStillReferenced>::new();
         for (table, column, accounts) in [
             ("principal_access_key_types", "principal_id", true),
             ("group_access_key_types", "group_id", false),
         ] {
-            let mut statement = conn
-                .prepare(&format!(
+            let statement = &format!(
                     "SELECT {column}, access_key_type FROM {table} ORDER BY {column}, access_key_type"
-                ))
-                .map_err(sql_unavailable)?;
+                );
             let rows: Vec<(String, String)> = collect_rows(
-                statement
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                conn.fetch(statement, bind![], |row| Ok((row.get(0)?, row.get(1)?))).await
                     .map_err(sql_unavailable)?,
             )?;
             for (owner, access_key_type) in rows {
@@ -519,20 +551,15 @@ impl ManagedStore {
                 }
             }
         }
-        let now = normalized_now_string();
+        let now = Utc::now();
         for entry in found.values_mut() {
-            entry.unexpired_keys = conn
-                .query_row(
-                    "SELECT COUNT(1) FROM access_key_type_links l
-                     JOIN access_keys k ON k.key_id = l.key_id
-                     WHERE l.access_key_type = ?1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?2)",
-                    params![entry.access_key_type, now],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map(|count| count.max(0) as u64)
-                .map_err(sql_unavailable)?;
+            entry.unexpired_keys = access_keys::live_key_count(
+                &conn, access_keys::KeyPopulation::Type(&entry.access_key_type), now,
+            ).await?;
         }
         Ok(found.into_values().collect())
+    }.await;
+        conn.finish(result).await
     }
 }
 
@@ -605,7 +632,7 @@ impl AccessKeyTypeStillReferenced {
 #[cfg(test)]
 impl ManagedStore {
     /// Sets an account's access key type setting directly.
-    pub(crate) fn set_principal_access_key_types_for_test(
+    pub(crate) async fn set_principal_access_key_types_for_test(
         &self,
         principal_id: &str,
         allow: &[&str],
@@ -614,12 +641,15 @@ impl ManagedStore {
     ) {
         let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect();
         let setting = PrincipalAccessKeyTypes::new(ids(allow), ids(deny)).unwrap();
-        let conn = self.connection.lock().unwrap();
-        replace_principal_setting(&conn, principal_id, &setting, configured).unwrap();
+        let conn = self.begin(Class::Exclusive).await.unwrap();
+        replace_principal_setting(&conn, principal_id, &setting, configured)
+            .await
+            .unwrap();
+        conn.commit().await.unwrap();
     }
 
     /// Sets a group's access key type setting directly.
-    pub(crate) fn set_group_access_key_types_for_test(
+    pub(crate) async fn set_group_access_key_types_for_test(
         &self,
         group_id: &str,
         allow: &[&str],
@@ -627,8 +657,11 @@ impl ManagedStore {
     ) {
         let setting =
             GroupAccessKeyTypes::new(allow.iter().map(|id| (*id).to_string()).collect()).unwrap();
-        let conn = self.connection.lock().unwrap();
-        replace_group_setting(&conn, group_id, &setting, configured).unwrap();
+        let conn = self.begin(Class::Exclusive).await.unwrap();
+        replace_group_setting(&conn, group_id, &setting, configured)
+            .await
+            .unwrap();
+        conn.commit().await.unwrap();
     }
 }
 

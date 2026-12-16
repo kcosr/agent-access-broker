@@ -4114,15 +4114,70 @@ exit 5. See [cli.md](cli.md) for the full CLI exit-code semantics.
 `GET /v1/healthz` returns HTTP 200 with `{"status":"ok"}` unconditionally. It
 requires no request-id and no authentication.
 
-`GET /v1/readyz` returns HTTP 200 with `{"status":"ready"}` when the cached
-readiness check passes; otherwise it returns HTTP 503 with
-`{"status":"not_ready","reason":"active runtime is not ready"}`. The readiness
-result is cached for one second.
+`GET /v1/readyz` returns HTTP 200 with `{"status":"ready"}` when the
+process is ready for traffic. Otherwise it returns HTTP 503 with
+`{"status":"not_ready","reason":"active runtime is not ready"}`.
+Lightweight dependency results can be shared for one second. A managed
+deployment also checks the current role and admission deadline on every
+probe. Full integrity checks run independently. Reconfirming the same term
+or publishing a catalog-only edit can reuse a valid scan of the same
+settings and keys. A configuration reload verifies its new snapshot
+before publication. See [managed Broker availability](availability.md#route-and-monitor-traffic).
 
 These endpoints are mounted only on the public listener. The optional gateway
 listener does not expose `/gateway-healthz` or `/gateway-readyz`; check gateway
 reachability with TCP or edge-proxy probes while using `/v1/readyz` for runtime
 readiness.
+
+### Unavailable during a change of owner
+
+A managed Broker can refuse a request before routing, authentication or
+request-ID processing. The public HTTP service then returns HTTP 503
+with `Cache-Control: no-store`, `Retry-After: 1` and the following transport
+error. Wait at least one second before a retry and back off on repeated
+refusals. The hint does not predict when another owner will be ready.
+
+```json
+{
+  "decision": "error",
+  "reasonCode": "managed_store_unavailable",
+  "error": { "message": "Broker is not accepting new work." },
+  "result": { "executionState": "not_dispatched", "retrySafe": true }
+}
+```
+
+The Broker has not passed **this attempt** to a handler. Repeating it
+cannot duplicate an effect from this attempt, even for a write.
+`retrySafe: true` says nothing about previous attempts or separate
+requests made by a proxy. Do not replay an operation with any unresolved
+attempt. If the Broker has passed control to a handler and cannot deliver
+its result, the transport error reports `result.executionState = "unknown"`
+and `result.retrySafe = false`.
+An authorized, finalized JSON invocation result can still reach the
+caller after takeover. This exception excludes streams and actions that
+export secrets. When a stream has started the connection can close
+without a replacement HTTP response.
+
+Broker can send this response before reading an upload. For an HTTP/1
+request with an unread body, it sends `Connection: close` and closes
+that connection. Open a new connection for subsequent requests. A proxy
+can keep its own client connection open across this change. The header
+governs connection reuse only. Check the outcome separately before
+repeating an operation.
+
+The application token, revocation and introspection endpoints keep their
+protocol error `{"error":"temporarily_unavailable"}`. The HTTP MCP
+transport returns 503 with a string `error` and top-level `executionState`
+and `retrySafe` before any JSON-RPC response. The same distinction
+between a refusal before routing and an interrupted attempt applies.
+The Git gateway keeps a
+plain-text 503 message with `executionState=not_dispatched` or
+`executionState=unknown`. Health endpoints keep the responses above.
+
+A proxy-generated 502, 503 or 504, an empty or HTML reply, and a lost
+connection provide no evidence of non-dispatch. A proxy may have made a
+separate upstream attempt. Check the original outcome before repeating
+a write. The Broker never replays a request on another owner.
 
 ## Management disabled and not-configured outcomes
 
@@ -4866,7 +4921,7 @@ still answered and an unknown key is refused with 429. The route resolves a
 presented 256-bit key value; it provides no key-listing operation.
 
 The Broker caps each answer at 64 KiB (65,536 bytes). The largest answer the
-[limits](configuration.md#access-key-types) allow is 35,956 bytes. If
+[limits](configuration.md#access-key-types) allow is 36,126 bytes. If
 serialization exceeds the cap, the Broker returns 503
 `broker_access_key_answer_too_large` without a partial identity.
 

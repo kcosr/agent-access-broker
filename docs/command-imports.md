@@ -29,8 +29,8 @@ Command imports differ from MCP and OpenAPI imports in three ways:
   details. This is a deliberate exception to the rule that import adapters
   never receive credential plaintext; see [trust model](#trust-model).
 
-Commands are trusted code: the Broker does not sandbox, checksum or pin them.
-Command imports are available on Unix platforms.
+Commands are trusted code and run without sandboxing on Unix platforms.
+Managed build admission measures each configured command executable.
 
 ```mermaid
 flowchart LR
@@ -92,17 +92,26 @@ gates URL-based imports and may be omitted when `command` is the only allowed
 kind; the rest of the [import gate](imported-services.md#operator-setup)
 applies unchanged, including `disabled_services`.
 
-A missing or non-executable `path` produces only a warning, because binaries
-are replaced freely and must not stop the Broker. Calls then fail with
-`operation_failed` before any process starts. Nothing records, compares or
-pins a command's version or checksum.
+A missing or non-executable `path` produces a warning in `config validate`
+and blocks managed build admission. Each configured name and the digest of
+its executable belong to the approved build. Keep each program, interpreter,
+dependencies and working directory immutable for that release. Admission
+checks the program itself. It does not inspect the dependency tree or
+repeat the check on every call. Protect these files with deployment
+permissions. See [managed configuration changes](configuration.md#managed-configuration-changes).
 
 The import stores `command:<name>` as its endpoint, fixed after creation like
-any endpoint; the path is not part of its identity. Removing the entry makes
-imports of that command unavailable but keeps their records, grants and
-credentials, as removing an allowed endpoint does. Changes apply on reload:
-running processes finish under their old settings, and queued calls that have
-not started are rejected with `service_action_denied`.
+any endpoint. Changing its local path to the same program preserves identity.
+Adding, renaming or removing entries changes the build and shared settings
+together and requires stopped approval. Removing the entry makes imports of
+that command unavailable but keeps their records, grants and credentials.
+Settings changes under the same name and program can apply on reload.
+Running processes finish under their old settings during a same-owner reload.
+Queued calls are rejected with `service_action_denied` if their command
+settings changed. Even with unchanged settings, a managed reload closes the
+previous admission generation. A queued call from that generation cannot
+start a new process and receives `managed_store_unavailable`. A new request
+must pass admission and all final checks again.
 
 `max_concurrent` is one budget per command name. Every import of the command,
 and its `describe`, `invoke` and `verify` runs, draws from it. A reload that
@@ -165,7 +174,7 @@ sequenceDiagram
     participant A as Administrator
     participant B as Broker
     participant C as Command
-    O->>B: Approve [command_imports.ticketing] in TOML and reload
+    O->>B: Stage and approve [command_imports.ticketing] before startup
     A->>B: Import service, Local command, approved name ticketing
     B->>C: Spawn path describe with stdin closed
     C-->>B: Manifest JSON on stdout
@@ -191,7 +200,7 @@ administrator accepts them again.*
 ### Refresh
 
 Startup and reload use the stored accepted definitions and never run the
-command. Binaries may be replaced at any time, so **after upgrading a command,
+command. **After approving a deployment with an upgraded command,
 run discovery again to review its changes.** Until then the Broker keeps
 sending requests that match the accepted definitions, and the new binary
 should accept them or answer `input_invalid`.
@@ -1052,9 +1061,9 @@ stateDiagram-v2
     end note
 ```
 
-*One call's process. Kill requests come from the deadline, stdout overflow,
-the host dropping the call, or shutdown, and are sent only while the group is
-live, so a reused process ID is never signaled.*
+*One call's process. The deadline, ownership loss, stdout overflow, the host
+dropping the call and shutdown can trigger kill requests. The supervisor
+signals a live group only, avoiding a reused process ID.*
 
 1. **Permit.** After admission, the call waits for a permit from the
    command's `max_concurrent` budget until its deadline.
@@ -1092,13 +1101,22 @@ a 30-second timeout can still time out during validation: no file is delivered,
 a write has an unknown outcome, and `contractViolation` is null. An abandoned
 worker cannot publish a late result and retains its budget unit until it exits.
 
-**Cancellation.** A queued or running command is not stopped by a client
-disconnect or MCP cancellation: it finishes or reaches its deadline, as other
-dispatched invocations do. Only the host abandoning the call, at the HTTP MCP
-operation deadline or a forced shutdown, and Broker shutdown (below) kill it;
-a call the host abandoned reports the host's interrupted outcome,
-conservatively `unknown`, even when it was still queued.
-Command downloads retain this independently owned execution through preparation
+**Cancellation.** Once invocation dispatch begins, the command supervisor
+works independently of a client disconnect or MCP cancellation. A host
+operation deadline or forced shutdown can stop the call and report
+`unknown`, even while waiting for a slot.
+
+**Ownership.** Each managed `describe`, `verify` and `invoke` launch needs
+a fresh PostgreSQL ownership check after waiting for its budget. If it loses
+authority before launch, the Broker refuses to start the command. On
+suspension it releases queued work and asks the supervisor to kill and reap
+the running group. An interrupted write after spawn can report `unknown`.
+Inspect external state before retrying it. Use independent process and
+descendant limits. A stopped Broker cannot run cleanup, and a pause after
+the final check can delay a launch beyond a takeover. See
+[PostgreSQL ownership](operator-guide.md#postgresql-ownership-and-local-locks).
+
+**Downloads.** Command downloads retain this independently owned execution through preparation
 and validation even if the HTTP waiter disconnects. Once execution completes,
 dropping the response body cancels delivery and records its terminal audit.
 
@@ -1205,8 +1223,9 @@ prints, so `config validate` warns while it is on.
 Commands are trusted like [linked modules](security-model.md#linked-module-trust).
 The operator approves the path, and the Broker runs the command as its own
 user, so a command can read whatever the Broker can, including its state and
-keys. There is no sandbox, checksum or isolation, and `network = "none"` is
-not isolation. See [command imports in the security model](security-model.md#command-imports).
+keys. Deployment admission does not sandbox a running command. A command
+with `network = "none"` still has the Broker's network access.
+See [command imports in the security model](security-model.md#command-imports).
 
 | | Broker guarantees | The command must |
 | --- | --- | --- |
@@ -1223,7 +1242,7 @@ not isolation. See [command imports in the security model](security-model.md#com
 - File uploads, pagination and continuation tokens.
 - Long-running or pre-started processes; every call starts a new one.
 - Broker-side filtering of results from command-enforced actions.
-- Sandboxing, checksums, version tracking or upgrade blocking.
+- Sandboxing or per-invocation checksum enforcement.
 - Windows.
 
 ## Reference command

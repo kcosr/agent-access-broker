@@ -35,8 +35,8 @@ async fn application_fixture(
     })
     .await;
     let runtime = fixture._broker.runtime();
-    let connected = application::connect(&runtime, "alice");
-    let key = application::mint(&runtime, &connected, true);
+    let connected = application::connect(&runtime, "alice").await;
+    let key = application::mint(&runtime, &connected, true).await;
     fixture.fingerprint = application::fingerprint(&key.issued.key);
     (fixture, connected, key)
 }
@@ -48,7 +48,7 @@ async fn application_keys_filter_discovery_and_enforce_access_and_registration_l
     let headers = f.path_headers(Via::Fingerprint);
     let runtime = f._broker.runtime();
     for read_only in [false, true] {
-        application::set_read_only(&runtime, &connected, read_only);
+        application::set_read_only(&runtime, &connected, read_only).await;
         let actions = if read_only {
             vec!["echo".to_owned()]
         } else {
@@ -141,7 +141,7 @@ async fn application_keys_filter_discovery_and_enforce_access_and_registration_l
     assert_read_only_denial(response.status(), &response_json(response).await);
     assert_eq!(f.provider.work(), before);
 
-    application::set_read_only(&runtime, &connected, false);
+    application::set_read_only(&runtime, &connected, false).await;
     let (status, body) = f.invoke("jira/issue.comment.add", &headers, note()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(
@@ -223,7 +223,7 @@ async fn forwarded_keys_refuse_http_mcp_management_and_raw_credentials_without_c
         });
     f._broker.reload_config(&config).await;
     let runtime = f._broker.runtime();
-    application::set_read_only(&runtime, &connected, true);
+    application::set_read_only(&runtime, &connected, true).await;
     let mut headers = f.path_headers(Via::Fingerprint);
     for path in ["/v1/admin/principals", "/v1/tokens", "/v1/credentials"] {
         let response = f.rest(Method::GET, path, &headers, Body::empty()).await;
@@ -248,7 +248,7 @@ async fn forwarded_keys_refuse_http_mcp_management_and_raw_credentials_without_c
     headers.push((AUTHORIZATION.as_str(), format!("Bearer {}", f.agent_token)));
     let (status, body) = f.invoke("fake/note.write", &headers, note()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let plain = application::mint(&runtime, &connected, false);
+    let plain = application::mint(&runtime, &connected, false).await;
     let response = f
         .rest(
             Method::GET,
@@ -330,7 +330,7 @@ async fn queued_http_keys_revalidate_current_limits_and_full_active_state_while_
         let mut config = runtime.config().clone();
         match change {
             "unchanged" => {}
-            "read_only" => application::set_read_only(&runtime, &connected, true),
+            "read_only" => application::set_read_only(&runtime, &connected, true).await,
             "services" => {
                 config
                     .applications
@@ -352,6 +352,7 @@ async fn queued_http_keys_revalidate_current_limits_and_full_active_state_while_
                     .managed_store()
                     .unwrap()
                     .set_account_username("alice", "alice.changed", "admin")
+                    .await
                     .unwrap()
                     .unwrap();
             }
@@ -364,6 +365,7 @@ async fn queued_http_keys_revalidate_current_limits_and_full_active_state_while_
                         application::APP,
                         &key.issued.key,
                     )
+                    .await
                     .unwrap();
             }
             "type_reload_cancels_queue" => {

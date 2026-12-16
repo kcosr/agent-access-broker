@@ -2,7 +2,7 @@
 use super::*;
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    ManagedResourceCatalog, ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode,
+    ManagedResourceCatalog,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -45,17 +45,8 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
         }],
         groups: vec![],
     };
-    let store_config = ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory
-            .path()
-            .join("managed.sqlite")
-            .display()
-            .to_string(),
-        require_registered_principal_for_invocation: true,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, true);
     config.broker_tokens = Some(BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key.display()),
         ..Default::default()
@@ -69,12 +60,7 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
         .token_ref = Some(format!("file:{}", upstream_token.display()));
     config.mcp.enabled = true;
     config.mcp.public_url = Some("https://broker.example.test/mcp".into());
-    let store = ManagedStore::open(
-        &store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -90,6 +76,7 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     // Even an administrator's valid management tokens must not become invoke tokens.
     store
@@ -103,6 +90,7 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
     let catalog = ManagedResourceCatalog {
@@ -111,7 +99,7 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
         resources: config.policy.resources.clone(),
         resource_groups: config.policy.resource_groups.clone(),
     };
-    let issue = |token_class: BrokerTokenClass| {
+    let issue = async |token_class: BrokerTokenClass| {
         let scopes = if token_class == BrokerTokenClass::AgentInvoke {
             json!({"allowedServices":["fake"],"readOnly": false, "allowedExecutionContexts":["default"]})
         } else {
@@ -130,12 +118,13 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
                 },
                 Some(&catalog),
             )
+            .await
             .unwrap()
     };
-    let agent = issue(BrokerTokenClass::AgentInvoke);
+    let agent = issue(BrokerTokenClass::AgentInvoke).await;
     let management = [
-        issue(BrokerTokenClass::UserManage),
-        issue(BrokerTokenClass::Admin),
+        issue(BrokerTokenClass::UserManage).await,
+        issue(BrokerTokenClass::Admin).await,
     ];
     let broker = TestBroker::start_config(&config).await;
     let runtime = broker.runtime();
@@ -145,7 +134,7 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
         let headers = mcp::request(Method::POST, Some(&token.token), None, None)
             .headers()
             .clone();
-        let identity = runtime.resolve_identity(&headers).unwrap();
+        let identity = runtime.resolve_identity(&headers).await.unwrap();
         assert!(identity.authenticated, "management token itself is valid");
         assert_eq!(
             identity.source.unwrap().token_class,
@@ -214,8 +203,8 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
     tokio::time::timeout(Duration::from_secs(5), barrier.reached.notified())
         .await
         .unwrap();
-    let conn = rusqlite::Connection::open(&store_config.path).unwrap();
-    fail_token_lookup(&conn);
+    let conn = database.store().pg_client().await;
+    fail_token_lookup(&conn).await;
     barrier.release.add_permits(1);
     let result = mcp::rpc_body(response).await;
     assert_eq!(result["result"]["isError"], true);
@@ -239,7 +228,7 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
         json!({"error":"identity admission is unavailable"})
     );
 
-    restore_token_lookup(&conn);
+    restore_token_lookup(&conn).await;
     let response = send(&app, request(call(4))).await;
     assert_eq!(response.status(), StatusCode::OK);
     let result = mcp::rpc_body(response).await;
@@ -251,6 +240,7 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
 
     store
         .revoke_broker_token(&agent.record.token_id, "test")
+        .await
         .unwrap();
     for message in [
         json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}),

@@ -1,10 +1,11 @@
 mod agent_token_issuance;
+#[path = "postgresql/import/material.rs"]
+pub(crate) mod sqlite_material;
 pub use agent_token_issuance::*;
 mod application_access;
 pub use application_access::*;
 mod access_key_types;
 mod connection_credentials;
-mod content_resources;
 pub use access_key_types::*;
 mod access_keys;
 pub use access_keys::*;
@@ -15,6 +16,8 @@ pub use identity_access::{
     AttestedIdentityProof, IdentityAccessRecord, ResolvedAttestedIdentity, UsernameBindingRecord,
     UsernameBindingUpdate,
 };
+use identity_access::{AttestedProofLookup, AttestedSnapshotEvidence};
+pub(crate) use identity_access::{AttestedRequestIdentity, AttestedSnapshotAdmission};
 pub use identity_resolution::{
     IdentityTokenFacts, IdentityTokenResolution, is_identity_token_fingerprint,
 };
@@ -32,6 +35,7 @@ mod imported_resource_types;
 pub use imported_resource_types::{
     DeletedResourceAttributes, ImportedTypeEffects, ImportedTypeTransaction,
 };
+mod listing;
 mod local_identity;
 pub use local_identity::LocalIdentityToken;
 mod local_password_failures;
@@ -59,19 +63,16 @@ mod account_usernames;
 mod principal_service_limits;
 pub use account_usernames::*;
 mod resource_attributes;
-mod resource_browser_urls;
 pub(crate) use resource_attributes::{AdmittedResourceEntry, CommandResourceAttributes};
 mod resources;
-use crate::fs_permissions;
 use crate::load_secret_ref_value;
-#[cfg(test)]
-use crate::sqlite_support::ValidatedLedger;
-use crate::sqlite_support::{self, SqliteAdmissionError, SqliteMigration, SqliteStoreLabel};
+
+use crate::sqlite_support::sha256_hex;
 use crate::{
     AgentInvokeTokenCaveats, BrokerTokensConfig, ConfiguredExecutionContexts,
     CredentialEncryptionConfig, CredentialEncryptionKeyConfig, EXECUTION_CONTEXT_MAX_VALUES,
-    ManagedStoreConfig, POLICY_GRANT_MAX_SUBJECTS, ResourceSelection, is_safe_identifier,
-    is_safe_principal, is_valid_execution_context_value,
+    POLICY_GRANT_MAX_SUBJECTS, ResourceSelection, is_safe_identifier, is_safe_principal,
+    is_valid_execution_context_value,
 };
 use crate::{ResourceCatalog, ResourceDefinition, ResourceGroupDefinition};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -92,66 +93,41 @@ pub use principal_service_limits::{
 use rand::RngCore;
 use rand::rngs::OsRng;
 pub use resources::*;
-use rusqlite::types::Type;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+#[cfg(test)]
+pub(crate) mod commit_fault;
+mod credential_rewrap;
+mod query;
+mod request_snapshot;
+pub(super) mod rewrap;
+mod storage;
+use crate::postgresql::{
+    driver::{Class, Driver, DriverError, Outcome, UsageLookup},
+    ownership::Term,
+    schema,
+};
+pub(crate) use query::Session;
+use query::{Decoded, Record, bind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+#[cfg(test)]
 use std::time::{Duration as StdDuration, Instant};
+pub use storage::StorageScope;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const MANAGED_STORE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-
-pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_MICROSOFT_MEMBERSHIP_LIFETIME_VERSION;
-const MANAGED_STORE_MICROSOFT_MEMBERSHIP_LIFETIME_VERSION: &str =
-    "046_microsoft_membership_lifetime";
-const MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION: &str = "045_microsoft_directory";
-const MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION: &str = "044_access_key_snapshots";
-const MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION: &str = "043_application_client_ids";
-const MANAGED_STORE_APPLICATION_GRANTS_VERSION: &str = "042_application_grants";
-const MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION: &str = "041_application_access_keys";
-const MANAGED_STORE_ACCESS_KEYS_VERSION: &str = "040_access_keys";
-const MANAGED_STORE_RESOURCE_BROWSER_URLS_VERSION: &str = "039_resource_browser_urls";
-const MANAGED_STORE_CONTENT_RESOURCES_VERSION: &str = "038_confluence_content_resources";
-const MANAGED_STORE_APPLICATION_ACCESS_VERSION: &str = "037_application_access";
-const MANAGED_STORE_MICROSOFT_ENROLLMENTS_VERSION: &str = "036_microsoft_enrollments";
-const MANAGED_STORE_IMPORTED_GATEWAY_ROUTES_VERSION: &str = "035_imported_gateway_routes";
-const MANAGED_STORE_AGENT_TOKEN_ISSUANCE_CONTEXTS_VERSION: &str =
-    "034_agent_token_issuance_contexts";
-const MANAGED_STORE_AGENT_TOKEN_ISSUANCE_VERSION: &str = "033_agent_token_issuance";
-const MANAGED_STORE_IMPORTED_SOURCE_DOCUMENTS_VERSION: &str = "032_imported_source_documents";
-const MANAGED_STORE_OIDC_MEMBERSHIP_RENEWAL_VERSION: &str = "031_oidc_membership_renewal";
-const MANAGED_STORE_GROUP_AUTO_ENROLLMENT_VERSION: &str = "030_group_auto_enrollment";
-const MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION: &str =
-    "029_identity_access_path_controls";
-const MANAGED_STORE_OAUTH_REVOCATIONS_VERSION: &str = "028_oauth_revocations";
-const MANAGED_STORE_COMMAND_IMPORTS_VERSION: &str = "027_command_imports";
-const MANAGED_STORE_TRUSTED_USER_IDENTITY_VERSION: &str = "026_trusted_user_identity";
-const MANAGED_STORE_PRINCIPAL_ACCESS_VERSION: &str = "025_principal_access";
-const MANAGED_STORE_OAUTH_DISCOVERY_REVISION_VERSION: &str = "024_oauth_discovery_revision";
-const MANAGED_STORE_IMPORTED_SERVICES_VERSION: &str = "023_imported_services";
-const MANAGED_STORE_PRINCIPAL_SERVICE_LIMITS_VERSION: &str = "022_principal_service_limits";
-const MANAGED_STORE_LOCAL_PASSWORD_FAILURES_VERSION: &str = "021_local_password_failures";
-const MANAGED_STORE_RESOURCE_ATTRIBUTES_VERSION: &str = "020_resource_attributes";
-const MANAGED_STORE_REGISTERED_RESOURCE_TYPES_VERSION: &str = "019_registered_resource_types";
-const MANAGED_STORE_OAUTH_VERSION: &str = "018_oauth_foundation";
-const MANAGED_STORE_REMOVE_SHELL_APPROVAL_VERSION: &str = "017_remove_shell_approval";
-const MANAGED_STORE_CLOUDBEES_CI_VERSION: &str = "016_cloudbees_ci_job_namespace";
-const MANAGED_STORE_BASELINE_SCHEMA_VERSION: &str = "014_resource_policy_baseline";
-const MANAGED_STORE_IDENTITY_TOKENS_VERSION: &str = "015_identity_tokens";
+pub const MANAGED_STORE_SCHEMA_VERSION: &str = schema::VERSION;
 // Credential ciphertext authentication is independent of the database schema version.
 const CREDENTIAL_AAD_SCHEMA_VERSION: &str = "002_credential_secret_material";
-const MANAGED_STORE_BASELINE_CHECKSUM: &str =
-    "c190f63348e29074c8ddf1e9003c9ed8f7ee1636228916320568308efdc13572";
 const LOCAL_PASSWORD_ARGON2_MEMORY_KIB: u32 = 64 * 1024;
 const LOCAL_PASSWORD_ARGON2_ITERATIONS: u32 = 3;
 const LOCAL_PASSWORD_ARGON2_PARALLELISM: u32 = 1;
@@ -161,323 +137,44 @@ static DUMMY_LOCAL_PASSWORD_HASH_PHC: OnceLock<String> = OnceLock::new();
 
 const SQLITE_ENCRYPTED_BACKEND: &str = "sqlite_encrypted";
 
-const MANAGED_STORE_LABEL: SqliteStoreLabel = SqliteStoreLabel {
-    name: "managed store",
-    incompatible_message: "managed store schema is not supported by this broker; preserve the database and use a compatible broker binary or restore a matching backup. For unsupported older schemas, follow docs/operator-guide.md#upgrade-and-rollback to create a fresh store at a new path and reconstruct managed state.",
-};
-
-const MANAGED_STORE_BASELINE_SQL: &str = include_str!("managed_store/schema.sql");
-
-type ManagedStoreMigration = SqliteMigration<ManagedStoreError, ConfiguredExecutionContexts>;
-
-#[derive(Clone, Copy)]
-struct ManagedStoreMigrationCatalog<'a> {
-    migrations: &'a [ManagedStoreMigration],
-}
-
-const IDENTITY_TOKENS_SQL: &str = include_str!("managed_store/identity_tokens.sql");
-const CLOUDBEES_CI_JOB_NAMESPACE_SQL: &str =
-    include_str!("managed_store/cloudbees_ci_job_namespace.sql");
-const REMOVE_SHELL_APPROVAL_SQL: &str = include_str!("managed_store/remove_shell_approval.sql");
-const OAUTH_SQL: &str = include_str!("managed_store/oauth.sql");
-const REGISTERED_RESOURCE_TYPES_SQL: &str =
-    include_str!("managed_store/registered_resource_types.sql");
-const RESOURCE_ATTRIBUTES_SQL: &str = include_str!("managed_store/resource_attributes.sql");
-const LOCAL_PASSWORD_FAILURES_SQL: &str = include_str!("managed_store/local_password_failures.sql");
-const PRINCIPAL_SERVICE_LIMITS_SQL: &str =
-    include_str!("managed_store/principal_service_limits.sql");
-const IMPORTED_SERVICES_SQL: &str = include_str!("managed_store/imported_services.sql");
-const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
-    ManagedStoreMigration {
-        version: MANAGED_STORE_BASELINE_SCHEMA_VERSION,
-        checksum: MANAGED_STORE_BASELINE_CHECKSUM,
-        sql: MANAGED_STORE_BASELINE_SQL,
-        seed: None,
-        structural_validation: validate_baseline_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_IDENTITY_TOKENS_VERSION,
-        checksum: "9feebd41cf9925fc2c8f6bf02e095fb567cb9bcfb4f97993d36c285f002b1b22",
-        sql: IDENTITY_TOKENS_SQL,
-        seed: None,
-        structural_validation: validate_identity_tokens_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_CLOUDBEES_CI_VERSION,
-        checksum: "d63e5de34e082eac7b263732d0d4d669669880a86894a8126940ca37a757f5d4",
-        sql: CLOUDBEES_CI_JOB_NAMESPACE_SQL,
-        seed: None,
-        structural_validation: validate_cloudbees_ci_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_REMOVE_SHELL_APPROVAL_VERSION,
-        checksum: "2d945372e95a4d7545f88ee4463f3b742b903a533a08611eead4845d2fc102c7",
-        sql: REMOVE_SHELL_APPROVAL_SQL,
-        seed: None,
-        structural_validation: validate_managed_store_latest_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_OAUTH_VERSION,
-        checksum: "67887d31c33e4deb9e9df0c84e6c40502737b6d90999ef3d8d86c1a7fea06bcb",
-        sql: OAUTH_SQL,
-        seed: None,
-        structural_validation: validate_oauth_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_REGISTERED_RESOURCE_TYPES_VERSION,
-        checksum: "99a8b782344fe2db9ab810e485fce6f878145a7f5ad6881814ebe8e7560bd390",
-        sql: REGISTERED_RESOURCE_TYPES_SQL,
-        seed: None,
-        structural_validation: validate_registered_resource_types_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_RESOURCE_ATTRIBUTES_VERSION,
-        checksum: "24774c4a9dd2283208eb38e44820ea35b4748c0864ef822e1aaeac878a26f287",
-        sql: RESOURCE_ATTRIBUTES_SQL,
-        seed: None,
-        structural_validation: validate_resource_attributes_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_LOCAL_PASSWORD_FAILURES_VERSION,
-        checksum: "b7ef7390a7be50006b83e3ab27e885adf8874c645afa366a98fd301f7fbb71b5",
-        sql: LOCAL_PASSWORD_FAILURES_SQL,
-        seed: None,
-        structural_validation: local_password_failures::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_PRINCIPAL_SERVICE_LIMITS_VERSION,
-        checksum: "3948a1529cdec3d7764ac705da99c766f04fdab292094e1d6a7544e76ba818d2",
-        sql: PRINCIPAL_SERVICE_LIMITS_SQL,
-        seed: None,
-        structural_validation: validate_principal_service_limits_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_IMPORTED_SERVICES_VERSION,
-        checksum: "07145c88d41cbaeabfc04fe1d257e497a72f74bd3ae5aed808a6fd4d02a91409",
-        sql: IMPORTED_SERVICES_SQL,
-        seed: None,
-        structural_validation: imported_store::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_OAUTH_DISCOVERY_REVISION_VERSION,
-        checksum: "5a5b0235b9955b4e56c729602f88aed03cc0fbd5844b14bf61249c555fb4ff38",
-        sql: include_str!("managed_store/oauth_discovery_revision.sql"),
-        seed: None,
-        structural_validation: oauth::validate_discovery_revision_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_PRINCIPAL_ACCESS_VERSION,
-        checksum: "6c95f3934ab95b1b13fdeeedce16aa25f1b2467a40258689205d835462881aed",
-        sql: include_str!("managed_store/principal_access.sql"),
-        seed: None,
-        structural_validation: principal_access::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_TRUSTED_USER_IDENTITY_VERSION,
-        checksum: "7e5d839306c3c8d2497f4cbbaf39d4036eb71f15074f0f00ffeb937534a57280",
-        sql: include_str!("managed_store/trusted_user_identity.sql"),
-        seed: None,
-        structural_validation: identity_access::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_COMMAND_IMPORTS_VERSION,
-        checksum: "680c67854a4a81c21660162c6215a5ef51fcf431e8d9eaff54cee0247137ac9a",
-        sql: include_str!("managed_store/command_imports.sql"),
-        seed: None,
-        structural_validation: imported_store::validate_command_imports_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_OAUTH_REVOCATIONS_VERSION,
-        checksum: "54ad925a25730925cd410d948b0691cdaecc2ba791681023f639be89fd1bf986",
-        sql: include_str!("managed_store/oauth_revocations.sql"),
-        seed: None,
-        structural_validation: imported_store::validate_oauth_revocations_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION,
-        checksum: "cdac3e415f35e6ade68ebbadfe8cae3c05a2702e88204b374f0f3f3d1adfb63e",
-        sql: include_str!("managed_store/identity_access_path_controls.sql"),
-        seed: None,
-        structural_validation: imported_store::validate_identity_access_path_controls_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_GROUP_AUTO_ENROLLMENT_VERSION,
-        checksum: "5b0222863d70f19d9669f8ae0ca811124eeb6040a3fb4ef91d60488fbb62316a",
-        sql: include_str!("managed_store/group_auto_enrollment.sql"),
-        seed: None,
-        structural_validation: imported_store::validate_group_auto_enrollment_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_OIDC_MEMBERSHIP_RENEWAL_VERSION,
-        checksum: "14db84b6de4475a352670bb38ccdfb3eff4937f429c94548688d2e1fab0c9b09",
-        sql: include_str!("managed_store/oidc_membership_renewal.sql"),
-        seed: None,
-        structural_validation: imported_store::validate_oidc_membership_renewal_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_IMPORTED_SOURCE_DOCUMENTS_VERSION,
-        checksum: "7bb4ffc66c168f07768af876c95698bade177ef668af99fda60621a6cd20ea9c",
-        sql: include_str!("managed_store/imported_source_documents.sql"),
-        seed: None,
-        structural_validation: imported_store::validate_imported_source_documents_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_AGENT_TOKEN_ISSUANCE_VERSION,
-        checksum: "0f8a8ba569ecee69b6abcb095e71c15573ccddafcfa4cab1f0a9933683d39f9d",
-        sql: include_str!("managed_store/agent_token_issuance.sql"),
-        seed: Some(agent_token_issuance::seed),
-        structural_validation: agent_token_issuance::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_AGENT_TOKEN_ISSUANCE_CONTEXTS_VERSION,
-        checksum: "9ecb9ea69ce451c70b2f0e20c214feed2781d1b02f46bb4ef85600dde14eaa72",
-        sql: include_str!("managed_store/agent_token_issuance_contexts.sql"),
-        seed: Some(agent_token_issuance::seed_contexts),
-        structural_validation: agent_token_issuance::validate_context_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_IMPORTED_GATEWAY_ROUTES_VERSION,
-        checksum: "34d8fe4dc229a986e6ba5f2bbcefb36bd150e660c1b0e3d54602fb5400954187",
-        sql: include_str!("managed_store/imported_gateway_routes.sql"),
-        seed: None,
-        structural_validation: imported_gateway_routes::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_MICROSOFT_ENROLLMENTS_VERSION,
-        checksum: "8334a475fe25947937236dcc8befe3598f2d954da38f30d2db8b10c4b16435c2",
-        sql: include_str!("managed_store/microsoft_enrollments.sql"),
-        seed: None,
-        structural_validation: microsoft_enrollments::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_APPLICATION_ACCESS_VERSION,
-        checksum: "fb9b5f28cf55f3e1eb46923be3dec54a173619c23e90e4fe208a3382329fbea2",
-        sql: include_str!("managed_store/application_access.sql"),
-        seed: None,
-        structural_validation: application_access::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_CONTENT_RESOURCES_VERSION,
-        checksum: "1290ac0b9f06ec75888448e961003bd0ed0132739b809207c56b6540878494c9",
-        sql: include_str!("managed_store/confluence_content_resources.sql"),
-        seed: None,
-        structural_validation: content_resources::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_RESOURCE_BROWSER_URLS_VERSION,
-        checksum: "ef3b8d471234aafc7fcfdfc59113042199923c45469d61c2c1d12ae313264bf6",
-        sql: include_str!("managed_store/resource_browser_urls.sql"),
-        seed: None,
-        structural_validation: resource_browser_urls::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_ACCESS_KEYS_VERSION,
-        checksum: "065de1c94152594a467d2c65496114c15a587d85cfeab75d36d1aa5ea6b2794f",
-        sql: include_str!("managed_store/access_keys.sql"),
-        seed: None,
-        structural_validation: access_keys::validate_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION,
-        checksum: "09554a2f5e1318fdd467db5fe8dfddf337913addba68ea65dec97dfb5407bf57",
-        sql: include_str!("managed_store/application_access_keys.sql"),
-        seed: None,
-        structural_validation: access_keys::validate_application_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_APPLICATION_GRANTS_VERSION,
-        checksum: "41201899a00d67d18bb7e372fbe6b779a9a2dfad395d22de2a20264275d2d460",
-        sql: include_str!("managed_store/application_grants.sql"),
-        seed: None,
-        structural_validation: access_keys::validate_application_grants_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION,
-        checksum: "fb4c2584cbc4db1d29466ea3631d9d34969b2e86ea48a7362882854de52035a0",
-        sql: include_str!("managed_store/application_client_ids.sql"),
-        seed: None,
-        structural_validation: access_keys::validate_application_client_ids_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION,
-        checksum: "83df77785c80d49d87d4f6f952167e6fa981b296283a7b236ed748e63e85c46a",
-        sql: include_str!("managed_store/access_key_snapshots.sql"),
-        seed: None,
-        structural_validation: access_keys::validate_snapshot_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION,
-        checksum: "adbc98415815419af45f1b72dcf875632dfeefd2e2d206fd42d98860452732fc",
-        sql: include_str!("managed_store/microsoft_directory.sql"),
-        seed: None,
-        structural_validation: access_keys::validate_directory_structure,
-    },
-    ManagedStoreMigration {
-        version: MANAGED_STORE_MICROSOFT_MEMBERSHIP_LIFETIME_VERSION,
-        checksum: "fb5c994e8ff1ebc3d5d776301b1073245e448e8f8dd45e3c2f62f5545cc7fe28",
-        sql: include_str!("managed_store/microsoft_membership_lifetime.sql"),
-        seed: None,
-        structural_validation: access_keys::validate_membership_lifetime_structure,
-    },
-];
-
-fn production_migration_catalog() -> ManagedStoreMigrationCatalog<'static> {
-    ManagedStoreMigrationCatalog {
-        migrations: MANAGED_STORE_MIGRATIONS,
-    }
-}
-
-impl ManagedStoreMigrationCatalog<'_> {
-    fn latest(&self) -> Result<&ManagedStoreMigration, ManagedStoreError> {
-        self.migrations.last().ok_or_else(|| {
-            ManagedStoreError::SchemaInvalid("migration catalog is empty".to_string())
-        })
-    }
-
-    fn validate(&self) -> Result<(), ManagedStoreError> {
-        if self.migrations.is_empty() {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "managed store requires one fresh schema baseline".to_string(),
-            ));
-        }
-        for migration in self.migrations {
-            if migration.checksum != sha256_hex(migration.sql.as_bytes()) {
-                return Err(ManagedStoreError::SchemaInvalid(
-                    "managed store migration checksum is invalid".into(),
-                ));
+async fn verify_material_at(
+    conn: &Session,
+    key_ring: Option<&CredentialKeyRing>,
+) -> Result<(), ManagedStoreError> {
+    check_policy_revision_ready(conn).await?;
+    identity_access::check_identity_token_rows(conn).await?;
+    imported_documents::check_rows(conn).await?;
+    agent_token_issuance::validate_context_rows(conn).await?;
+    imported_gateway_routes::check_rows(conn).await?;
+    microsoft_enrollments::check_rows(conn).await?;
+    application_access::check_rows(conn).await?;
+    account_usernames::check_rows(conn).await?;
+    access_keys::check_rows(conn).await?;
+    identity_access::check_integrity(conn).await?;
+    check_secret_material_ready(conn, key_ring).await?;
+    identity_tokens::check_ready(conn, key_ring).await?;
+    oauth::check_ready(conn, key_ring).await?;
+    oauth_revocation::check_ready(conn, key_ring).await?;
+    oidc_membership_renewal::check_ready(conn, key_ring).await?;
+    resource_attributes::check_ready(conn, key_ring).await?;
+    imported_store::check_ready(conn, key_ring).await?;
+    let key_ids = active_credential_key_ids(conn).await?;
+    match key_ring {
+        Some(key_ring) => {
+            for key_id in key_ids {
+                if !key_ring.has_key(&key_id) {
+                    return Err(ManagedStoreError::EncryptionKeyMissing(key_id));
+                }
             }
         }
-        if self
-            .migrations
-            .windows(2)
-            .any(|pair| pair[0].version >= pair[1].version)
-        {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "managed store migration order is invalid".into(),
+        None if !key_ids.is_empty() => {
+            return Err(ManagedStoreError::EncryptionKeyMissing(
+                "credential key ring".to_string(),
             ));
         }
-        let baseline = &self.migrations[0];
-        if baseline.version != MANAGED_STORE_BASELINE_SCHEMA_VERSION
-            || baseline.checksum != MANAGED_STORE_BASELINE_CHECKSUM
-            || baseline.sql != MANAGED_STORE_BASELINE_SQL
-            || baseline.checksum != sha256_hex(baseline.sql.as_bytes())
-        {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "managed store baseline is invalid".to_string(),
-            ));
-        }
-        Ok(())
+        None => {}
     }
-
-    fn current_schema_checksum(&self) -> String {
-        sqlite_support::catalog_checksum(self.migrations)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManagedStoreOpenMode {
-    Startup,
-    Reload,
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -540,6 +237,12 @@ pub struct ImportBlockingResource {
 pub enum ManagedStoreError {
     #[error("managed store is unavailable: {0}")]
     Unavailable(String),
+    #[error("managed operation outcome could not be confirmed")]
+    OutcomeUnknown,
+    #[error("managed ownership is no longer current")]
+    StaleOwner,
+    #[error("managed storage operation failed")]
+    StorageFailure,
     #[error("managed store migration is required")]
     MigrationRequired,
     #[error("managed store schema is invalid: {0}")]
@@ -681,7 +384,9 @@ pub enum ManagedStoreError {
 impl ManagedStoreError {
     pub fn reason_code(&self) -> ReasonCode {
         match self {
-            Self::Unavailable(_) => ReasonCode::ManagedStoreUnavailable,
+            Self::Unavailable(_) | Self::StaleOwner => ReasonCode::ManagedStoreUnavailable,
+            Self::OutcomeUnknown => ReasonCode::ManagedStoreOutcomeUnknown,
+            Self::StorageFailure => ReasonCode::OperationFailed,
             Self::MigrationRequired | Self::SchemaInvalid(_) => {
                 ReasonCode::ManagedStoreMigrationRequired
             }
@@ -757,54 +462,61 @@ impl ManagedStoreError {
     }
 }
 
-// Reload opens a new connection, but must share admission with hash jobs still
-// running against the old snapshot. Weak entries do not retain retired stores.
+// Bounded CPU work shared across all generations in this process.
 struct LocalPasswordWork {
     hashes: Arc<tokio::sync::Semaphore>,
     admin_hashes: Arc<tokio::sync::Semaphore>,
     requests: Arc<tokio::sync::Semaphore>,
 }
 
-fn local_password_work_for_store(path: &Path) -> Result<Arc<LocalPasswordWork>, ManagedStoreError> {
-    static STORES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<LocalPasswordWork>>>> = OnceLock::new();
-    let path = fs::canonicalize(path)
-        .map_err(|error| ManagedStoreError::Unavailable(error.to_string()))?;
-    let mut stores = STORES.get_or_init(Mutex::default).lock().unwrap();
-    stores.retain(|_, work| work.strong_count() > 0);
-    if let Some(work) = stores.get(&path).and_then(Weak::upgrade) {
-        return Ok(work);
-    }
-    let work = Arc::new(LocalPasswordWork {
-        hashes: Arc::new(tokio::sync::Semaphore::new(LOCAL_PASSWORD_MAX_CONCURRENT)),
-        admin_hashes: Arc::new(tokio::sync::Semaphore::new(
-            LOCAL_PASSWORD_MAX_ADMIN_CONCURRENT,
-        )),
-        requests: Arc::new(tokio::sync::Semaphore::new(LOCAL_PASSWORD_MAX_CONCURRENT)),
-    });
-    stores.insert(path, Arc::downgrade(&work));
-    Ok(work)
-}
-
 const MATERIAL_CURRENT: u8 = 0;
 const MATERIAL_COMMITTING: u8 = 1;
 const MATERIAL_RETIRED: u8 = 2;
 
-/// Reopened connections share proofs, but only live executions retain entries.
-/// The connection lock precedes this registry lock on reads and material writes.
+/// Register under the usage guard and retire under the exclusive guard.
+/// The registry mutex never spans an await.
 #[derive(Default)]
 struct CredentialMaterialProofs {
     current: BTreeMap<(String, String), Weak<AtomicU8>>,
+    preparing_material: usize,
 }
 impl CredentialMaterialProofs {
+    fn begin_preparing(&mut self) {
+        self.preparing_material += 1;
+    }
+
+    fn end_preparing(&mut self) {
+        self.preparing_material -= 1;
+    }
+
     fn capture(&mut self, credential_id: &str, version: &str) -> Arc<AtomicU8> {
         self.current.retain(|_, proof| proof.strong_count() > 0);
+        self.capture_live(credential_id, version)
+    }
+
+    fn capture_live(&mut self, credential_id: &str, version: &str) -> Arc<AtomicU8> {
         let key = (credential_id.to_owned(), version.to_owned());
-        if let Some(proof) = self.current.get(&key).and_then(Weak::upgrade) {
+        if let Some(proof) = self.current.get(&key).and_then(Weak::upgrade)
+            && Self::still_registered(&proof)
+        {
             return proof;
         }
         let proof = Arc::new(AtomicU8::new(MATERIAL_CURRENT));
         self.current.insert(key, Arc::downgrade(&proof));
         proof
+    }
+
+    // A previous writer can have released its database lock without
+    // receiving its rollback reply yet. Its guard must not resurrect an
+    // untracked proof after we replace it, or skip the next rotation.
+    // Only this locked registry moves a current proof to committing.
+    fn still_registered(proof: &AtomicU8) -> bool {
+        proof.compare_exchange(
+            MATERIAL_COMMITTING,
+            MATERIAL_RETIRED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) == Err(MATERIAL_CURRENT)
     }
 
     fn prepare_commit(&mut self, credential_id: &str) -> CredentialMaterialCommit {
@@ -817,6 +529,9 @@ impl CredentialMaterialProofs {
                     return None;
                 }
                 let proof = proof.upgrade()?;
+                if !Self::still_registered(&proof) {
+                    return None;
+                }
                 proof
                     .compare_exchange(
                         MATERIAL_CURRENT,
@@ -833,20 +548,24 @@ impl CredentialMaterialProofs {
 }
 
 /// Dispatch cannot cross a successful commit before its old proofs are retired.
-/// A failed commit drops this guard and restores the still-current material.
+/// Cancellation and ambiguous completion fail closed. A fresh guarded
+/// resolution will create a new proof if the old material is still live.
 struct CredentialMaterialCommit {
     proofs: Vec<Arc<AtomicU8>>,
 }
 impl CredentialMaterialCommit {
-    fn committed(self) {
-        for proof in &self.proofs {
-            proof.store(MATERIAL_RETIRED, Ordering::Release);
+    async fn publish(self, tx: Session) -> Result<(), ManagedStoreError> {
+        let result = tx.commit().await;
+        if result
+            .as_ref()
+            .is_err_and(|e| matches!(e.outcome(), Outcome::NotApplied | Outcome::Refused))
+        {
+            self.restore_after_rollback();
         }
+        result.map_err(sql_unavailable)
     }
-}
-impl Drop for CredentialMaterialCommit {
-    fn drop(&mut self) {
-        for proof in &self.proofs {
+    fn restore_after_rollback(mut self) {
+        for proof in self.proofs.drain(..) {
             let _ = proof.compare_exchange(
                 MATERIAL_COMMITTING,
                 MATERIAL_CURRENT,
@@ -856,31 +575,25 @@ impl Drop for CredentialMaterialCommit {
         }
     }
 }
-
-type StoreRegistry<T> = OnceLock<Mutex<BTreeMap<PathBuf, Weak<T>>>>;
-static CREDENTIAL_PROOFS: StoreRegistry<Mutex<CredentialMaterialProofs>> = OnceLock::new();
-static RESOLUTION_CUTS: StoreRegistry<std::sync::RwLock<()>> = OnceLock::new();
-
-fn shared_for_store<T: Default>(
-    path: &Path,
-    registry: &StoreRegistry<T>,
-) -> Result<Arc<T>, ManagedStoreError> {
-    let path = fs::canonicalize(path)
-        .map_err(|error| ManagedStoreError::Unavailable(error.to_string()))?;
-    let mut stores = registry.get_or_init(Mutex::default).lock().unwrap();
-    stores.retain(|_, state| state.strong_count() > 0);
-    if let Some(state) = stores.get(&path).and_then(Weak::upgrade) {
-        return Ok(state);
+impl Drop for CredentialMaterialCommit {
+    fn drop(&mut self) {
+        for proof in &self.proofs {
+            let _ = proof.compare_exchange(
+                MATERIAL_COMMITTING,
+                MATERIAL_RETIRED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
-    let state = Arc::new(T::default());
-    stores.insert(path, Arc::downgrade(&state));
-    Ok(state)
 }
 
 #[derive(Clone)]
 pub struct ManagedStore {
-    path: PathBuf,
-    connection: Arc<Mutex<Connection>>,
+    scope: Arc<StorageScope>,
+    binding: Arc<storage::Binding>,
+    #[cfg(any(test, feature = "test-support"))]
+    fixture: Option<crate::postgresql::test_support::ManagedFixture>,
     identity_key_ring: Arc<Mutex<Option<CredentialKeyRing>>>,
     /// How principal disablement keeps revoking registrations' OAuth
     /// families: set by the active OAuth configuration.
@@ -890,149 +603,25 @@ pub struct ManagedStore {
     /// Refresh idle limits of the runtime generation this store handle serves.
     application_idle_ttls: Arc<BTreeMap<String, u64>>,
     microsoft_directory: bool,
-    local_password_work: Arc<LocalPasswordWork>,
-    credential_material_proofs: Arc<Mutex<CredentialMaterialProofs>>,
-    resolution_cuts: Arc<std::sync::RwLock<()>>,
-    schema_version: String,
-    schema_checksum: String,
-    latest_migration_checksum: String,
-    applied_migrations_this_open: Arc<BTreeSet<String>>,
-    #[cfg(test)]
-    oidc_completion_transaction_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for ManagedStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ManagedStore")
-            .field("path", &self.path)
+            .field("ownership_generation", &self.term().id().generation)
             .finish_non_exhaustive()
     }
 }
 
 impl ManagedStore {
-    pub fn open(
-        config: &ManagedStoreConfig,
-        registry: &ConfiguredExecutionContexts,
-        mode: ManagedStoreOpenMode,
-    ) -> Result<Self, ManagedStoreError> {
-        Self::open_with_catalog(config, registry, mode, production_migration_catalog())
-    }
-
-    /// Create an authentic pre-directory database for Broker startup and reload tests.
-    #[cfg(feature = "test-support")]
-    pub fn create_directory_upgrade_fixture(
-        config: &ManagedStoreConfig,
-        registry: &ConfiguredExecutionContexts,
-        previous_version: &str,
-    ) -> Result<(), ManagedStoreError> {
-        let through = MANAGED_STORE_MIGRATIONS
-            .iter()
-            .position(|m| m.version == previous_version)
-            .expect("fixture migration exists");
-        let catalog = ManagedStoreMigrationCatalog {
-            migrations: &MANAGED_STORE_MIGRATIONS[..=through],
-        };
-        Self::open_with_catalog(config, registry, ManagedStoreOpenMode::Startup, catalog).map(drop)
-    }
-
-    fn open_with_catalog(
-        config: &ManagedStoreConfig,
-        registry: &ConfiguredExecutionContexts,
-        mode: ManagedStoreOpenMode,
-        catalog: ManagedStoreMigrationCatalog<'_>,
-    ) -> Result<Self, ManagedStoreError> {
-        catalog.validate()?;
-        let latest = catalog.latest()?;
-        let schema_version = latest.version.to_string();
-        let schema_checksum = catalog.current_schema_checksum();
-        let latest_migration_checksum = latest.checksum.to_string();
-        let path = PathBuf::from(&config.path);
-        let allow_create = matches!(mode, ManagedStoreOpenMode::Startup) && config.auto_migrate;
-        if allow_create {
-            if let Some(parent) = path.parent() {
-                fs_permissions::ensure_private_dir(parent).map_err(|error| {
-                    ManagedStoreError::Unavailable(format!(
-                        "failed to create managed store directory {}: {error}",
-                        parent.display()
-                    ))
-                })?;
-            }
-            fs_permissions::ensure_private_file_by_path(&path).map_err(|error| {
-                ManagedStoreError::Unavailable(format!(
-                    "failed to create managed store file {}: {error}",
-                    path.display()
-                ))
-            })?;
-        } else {
-            fs_permissions::validate_private_parent(&path).map_err(|error| {
-                ManagedStoreError::Unavailable(format!(
-                    "failed to validate managed store directory for {}: {error}",
-                    path.display()
-                ))
-            })?;
-        }
-        restrict_sqlite_files(&path)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
-        let connection = Connection::open_with_flags(&path, flags).map_err(|error| {
-            ManagedStoreError::Unavailable(format!(
-                "failed to open managed store {}: {error}",
-                path.display()
-            ))
-        })?;
-        connection
-            .busy_timeout(MANAGED_STORE_BUSY_TIMEOUT)
-            .and_then(|()| connection.execute_batch("PRAGMA foreign_keys = ON;"))
-            .map_err(|error| {
-                ManagedStoreError::Unavailable(format!(
-                    "failed to initialize managed store connection: {error}"
-                ))
-            })?;
-        restrict_sqlite_files(&path)?;
-        let connection = Arc::new(Mutex::new(connection));
-        let applied_migrations_this_open = {
-            let conn = connection.lock().unwrap();
-            let applied = admit_schema(
-                &conn,
-                catalog,
-                matches!(mode, ManagedStoreOpenMode::Startup) && config.auto_migrate,
-                registry,
-            )?;
-            enable_wal(&conn).map_err(|error| {
-                ManagedStoreError::Unavailable(format!(
-                    "failed to enable managed store WAL mode: {error}"
-                ))
-            })?;
-            applied
-        };
-        let store = Self {
-            local_password_work: local_password_work_for_store(&path)?,
-            credential_material_proofs: shared_for_store(&path, &CREDENTIAL_PROOFS)?,
-            resolution_cuts: shared_for_store(&path, &RESOLUTION_CUTS)?,
-            path,
-            connection,
-            identity_key_ring: Arc::new(Mutex::new(None)),
-            oauth_revocation: Arc::new(Mutex::new(None)),
-            account_username_policy: Arc::default(),
-            application_idle_ttls: Arc::default(),
-            microsoft_directory: false,
-            schema_version,
-            schema_checksum,
-            latest_migration_checksum,
-            applied_migrations_this_open: Arc::new(applied_migrations_this_open),
-            #[cfg(test)]
-            oidc_completion_transaction_hook: None,
-        };
-        restrict_sqlite_files(store.path())?;
-        Ok(store)
-    }
-
     /// Reserve a password request before scheduling a blocking task. The permit
     /// must stay with that task, including after its HTTP future is cancelled.
     pub fn try_admit_local_password_request(
         &self,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, ManagedStoreError> {
-        self.local_password_work
+        self.scope
+            .password_work
             .requests
             .clone()
             .try_acquire_owned()
@@ -1040,7 +629,8 @@ impl ManagedStore {
     }
 
     fn try_acquire_work(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ManagedStoreError> {
-        self.local_password_work
+        self.scope
+            .password_work
             .hashes
             .clone()
             .try_acquire_owned()
@@ -1052,150 +642,140 @@ impl ManagedStore {
     fn try_acquire_admin_password_work(
         &self,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, ManagedStoreError> {
-        self.local_password_work
+        self.scope
+            .password_work
             .admin_hashes
             .clone()
             .try_acquire_owned()
             .map_err(|_| ManagedStoreError::LocalPasswordBusy)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub async fn active_credential_key_ids(&self) -> Result<Vec<String>, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = active_credential_key_ids(&conn).await;
+        conn.finish(result).await
     }
 
-    pub fn schema_checksum() -> String {
-        production_migration_catalog().current_schema_checksum()
-    }
-
-    pub fn migration_applied_this_open(&self, version: &str) -> bool {
-        self.applied_migrations_this_open.contains(version)
-    }
-
-    pub fn check_ready(
-        &self,
-        key_ring: Option<&CredentialKeyRing>,
-    ) -> Result<(), ManagedStoreError> {
-        self.check_schema_ready()?;
-        let conn = self.connection.lock().unwrap();
-        identity_access::check_integrity(&conn)?;
-        identity_access::check_identity_token_rows(&conn)?;
-        check_secret_material_ready(&conn, key_ring)?;
-        identity_tokens::check_ready(&conn, key_ring)?;
-        oauth::check_ready(&conn, key_ring)?;
-        oauth_revocation::check_ready(&conn, key_ring)?;
-        oidc_membership_renewal::check_ready(&conn, key_ring)?;
-        resource_attributes::check_ready(&conn, key_ring)?;
-        imported_store::check_ready(&conn, key_ring)?;
-        let key_ids = active_credential_key_ids(&conn)?;
-        match key_ring {
-            Some(key_ring) => {
-                for key_id in key_ids {
-                    if !key_ring.has_key(&key_id) {
-                        return Err(ManagedStoreError::EncryptionKeyMissing(key_id));
-                    }
-                }
-            }
-            None if !key_ids.is_empty() => {
-                return Err(ManagedStoreError::EncryptionKeyMissing(
-                    "credential key ring".to_string(),
-                ));
-            }
-            None => {}
+    pub async fn active_credential_count(&self) -> Result<u64, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let count: i64 = conn
+                .fetch_one(
+                    "SELECT COUNT(1) FROM credentials WHERE status = 'active'",
+                    bind![],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            Ok(count as u64)
         }
-        Ok(())
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn check_schema_ready(&self) -> Result<(), ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        check_schema_ready(&conn, &self.schema_version, &self.latest_migration_checksum)?;
-        conn.query_row("SELECT 1", [], |_| Ok(()))
-            .map_err(sql_unavailable)?;
-        Ok(())
+    pub async fn active_credentials_need_key_ring(&self) -> Result<bool, ManagedStoreError> {
+        Ok(self.active_credential_count().await? > 0
+            || !self.active_credential_key_ids().await?.is_empty())
     }
 
-    pub fn active_credential_key_ids(&self) -> Result<Vec<String>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        active_credential_key_ids(&conn)
-    }
-
-    pub fn active_credential_count(&self) -> Result<u64, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM credentials WHERE status = 'active'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_unavailable)?;
-        Ok(count as u64)
-    }
-
-    pub fn active_credentials_need_key_ring(&self) -> Result<bool, ManagedStoreError> {
-        Ok(self.active_credential_count()? > 0 || !self.active_credential_key_ids()?.is_empty())
-    }
-
-    pub fn check_active_credential_keys(
+    pub async fn check_active_credential_keys(
         &self,
         key_ring: &CredentialKeyRing,
     ) -> Result<(), ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        for key_id in active_credential_key_ids(&conn)? {
-            if !key_ring.has_key(&key_id) {
-                return Err(ManagedStoreError::EncryptionKeyMissing(key_id));
+        self.check_credential_keys(None, Some(key_ring)).await
+    }
+
+    /// Refuse a candidate which cannot open material already in use while
+    /// the current owner can still serve. The full post-reconciliation check
+    /// remains necessary for changes after this snapshot.
+    pub(crate) async fn check_credential_keys(
+        &self,
+        current: Option<&CredentialKeyRing>,
+        candidate: Option<&CredentialKeyRing>,
+    ) -> Result<(), ManagedStoreError> {
+        for id in self.active_credential_key_ids().await? {
+            let Some(key) = candidate.and_then(|ring| ring.keys.get(&id)) else {
+                return Err(ManagedStoreError::EncryptionKeyMissing(id));
+            };
+            if let Some(previous) = current.and_then(|ring| ring.keys.get(&id))
+                && !constant_time_eq(previous, key)
+            {
+                return Err(ManagedStoreError::EncryptionKeyInvalid(format!(
+                    "material changed for referenced key {id}"
+                )));
             }
         }
         Ok(())
     }
 
-    pub fn status(&self) -> Result<ManagedStoreStatus, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        Ok(ManagedStoreStatus {
-            path: self.path.display().to_string(),
-            schema_version: self.schema_version.clone(),
-            schema_checksum: self.schema_checksum.clone(),
-            principals: count_table(&conn, "principals")?,
-            groups: count_table_if_exists(&conn, "groups")?,
-            broker_tokens: count_table(&conn, "broker_tokens")?,
-            rights: count_table(&conn, "rights")?,
-            credentials: count_table(&conn, "credentials")?,
-            key_ids_in_use: active_credential_key_ids(&conn)?,
-        })
+    pub async fn status(&self) -> Result<ManagedStoreStatus, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            Ok(ManagedStoreStatus {
+                location: ManagedStoreLocation::Postgresql {
+                    deployment_id: self.term().local().deployment_id,
+                },
+                schema_version: schema::VERSION.to_owned(),
+                schema_checksum: Self::schema_checksum(),
+                principals: count_table(&conn, "principals").await?,
+                groups: count_table(&conn, "groups").await?,
+                broker_tokens: count_table(&conn, "broker_tokens").await?,
+                rights: count_table(&conn, "rights").await?,
+                credentials: count_table(&conn, "credentials").await?,
+                key_ids_in_use: active_credential_key_ids(&conn).await?,
+            })
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn policy_revision(&self) -> Result<ManagedPolicyRevision, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        policy_revision(&conn)
+    pub async fn policy_revision(&self) -> Result<ManagedPolicyRevision, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = policy_revision(&conn).await;
+        conn.finish(result).await
     }
 
     /// Capture retained grant references and their generation atomically before
     /// entering a mutation callback (which already owns the connection lock).
-    pub fn policy_validation_baseline(
+    pub async fn policy_validation_baseline(
         &self,
     ) -> Result<(ManagedPolicyRevision, Vec<ManagedPolicyGrantRecord>), ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        Ok((policy_revision(&conn)?, policy_grants(&conn, None)?))
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            Ok((
+                policy_revision(&conn).await?,
+                policy_grants(&conn, None).await?,
+            ))
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn policy_grants(&self) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        policy_grants(&conn, None)
+    pub async fn policy_grants(&self) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = policy_grants(&conn, None).await;
+        conn.finish(result).await
     }
 
-    pub fn policy_grant(
+    pub async fn policy_grant(
         &self,
         grant_id: &str,
     ) -> Result<ManagedPolicyGrantRecord, ManagedStoreError> {
         validate_policy_grant_id(grant_id)?;
-        let conn = self.connection.lock().unwrap();
-        policy_grant_by_id(&conn, grant_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = policy_grant_by_id(&conn, grant_id).await;
+        conn.finish(result).await
     }
 
-    pub fn active_policy_grants(&self) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        policy_grants(&conn, Some("active"))
+    pub async fn active_policy_grants(
+        &self,
+    ) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = policy_grants(&conn, Some("active")).await;
+        conn.finish(result).await
     }
 
-    pub fn validate_policy_grant_create<F>(
+    pub async fn validate_policy_grant_create<F>(
         &self,
         request: ManagedPolicyGrantCreateRequest,
         mut validate_candidate: F,
@@ -1209,57 +789,60 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_create_request(&request)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let grant_id = request
-            .grant_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        if policy_grant_exists(&tx, &grant_id)? {
-            return Err(ManagedStoreError::VersionConflict);
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let grant_id = request
+                .grant_id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            if policy_grant_exists(&tx, &grant_id).await? {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let now = normalized_now_string();
+            let status = request.status.unwrap_or_else(|| "active".to_string());
+            let actor = request.created_by.clone();
+            let grant = ManagedPolicyGrantRecord {
+                grant_id,
+                grant_order: next_policy_grant_order(&tx).await?,
+                subjects: request.subjects,
+                execution_contexts: request.execution_contexts,
+                service: request.service,
+                actions: request.actions,
+                resources: request.resources,
+                credential_mode: request.credential_mode,
+                priority: request.priority,
+                status: status.clone(),
+                description: normalize_optional_text(request.description),
+                version: 1,
+                created_at: now.clone(),
+                created_by: actor.clone(),
+                updated_at: now.clone(),
+                updated_by: actor.clone(),
+                disabled_at: (status == "disabled").then_some(now.clone()),
+                deleted_at: None,
+            };
+            let mut active_grants = policy_grants(&tx, Some("active")).await?;
+            if grant.status == "active" {
+                active_grants.push(grant.clone());
+            }
+            active_grants.sort_by_key(|grant| grant.grant_order);
+            let previous_revision = policy_revision(&tx).await?;
+            let revision = next_policy_revision(&previous_revision, &now, &actor)?;
+            let subjects = policy_subject_catalog(&tx).await?;
+            let catalog = resource_catalog(&tx).await?;
+            validate_grant_resource_references(&active_grants, &catalog)?;
+            validate_candidate(&active_grants, &revision, &subjects, &catalog)?;
+            if grant.status != "active" {
+                validate_grant_resource_references(std::slice::from_ref(&grant), &catalog)?;
+                validate_candidate(std::slice::from_ref(&grant), &revision, &subjects, &catalog)?;
+            }
+            Ok(())
         }
-        let now = normalized_now_string();
-        let status = request.status.unwrap_or_else(|| "active".to_string());
-        let actor = request.created_by.clone();
-        let grant = ManagedPolicyGrantRecord {
-            grant_id,
-            grant_order: next_policy_grant_order(&tx)?,
-            subjects: request.subjects,
-            execution_contexts: request.execution_contexts,
-            service: request.service,
-            actions: request.actions,
-            resources: request.resources,
-            credential_mode: request.credential_mode,
-            priority: request.priority,
-            status: status.clone(),
-            description: normalize_optional_text(request.description),
-            version: 1,
-            created_at: now.clone(),
-            created_by: actor.clone(),
-            updated_at: now.clone(),
-            updated_by: actor.clone(),
-            disabled_at: (status == "disabled").then_some(now.clone()),
-            deleted_at: None,
-        };
-        let mut active_grants = policy_grants(&tx, Some("active"))?;
-        if grant.status == "active" {
-            active_grants.push(grant.clone());
-        }
-        active_grants.sort_by_key(|grant| grant.grant_order);
-        let previous_revision = policy_revision(&tx)?;
-        let revision = next_policy_revision(&previous_revision, &now, &actor)?;
-        let subjects = policy_subject_catalog(&tx)?;
-        let catalog = resource_catalog(&tx)?;
-        validate_grant_resource_references(&active_grants, &catalog)?;
-        validate_candidate(&active_grants, &revision, &subjects, &catalog)?;
-        if grant.status != "active" {
-            validate_grant_resource_references(std::slice::from_ref(&grant), &catalog)?;
-            validate_candidate(std::slice::from_ref(&grant), &revision, &subjects, &catalog)?;
-        }
-        Ok(())
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn validate_policy_grant_patch<F>(
+    pub async fn validate_policy_grant_patch<F>(
         &self,
         request: ManagedPolicyGrantPatchRequest,
         validate_candidate: F,
@@ -1277,9 +860,10 @@ impl ManagedStore {
             &PolicyReadScope::Global,
             validate_candidate,
         )
+        .await
     }
 
-    pub fn validate_policy_grant_patch_authorized<F>(
+    pub async fn validate_policy_grant_patch_authorized<F>(
         &self,
         request: ManagedPolicyGrantPatchRequest,
         scope: &PolicyReadScope,
@@ -1294,100 +878,98 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_patch_request(&request)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let current = policy_grant_by_id(&tx, &request.grant_id)?;
-        if !scope.authorizes_service(&current.service) {
-            return Err(ManagedStoreError::PolicyGrantNotFound);
-        }
-        if matches!(scope, PolicyReadScope::Services { .. })
-            && request
-                .service
-                .as_deref()
-                .is_some_and(|service| service != current.service)
-        {
-            return Err(ManagedStoreError::PolicyManagementServiceMoveDenied);
-        }
-        ensure_policy_grant_version(&current, request.expected_version)?;
-        if current.status == "deleted" {
-            return Err(input_invalid("deleted policy grants cannot be edited"));
-        }
-        let now = normalized_now_string();
-        let authorization_changed = request.subjects.is_some()
-            || request.execution_contexts.is_some()
-            || request.service.is_some()
-            || request.actions.is_some()
-            || request.resources.is_some()
-            || request.credential_mode.is_some()
-            || request.priority.is_some();
-        let mut updated = current.clone();
-        if let Some(subjects) = request.subjects {
-            updated.subjects = subjects;
-        }
-        if let Some(execution_contexts) = request.execution_contexts {
-            updated.execution_contexts = execution_contexts;
-        }
-        if let Some(service) = request.service {
-            updated.service = service;
-        }
-        if let Some(actions) = request.actions {
-            updated.actions = actions;
-        }
-        if let Some(resources) = request.resources {
-            updated.resources = resources;
-        }
-        if let Some(credential_mode) = request.credential_mode {
-            updated.credential_mode = credential_mode;
-        }
-        if let Some(priority) = request.priority {
-            updated.priority = priority;
-        }
-        if let Some(description) = request.description {
-            updated.description = normalize_optional_text(description);
-        }
-        if let Some(status) = request.status {
-            updated.status = status.clone();
-            match status.as_str() {
-                "active" => {
-                    updated.disabled_at = None;
-                    updated.deleted_at = None;
-                }
-                "disabled" => {
-                    updated.disabled_at = Some(now.clone());
-                    updated.deleted_at = None;
-                }
-                _ => {}
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let current = policy_grant_by_id(&tx, &request.grant_id).await?;
+            if !scope.authorizes_service(&current.service) {
+                return Err(ManagedStoreError::PolicyGrantNotFound);
             }
+            if matches!(scope, PolicyReadScope::Services { .. })
+                && request
+                    .service
+                    .as_deref()
+                    .is_some_and(|service| service != current.service)
+            {
+                return Err(ManagedStoreError::PolicyManagementServiceMoveDenied);
+            }
+            ensure_policy_grant_version(&current, request.expected_version)?;
+            if current.status == "deleted" {
+                return Err(input_invalid("deleted policy grants cannot be edited"));
+            }
+            let now = normalized_now_string();
+            let authorization_changed = request.subjects.is_some()
+                || request.execution_contexts.is_some()
+                || request.service.is_some()
+                || request.actions.is_some()
+                || request.resources.is_some()
+                || request.credential_mode.is_some()
+                || request.priority.is_some();
+            let mut updated = current.clone();
+            if let Some(subjects) = request.subjects {
+                updated.subjects = subjects;
+            }
+            if let Some(execution_contexts) = request.execution_contexts {
+                updated.execution_contexts = execution_contexts;
+            }
+            if let Some(service) = request.service {
+                updated.service = service;
+            }
+            if let Some(actions) = request.actions {
+                updated.actions = actions;
+            }
+            if let Some(resources) = request.resources {
+                updated.resources = resources;
+            }
+            if let Some(credential_mode) = request.credential_mode {
+                updated.credential_mode = credential_mode;
+            }
+            if let Some(priority) = request.priority {
+                updated.priority = priority;
+            }
+            if let Some(description) = request.description {
+                updated.description = normalize_optional_text(description);
+            }
+            if let Some(status) = request.status {
+                updated.status = status.clone();
+                match status.as_str() {
+                    "active" => {
+                        updated.disabled_at = None;
+                        updated.deleted_at = None;
+                    }
+                    "disabled" => {
+                        updated.disabled_at = Some(now.clone());
+                        updated.deleted_at = None;
+                    }
+                    _ => {}
+                }
+            }
+            updated.version += 1;
+            updated.updated_at = now.clone();
+            updated.updated_by = request.updated_by;
+            let active_grants =
+                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let previous_revision = policy_revision(&tx).await?;
+            let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
+            let subjects = policy_subject_catalog(&tx).await?;
+            let catalog = resource_catalog(&tx).await?;
+            validate_grant_resource_references(&active_grants, &catalog)?;
+            validate_candidate(&active_grants, &revision, &subjects, &catalog)?;
+            if updated.status != "active" && authorization_changed {
+                validate_grant_resource_references(std::slice::from_ref(&updated), &catalog)?;
+                validate_candidate(
+                    std::slice::from_ref(&updated),
+                    &revision,
+                    &subjects,
+                    &catalog,
+                )?;
+            }
+            Ok(())
         }
-        updated.version += 1;
-        updated.updated_at = now.clone();
-        updated.updated_by = request.updated_by;
-        let active_grants =
-            active_policy_grants_with_replacement(&tx, Some(updated.clone()), None)?;
-        let previous_revision = policy_revision(&tx)?;
-        let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
-        let subjects = policy_subject_catalog(&tx)?;
-        let catalog = resource_catalog(&tx)?;
-        validate_grant_resource_references(&active_grants, &catalog)?;
-        validate_candidate(&active_grants, &revision, &subjects, &catalog)?;
-        if updated.status != "active" && authorization_changed {
-            validate_grant_resource_references(std::slice::from_ref(&updated), &catalog)?;
-            validate_candidate(
-                std::slice::from_ref(&updated),
-                &revision,
-                &subjects,
-                &catalog,
-            )?;
-        }
-        Ok(())
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn policy_subject_catalog(&self) -> Result<ManagedPolicySubjectCatalog, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        policy_subject_catalog(&conn)
-    }
-
-    pub fn create_policy_grant<F>(
+    pub async fn create_policy_grant<F>(
         &self,
         request: ManagedPolicyGrantCreateRequest,
         validate_candidate: F,
@@ -1408,56 +990,60 @@ impl ManagedStore {
             }
             None => Uuid::new_v4().to_string(),
         };
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        if policy_grant_exists(&tx, &grant_id)? {
-            return Err(ManagedStoreError::VersionConflict);
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            if policy_grant_exists(&tx, &grant_id).await? {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let now = normalized_now_string();
+            let status = request.status.unwrap_or_else(|| "active".to_string());
+            let grant = ManagedPolicyGrantRecord {
+                grant_id,
+                grant_order: next_policy_grant_order(&tx).await?,
+                subjects: request.subjects,
+                execution_contexts: request.execution_contexts,
+                service: request.service,
+                actions: request.actions,
+                resources: request.resources,
+                credential_mode: request.credential_mode,
+                priority: request.priority,
+                status: status.clone(),
+                description: normalize_optional_text(request.description),
+                version: 1,
+                created_at: now.clone(),
+                created_by: request.created_by.clone(),
+                updated_at: now.clone(),
+                updated_by: request.created_by,
+                disabled_at: (status == "disabled").then_some(now.clone()),
+                deleted_at: None,
+            };
+            let mut active_grants = policy_grants(&tx, Some("active")).await?;
+            if grant.status == "active" {
+                active_grants.push(grant.clone());
+            }
+            active_grants.sort_by_key(|grant| grant.grant_order);
+            let previous_revision = policy_revision(&tx).await?;
+            let revision = next_policy_revision(&previous_revision, &now, &grant.updated_by)?;
+            finalize_policy_mutation(
+                &tx,
+                previous_revision,
+                revision,
+                active_grants,
+                (grant.status != "active").then_some(grant.clone()),
+                validate_candidate,
+                async |tx, revision| {
+                    insert_policy_grant(tx, &grant).await?;
+                    update_policy_revision(tx, revision).await?;
+                    Ok(grant.clone())
+                },
+            )
+            .await
         }
-        let now = normalized_now_string();
-        let status = request.status.unwrap_or_else(|| "active".to_string());
-        let grant = ManagedPolicyGrantRecord {
-            grant_id,
-            grant_order: next_policy_grant_order(&tx)?,
-            subjects: request.subjects,
-            execution_contexts: request.execution_contexts,
-            service: request.service,
-            actions: request.actions,
-            resources: request.resources,
-            credential_mode: request.credential_mode,
-            priority: request.priority,
-            status: status.clone(),
-            description: normalize_optional_text(request.description),
-            version: 1,
-            created_at: now.clone(),
-            created_by: request.created_by.clone(),
-            updated_at: now.clone(),
-            updated_by: request.created_by,
-            disabled_at: (status == "disabled").then_some(now.clone()),
-            deleted_at: None,
-        };
-        let mut active_grants = policy_grants(&tx, Some("active"))?;
-        if grant.status == "active" {
-            active_grants.push(grant.clone());
-        }
-        active_grants.sort_by_key(|grant| grant.grant_order);
-        let previous_revision = policy_revision(&tx)?;
-        let revision = next_policy_revision(&previous_revision, &now, &grant.updated_by)?;
-        finalize_policy_mutation(
-            tx,
-            previous_revision,
-            revision,
-            active_grants,
-            (grant.status != "active").then_some(grant.clone()),
-            validate_candidate,
-            |tx, revision| {
-                insert_policy_grant(tx, &grant)?;
-                update_policy_revision(tx, revision)?;
-                Ok(grant.clone())
-            },
-        )
+        .await;
+        tx.finish_publication(result).await
     }
 
-    pub fn patch_policy_grant<F>(
+    pub async fn patch_policy_grant<F>(
         &self,
         request: ManagedPolicyGrantPatchRequest,
         validate_candidate: F,
@@ -1471,9 +1057,10 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         self.patch_policy_grant_authorized(request, &PolicyWriteScope::Global, validate_candidate)
+            .await
     }
 
-    pub fn patch_policy_grant_authorized<F>(
+    pub async fn patch_policy_grant_authorized<F>(
         &self,
         request: ManagedPolicyGrantPatchRequest,
         scope: &PolicyWriteScope,
@@ -1488,91 +1075,95 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_patch_request(&request)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let current = policy_grant_by_id(&tx, &request.grant_id)?;
-        ensure_policy_management_scope(scope, &current.service)?;
-        ensure_policy_management_service_unchanged(
-            scope,
-            &current.service,
-            request.service.as_deref(),
-        )?;
-        ensure_policy_grant_version(&current, request.expected_version)?;
-        if current.status == "deleted" {
-            return Err(input_invalid("deleted policy grants cannot be edited"));
-        }
-        let now = normalized_now_string();
-        let authorization_changed = request.subjects.is_some()
-            || request.execution_contexts.is_some()
-            || request.service.is_some()
-            || request.actions.is_some()
-            || request.resources.is_some()
-            || request.credential_mode.is_some()
-            || request.priority.is_some();
-        let mut updated = current.clone();
-        if let Some(subjects) = request.subjects {
-            updated.subjects = subjects;
-        }
-        if let Some(execution_contexts) = request.execution_contexts {
-            updated.execution_contexts = execution_contexts;
-        }
-        if let Some(service) = request.service {
-            updated.service = service;
-        }
-        if let Some(actions) = request.actions {
-            updated.actions = actions;
-        }
-        if let Some(resources) = request.resources {
-            updated.resources = resources;
-        }
-        if let Some(credential_mode) = request.credential_mode {
-            updated.credential_mode = credential_mode;
-        }
-        if let Some(priority) = request.priority {
-            updated.priority = priority;
-        }
-        if let Some(description) = request.description {
-            updated.description = normalize_optional_text(description);
-        }
-        if let Some(status) = request.status {
-            updated.status = status.clone();
-            match status.as_str() {
-                "active" => {
-                    updated.disabled_at = None;
-                    updated.deleted_at = None;
-                }
-                "disabled" => {
-                    updated.disabled_at = Some(now.clone());
-                    updated.deleted_at = None;
-                }
-                _ => {}
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let current = policy_grant_by_id(&tx, &request.grant_id).await?;
+            ensure_policy_management_scope(scope, &current.service)?;
+            ensure_policy_management_service_unchanged(
+                scope,
+                &current.service,
+                request.service.as_deref(),
+            )?;
+            ensure_policy_grant_version(&current, request.expected_version)?;
+            if current.status == "deleted" {
+                return Err(input_invalid("deleted policy grants cannot be edited"));
             }
+            let now = normalized_now_string();
+            let authorization_changed = request.subjects.is_some()
+                || request.execution_contexts.is_some()
+                || request.service.is_some()
+                || request.actions.is_some()
+                || request.resources.is_some()
+                || request.credential_mode.is_some()
+                || request.priority.is_some();
+            let mut updated = current.clone();
+            if let Some(subjects) = request.subjects {
+                updated.subjects = subjects;
+            }
+            if let Some(execution_contexts) = request.execution_contexts {
+                updated.execution_contexts = execution_contexts;
+            }
+            if let Some(service) = request.service {
+                updated.service = service;
+            }
+            if let Some(actions) = request.actions {
+                updated.actions = actions;
+            }
+            if let Some(resources) = request.resources {
+                updated.resources = resources;
+            }
+            if let Some(credential_mode) = request.credential_mode {
+                updated.credential_mode = credential_mode;
+            }
+            if let Some(priority) = request.priority {
+                updated.priority = priority;
+            }
+            if let Some(description) = request.description {
+                updated.description = normalize_optional_text(description);
+            }
+            if let Some(status) = request.status {
+                updated.status = status.clone();
+                match status.as_str() {
+                    "active" => {
+                        updated.disabled_at = None;
+                        updated.deleted_at = None;
+                    }
+                    "disabled" => {
+                        updated.disabled_at = Some(now.clone());
+                        updated.deleted_at = None;
+                    }
+                    _ => {}
+                }
+            }
+            updated.version += 1;
+            updated.updated_at = now.clone();
+            updated.updated_by = request.updated_by;
+            let active_grants =
+                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let previous_revision = policy_revision(&tx).await?;
+            let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
+            let inactive_validation_grant =
+                (updated.status != "active" && authorization_changed).then_some(updated.clone());
+            finalize_policy_mutation(
+                &tx,
+                previous_revision,
+                revision,
+                active_grants,
+                inactive_validation_grant,
+                validate_candidate,
+                async |tx, revision| {
+                    update_policy_grant_record(tx, &updated).await?;
+                    update_policy_revision(tx, revision).await?;
+                    Ok(updated.clone())
+                },
+            )
+            .await
         }
-        updated.version += 1;
-        updated.updated_at = now.clone();
-        updated.updated_by = request.updated_by;
-        let active_grants =
-            active_policy_grants_with_replacement(&tx, Some(updated.clone()), None)?;
-        let previous_revision = policy_revision(&tx)?;
-        let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
-        let inactive_validation_grant =
-            (updated.status != "active" && authorization_changed).then_some(updated.clone());
-        finalize_policy_mutation(
-            tx,
-            previous_revision,
-            revision,
-            active_grants,
-            inactive_validation_grant,
-            validate_candidate,
-            |tx, revision| {
-                update_policy_grant_record(tx, &updated)?;
-                update_policy_revision(tx, revision)?;
-                Ok(updated.clone())
-            },
-        )
+        .await;
+        tx.finish_publication(result).await
     }
 
-    pub fn add_policy_grant_subject<F>(
+    pub async fn add_policy_grant_subject<F>(
         &self,
         request: ManagedPolicyGrantSubjectAddRequest,
         validate_candidate: F,
@@ -1590,9 +1181,10 @@ impl ManagedStore {
             &PolicyWriteScope::Global,
             validate_candidate,
         )
+        .await
     }
 
-    pub fn add_policy_grant_subject_authorized<F>(
+    pub async fn add_policy_grant_subject_authorized<F>(
         &self,
         request: ManagedPolicyGrantSubjectAddRequest,
         scope: &PolicyWriteScope,
@@ -1607,52 +1199,56 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_subject_add_request(&request)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let current = policy_grant_by_id(&tx, &request.grant_id)?;
-        ensure_policy_management_scope(scope, &current.service)?;
-        ensure_policy_grant_version(&current, request.expected_version)?;
-        if current.status == "deleted" {
-            return Err(input_invalid(
-                "deleted policy grants cannot have subjects changed",
-            ));
-        }
-        if current
-            .subjects
-            .iter()
-            .any(|subject| subject == &request.subject)
-        {
-            return Err(input_invalid("subject is already attached to policy grant"));
-        }
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let current = policy_grant_by_id(&tx, &request.grant_id).await?;
+            ensure_policy_management_scope(scope, &current.service)?;
+            ensure_policy_grant_version(&current, request.expected_version)?;
+            if current.status == "deleted" {
+                return Err(input_invalid(
+                    "deleted policy grants cannot have subjects changed",
+                ));
+            }
+            if current
+                .subjects
+                .iter()
+                .any(|subject| subject == &request.subject)
+            {
+                return Err(input_invalid("subject is already attached to policy grant"));
+            }
 
-        let now = normalized_now_string();
-        let mut updated = current.clone();
-        updated.subjects.push(request.subject);
-        updated.version += 1;
-        updated.updated_at = now.clone();
-        updated.updated_by = request.updated_by;
+            let now = normalized_now_string();
+            let mut updated = current.clone();
+            updated.subjects.push(request.subject);
+            updated.version += 1;
+            updated.updated_at = now.clone();
+            updated.updated_by = request.updated_by;
 
-        let active_grants =
-            active_policy_grants_with_replacement(&tx, Some(updated.clone()), None)?;
-        let previous_revision = policy_revision(&tx)?;
-        let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
-        let inactive_validation_grant = (updated.status != "active").then_some(updated.clone());
-        finalize_policy_mutation(
-            tx,
-            previous_revision,
-            revision,
-            active_grants,
-            inactive_validation_grant,
-            validate_candidate,
-            |tx, revision| {
-                update_policy_grant_record(tx, &updated)?;
-                update_policy_revision(tx, revision)?;
-                Ok(updated.clone())
-            },
-        )
+            let active_grants =
+                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let previous_revision = policy_revision(&tx).await?;
+            let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
+            let inactive_validation_grant = (updated.status != "active").then_some(updated.clone());
+            finalize_policy_mutation(
+                &tx,
+                previous_revision,
+                revision,
+                active_grants,
+                inactive_validation_grant,
+                validate_candidate,
+                async |tx, revision| {
+                    update_policy_grant_record(tx, &updated).await?;
+                    update_policy_revision(tx, revision).await?;
+                    Ok(updated.clone())
+                },
+            )
+            .await
+        }
+        .await;
+        tx.finish_publication(result).await
     }
 
-    pub fn remove_policy_grant_subject<F>(
+    pub async fn remove_policy_grant_subject<F>(
         &self,
         request: ManagedPolicyGrantSubjectRemoveRequest,
         validate_candidate: F,
@@ -1670,9 +1266,10 @@ impl ManagedStore {
             &PolicyWriteScope::Global,
             validate_candidate,
         )
+        .await
     }
 
-    pub fn remove_policy_grant_subject_authorized<F>(
+    pub async fn remove_policy_grant_subject_authorized<F>(
         &self,
         request: ManagedPolicyGrantSubjectRemoveRequest,
         scope: &PolicyWriteScope,
@@ -1687,69 +1284,72 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_subject_remove_request(&request)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let current = policy_grant_by_id(&tx, &request.grant_id)?;
-        ensure_policy_management_scope(scope, &current.service)?;
-        ensure_policy_grant_version(&current, request.expected_version)?;
-        if current.status == "deleted" {
-            return Err(input_invalid(
-                "deleted policy grants cannot have subjects changed",
-            ));
-        }
-        if !current
-            .subjects
-            .iter()
-            .any(|subject| subject == &request.subject)
-        {
-            return Err(input_invalid("subject is not attached to policy grant"));
-        }
-
-        let now = normalized_now_string();
-        let mut updated = current.clone();
-        updated
-            .subjects
-            .retain(|subject| subject != &request.subject);
-        if updated.subjects.is_empty() && updated.status == "active" {
-            if request.last_subject_behavior == "disable_grant" {
-                updated.status = "disabled".to_string();
-                updated.disabled_at = Some(now.clone());
-                updated.deleted_at = None;
-            } else {
-                return Err(ManagedStoreError::PolicyValidationIssues(vec![
-                    PolicyValidationIssue {
-                        field: "subjects".to_string(),
-                        code: "empty".to_string(),
-                        message: "active policy grants must have at least one subject; use lastSubjectBehavior=disable_grant to remove the final subject".to_string(),
-                    },
-                ]));
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let current = policy_grant_by_id(&tx, &request.grant_id).await?;
+            ensure_policy_management_scope(scope, &current.service)?;
+            ensure_policy_grant_version(&current, request.expected_version)?;
+            if current.status == "deleted" {
+                return Err(input_invalid(
+                    "deleted policy grants cannot have subjects changed",
+                ));
             }
-        }
-        updated.version += 1;
-        updated.updated_at = now.clone();
-        updated.updated_by = request.updated_by;
+            if !current
+                .subjects
+                .iter()
+                .any(|subject| subject == &request.subject)
+            {
+                return Err(input_invalid("subject is not attached to policy grant"));
+            }
 
-        let active_grants =
-            active_policy_grants_with_replacement(&tx, Some(updated.clone()), None)?;
-        let previous_revision = policy_revision(&tx)?;
-        let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
-        let inactive_validation_grant = (updated.status != "active").then_some(updated.clone());
-        finalize_policy_mutation(
-            tx,
-            previous_revision,
-            revision,
-            active_grants,
-            inactive_validation_grant,
-            validate_candidate,
-            |tx, revision| {
-                update_policy_grant_record(tx, &updated)?;
-                update_policy_revision(tx, revision)?;
-                Ok(updated.clone())
-            },
-        )
+            let now = normalized_now_string();
+            let mut updated = current.clone();
+            updated
+                .subjects
+                .retain(|subject| subject != &request.subject);
+            if updated.subjects.is_empty() && updated.status == "active" {
+                if request.last_subject_behavior == "disable_grant" {
+                    updated.status = "disabled".to_string();
+                    updated.disabled_at = Some(now.clone());
+                    updated.deleted_at = None;
+                } else {
+                    return Err(ManagedStoreError::PolicyValidationIssues(vec![
+                        PolicyValidationIssue {
+                            field: "subjects".to_string(),
+                            code: "empty".to_string(),
+                            message: "active policy grants must have at least one subject; use lastSubjectBehavior=disable_grant to remove the final subject".to_string(),
+                        },
+                    ]));
+                }
+            }
+            updated.version += 1;
+            updated.updated_at = now.clone();
+            updated.updated_by = request.updated_by;
+
+            let active_grants =
+                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let previous_revision = policy_revision(&tx).await?;
+            let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
+            let inactive_validation_grant = (updated.status != "active").then_some(updated.clone());
+            finalize_policy_mutation(
+                &tx,
+                previous_revision,
+                revision,
+                active_grants,
+                inactive_validation_grant,
+                validate_candidate,
+                async |tx, revision| {
+                    update_policy_grant_record(tx, &updated).await?;
+                    update_policy_revision(tx, revision).await?;
+                    Ok(updated.clone())
+                },
+            ).await
+        }
+        .await;
+        tx.finish_publication(result).await
     }
 
-    pub fn enable_policy_grant<F>(
+    pub async fn enable_policy_grant<F>(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         validate_candidate: F,
@@ -1768,9 +1368,10 @@ impl ManagedStore {
             &PolicyWriteScope::Global,
             validate_candidate,
         )
+        .await
     }
 
-    pub fn enable_policy_grant_authorized<F>(
+    pub async fn enable_policy_grant_authorized<F>(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         scope: &PolicyWriteScope,
@@ -1785,9 +1386,10 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         self.set_policy_grant_status(request, "active", scope, validate_candidate)
+            .await
     }
 
-    pub fn disable_policy_grant<F>(
+    pub async fn disable_policy_grant<F>(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         validate_candidate: F,
@@ -1806,9 +1408,10 @@ impl ManagedStore {
             &PolicyWriteScope::Global,
             validate_candidate,
         )
+        .await
     }
 
-    pub fn disable_policy_grant_authorized<F>(
+    pub async fn disable_policy_grant_authorized<F>(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         scope: &PolicyWriteScope,
@@ -1823,9 +1426,10 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         self.set_policy_grant_status(request, "disabled", scope, validate_candidate)
+            .await
     }
 
-    pub fn delete_policy_grant<F>(
+    pub async fn delete_policy_grant<F>(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         validate_candidate: F,
@@ -1844,9 +1448,10 @@ impl ManagedStore {
             &PolicyWriteScope::Global,
             validate_candidate,
         )
+        .await
     }
 
-    pub fn delete_policy_grant_authorized<F>(
+    pub async fn delete_policy_grant_authorized<F>(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         scope: &PolicyWriteScope,
@@ -1861,9 +1466,10 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         self.set_policy_grant_status(request, "deleted", scope, validate_candidate)
+            .await
     }
 
-    fn set_policy_grant_status<F>(
+    async fn set_policy_grant_status<F>(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         status: &str,
@@ -1879,68 +1485,75 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_status_request(&request)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let current = policy_grant_by_id(&tx, &request.grant_id)?;
-        ensure_policy_management_scope(scope, &current.service)?;
-        ensure_policy_grant_version(&current, request.expected_version)?;
-        if current.status == "deleted" {
-            return Err(input_invalid("deleted policy grants cannot change status"));
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let current = policy_grant_by_id(&tx, &request.grant_id).await?;
+            ensure_policy_management_scope(scope, &current.service)?;
+            ensure_policy_grant_version(&current, request.expected_version)?;
+            if current.status == "deleted" {
+                return Err(input_invalid("deleted policy grants cannot change status"));
+            }
+            let now = normalized_now_string();
+            let mut updated = current.clone();
+            updated.status = status.to_string();
+            updated.version += 1;
+            updated.updated_at = now.clone();
+            updated.updated_by = request.updated_by;
+            match status {
+                "active" => {
+                    updated.disabled_at = None;
+                    updated.deleted_at = None;
+                }
+                "disabled" => {
+                    updated.disabled_at = Some(now.clone());
+                    updated.deleted_at = None;
+                }
+                "deleted" => {
+                    updated.resources = ResourceSelection::default();
+                    updated.deleted_at = Some(now.clone());
+                }
+                _ => {}
+            }
+            let active_grants = active_policy_grants_with_replacement(
+                &tx,
+                (status == "active").then_some(updated.clone()),
+                Some(&updated.grant_id),
+            )
+            .await?;
+            let previous_revision = policy_revision(&tx).await?;
+            let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
+            finalize_policy_mutation(
+                &tx,
+                previous_revision,
+                revision,
+                active_grants,
+                None,
+                validate_candidate,
+                async |tx, revision| {
+                    update_policy_grant_record(tx, &updated).await?;
+                    update_policy_revision(tx, revision).await?;
+                    Ok(updated.clone())
+                },
+            )
+            .await
         }
-        let now = normalized_now_string();
-        let mut updated = current.clone();
-        updated.status = status.to_string();
-        updated.version += 1;
-        updated.updated_at = now.clone();
-        updated.updated_by = request.updated_by;
-        match status {
-            "active" => {
-                updated.disabled_at = None;
-                updated.deleted_at = None;
-            }
-            "disabled" => {
-                updated.disabled_at = Some(now.clone());
-                updated.deleted_at = None;
-            }
-            "deleted" => {
-                updated.resources = ResourceSelection::default();
-                updated.deleted_at = Some(now.clone());
-            }
-            _ => {}
-        }
-        let active_grants = active_policy_grants_with_replacement(
-            &tx,
-            (status == "active").then_some(updated.clone()),
-            Some(&updated.grant_id),
-        )?;
-        let previous_revision = policy_revision(&tx)?;
-        let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
-        finalize_policy_mutation(
-            tx,
-            previous_revision,
-            revision,
-            active_grants,
-            None,
-            validate_candidate,
-            |tx, revision| {
-                update_policy_grant_record(tx, &updated)?;
-                update_policy_revision(tx, revision)?;
-                Ok(updated.clone())
-            },
-        )
+        .await;
+        tx.finish_publication(result).await
     }
 
-    pub fn principal_count(&self) -> Result<u64, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        count_table(&conn, "principals")
+    pub async fn principal_count(&self) -> Result<u64, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = count_table(&conn, "principals").await;
+        conn.finish(result).await
     }
 
-    pub fn active_admin_principal_count(&self) -> Result<u64, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        active_admin_principal_count(&conn)
+    pub async fn active_admin_principal_count(&self) -> Result<u64, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = active_admin_principal_count(&conn).await;
+        conn.finish(result).await
     }
 
-    pub fn bootstrap_initial_admin(
+    pub async fn bootstrap_initial_admin(
         &self,
         hasher: &LocalPasswordHasher,
         request: InitialAdminBootstrapRequest,
@@ -1952,60 +1565,60 @@ impl ManagedStore {
                 request.min_password_length
             )));
         }
-        let _work = self.try_acquire_admin_password_work()?;
-        let password_hash_phc = hasher.hash_password(&request.password)?;
+        let work = Arc::new(self.try_acquire_admin_password_work()?);
+        let password_hash_phc = hasher.hash_in_worker(&request.password, &work).await?;
         let login_method_id = Uuid::new_v4().to_string();
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let principal_count: i64 = tx
-            .query_row("SELECT COUNT(1) FROM principals", [], |row| row.get(0))
-            .map_err(sql_unavailable)?;
-        if principal_count != 0 {
-            return Err(input_invalid(
-                "initial admin bootstrap requires an empty principal table",
-            ));
-        }
-        tx.execute(
-            "INSERT INTO principals
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let principal_count: i64 = tx
+                .fetch_one("SELECT COUNT(1) FROM principals", bind![], |row| row.get(0)).await
+                .map_err(sql_unavailable)?;
+            if principal_count != 0 {
+                return Err(input_invalid(
+                    "initial admin bootstrap requires an empty principal table",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO principals
              (principal_id, kind, display_name, email, external_subject, status,
               created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance)
-             VALUES (?1, 'user', ?1, NULL, NULL, 'active', ?2, ?2, NULL, 'system:initial_admin', 'admin', 1, 'inherit')",
-            params![request.principal_id, now],
-        )
-        .map_err(sql_unavailable)?;
-        tx.execute(
-            "INSERT INTO principal_login_methods
+             VALUES ($1, 'user', $1, NULL, NULL, 'active', $2, $2, NULL, 'system:initial_admin', 'admin', 1, 'inherit')",
+                bind![request.principal_id, now],
+            ).await
+            .map_err(sql_unavailable)?;
+            tx.execute(
+                "INSERT INTO principal_login_methods
              (login_method_id, principal_id, method, external_provider, external_subject,
               status, password_hash_phc, password_set_at, must_change_password, created_at,
               updated_at, created_by, updated_by)
-             VALUES (?1, ?2, 'local_password', NULL, NULL, 'active', ?3, ?4, 1, ?4, ?4,
+             VALUES ($1, $2, 'local_password', NULL, NULL, 'active', $3, $4, 1, $4, $4,
                      'system:initial_admin', 'system:initial_admin')",
-            params![
-                login_method_id,
-                request.principal_id,
-                password_hash_phc,
-                now
-            ],
-        )
-        .map_err(sql_unavailable)?;
-        self.initialize_identity_token(&tx, &request.principal_id, "user")?;
-        account_usernames::derive_on_creation(
-            &tx,
-            &self.account_username_policy(),
-            &request.principal_id,
-            "user",
-            "system:initial_admin",
-        )?;
-        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(principal)
+                bind![
+                    login_method_id,
+                    request.principal_id,
+                    password_hash_phc,
+                    now
+                ],
+            ).await
+            .map_err(sql_unavailable)?;
+            self.initialize_identity_token(&tx, &request.principal_id, "user").await?;
+            account_usernames::derive_on_creation(
+                &tx,
+                &self.account_username_policy(),
+                &request.principal_id,
+                "user",
+                "system:initial_admin",
+            ).await?;
+            let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id).await?;
+            Ok(principal)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn create_or_update_principal(
+    pub async fn create_or_update_principal(
         &self,
         request: PrincipalWriteRequest,
         registry: &ConfiguredExecutionContexts,
@@ -2018,120 +1631,120 @@ impl ManagedStore {
         let display_name = normalized_optional_profile_value(request.display_name.as_deref());
         let email = normalized_optional_profile_value(request.email.as_deref());
         let now = now_string();
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT principal_id FROM principals WHERE principal_id = ?1",
-                params![request.principal_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_unavailable)?;
-        if existing.is_some() {
-            let current = principal_by_id(self.microsoft_directory, &conn, &request.principal_id)?;
-            if current.kind != request.kind && (current.kind == "user" || request.kind == "user") {
-                return Err(input_invalid("human principal kind cannot be changed"));
-            }
-            validate_principal_access(&request.kind, current.role, current.self_service_enabled)?;
-            if current.kind != request.kind
-                && principal_is_active_admin(&conn, &request.principal_id)?
-                && active_admin_principal_count(&conn)? <= 1
-            {
-                return Err(input_invalid(
-                    "last active admin cannot change principal kind",
-                ));
-            }
-            if current.kind != request.kind && request.kind == "service_account" {
-                account_usernames::require_service_account_id_free(
-                    &conn,
-                    &self.account_username_policy(),
-                    &request.principal_id,
-                )?;
-            }
-            conn.execute(
-                "UPDATE principals
-                 SET kind = ?2, display_name = ?3, email = ?4, external_subject = ?5,
-                     status = 'active', updated_at = ?6, disabled_at = NULL
-                 WHERE principal_id = ?1",
-                params![
-                    request.principal_id,
-                    request.kind,
-                    display_name,
-                    email,
-                    request.external_subject,
-                    now
-                ],
-            )
-            .map_err(sql_unavailable)?;
-            if current.email != email {
-                // An eligible profile email can fill a missing username.
-                account_usernames::sync_after_email_change(
-                    &conn,
-                    &self.account_username_policy(),
-                    &request.principal_id,
-                    &request.created_by,
-                )?;
-            }
-        } else {
-            request.agent_token_issuance.validate(registry)?;
-            if request.kind == "service_account" {
-                account_usernames::require_service_account_id_free(
-                    &conn,
-                    &self.account_username_policy(),
-                    &request.principal_id,
-                )?;
-            }
-            conn.execute(
-                "INSERT INTO principals
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let existing: Option<String> = conn
+                .fetch_optional(
+                    "SELECT principal_id FROM principals WHERE principal_id = $1",
+                    bind![request.principal_id],
+                    |row| row.get(0),
+                ).await
+                .map_err(sql_unavailable)?;
+            if existing.is_some() {
+                let current = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
+                if current.kind != request.kind && (current.kind == "user" || request.kind == "user") {
+                    return Err(input_invalid("human principal kind cannot be changed"));
+                }
+                validate_principal_access(&request.kind, current.role, current.self_service_enabled)?;
+                if current.kind != request.kind
+                    && principal_is_active_admin(&conn, &request.principal_id).await?
+                    && active_admin_principal_count(&conn).await? <= 1
+                {
+                    return Err(input_invalid(
+                        "last active admin cannot change principal kind",
+                    ));
+                }
+                if current.kind != request.kind && request.kind == "service_account" {
+                    account_usernames::require_service_account_id_free(
+                        &conn,
+                        &self.account_username_policy(),
+                        &request.principal_id,
+                    ).await?;
+                }
+                conn.execute(
+                    "UPDATE principals
+                 SET kind = $2, display_name = $3, email = $4, external_subject = $5,
+                     status = 'active', updated_at = $6, disabled_at = NULL
+                 WHERE principal_id = $1",
+                    bind![
+                        request.principal_id,
+                        request.kind,
+                        display_name,
+                        email,
+                        request.external_subject,
+                        now
+                    ],
+                ).await
+                .map_err(sql_unavailable)?;
+                if current.email != email {
+                    // An eligible profile email can fill a missing username.
+                    account_usernames::sync_after_email_change(
+                        &conn,
+                        &self.account_username_policy(),
+                        &request.principal_id,
+                        &request.created_by,
+                    ).await?;
+                }
+            } else {
+                request.agent_token_issuance.validate(registry)?;
+                if request.kind == "service_account" {
+                    account_usernames::require_service_account_id_free(
+                        &conn,
+                        &self.account_username_policy(),
+                        &request.principal_id,
+                    ).await?;
+                }
+                conn.execute(
+                    "INSERT INTO principals
                  (principal_id, kind, display_name, email, external_subject, status,
                   created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, NULL, ?7, ?8, ?9, ?10)",
-                params![
-                    request.principal_id,
-                    request.kind,
-                    display_name,
-                    email,
-                    request.external_subject,
-                    now,
-                    request.created_by,
-                    request.role.as_str(),
-                    self_service_enabled,
-                    request.agent_token_issuance.mode.as_str()
-                ],
-            )
-            .map_err(sql_unavailable)?;
-            agent_token_issuance::replace_contexts(
-                &conn,
-                true,
-                &request.principal_id,
-                &request.agent_token_issuance.allowed_execution_contexts,
-            )?;
-            self.initialize_identity_token(&conn, &request.principal_id, &request.kind)?;
-            account_usernames::derive_on_creation(
-                &conn,
-                &self.account_username_policy(),
-                &request.principal_id,
-                &request.kind,
-                &request.created_by,
-            )?;
+                 VALUES ($1, $2, $3, $4, $5, 'active', $6, $6, NULL, $7, $8, $9, $10)",
+                    bind![
+                        request.principal_id,
+                        request.kind,
+                        display_name,
+                        email,
+                        request.external_subject,
+                        now,
+                        request.created_by,
+                        request.role.as_str(),
+                        self_service_enabled,
+                        request.agent_token_issuance.mode.as_str()
+                    ],
+                ).await
+                .map_err(sql_unavailable)?;
+                agent_token_issuance::replace_contexts(
+                    &conn,
+                    true,
+                    &request.principal_id,
+                    &request.agent_token_issuance.allowed_execution_contexts,
+                ).await?;
+                self.initialize_identity_token(&conn, &request.principal_id, &request.kind).await?;
+                account_usernames::derive_on_creation(
+                    &conn,
+                    &self.account_username_policy(),
+                    &request.principal_id,
+                    &request.kind,
+                    &request.created_by,
+                ).await?;
+            }
+            let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
+            Ok(principal)
         }
-        let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id)?;
-        conn.commit().map_err(sql_unavailable)?;
-        Ok(principal)
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn create_principal(
+    pub async fn create_principal(
         &self,
         request: PrincipalWriteRequest,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<PrincipalRecord, ManagedStoreError> {
         self.create_principal_with_microsoft_enrollment(request, None, None, registry)
+            .await
     }
 
-    pub fn create_principal_with_microsoft_enrollment(
+    pub async fn create_principal_with_microsoft_enrollment(
         &self,
         request: PrincipalWriteRequest,
         enrollment: Option<MicrosoftEnrollmentCreate>,
@@ -2146,13 +1759,14 @@ impl ManagedStore {
             None => None,
         };
         Ok(self
-            .create_principal_with_effect(request, microsoft, registry)?
+            .create_principal_with_effect(request, microsoft, registry)
+            .await?
             .principal)
     }
 
     /// Creates a principal and returns it with what its transaction did
     /// beside the row: the username derived for a new person.
-    pub fn create_principal_with_effect(
+    pub async fn create_principal_with_effect(
         &self,
         request: PrincipalWriteRequest,
         microsoft: Option<PrincipalMicrosoftCreation<'_>>,
@@ -2181,96 +1795,95 @@ impl ManagedStore {
         let display_name = normalized_optional_profile_value(request.display_name.as_deref());
         let email = normalized_optional_profile_value(request.email.as_deref());
         let now = now_string();
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let exists: Option<String> = conn
+                .fetch_optional(
+                    "SELECT principal_id FROM principals WHERE principal_id = $1",
+                    bind![request.principal_id],
+                    |row| row.get(0),
+                ).await
+                .map_err(sql_unavailable)?;
+            if exists.is_some() {
+                return Err(ManagedStoreError::PrincipalAlreadyExists);
+            }
+            if request.kind == "service_account" {
+                account_usernames::require_service_account_id_free(
+                    &conn,
+                    &self.account_username_policy(),
+                    &request.principal_id,
+                ).await?;
+            }
+            conn.execute(
+                "INSERT INTO principals
+             (principal_id, kind, display_name, email, external_subject, status,
+              created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance)
+             VALUES ($1, $2, $3, $4, $5, 'active', $6, $6, NULL, $7, $8, $9, $10)",
+                bind![
+                    request.principal_id,
+                    request.kind,
+                    display_name,
+                    email,
+                    request.external_subject,
+                    now,
+                    request.created_by,
+                    request.role.as_str(),
+                    self_service_enabled,
+                    request.agent_token_issuance.mode.as_str()
+                ],
+            ).await
             .map_err(sql_unavailable)?;
-        let exists: Option<String> = conn
-            .query_row(
-                "SELECT principal_id FROM principals WHERE principal_id = ?1",
-                params![request.principal_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_unavailable)?;
-        if exists.is_some() {
-            return Err(ManagedStoreError::PrincipalAlreadyExists);
-        }
-        if request.kind == "service_account" {
-            account_usernames::require_service_account_id_free(
+            agent_token_issuance::replace_contexts(
+                &conn,
+                true,
+                &request.principal_id,
+                &request.agent_token_issuance.allowed_execution_contexts,
+            ).await?;
+            self.initialize_identity_token(&conn, &request.principal_id, &request.kind).await?;
+            if let Some(PrincipalMicrosoftCreation::Enrollment(enrollment, provider_generation)) =
+                &microsoft
+            {
+                if self.microsoft_directory {
+                    return Err(ManagedStoreError::MicrosoftObjectIdRequired);
+                }
+                microsoft_enrollments::create_tx(
+                    &conn,
+                    &MicrosoftEnrollmentCreateRequest {
+                        principal_id: request.principal_id.clone(),
+                        email: enrollment.email.clone(),
+                        provider_generation: *provider_generation,
+                        actor: request.created_by.clone(),
+                    },
+                ).await?;
+            }
+            if let Some(PrincipalMicrosoftCreation::Directory(person, generation, clock)) = microsoft {
+                self.attach_directory_person_tx(
+                    &conn,
+                    &request.principal_id,
+                    person,
+                    generation,
+                    &request.created_by,
+                    clock.now(),
+                ).await?;
+            }
+            let derived_account_username = account_usernames::derive_on_creation(
                 &conn,
                 &self.account_username_policy(),
                 &request.principal_id,
-            )?;
-        }
-        conn.execute(
-            "INSERT INTO principals
-             (principal_id, kind, display_name, email, external_subject, status,
-              created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, NULL, ?7, ?8, ?9, ?10)",
-            params![
-                request.principal_id,
-                request.kind,
-                display_name,
-                email,
-                request.external_subject,
-                now,
-                request.created_by,
-                request.role.as_str(),
-                self_service_enabled,
-                request.agent_token_issuance.mode.as_str()
-            ],
-        )
-        .map_err(sql_unavailable)?;
-        agent_token_issuance::replace_contexts(
-            &conn,
-            true,
-            &request.principal_id,
-            &request.agent_token_issuance.allowed_execution_contexts,
-        )?;
-        self.initialize_identity_token(&conn, &request.principal_id, &request.kind)?;
-        if let Some(PrincipalMicrosoftCreation::Enrollment(enrollment, provider_generation)) =
-            &microsoft
-        {
-            if self.microsoft_directory {
-                return Err(ManagedStoreError::MicrosoftObjectIdRequired);
-            }
-            microsoft_enrollments::create_tx(
-                &conn,
-                &MicrosoftEnrollmentCreateRequest {
-                    principal_id: request.principal_id.clone(),
-                    email: enrollment.email.clone(),
-                    provider_generation: *provider_generation,
-                    actor: request.created_by.clone(),
-                },
-            )?;
-        }
-        if let Some(PrincipalMicrosoftCreation::Directory(person, generation, clock)) = microsoft {
-            self.attach_directory_person_tx(
-                &conn,
-                &request.principal_id,
-                person,
-                generation,
+                &request.kind,
                 &request.created_by,
-                clock.now(),
-            )?;
+            ).await?;
+            let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
+            Ok(PrincipalCreation {
+                principal,
+                derived_account_username,
+            })
         }
-        let derived_account_username = account_usernames::derive_on_creation(
-            &conn,
-            &self.account_username_policy(),
-            &request.principal_id,
-            &request.kind,
-            &request.created_by,
-        )?;
-        let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id)?;
-        conn.commit().map_err(sql_unavailable)?;
-        Ok(PrincipalCreation {
-            principal,
-            derived_account_username,
-        })
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn set_principal_enabled(
+    pub async fn set_principal_enabled(
         &self,
         principal_id: &str,
         enabled: bool,
@@ -2281,119 +1894,133 @@ impl ManagedStore {
             email: None,
             status: Some(if enabled { "active" } else { "disabled" }.into()),
         })
+        .await
     }
 
-    fn disable_principal_tx(
+    async fn disable_principal_tx(
         &self,
-        tx: &Connection,
+        tx: &Session,
         id: &str,
         now: &str,
         microsoft: bool,
     ) -> Result<usize, ManagedStoreError> {
         tx.execute(
-            "UPDATE principals SET status='disabled', disabled_at=?2, updated_at=?2,
-                   microsoft_lifts_disable=?3 WHERE principal_id=?1",
-            params![id, now, microsoft],
+            "UPDATE principals SET status='disabled', disabled_at=$2, updated_at=$2,
+                   microsoft_lifts_disable=$3 WHERE principal_id=$1",
+            bind![id, now, microsoft],
         )
+        .await
         .map_err(sql_unavailable)?;
-        oidc_membership_renewal::delete_for_principal(tx, id)?;
-        oauth_revocation::end_owner_slots(tx, self.oauth_revocation_capture().as_ref(), id)
+        oidc_membership_renewal::delete_for_principal(tx, id).await?;
+        oauth_revocation::end_owner_slots(tx, self.oauth_revocation_capture().as_ref(), id).await
     }
 
-    pub fn patch_principal(
+    pub async fn patch_principal(
         &self,
         request: PrincipalPatchRequest,
     ) -> Result<PrincipalRecord, ManagedStoreError> {
         self.patch_principal_inner(request, "system:principal_patch")
+            .await
             .map(|patch| patch.principal)
     }
 
     /// Change a principal's profile or status and report any initial username
     /// allocation for the caller's audit record. Existing allocations stay put.
-    pub fn patch_principal_with_account_username(
+    pub async fn patch_principal_with_account_username(
         &self,
         request: PrincipalPatchRequest,
         actor: &str,
     ) -> Result<PrincipalPatch, ManagedStoreError> {
         validate_actor(actor)?;
-        self.patch_principal_inner(request, actor)
+        self.patch_principal_inner(request, actor).await
     }
 
-    fn patch_principal_inner(
+    async fn patch_principal_inner(
         &self,
         request: PrincipalPatchRequest,
         actor: &str,
     ) -> Result<PrincipalPatch, ManagedStoreError> {
         validate_principal_patch_request(&request)?;
         let policy = self.account_username_policy();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let before = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
-        if self.microsoft_directory {
-            let linked = before.sign_in_methods.microsoft != SignInMethodStatus::Absent;
-            if (linked && request.display_name.is_some())
-                || ((linked || before.microsoft_enrollment.is_some()) && request.email.is_some())
-            {
-                return Err(input_invalid("Microsoft manages this profile field"));
-            }
-        }
-        let mut account_username_change = None;
-        if request.status.as_deref() == Some("disabled")
-            && principal_is_active_admin(&tx, &request.principal_id)?
-            && active_admin_principal_count(&tx)? <= 1
-        {
-            return Err(input_invalid("last active admin cannot be disabled"));
-        }
-        if let Some(display_name) = &request.display_name {
-            let display_name = display_name
-                .as_deref()
-                .map(|value| value.trim().to_string());
-            tx.execute(
-                "UPDATE principals SET display_name = ?2, updated_at = ?3 WHERE principal_id = ?1",
-                params![request.principal_id, display_name, now_string()],
-            )
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(email) = &request.email {
-            let email = email.as_deref().map(|value| value.trim().to_string());
-            tx.execute(
-                "UPDATE principals SET email = ?2, updated_at = ?3 WHERE principal_id = ?1",
-                params![request.principal_id, email, now_string()],
-            )
-            .map_err(sql_unavailable)?;
-            if before.email != email {
-                account_username_change = account_usernames::sync_after_email_change(
-                    &tx,
-                    &policy,
-                    &request.principal_id,
-                    actor,
-                )?;
-            }
-        }
-        let kept = match request.status.as_deref() {
-            Some("active") => {
-                if self.microsoft_directory
-                    && microsoft_directory::blocked_at(&tx, &request.principal_id)?.is_some()
+        let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            let before =
+                principal_by_id(self.microsoft_directory, &tx, &request.principal_id).await?;
+            if self.microsoft_directory {
+                let linked = before.sign_in_methods.microsoft != SignInMethodStatus::Absent;
+                if (linked && request.display_name.is_some())
+                    || ((linked || before.microsoft_enrollment.is_some())
+                        && request.email.is_some())
                 {
-                    return Err(ManagedStoreError::PrincipalBlockedByMicrosoft);
+                    return Err(input_invalid("Microsoft manages this profile field"));
                 }
+            }
+            let mut account_username_change = None;
+            if request.status.as_deref() == Some("disabled")
+                && principal_is_active_admin(&tx, &request.principal_id).await?
+                && active_admin_principal_count(&tx).await? <= 1
+            {
+                return Err(input_invalid("last active admin cannot be disabled"));
+            }
+            if let Some(display_name) = &request.display_name {
+                let display_name = display_name
+                    .as_deref()
+                    .map(|value| value.trim().to_string());
                 tx.execute(
-                    "UPDATE principals SET status='active', updated_at=?2, disabled_at=NULL,
-                    microsoft_blocked_at=NULL, microsoft_lifts_disable=0 WHERE principal_id=?1",
-                    params![request.principal_id, now_string()],
+                "UPDATE principals SET display_name = $2, updated_at = $3 WHERE principal_id = $1",
+                bind![request.principal_id, display_name, now_string()],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            }
+            if let Some(email) = &request.email {
+                let email = email.as_deref().map(|value| value.trim().to_string());
+                tx.execute(
+                    "UPDATE principals SET email = $2, updated_at = $3 WHERE principal_id = $1",
+                    bind![request.principal_id, email, now_string()],
                 )
+                .await
                 .map_err(sql_unavailable)?;
-                0
+                if before.email != email {
+                    account_username_change = account_usernames::sync_after_email_change(
+                        &tx,
+                        &policy,
+                        &request.principal_id,
+                        actor,
+                    )
+                    .await?;
+                }
             }
-            Some("disabled") => {
-                self.disable_principal_tx(&tx, &request.principal_id, &now_string(), false)?
-            }
-            _ => 0,
-        };
-        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
+            let kept = match request.status.as_deref() {
+                Some("active") => {
+                    if self.microsoft_directory
+                        && microsoft_directory::blocked_at(&tx, &request.principal_id)
+                            .await?
+                            .is_some()
+                    {
+                        return Err(ManagedStoreError::PrincipalBlockedByMicrosoft);
+                    }
+                    tx.execute(
+                        "UPDATE principals SET status='active', updated_at=$2, disabled_at=NULL,
+                    microsoft_blocked_at=NULL, microsoft_lifts_disable=0 WHERE principal_id=$1",
+                        bind![request.principal_id, now_string()],
+                    )
+                    .await
+                    .map_err(sql_unavailable)?;
+                    0
+                }
+                Some("disabled") => {
+                    self.disable_principal_tx(&tx, &request.principal_id, &now_string(), false)
+                        .await?
+                }
+                _ => 0,
+            };
+            let principal =
+                principal_by_id(self.microsoft_directory, &tx, &request.principal_id).await?;
+            Ok((principal, account_username_change, kept))
+        }
+        .await;
+        let (principal, account_username_change, kept) = tx.finish(staged).await?;
         if kept > 0 {
             crate::oauth::revocation::wake();
         }
@@ -2403,82 +2030,66 @@ impl ManagedStore {
         })
     }
 
-    pub fn principal(&self, principal_id: &str) -> Result<PrincipalRecord, ManagedStoreError> {
-        validate_principal_id(principal_id)?;
-        let conn = self.connection.lock().unwrap();
-        principal_by_id(self.microsoft_directory, &conn, principal_id)
-    }
-
-    pub fn active_principal(
+    pub async fn principal(
         &self,
         principal_id: &str,
     ) -> Result<PrincipalRecord, ManagedStoreError> {
-        let principal = self.principal(principal_id)?;
+        validate_principal_id(principal_id)?;
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = principal_by_id(self.microsoft_directory, &conn, principal_id).await;
+        conn.finish(result).await
+    }
+
+    pub async fn active_principal(
+        &self,
+        principal_id: &str,
+    ) -> Result<PrincipalRecord, ManagedStoreError> {
+        let principal = self.principal(principal_id).await?;
         if principal.status == "disabled" {
             return Err(ManagedStoreError::PrincipalDisabled);
         }
         Ok(principal)
     }
 
-    pub fn list_principals(&self) -> Result<Vec<PrincipalRecord>, ManagedStoreError> {
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection.transaction().map_err(sql_unavailable)?;
-        let mut statement = conn
-            .prepare(
-                "SELECT principal_id, kind, display_name, email, external_subject, status,
-                        created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance
-                 FROM principals
-                 ORDER BY principal_id",
-            )
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map([], principal_from_row)
-            .map_err(sql_unavailable)?;
-        let mut principals = collect_rows(rows)?;
-        let mut sign_in_methods = sign_in_methods_by_principal(&conn, None)?;
-        for principal in &mut principals {
-            hydrate_principal_issuance(&conn, principal)?;
-            principal.sign_in_methods = sign_in_methods
-                .remove(&principal.principal_id)
-                .unwrap_or_default();
-            principal.groups =
-                principal_groups(self.microsoft_directory, &conn, &principal.principal_id)?;
-            principal.microsoft_enrollment =
-                microsoft_enrollments::read(&conn, &principal.principal_id)?;
-        }
-        drop(statement);
-        conn.commit().map_err(sql_unavailable)?;
-        Ok(principals)
+    pub async fn list_principals(&self) -> Result<Vec<PrincipalRecord>, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = listing::principals(&conn, self.microsoft_directory).await;
+        conn.finish(result).await
     }
 
-    pub fn create_group(
+    pub async fn create_group(
         &self,
         request: GroupWriteRequest,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<GroupRecord, ManagedStoreError> {
-        Ok(self.create_group_with_effect(request, registry)?.group)
+        Ok(self
+            .create_group_with_effect(request, registry)
+            .await?
+            .group)
     }
 
-    pub fn create_group_with_effect(
+    pub async fn create_group_with_effect(
         &self,
         request: GroupWriteRequest,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<GroupMutationResult, ManagedStoreError> {
         self.create_group_inner(request, None, false, registry, None)
+            .await
     }
 
     /// Creates a group, with its access key type setting when one is given; a
     /// group created without one allows nothing.
-    pub fn create_group_with_access(
+    pub async fn create_group_with_access(
         &self,
         request: GroupWriteRequest,
         access_key_types: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<GroupMutationResult, ManagedStoreError> {
         self.create_group_inner(request, access_key_types, true, registry, None)
+            .await
     }
 
-    pub fn create_directory_group(
+    pub async fn create_directory_group(
         &self,
         request: GroupWriteRequest,
         access: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
@@ -2492,9 +2103,10 @@ impl ManagedStore {
             return Err(ManagedStoreError::GroupMembershipManagedByMicrosoft);
         }
         self.create_group_inner(request, access, true, registry, Some(link))
+            .await
     }
 
-    fn create_group_inner(
+    async fn create_group_inner(
         &self,
         request: GroupWriteRequest,
         access_key_types: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
@@ -2509,103 +2121,110 @@ impl ManagedStore {
             write.setting.validate(write.configured)?;
         }
         let group_id = request.group_id.clone();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if group_exists(&tx, &group_id)? {
-            return Err(ManagedStoreError::VersionConflict);
-        }
-        let now = normalized_now_string();
-        tx.execute(
-            "INSERT INTO groups
+        let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            if group_exists(&tx, &group_id).await? {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let now = normalized_now_string();
+            tx.execute(
+                "INSERT INTO groups
              (group_id, display_name, description, status, created_at, created_by, updated_at,
               updated_by, disabled_at, auto_enroll_new_microsoft_users, agent_token_issuance)
-             VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?4, ?5, NULL, ?6, ?7)",
-            params![
-                group_id,
-                normalize_optional_text(request.display_name),
-                normalize_optional_text(request.description),
-                now,
-                request.created_by,
-                request.auto_enroll_new_microsoft_users,
-                request.agent_token_issuance.mode.as_str()
-            ],
-        )
-        .map_err(sql_unavailable)?;
-        agent_token_issuance::replace_contexts(
-            &tx,
-            false,
-            &group_id,
-            &request.agent_token_issuance.allowed_execution_contexts,
-        )?;
-        let access_key_types = access_key_types::write_group_setting(
-            &tx,
-            &group_id,
-            access_key_types,
-            report_access_key_types,
-        )?;
-        let directory_binding = link
-            .map(|link| {
-                insert_external_binding(
-                    &tx,
-                    &group_id,
-                    &link.object_id,
-                    &request.created_by,
-                    &now,
-                    Some(&link),
+             VALUES ($1, $2, $3, 'active', $4, $5, $4, $5, NULL, $6, $7)",
+                bind![
+                    group_id,
+                    normalize_optional_text(request.display_name),
+                    normalize_optional_text(request.description),
+                    now,
+                    request.created_by,
+                    request.auto_enroll_new_microsoft_users,
+                    request.agent_token_issuance.mode.as_str()
+                ],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            agent_token_issuance::replace_contexts(
+                &tx,
+                false,
+                &group_id,
+                &request.agent_token_issuance.allowed_execution_contexts,
+            )
+            .await?;
+            let access_key_types = access_key_types::write_group_setting(
+                &tx,
+                &group_id,
+                access_key_types,
+                report_access_key_types,
+            )
+            .await?;
+            let directory_binding = if let Some(link) = link {
+                Some(
+                    insert_external_binding(
+                        &tx,
+                        &group_id,
+                        &link.object_id,
+                        &request.created_by,
+                        &now,
+                        Some(&link),
+                    )
+                    .await?,
                 )
+            } else {
+                None
+            };
+            let group = group_by_id(self.microsoft_directory, &tx, &group_id).await?;
+            Ok(GroupMutationResult {
+                directory_binding,
+                access_key_types,
+                agent_token_issuance_change: (request.agent_token_issuance
+                    != GroupAgentTokenIssuanceSetting::default())
+                .then_some(GroupAgentTokenIssuanceChange {
+                    previous: GroupAgentTokenIssuanceSetting::default(),
+                    current: request.agent_token_issuance,
+                }),
+                auto_enrollment_change: request.auto_enroll_new_microsoft_users.then_some(
+                    GroupAutoEnrollmentChange {
+                        previous: false,
+                        current: true,
+                    },
+                ),
+                group,
             })
-            .transpose()?;
-        let group = group_by_id(self.microsoft_directory, &tx, &group_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(GroupMutationResult {
-            directory_binding,
-            access_key_types,
-            agent_token_issuance_change: (request.agent_token_issuance
-                != GroupAgentTokenIssuanceSetting::default())
-            .then_some(GroupAgentTokenIssuanceChange {
-                previous: GroupAgentTokenIssuanceSetting::default(),
-                current: request.agent_token_issuance,
-            }),
-            auto_enrollment_change: request.auto_enroll_new_microsoft_users.then_some(
-                GroupAutoEnrollmentChange {
-                    previous: false,
-                    current: true,
-                },
-            ),
-            group,
-        })
+        }
+        .await;
+        tx.finish(staged).await
     }
 
-    pub fn patch_group(
+    pub async fn patch_group(
         &self,
         request: GroupPatchRequest,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<GroupRecord, ManagedStoreError> {
-        Ok(self.patch_group_with_effect(request, registry)?.group)
+        Ok(self.patch_group_with_effect(request, registry).await?.group)
     }
 
-    pub fn patch_group_with_effect(
+    pub async fn patch_group_with_effect(
         &self,
         request: GroupPatchRequest,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<GroupMutationResult, ManagedStoreError> {
-        self.patch_group_inner(request, None, false, registry)
+        self.patch_group_inner(request, None, false, registry).await
     }
 
     /// Changes a group, replacing its access key type setting when one is
     /// given. A setting equal to the stored one writes nothing.
-    pub fn patch_group_with_access(
+    pub async fn patch_group_with_access(
         &self,
         request: GroupPatchRequest,
         access_key_types: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<GroupMutationResult, ManagedStoreError> {
         self.patch_group_inner(request, access_key_types, true, registry)
+            .await
     }
 
-    fn patch_group_inner(
+    async fn patch_group_inner(
         &self,
         request: GroupPatchRequest,
         access_key_types: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
@@ -2624,165 +2243,141 @@ impl ManagedStore {
         }
         let group_id = request.group_id.clone();
         let updated_by = request.updated_by.clone();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let previous = group_by_id(self.microsoft_directory, &tx, &group_id)?;
-        if self.microsoft_directory && request.auto_enroll_new_microsoft_users == Some(true) {
-            require_manual_membership(&tx, &group_id)?;
-        }
-        let auto_enrollment_change = request
-            .auto_enroll_new_microsoft_users
-            .filter(|value| *value != previous.auto_enroll_new_microsoft_users)
-            .map(|current| GroupAutoEnrollmentChange {
-                previous: previous.auto_enroll_new_microsoft_users,
-                current,
-            });
-        let agent_token_issuance_change = request
-            .agent_token_issuance
-            .filter(|value| *value != previous.agent_token_issuance)
-            .map(|current| GroupAgentTokenIssuanceChange {
-                previous: previous.agent_token_issuance.clone(),
-                current,
-            });
-        let now = normalized_now_string();
-        if let Some(change) = &agent_token_issuance_change {
-            agent_token_issuance::replace_contexts(
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let previous = group_by_id(self.microsoft_directory, &tx, &group_id).await?;
+            if self.microsoft_directory && request.auto_enroll_new_microsoft_users == Some(true) {
+                require_manual_membership(&tx, &group_id).await?;
+            }
+            let auto_enrollment_change = request
+                .auto_enroll_new_microsoft_users
+                .filter(|value| *value != previous.auto_enroll_new_microsoft_users)
+                .map(|current| GroupAutoEnrollmentChange {
+                    previous: previous.auto_enroll_new_microsoft_users,
+                    current,
+                });
+            let agent_token_issuance_change = request
+                .agent_token_issuance
+                .filter(|value| *value != previous.agent_token_issuance)
+                .map(|current| GroupAgentTokenIssuanceChange {
+                    previous: previous.agent_token_issuance.clone(),
+                    current,
+                });
+            let now = normalized_now_string();
+            if let Some(change) = &agent_token_issuance_change {
+                agent_token_issuance::replace_contexts(
+                    &tx,
+                    false,
+                    &group_id,
+                    &change.current.allowed_execution_contexts,
+                ).await?;
+                tx.execute("UPDATE groups SET agent_token_issuance=$2, updated_at=$3, updated_by=$4 WHERE group_id=$1",
+                    bind![group_id, change.current.mode.as_str(), now, updated_by]).await.map_err(sql_unavailable)?;
+            }
+            let access_key_types = access_key_types::write_group_setting(
                 &tx,
-                false,
                 &group_id,
-                &change.current.allowed_execution_contexts,
-            )?;
-            tx.execute("UPDATE groups SET agent_token_issuance=?2, updated_at=?3, updated_by=?4 WHERE group_id=?1",
-                params![group_id, change.current.mode.as_str(), now, updated_by]).map_err(sql_unavailable)?;
+                access_key_types,
+                report_access_key_types,
+            ).await?;
+            if access_key_types
+                .as_ref()
+                .is_some_and(|change| change.previous != change.current)
+            {
+                tx.execute(
+                    "UPDATE groups SET updated_at = $2, updated_by = $3 WHERE group_id = $1",
+                    bind![group_id, now, updated_by],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            if let Some(change) = &auto_enrollment_change {
+                tx.execute(
+                    "UPDATE groups
+                 SET auto_enroll_new_microsoft_users = $2, updated_at = $3, updated_by = $4
+                 WHERE group_id = $1",
+                    bind![group_id, change.current, now, updated_by],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            if let Some(display_name) = request.display_name {
+                tx.execute(
+                    "UPDATE groups
+                 SET display_name = $2, updated_at = $3, updated_by = $4
+                 WHERE group_id = $1",
+                    bind![
+                        group_id,
+                        normalize_optional_text(display_name),
+                        now,
+                        updated_by
+                    ],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            if let Some(description) = request.description {
+                tx.execute(
+                    "UPDATE groups
+                 SET description = $2, updated_at = $3, updated_by = $4
+                 WHERE group_id = $1",
+                    bind![
+                        group_id,
+                        normalize_optional_text(description),
+                        now,
+                        updated_by
+                    ],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            if let Some(status) = request.status {
+                let disabled_at = (status == "disabled").then_some(now.clone());
+                tx.execute(
+                    "UPDATE groups
+                 SET status = $2, disabled_at = $3, updated_at = $4, updated_by = $5
+                 WHERE group_id = $1",
+                    bind![group_id, status, disabled_at, now, updated_by],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            let group = group_by_id(self.microsoft_directory, &tx, &group_id).await?;
+            Ok(GroupMutationResult {
+                directory_binding: None,
+                group,
+                auto_enrollment_change,
+                agent_token_issuance_change,
+                access_key_types,
+            })
         }
-        let access_key_types = access_key_types::write_group_setting(
-            &tx,
-            &group_id,
-            access_key_types,
-            report_access_key_types,
-        )?;
-        if access_key_types
-            .as_ref()
-            .is_some_and(|change| change.previous != change.current)
-        {
-            tx.execute(
-                "UPDATE groups SET updated_at = ?2, updated_by = ?3 WHERE group_id = ?1",
-                params![group_id, now, updated_by],
-            )
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(change) = &auto_enrollment_change {
-            tx.execute(
-                "UPDATE groups
-                 SET auto_enroll_new_microsoft_users = ?2, updated_at = ?3, updated_by = ?4
-                 WHERE group_id = ?1",
-                params![group_id, change.current, now, updated_by],
-            )
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(display_name) = request.display_name {
-            tx.execute(
-                "UPDATE groups
-                 SET display_name = ?2, updated_at = ?3, updated_by = ?4
-                 WHERE group_id = ?1",
-                params![
-                    group_id,
-                    normalize_optional_text(display_name),
-                    now,
-                    updated_by
-                ],
-            )
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(description) = request.description {
-            tx.execute(
-                "UPDATE groups
-                 SET description = ?2, updated_at = ?3, updated_by = ?4
-                 WHERE group_id = ?1",
-                params![
-                    group_id,
-                    normalize_optional_text(description),
-                    now,
-                    updated_by
-                ],
-            )
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(status) = request.status {
-            let disabled_at = (status == "disabled").then_some(now.clone());
-            tx.execute(
-                "UPDATE groups
-                 SET status = ?2, disabled_at = ?3, updated_at = ?4, updated_by = ?5
-                 WHERE group_id = ?1",
-                params![group_id, status, disabled_at, now, updated_by],
-            )
-            .map_err(sql_unavailable)?;
-        }
-        let group = group_by_id(self.microsoft_directory, &tx, &group_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(GroupMutationResult {
-            directory_binding: None,
-            group,
-            auto_enrollment_change,
-            agent_token_issuance_change,
-            access_key_types,
-        })
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn group(&self, group_id: &str) -> Result<GroupRecord, ManagedStoreError> {
+    pub async fn group(&self, group_id: &str) -> Result<GroupRecord, ManagedStoreError> {
         validate_group_name(group_id)?;
-        let conn = self.connection.lock().unwrap();
-        group_by_id(self.microsoft_directory, &conn, group_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = group_by_id(self.microsoft_directory, &conn, group_id).await;
+        conn.finish(result).await
     }
 
-    pub fn list_groups(&self) -> Result<Vec<GroupRecord>, ManagedStoreError> {
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection.transaction().map_err(sql_unavailable)?;
-        let resolved_at = normalized_now_string();
-        let contributions = microsoft_contributions(self.microsoft_directory);
-        let mut statement = conn
-            .prepare(
-                &format!("WITH effective(principal_id, group_id) AS (
-                   SELECT principal_id, group_id FROM principal_groups
-                   UNION
-                   SELECT principal_id, group_id FROM ({contributions})
-                 )
-                 SELECT g.group_id, g.display_name, g.description, g.status, g.created_at,
-                        g.created_by, g.updated_at, g.updated_by, g.disabled_at,
-                        COUNT(e.principal_id) AS member_count, g.auto_enroll_new_microsoft_users, g.agent_token_issuance
-                 FROM groups g
-                 LEFT JOIN effective e ON e.group_id = g.group_id
-                 GROUP BY g.group_id, g.display_name, g.description, g.status, g.created_at,
-                          g.created_by, g.updated_at, g.updated_by, g.disabled_at,
-                          g.auto_enroll_new_microsoft_users, g.agent_token_issuance
-                 ORDER BY g.group_id"),
-            )
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map(rusqlite::named_params! {":now": resolved_at, ":directory_on": self.microsoft_directory}, group_from_row)
-            .map_err(sql_unavailable)?;
-        let mut groups = collect_rows(rows)?;
-        for group in &mut groups {
-            hydrate_group_issuance(&conn, group)?;
-        }
-        drop(statement);
-        conn.commit().map_err(sql_unavailable)?;
-        Ok(groups)
+    pub async fn list_groups(&self) -> Result<Vec<GroupRecord>, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = listing::groups(&conn, self.microsoft_directory).await;
+        conn.finish(result).await
     }
 
-    pub fn group_members(
+    pub async fn group_members(
         &self,
         group_id: &str,
     ) -> Result<Vec<GroupMemberRecord>, ManagedStoreError> {
         validate_group_name(group_id)?;
-        let conn = self.connection.lock().unwrap();
-        group_by_id(self.microsoft_directory, &conn, group_id)?;
-        group_members(self.microsoft_directory, &conn, group_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            group_by_id(self.microsoft_directory, &conn, group_id).await?;
+            listing::group_members(&conn, self.microsoft_directory, group_id).await
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn add_group(
+    pub async fn add_group(
         &self,
         principal_id: &str,
         group: &str,
@@ -2791,76 +2386,90 @@ impl ManagedStore {
         validate_principal_id(principal_id)?;
         validate_group_name(group)?;
         validate_actor(actor)?;
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        principal_by_id_without_groups(&conn, principal_id)?;
-        group_by_id(self.microsoft_directory, &conn, group)?;
-        if self.microsoft_directory {
-            require_manual_membership(&conn, group)?;
-        }
-        conn.execute(
-            "INSERT OR IGNORE INTO principal_groups
+        let conn = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            principal_by_id_without_groups(&conn, principal_id).await?;
+            group_by_id(self.microsoft_directory, &conn, group).await?;
+            if self.microsoft_directory {
+                require_manual_membership(&conn, group).await?;
+            }
+            conn.execute(
+                "INSERT INTO principal_groups
              (principal_id, group_id, created_at, created_by)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![principal_id, group, now_string(), actor],
-        )
-        .map_err(sql_unavailable)?;
-        conn.commit().map_err(sql_unavailable)
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                bind![principal_id, group, now_string(), actor],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            Ok(())
+        }
+        .await;
+        conn.finish(staged).await
     }
 
-    pub fn remove_group(&self, principal_id: &str, group: &str) -> Result<(), ManagedStoreError> {
-        self.remove_local_group_with_effect(principal_id, group)?;
+    pub async fn remove_group(
+        &self,
+        principal_id: &str,
+        group: &str,
+    ) -> Result<(), ManagedStoreError> {
+        self.remove_local_group_with_effect(principal_id, group)
+            .await?;
         Ok(())
     }
 
-    pub fn remove_local_group_with_effect(
+    pub async fn remove_local_group_with_effect(
         &self,
         principal_id: &str,
         group: &str,
     ) -> Result<LocalGroupRemovalResult, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         validate_group_name(group)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        principal_by_id_without_groups(&tx, principal_id)?;
-        group_by_id(self.microsoft_directory, &tx, group)?;
-        let removed = tx
-            .execute(
-                "DELETE FROM principal_groups WHERE principal_id = ?1 AND group_id = ?2",
-                params![principal_id, group],
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            principal_by_id_without_groups(&tx, principal_id).await?;
+            group_by_id(self.microsoft_directory, &tx, group).await?;
+            let removed = tx
+                .execute(
+                    "DELETE FROM principal_groups WHERE principal_id = $1 AND group_id = $2",
+                    bind![principal_id, group],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            let membership = effective_membership_at_conn(
+                self.microsoft_directory,
+                &tx,
+                principal_id,
+                &normalized_now_string(),
             )
-            .map_err(sql_unavailable)?;
-        let membership = effective_membership_at_conn(
-            self.microsoft_directory,
-            &tx,
-            principal_id,
-            &normalized_now_string(),
-        )?;
-        let still_effective = membership.groups.iter().any(|candidate| candidate == group);
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(LocalGroupRemovalResult {
-            removed: removed != 0,
-            still_effective,
-        })
+            .await?;
+            let still_effective = membership.groups.iter().any(|candidate| candidate == group);
+            Ok(LocalGroupRemovalResult {
+                removed: removed != 0,
+                still_effective,
+            })
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn groups(&self, principal_id: &str) -> Result<Vec<String>, ManagedStoreError> {
+    pub async fn groups(&self, principal_id: &str) -> Result<Vec<String>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        let conn = self.connection.lock().unwrap();
-        principal_groups(self.microsoft_directory, &conn, principal_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = principal_groups(self.microsoft_directory, &conn, principal_id).await;
+        conn.finish(result).await
     }
 
-    pub fn policy_groups(&self, principal_id: &str) -> Result<Vec<String>, ManagedStoreError> {
+    pub async fn policy_groups(
+        &self,
+        principal_id: &str,
+    ) -> Result<Vec<String>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        let conn = self.connection.lock().unwrap();
-        principal_policy_groups(self.microsoft_directory, &conn, principal_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = principal_policy_groups(self.microsoft_directory, &conn, principal_id).await;
+        conn.finish(result).await
     }
 
-    pub fn effective_membership_at(
+    pub async fn effective_membership_at(
         &self,
         principal_id: &str,
         resolved_at: &str,
@@ -2868,20 +2477,31 @@ impl ManagedStore {
         validate_principal_id(principal_id)?;
         let resolved_at = normalize_optional_timestamp(Some(resolved_at), "resolvedAt")?
             .expect("present timestamp normalizes to a value");
-        let conn = self.connection.lock().unwrap();
-        principal_by_id_without_groups(&conn, principal_id)?;
-        effective_membership_at_conn(self.microsoft_directory, &conn, principal_id, &resolved_at)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            principal_by_id_without_groups(&conn, principal_id).await?;
+            effective_membership_at_conn(
+                self.microsoft_directory,
+                &conn,
+                principal_id,
+                &resolved_at,
+            )
+            .await
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn issue_broker_token(
+    pub async fn issue_broker_token(
         &self,
         hasher: &BrokerTokenHasher,
         request: BrokerTokenIssueRequest,
     ) -> Result<IssuedBrokerToken, ManagedStoreError> {
         self.issue_broker_token_inner(hasher, request, None, None)
+            .await
     }
 
-    fn issue_broker_token_inner(
+    async fn issue_broker_token_inner(
         &self,
         hasher: &BrokerTokenHasher,
         request: BrokerTokenIssueRequest,
@@ -2895,129 +2515,238 @@ impl ManagedStore {
         let token_id = Uuid::new_v4().to_string();
         let scopes_json = serde_json::to_string(&request.scopes)
             .map_err(|_| input_invalid("token scopes must be JSON serializable"))?;
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if request.token_class == BrokerTokenClass::AgentInvoke {
-            validate_token_resource_references(&conn, &request.scopes, catalog)?;
-        }
-        let now = now_string();
-        let principal = principal_by_id_without_groups(&conn, &request.principal_id)?;
-        if principal.status == "disabled" {
-            return Err(ManagedStoreError::PrincipalDisabled);
-        }
-        if principal.kind == "service_account"
-            && request.token_class != BrokerTokenClass::AgentInvoke
-        {
-            return Err(input_invalid(
-                "service accounts may only receive agent_invoke tokens",
-            ));
-        }
-        let issuance_policy = if let Some(authority) = personal_authority {
-            if !principal.self_service_enabled {
-                return Err(ManagedStoreError::SelfServiceDisabled);
+        let conn = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Token(token_id.clone()));
+        let result = async {
+            if request.token_class == BrokerTokenClass::AgentInvoke {
+                validate_token_resource_references(&conn, &request.scopes, catalog).await?;
             }
-            let resolved_at = normalized_now_string();
-            let policy = agent_token_issuance::policy_at_conn(
-                self.microsoft_directory,
-                &conn,
-                &principal,
-                authority,
-                &resolved_at,
-            )?;
-            let caveats = AgentInvokeTokenCaveats::parse_stored(&request.scopes)
-                .map_err(|error| input_invalid(error.to_string()))?;
-            agent_token_issuance::authorize(
-                &policy,
-                caveats.read_only,
-                caveats
-                    .allowed_execution_contexts
-                    .as_deref()
-                    .ok_or_else(|| input_invalid("agent token execution contexts are required"))?,
-            )?;
-            Some(policy)
-        } else {
-            None
-        };
-        if request.token_class == BrokerTokenClass::Admin
-            && (principal.kind != "user" || !principal.role.can_read_admin())
-        {
-            return Err(input_invalid(
-                "admin tokens require an Administrator or Auditor user",
-            ));
-        }
-        conn.execute(
-            "INSERT INTO broker_tokens
+            let now = now_string();
+            let principal = principal_by_id_without_groups(&conn, &request.principal_id).await?;
+            if principal.status == "disabled" {
+                return Err(ManagedStoreError::PrincipalDisabled);
+            }
+            if principal.kind == "service_account"
+                && request.token_class != BrokerTokenClass::AgentInvoke
+            {
+                return Err(input_invalid(
+                    "service accounts may only receive agent_invoke tokens",
+                ));
+            }
+            let issuance_policy = if let Some(authority) = personal_authority {
+                if !principal.self_service_enabled {
+                    return Err(ManagedStoreError::SelfServiceDisabled);
+                }
+                let resolved_at = normalized_now_string();
+                let policy = agent_token_issuance::policy_at_conn(
+                    self.microsoft_directory,
+                    &conn,
+                    &principal,
+                    authority,
+                    &resolved_at,
+                )
+                .await?;
+                let caveats = AgentInvokeTokenCaveats::parse_stored(&request.scopes)
+                    .map_err(|error| input_invalid(error.to_string()))?;
+                agent_token_issuance::authorize(
+                    &policy,
+                    caveats.read_only,
+                    caveats
+                        .allowed_execution_contexts
+                        .as_deref()
+                        .ok_or_else(|| {
+                            input_invalid("agent token execution contexts are required")
+                        })?,
+                )?;
+                Some(policy)
+            } else {
+                None
+            };
+            if request.token_class == BrokerTokenClass::Admin
+                && (principal.kind != "user" || !principal.role.can_read_admin())
+            {
+                return Err(input_invalid(
+                    "admin tokens require an Administrator or Auditor user",
+                ));
+            }
+            conn.execute(
+                "INSERT INTO broker_tokens
              (token_id, token_hash, principal_id, name, token_class, scopes_json, created_at,
               expires_at, revoked_at, revoked_by, last_used_at, created_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, ?9)",
-            params![
-                token_id,
-                token_hash,
-                request.principal_id,
-                request.name,
-                request.token_class.as_str(),
-                scopes_json,
-                now,
-                expires_at,
-                request.created_by
-            ],
-        )
-        .map_err(sql_unavailable)?;
-        let record = broker_token_by_id(&conn, &token_id)?;
-        conn.commit().map_err(sql_unavailable)?;
-        Ok(IssuedBrokerToken {
-            token: raw_token,
-            record,
-            issuance_policy,
-        })
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, NULL, $9)",
+                bind![
+                    token_id,
+                    token_hash,
+                    request.principal_id,
+                    request.name,
+                    request.token_class.as_str(),
+                    scopes_json,
+                    now,
+                    expires_at,
+                    request.created_by
+                ],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            let record = broker_token_by_id(&conn, &token_id).await?;
+            Ok(IssuedBrokerToken {
+                token: raw_token,
+                record,
+                issuance_policy,
+            })
+        }
+        .await;
+        conn.finish(result).await
     }
 
     /// The kind of the managed principal a configured static principal's ID
     /// names, which selects its credential connections' methods. `None` when
     /// no managed principal has the ID, or it is disabled, so a static
     /// principal without an active managed row selects no personal method.
-    pub fn static_principal_kind(
+    pub async fn static_principal_kind(
         &self,
         principal_id: &str,
     ) -> Result<Option<crate::PrincipalKind>, ManagedStoreError> {
         if validate_principal_id(principal_id).is_err() {
             return Ok(None);
         }
-        let conn = self.connection.lock().unwrap();
-        let row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT kind, status FROM principals WHERE principal_id = ?1",
-                params![principal_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_unavailable)?;
-        Ok(row
-            .filter(|(_, status)| status == "active")
-            .and_then(|(kind, _)| crate::PrincipalKind::from_stored(&kind)))
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let row: Option<(String, String)> = conn
+                .fetch_optional(
+                    "SELECT kind, status FROM principals WHERE principal_id = $1",
+                    bind![principal_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            Ok(row
+                .filter(|(_, status)| status == "active")
+                .and_then(|(kind, _)| crate::PrincipalKind::from_stored(&kind)))
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn resolve_broker_token(
+    pub async fn resolve_broker_token(
         &self,
         hasher: &BrokerTokenHasher,
         raw_token: &str,
     ) -> Result<BrokerTokenIdentity, ManagedStoreError> {
-        // An access key is never a Broker token, whatever the table holds.
-        if has_access_key_prefix(raw_token) {
-            return Err(ManagedStoreError::BrokerTokenNotFound);
+        let token_hash = hasher.lookup_hash(raw_token)?;
+        self.resolve_live_broker_token(&token_hash).await
+    }
+
+    /// Request admission only. A keyed hash can be carried to a later
+    /// recheck only when this lookup selected a clean agent token.
+    pub(crate) async fn resolve_broker_token_for_request(
+        &self,
+        hasher: &BrokerTokenHasher,
+        raw_token: &str,
+    ) -> Result<(BrokerTokenIdentity, Option<SnapshotAdmission>), ManagedStoreError> {
+        let hash = hasher.lookup_hash(raw_token)?;
+        let age = crate::postgresql::ownership::Elapsed::now();
+        let (identity, timing) = self.lookup_broker_token(&hash, false).await?;
+        let admission = timing.map(|timing| {
+            self.binding.touches.token(&identity.token_id);
+            SnapshotAdmission {
+                hash,
+                application_id: timing.application_id,
+                view_generation: timing.view_generation,
+                read_at: timing.read_at,
+                membership_until: timing.membership_until,
+                cached_caveats: timing.cached_caveats,
+                age,
+            }
+        });
+        Ok((identity, admission))
+    }
+
+    /// Never infer denial from a miss. A paused, expired or revoked token
+    /// needs its precise refusal, and excluded identities still resolve live.
+    #[cfg(test)]
+    pub(crate) async fn recheck_broker_token(
+        &self,
+        hash: &str,
+    ) -> Result<(BrokerTokenIdentity, Option<SnapshotEvidence>), ManagedStoreError> {
+        self.lookup_broker_token(hash, true).await
+    }
+
+    /// Dispatch-time proof recheck for an already-admitted snapshot token.
+    /// Uses an O(1) generation + dirty-set + deadline check when the snapshot
+    /// generation has not changed, falling back to full snapshot comparison
+    /// across clean reloads and to live PostgreSQL on any miss or dirty entry.
+    pub(crate) async fn recheck_admitted_broker_token(
+        &self,
+        view_generation: u64,
+        hash: &str,
+        admitted: &BrokerTokenIdentity,
+        expires: Option<DateTime<Utc>>,
+        membership_until: Option<DateTime<Utc>>,
+    ) -> Result<bool, ManagedStoreError> {
+        if let Some(matched) = request_snapshot::identity::recheck_admitted(
+            self,
+            view_generation,
+            hash,
+            admitted,
+            expires,
+            membership_until,
+        )
+        .transpose()?
+        {
+            return Ok(matched);
         }
-        let token_hash = hasher.hash(raw_token)?;
+        let current = self.resolve_live_broker_token(hash).await?;
+        Ok(current.matches_admission(admitted))
+    }
+
+    async fn lookup_broker_token(
+        &self,
+        hash: &str,
+        is_recheck: bool,
+    ) -> Result<(BrokerTokenIdentity, Option<SnapshotEvidence>), ManagedStoreError> {
+        let hit = if is_recheck {
+            request_snapshot::identity::lookup_recheck(self, hash)
+        } else {
+            request_snapshot::identity::lookup(self, hash)
+        };
+        if let Some((identity, timing)) = hit.transpose()? {
+            return Ok((identity, Some(timing)));
+        }
+        Ok((self.resolve_live_broker_token(hash).await?, None))
+    }
+
+    async fn resolve_live_broker_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<BrokerTokenIdentity, ManagedStoreError> {
+        self.record_live_token_lookup();
         // A successful check records use. Wait for the writer before reading
         // revocation and expiring membership, including across store reloads.
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let Some(record) = broker_token_by_hash(&tx, &token_hash)? else {
-            return Err(ManagedStoreError::BrokerTokenNotFound);
-        };
+        let (tx, locked) = self
+            .begin_usage(UsageLookup::BrokerToken(token_hash))
+            .await?;
+        let result = self.resolve_locked_token(&tx, locked, token_hash).await;
+        tx.finish(result).await
+    }
+
+    async fn resolve_locked_token(
+        &self,
+        tx: &Session,
+        locked: Option<Record>,
+        token_hash: &str,
+    ) -> Result<BrokerTokenIdentity, ManagedStoreError> {
+        // The shared guard excludes principal, token and membership edits.
+        // Another concurrent use can only advance last_used_at. FOR UPDATE
+        // returns that most recent row before we sample the application clock.
+        let row = locked.ok_or(ManagedStoreError::BrokerTokenNotFound)?;
+        let record = broker_token_from_row(&row)?;
+        let kind = row.get::<String>(14)?;
+        let status = row.get::<String>(15)?;
+        let role = row.get::<String>(16)?;
+        let self_service = row.get::<i64>(17)?;
         if !constant_time_eq(record.token_hash.as_bytes(), token_hash.as_bytes()) {
             return Err(ManagedStoreError::BrokerTokenNotFound);
         }
@@ -3030,7 +2759,7 @@ impl ManagedStore {
         if record.paused_at.is_some() {
             return Err(ManagedStoreError::BrokerTokenPaused);
         }
-        let principal = active_token_principal(&tx, &record.principal_id)?;
+        let principal = active_token_principal(kind, status, role, self_service)?;
         if principal.kind == crate::PrincipalKind::ServiceAccount
             && record.token_class != BrokerTokenClass::AgentInvoke
         {
@@ -3041,25 +2770,60 @@ impl ManagedStore {
         {
             return Err(ManagedStoreError::BrokerTokenClassDenied);
         }
-        let membership = effective_membership_at_conn(
-            self.microsoft_directory,
-            &tx,
-            &record.principal_id,
-            &normalized_now_string(),
-        )?;
-        let membership_renewal = oidc_membership_renewal::renewal_hint(&tx, &record.principal_id)?;
-        tx.execute(
-            "UPDATE broker_tokens SET last_used_at = ?2 WHERE token_id = ?1",
-            params![record.token_id, now_string()],
-        )
-        .map_err(sql_unavailable)?;
-        tx.commit().map_err(sql_unavailable)?;
+        // Use a single new snapshot after the row wait. Read only the
+        // two projections needed by the caller. A denied or malformed
+        // membership/renewal rolls the usage update back with the read.
+        let now = Utc::now();
+        let term = self.term().id();
+        let contributions = microsoft_contributions(self.microsoft_directory);
+        let renewal = oidc_membership_renewal::renewal_hint_sql("$3");
+        let sql = format!(
+            "WITH touched AS (
+                UPDATE broker_tokens SET last_used_at=$5
+                 WHERE token_id=$4 AND token_hash=$6
+                   AND EXISTS (SELECT FROM main.broker_ownership WHERE singleton
+                       AND holder_id=$7 AND generation=$8 AND lease_until>clock_timestamp())
+                RETURNING token_id
+             ), memberships AS (
+                SELECT group_id FROM principal_groups WHERE principal_id=$3
+                UNION SELECT group_id FROM ({contributions}) external_groups WHERE principal_id=$3
+             ), effective AS (
+                SELECT g.group_id,g.status FROM memberships JOIN groups g USING (group_id)
+             )
+             SELECT hint.*,
+                    ARRAY(SELECT group_id FROM effective ORDER BY group_id),
+                    ARRAY(SELECT group_id FROM effective WHERE status='active' ORDER BY group_id)
+               FROM touched LEFT JOIN ({renewal}) hint ON TRUE"
+        );
+        let rows = tx
+            .records(
+                &sql,
+                bind![
+                    normalized_timestamp(now),
+                    self.microsoft_directory,
+                    record.principal_id,
+                    record.token_id,
+                    usage_timestamp(record.last_used_at.as_deref(), now)?,
+                    token_hash,
+                    term.holder_id,
+                    term.generation,
+                ],
+            )
+            .await?;
+        let row = match rows.as_slice() {
+            [row] => row,
+            [] => {
+                self.term().reconfirm();
+                return Err(ManagedStoreError::StaleOwner);
+            }
+            _ => return Err(ManagedStoreError::StorageFailure),
+        };
         Ok(BrokerTokenIdentity {
             principal_id: record.principal_id,
             principal_kind: Some(principal.kind),
-            policy_groups: membership.policy_groups,
-            membership_renewal,
-            groups: membership.groups,
+            policy_groups: row.get(6)?,
+            membership_renewal: oidc_membership_renewal::decode_hint(row)?,
+            groups: row.get(5)?,
             role: principal.role,
             self_service_enabled: principal.self_service_enabled,
             token_class: record.token_class,
@@ -3069,63 +2833,83 @@ impl ManagedStore {
         })
     }
 
-    pub fn list_broker_tokens(&self) -> Result<Vec<BrokerTokenRecord>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let mut statement = conn
-            .prepare(
-                "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
-                        created_at, expires_at, revoked_at, revoked_by, paused_at, paused_by,
-                        last_used_at, created_by
-                 FROM broker_tokens
-                 WHERE application_access_id IS NULL
-                 ORDER BY created_at DESC, token_id",
-            )
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map([], broker_token_from_row)
-            .map_err(sql_unavailable)?;
-        collect_rows(rows)
+    /// Read the token and its browser-session classification from the same snapshot.
+    pub async fn admin_broker_tokens(
+        &self,
+        principal_id: Option<&str>,
+    ) -> Result<Vec<(BrokerTokenRecord, bool)>, ManagedStoreError> {
+        if let Some(id) = principal_id {
+            validate_principal_id(id)?;
+        }
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            if let Some(id) = principal_id {
+                principal_by_id(self.microsoft_directory, &conn, id).await?;
+            }
+            let rows = conn
+                .fetch(
+                    "SELECT b.token_id, b.token_hash, b.principal_id, b.name, b.token_class, b.scopes_json,
+                            b.created_at, b.expires_at, b.revoked_at, b.revoked_by, b.paused_at, b.paused_by,
+                            b.last_used_at, b.created_by, s.token_id IS NOT NULL
+                       FROM broker_tokens b LEFT JOIN browser_sessions s USING (token_id)
+                      WHERE b.application_access_id IS NULL
+                        AND ($1 IS NULL OR b.principal_id = $1)
+                      ORDER BY b.created_at DESC, b.token_id",
+                    bind![principal_id],
+                    |row| Ok((broker_token_from_row(row)?, row.get(14)?)),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            collect_rows(rows)
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn list_broker_tokens_for_principal(
+    #[cfg(test)]
+    async fn list_broker_tokens(&self) -> Result<Vec<BrokerTokenRecord>, ManagedStoreError> {
+        Ok(self
+            .admin_broker_tokens(None)
+            .await?
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn list_broker_tokens_for_principal(
         &self,
         principal_id: &str,
     ) -> Result<Vec<BrokerTokenRecord>, ManagedStoreError> {
-        validate_principal_id(principal_id)?;
-        let conn = self.connection.lock().unwrap();
-        principal_by_id(self.microsoft_directory, &conn, principal_id)?;
-        let mut statement = conn
-            .prepare(
-                "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
-                        created_at, expires_at, revoked_at, revoked_by, paused_at, paused_by,
-                        last_used_at, created_by
-                 FROM broker_tokens
-                 WHERE principal_id = ?1 AND application_access_id IS NULL
-                 ORDER BY created_at DESC, token_id",
-            )
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map(params![principal_id], broker_token_from_row)
-            .map_err(sql_unavailable)?;
-        collect_rows(rows)
+        Ok(self
+            .admin_broker_tokens(Some(principal_id))
+            .await?
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect())
     }
 
-    pub fn broker_token(&self, token_id: &str) -> Result<BrokerTokenRecord, ManagedStoreError> {
+    pub async fn broker_token(
+        &self,
+        token_id: &str,
+    ) -> Result<BrokerTokenRecord, ManagedStoreError> {
         validate_uuid_id(token_id, "tokenId")?;
-        let conn = self.connection.lock().unwrap();
-        broker_token_by_id(&conn, token_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = broker_token_by_id(&conn, token_id).await;
+        conn.finish(result).await
     }
 
-    pub fn broker_token_is_browser_session(
+    pub async fn broker_token_is_browser_session(
         &self,
         token_id: &str,
     ) -> Result<bool, ManagedStoreError> {
         validate_uuid_id(token_id, "tokenId")?;
-        let conn = self.connection.lock().unwrap();
-        browser_session_token_exists(&conn, token_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = browser_session_token_exists(&conn, token_id).await;
+        conn.finish(result).await
     }
 
-    pub fn revoke_broker_token(
+    pub async fn revoke_broker_token(
         &self,
         token_id: &str,
         actor: &str,
@@ -3133,22 +2917,30 @@ impl ManagedStore {
         validate_uuid_id(token_id, "tokenId")?;
         validate_actor(actor)?;
         let now = now_string();
-        let conn = self.connection.lock().unwrap();
-        let changed = conn
-            .execute(
-                "UPDATE broker_tokens
-                 SET revoked_at = COALESCE(revoked_at, ?2), revoked_by = COALESCE(revoked_by, ?3)
-                 WHERE token_id = ?1",
-                params![token_id, now, actor],
-            )
-            .map_err(sql_unavailable)?;
-        if changed == 0 {
-            return Err(ManagedStoreError::BrokerTokenNotFound);
+        let conn = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Token(token_id.to_owned()));
+        let result = async {
+            let changed = conn
+                .execute(
+                    "UPDATE broker_tokens
+                 SET revoked_at = COALESCE(revoked_at, $2), revoked_by = COALESCE(revoked_by, $3)
+                 WHERE token_id = $1",
+                    bind![token_id, now, actor],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if changed == 0 {
+                return Err(ManagedStoreError::BrokerTokenNotFound);
+            }
+            broker_token_by_id(&conn, token_id).await
         }
-        broker_token_by_id(&conn, token_id)
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn pause_broker_token(
+    pub async fn pause_broker_token(
         &self,
         token_id: &str,
         actor: &str,
@@ -3161,51 +2953,55 @@ impl ManagedStore {
             None,
             AgentTokenManagementPurpose::Administrative,
         )
+        .await
     }
 
-    pub fn resume_broker_token(
+    pub async fn resume_broker_token(
         &self,
         token_id: &str,
         actor: &str,
     ) -> Result<BrokerTokenRecord, ManagedStoreError> {
         self.resume_broker_token_with_catalog(token_id, actor, None)
+            .await
     }
 
-    pub fn list_login_methods(
+    pub async fn list_login_methods(
         &self,
         principal_id: &str,
     ) -> Result<Vec<LoginMethodRecord>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        self.principal(principal_id)?;
-        let conn = self.connection.lock().unwrap();
-        let mut statement = conn
-            .prepare(
-                "SELECT login_method_id, principal_id, method, external_provider,
+        self.principal(principal_id).await?;
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let statement = "SELECT login_method_id, principal_id, method, external_provider,
                         external_subject, status, password_set_at, must_change_password,
                         created_at, updated_at, created_by, updated_by
                  FROM principal_login_methods
-                 WHERE principal_id = ?1
-                 ORDER BY method, created_at",
-            )
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map(params![principal_id], login_method_from_row)
-            .map_err(sql_unavailable)?;
-        let mut methods = collect_rows(rows)?;
-        for method in &mut methods {
-            local_password_failures::attach_lockout(&conn, method)?;
+                 WHERE principal_id = $1
+                 ORDER BY method, created_at";
+            let rows = conn
+                .fetch(statement, bind![principal_id], login_method_from_row)
+                .await
+                .map_err(sql_unavailable)?;
+            let mut methods = collect_rows(rows)?;
+            for method in &mut methods {
+                local_password_failures::attach_lockout(&conn, method).await?;
+            }
+            Ok(methods)
         }
-        Ok(methods)
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn oidc_provider_state(
+    pub async fn oidc_provider_state(
         &self,
     ) -> Result<Option<OidcProviderStateRecord>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        oidc_provider_state(&conn)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = oidc_provider_state(&conn).await;
+        conn.finish(result).await
     }
 
-    pub fn reconcile_oidc_provider_state(
+    pub async fn reconcile_oidc_provider_state(
         &self,
         request: OidcProviderStateReconcileRequest,
     ) -> Result<OidcProviderStateRecord, ManagedStoreError> {
@@ -3223,65 +3019,64 @@ impl ManagedStore {
             return Err(input_invalid("OIDC external membership TTL is invalid"));
         }
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let existing = oidc_provider_state(&tx)?;
-        if let Some(state) = existing.as_ref()
-            && state.tenant_id != request.tenant_id
-        {
-            let durable_oidc_objects: i64 = tx
-                .query_row(
-                    "SELECT
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let existing = oidc_provider_state(&tx).await?;
+            if let Some(state) = existing.as_ref()
+                && state.tenant_id != request.tenant_id
+            {
+                let durable_oidc_objects: i64 = tx
+                    .fetch_one(
+                        "SELECT
                        (SELECT COUNT(1) FROM principal_login_methods WHERE method = 'oidc') +
                        (SELECT COUNT(1) FROM external_group_bindings) +
                        (SELECT COUNT(1) FROM pending_microsoft_enrollments)",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(sql_unavailable)?;
-            if durable_oidc_objects != 0 {
-                return Err(ManagedStoreError::OidcLoginMethodConflict);
+                        bind![],
+                        |row| row.get(0),
+                    )
+                    .await
+                    .map_err(sql_unavailable)?;
+                if durable_oidc_objects != 0 {
+                    return Err(ManagedStoreError::OidcLoginMethodConflict);
+                }
             }
-        }
-        let generation = match existing.as_ref() {
-            Some(state)
-                if state.config_fingerprint == request.config_fingerprint
-                    && state.enabled == request.enabled
-                    && state.tenant_id == request.tenant_id
-                    && state.client_id == request.client_id =>
+            let generation = match existing.as_ref() {
+                Some(state)
+                    if state.config_fingerprint == request.config_fingerprint
+                        && state.enabled == request.enabled
+                        && state.tenant_id == request.tenant_id
+                        && state.client_id == request.client_id =>
+                {
+                    state.config_generation
+                }
+                Some(state) => state
+                    .config_generation
+                    .checked_add(1)
+                    .ok_or_else(|| input_invalid("OIDC config generation is exhausted"))?,
+                None => 1,
+            };
+            if let Some(state) = existing.as_ref()
+                && let Some(ttl) = request.external_membership_ttl_seconds
+                && state
+                    .external_membership_ttl_seconds
+                    .is_none_or(|previous| ttl < previous)
             {
-                state.config_generation
+                clamp_oidc_membership_ttl_tx(&tx, ttl, &now).await?;
             }
-            Some(state) => state
-                .config_generation
-                .checked_add(1)
-                .ok_or_else(|| input_invalid("OIDC config generation is exhausted"))?,
-            None => 1,
-        };
-        if let Some(state) = existing.as_ref()
-            && let Some(ttl) = request.external_membership_ttl_seconds
-            && state
-                .external_membership_ttl_seconds
-                .is_none_or(|previous| ttl < previous)
-        {
-            clamp_oidc_membership_ttl_tx(&tx, ttl, &now)?;
-        }
-        let client_changed = existing
-            .as_ref()
-            .is_some_and(|state| state.client_id != request.client_id);
-        if !request.enabled || request.invalidate_existing_evidence || client_changed {
-            expire_all_oidc_membership_tx(&tx, &request.actor, &now)?;
-        }
-        if !request.membership_renewal {
-            oidc_membership_renewal::delete_all(&tx)?;
-        }
-        tx.execute(
-            "INSERT INTO oidc_provider_state
+            let client_changed = existing
+                .as_ref()
+                .is_some_and(|state| state.client_id != request.client_id);
+            if !request.enabled || request.invalidate_existing_evidence || client_changed {
+                expire_all_oidc_membership_tx(&tx, &request.actor, &now).await?;
+            }
+            if !request.membership_renewal {
+                oidc_membership_renewal::delete_all(&tx).await?;
+            }
+            tx.execute(
+                "INSERT INTO oidc_provider_state
              (provider_id, tenant_id, client_id, enabled, config_generation, config_fingerprint,
               external_membership_ttl_s, updated_at)
-             VALUES ('microsoft', ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             VALUES ('microsoft', $1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT(provider_id) DO UPDATE SET
                tenant_id = excluded.tenant_id,
                client_id = excluded.client_id,
@@ -3290,144 +3085,160 @@ impl ManagedStore {
                config_fingerprint = excluded.config_fingerprint,
                external_membership_ttl_s = excluded.external_membership_ttl_s,
                updated_at = excluded.updated_at",
-            params![
-                request.tenant_id,
-                request.client_id,
-                request.enabled,
-                generation as i64,
-                request.config_fingerprint,
-                request
-                    .external_membership_ttl_seconds
-                    .map(|ttl| ttl as i64),
-                now
-            ],
-        )
-        .map_err(sql_unavailable)?;
-        let state = oidc_provider_state(&tx)?.ok_or(ManagedStoreError::OidcProviderUnavailable)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(state)
+                bind![
+                    request.tenant_id,
+                    request.client_id,
+                    request.enabled,
+                    generation as i64,
+                    request.config_fingerprint,
+                    request
+                        .external_membership_ttl_seconds
+                        .map(|ttl| ttl as i64),
+                    now
+                ],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            let state = oidc_provider_state(&tx)
+                .await?
+                .ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+            Ok(state)
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn create_oidc_flow(
+    pub async fn create_oidc_flow(
         &self,
         request: OidcFlowCreateRequest,
     ) -> Result<OidcFlowRecord, ManagedStoreError> {
         validate_oidc_flow_create_request(&request)?;
         let expires_at = normalize_optional_timestamp(Some(&request.expires_at), "expiresAt")?
             .expect("present timestamp normalizes to a value");
-        let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_oidc_provider_generation(&tx, request.provider_generation)?;
-        tx.execute(
-            "DELETE FROM oidc_authorization_flows
-             WHERE expires_at <= ?1",
-            params![now],
-        )
-        .map_err(sql_unavailable)?;
-        let pending: i64 = tx
-            .query_row(
-                "SELECT COUNT(1) FROM oidc_authorization_flows WHERE consumed_at IS NULL",
-                [],
-                |row| row.get(0),
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let now = normalized_now_string();
+            require_oidc_provider_generation(&tx, request.provider_generation).await?;
+            tx.execute(
+                "DELETE FROM oidc_authorization_flows
+                 WHERE expires_at <= $1",
+                bind![now],
             )
+            .await
             .map_err(sql_unavailable)?;
-        if pending as u64 >= request.max_pending_flows {
-            tx.commit().map_err(sql_unavailable)?;
-            return Err(ManagedStoreError::OidcFlowCapacity);
+            let pending: i64 = tx
+                .fetch_one(
+                    "SELECT COUNT(1) FROM oidc_authorization_flows WHERE consumed_at IS NULL",
+                    bind![],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if pending as u64 >= request.max_pending_flows {
+                // Commit expired-flow cleanup even if the remaining slots are full.
+                return Ok(None);
+            }
+            let sequence: i64 = tx
+                .fetch_one(
+                    "INSERT INTO oidc_authorization_flows
+                 (state_hash, browser_binding_hash, provider_generation, encrypted_payload,
+                  encryption_nonce, return_path, created_at, expires_at, consumed_at, outcome_code)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL) RETURNING flow_sequence",
+                    bind![
+                        request.state_hash,
+                        request.browser_binding_hash,
+                        request.provider_generation as i64,
+                        request.encrypted_payload,
+                        request.encryption_nonce,
+                        request.return_path,
+                        now,
+                        expires_at
+                    ],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(map_oidc_flow_insert_error)?;
+
+            oidc_flow_by_sequence(&tx, sequence).await.map(Some)
         }
-        tx.execute(
-            "INSERT INTO oidc_authorization_flows
-             (state_hash, browser_binding_hash, provider_generation, encrypted_payload,
-              encryption_nonce, return_path, created_at, expires_at, consumed_at, outcome_code)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
-            params![
-                request.state_hash,
-                request.browser_binding_hash,
-                request.provider_generation as i64,
-                request.encrypted_payload,
-                request.encryption_nonce,
-                request.return_path,
-                now,
-                expires_at
-            ],
-        )
-        .map_err(map_oidc_flow_insert_error)?;
-        let sequence = tx.last_insert_rowid();
-        let record = oidc_flow_by_sequence(&tx, sequence)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        .await;
+        tx.finish(result)
+            .await?
+            .ok_or(ManagedStoreError::OidcFlowCapacity)
     }
 
-    pub fn claim_oidc_flow(
+    pub async fn claim_oidc_flow(
         &self,
         request: OidcFlowClaimRequest,
     ) -> Result<OidcFlowRecord, ManagedStoreError> {
         if request.state_hash.len() != 32 || request.browser_binding_hash.len() != 32 {
             return Err(ManagedStoreError::OidcFlowInvalid);
         }
+        let conn = self.begin(Class::Exclusive).await?;
         let now = normalized_now_string();
-        let conn = self.connection.lock().unwrap();
-        let sequence: Option<i64> = conn
-            .query_row(
-                "UPDATE oidc_authorization_flows
-                 SET consumed_at = ?4, outcome_code = ?5
-                 WHERE state_hash = ?1 AND browser_binding_hash = ?2
-                   AND provider_generation = ?3 AND consumed_at IS NULL AND expires_at > ?4
+        let result = async {
+            let sequence: Option<i64> = conn
+                .fetch_optional(
+                    "UPDATE oidc_authorization_flows
+                 SET consumed_at = $4, outcome_code = $5
+                 WHERE state_hash = $1 AND browser_binding_hash = $2
+                   AND provider_generation = $3 AND consumed_at IS NULL AND expires_at > $4
                    AND EXISTS (
                      SELECT 1 FROM oidc_provider_state ps
                      WHERE ps.provider_id = 'microsoft' AND ps.enabled = 1
-                       AND ps.config_generation = ?3
+                       AND ps.config_generation = $3
                    )
                  RETURNING flow_sequence",
-                params![
-                    request.state_hash,
-                    request.browser_binding_hash,
-                    request.provider_generation as i64,
-                    now,
-                    request.outcome_code
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_unavailable)?;
-        let Some(sequence) = sequence else {
-            let expired: bool = conn
-                .query_row(
-                    "SELECT EXISTS (
-                       SELECT 1 FROM oidc_authorization_flows
-                       WHERE state_hash = ?1 AND browser_binding_hash = ?2
-                         AND provider_generation = ?3 AND consumed_at IS NULL
-                         AND expires_at <= ?4
-                     )",
-                    params![
+                    bind![
                         request.state_hash,
                         request.browser_binding_hash,
                         request.provider_generation as i64,
-                        now
+                        now,
+                        request.outcome_code
                     ],
                     |row| row.get(0),
                 )
+                .await
                 .map_err(sql_unavailable)?;
-            return Err(if expired {
-                ManagedStoreError::OidcFlowExpired
-            } else {
-                ManagedStoreError::OidcFlowInvalid
-            });
-        };
-        oidc_flow_by_sequence(&conn, sequence)
+            let Some(sequence) = sequence else {
+                let expired: bool = conn
+                    .fetch_one(
+                        "SELECT EXISTS (
+                       SELECT 1 FROM oidc_authorization_flows
+                       WHERE state_hash = $1 AND browser_binding_hash = $2
+                         AND provider_generation = $3 AND consumed_at IS NULL
+                         AND expires_at <= $4
+                     )",
+                        bind![
+                            request.state_hash,
+                            request.browser_binding_hash,
+                            request.provider_generation as i64,
+                            now
+                        ],
+                        |row| row.get(0),
+                    )
+                    .await
+                    .map_err(sql_unavailable)?;
+                return Err(if expired {
+                    ManagedStoreError::OidcFlowExpired
+                } else {
+                    ManagedStoreError::OidcFlowInvalid
+                });
+            };
+            oidc_flow_by_sequence(&conn, sequence).await
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn create_external_group_binding(
+    pub async fn create_external_group_binding(
         &self,
         request: ExternalGroupBindingCreateRequest,
     ) -> Result<ExternalGroupBindingRecord, ManagedStoreError> {
-        self.create_verified_external_binding(request, None)
+        self.create_verified_external_binding(request, None).await
     }
 
-    pub fn create_verified_external_binding(
+    pub async fn create_verified_external_binding(
         &self,
         request: ExternalGroupBindingCreateRequest,
         link: Option<DirectoryGroupLink>,
@@ -3444,56 +3255,60 @@ impl ManagedStore {
                 "A Microsoft directory group must be verified when directory integration is enabled",
             ));
         }
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if !group_exists(&tx, &request.group_id)? {
-            return Err(ManagedStoreError::GroupNotFound);
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            if !group_exists(&tx, &request.group_id).await? {
+                return Err(ManagedStoreError::GroupNotFound);
+            }
+            let binding = insert_external_binding(
+                &tx,
+                &request.group_id,
+                &request.external_group_id,
+                &request.actor,
+                &normalized_now_string(),
+                link.as_ref(),
+            )
+            .await?;
+            let record = external_group_binding_by_id(&tx, &binding).await?;
+            Ok(record)
         }
-        let binding = insert_external_binding(
-            &tx,
-            &request.group_id,
-            &request.external_group_id,
-            &request.actor,
-            &normalized_now_string(),
-            link.as_ref(),
-        )?;
-        let record = external_group_binding_by_id(&tx, &binding)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn list_external_group_bindings(
+    pub async fn list_external_group_bindings(
         &self,
         group_id: Option<&str>,
     ) -> Result<Vec<ExternalGroupBindingRecord>, ManagedStoreError> {
         if let Some(group_id) = group_id {
             validate_group_name(group_id)?;
         }
-        let conn = self.connection.lock().unwrap();
-        external_group_bindings(&conn, group_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = external_group_bindings(&conn, group_id).await;
+        conn.finish(result).await
     }
 
-    pub fn external_group_binding(
+    pub async fn external_group_binding(
         &self,
         binding_id: &str,
     ) -> Result<ExternalGroupBindingRecord, ManagedStoreError> {
         validate_uuid_id(binding_id, "bindingId")?;
-        let conn = self.connection.lock().unwrap();
-        external_group_binding_by_id(&conn, binding_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = external_group_binding_by_id(&conn, binding_id).await;
+        conn.finish(result).await
     }
 
-    pub fn set_external_group_binding_enabled(
+    pub async fn set_external_group_binding_enabled(
         &self,
         binding_id: &str,
         enabled: bool,
         actor: &str,
     ) -> Result<ExternalGroupBindingRecord, ManagedStoreError> {
         self.set_directory_binding_enabled(binding_id, enabled, actor, None)
+            .await
     }
 
-    pub fn set_directory_binding_enabled(
+    pub async fn set_directory_binding_enabled(
         &self,
         binding_id: &str,
         enabled: bool,
@@ -3503,67 +3318,72 @@ impl ManagedStore {
         validate_uuid_id(binding_id, "bindingId")?;
         validate_actor(actor)?;
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let previous = external_group_binding_by_id(&tx, binding_id)?;
-        let reenable = enabled && previous.status == "disabled";
-        if reenable {
-            if self.microsoft_directory && sequence.is_none() {
-                return Err(input_invalid("directory read sequence required"));
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let previous = external_group_binding_by_id(&tx, binding_id).await?;
+            let reenable = enabled && previous.status == "disabled";
+            if reenable {
+                if self.microsoft_directory && sequence.is_none() {
+                    return Err(input_invalid("directory read sequence required"));
+                }
+                tx.execute("UPDATE external_group_bindings SET directory_read_seq=GREATEST(directory_read_seq,COALESCE($2,directory_read_seq)),
+                directory_refreshed_at=NULL,directory_error=NULL WHERE binding_id=$1",bind![binding_id,sequence]).await.map_err(sql_unavailable)?;
             }
-            tx.execute("UPDATE external_group_bindings SET directory_read_seq=MAX(directory_read_seq,COALESCE(?2,directory_read_seq)),
-                directory_refreshed_at=NULL,directory_error=NULL WHERE binding_id=?1",params![binding_id,sequence]).map_err(sql_unavailable)?;
-        }
-        if !enabled || reenable {
+            if !enabled || reenable {
+                tx.execute(
+                    "DELETE FROM external_principal_groups WHERE binding_id = $1",
+                    bind![binding_id],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
             tx.execute(
-                "DELETE FROM external_principal_groups WHERE binding_id = ?1",
-                params![binding_id],
-            )
+                "UPDATE external_group_bindings SET status = $2, updated_at = $3, updated_by = $4
+             WHERE binding_id = $1",
+                bind![
+                    binding_id,
+                    if enabled { "active" } else { "disabled" },
+                    now,
+                    actor
+                ],
+            ).await
             .map_err(sql_unavailable)?;
+            let record = external_group_binding_by_id(&tx, binding_id).await?;
+            Ok(record)
         }
-        tx.execute(
-            "UPDATE external_group_bindings SET status = ?2, updated_at = ?3, updated_by = ?4
-             WHERE binding_id = ?1",
-            params![
-                binding_id,
-                if enabled { "active" } else { "disabled" },
-                now,
-                actor
-            ],
-        )
-        .map_err(sql_unavailable)?;
-        let record = external_group_binding_by_id(&tx, binding_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn delete_external_group_binding(&self, binding_id: &str) -> Result<(), ManagedStoreError> {
+    pub async fn delete_external_group_binding(
+        &self,
+        binding_id: &str,
+    ) -> Result<(), ManagedStoreError> {
         validate_uuid_id(binding_id, "bindingId")?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let binding = external_group_binding_by_id(&tx, binding_id).await?;
+            if binding.status != "disabled" {
+                return Err(ManagedStoreError::ExternalGroupBindingConflict);
+            }
+            tx.execute(
+                "DELETE FROM external_principal_groups WHERE binding_id = $1",
+                bind![binding_id],
+            )
+            .await
             .map_err(sql_unavailable)?;
-        let binding = external_group_binding_by_id(&tx, binding_id)?;
-        if binding.status != "disabled" {
-            return Err(ManagedStoreError::ExternalGroupBindingConflict);
+            tx.execute(
+                "DELETE FROM external_group_bindings WHERE binding_id = $1",
+                bind![binding_id],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            Ok(())
         }
-        tx.execute(
-            "DELETE FROM external_principal_groups WHERE binding_id = ?1",
-            params![binding_id],
-        )
-        .map_err(sql_unavailable)?;
-        tx.execute(
-            "DELETE FROM external_group_bindings WHERE binding_id = ?1",
-            params![binding_id],
-        )
-        .map_err(sql_unavailable)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(())
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn link_oidc_login_method(
+    pub async fn link_oidc_login_method(
         &self,
         request: OidcLoginMethodLinkRequest,
     ) -> Result<LoginMethodRecord, ManagedStoreError> {
@@ -3571,9 +3391,10 @@ impl ManagedStore {
             request,
             &crate::microsoft_oidc::SystemMicrosoftOidcClock,
         )
+        .await
     }
 
-    pub fn link_oidc_login_method_with_clock(
+    pub async fn link_oidc_login_method_with_clock(
         &self,
         request: OidcLoginMethodLinkRequest,
         clock: &dyn crate::microsoft_oidc::MicrosoftOidcClock,
@@ -3584,47 +3405,50 @@ impl ManagedStore {
         validate_principal_id(&request.principal_id)?;
         validate_canonical_uuid(&request.user_object_id, "userObjectId")?;
         validate_actor(&request.actor)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let now = normalized_timestamp(clock.now());
-        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
-        require_interactive_principal(&principal)?;
-        if principal.microsoft_enrollment.is_some() {
-            return Err(ManagedStoreError::OidcLoginMethodConflict);
-        }
-        let provider =
-            oidc_provider_state(&tx)?.ok_or(ManagedStoreError::OidcProviderUnavailable)?;
-        let external_subject =
-            format!("entra:v1:{}:{}", provider.tenant_id, request.user_object_id);
-        let existing = oidc_login_method_for_principal(&tx, &request.principal_id)?;
-        if let Some(existing) = existing {
-            if existing.external_subject.as_deref() != Some(&external_subject) {
+        let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            let now = normalized_timestamp(clock.now());
+            let principal =
+                principal_by_id(self.microsoft_directory, &tx, &request.principal_id).await?;
+            require_interactive_principal(&principal)?;
+            if principal.microsoft_enrollment.is_some() {
                 return Err(ManagedStoreError::OidcLoginMethodConflict);
             }
-            tx.execute(
-                "UPDATE principal_login_methods SET status = 'active', updated_at = ?2,
-                 updated_by = ?3 WHERE login_method_id = ?1",
-                params![existing.login_method_id, now, request.actor],
+            let provider = oidc_provider_state(&tx)
+                .await?
+                .ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+            let external_subject =
+                format!("entra:v1:{}:{}", provider.tenant_id, request.user_object_id);
+            let existing = oidc_login_method_for_principal(&tx, &request.principal_id).await?;
+            if let Some(existing) = existing {
+                if existing.external_subject.as_deref() != Some(&external_subject) {
+                    return Err(ManagedStoreError::OidcLoginMethodConflict);
+                }
+                tx.execute(
+                    "UPDATE principal_login_methods SET status = 'active', updated_at = $2,
+                 updated_by = $3 WHERE login_method_id = $1",
+                    bind![existing.login_method_id, now, request.actor],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+                let record = login_method_by_id(&tx, &existing.login_method_id).await?;
+                return Ok(record);
+            }
+            let record = insert_microsoft_login_method_tx(
+                &tx,
+                &request.principal_id,
+                &external_subject,
+                &now,
+                &request.actor,
             )
-            .map_err(sql_unavailable)?;
-            let record = login_method_by_id(&tx, &existing.login_method_id)?;
-            tx.commit().map_err(sql_unavailable)?;
-            return Ok(record);
+            .await?;
+            Ok(record)
         }
-        let record = insert_microsoft_login_method_tx(
-            &tx,
-            &request.principal_id,
-            &external_subject,
-            &now,
-            &request.actor,
-        )?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        .await;
+        tx.finish(staged).await
     }
 
-    pub fn unlink_oidc_login_method(
+    pub async fn unlink_oidc_login_method(
         &self,
         principal_id: &str,
         actor: &str,
@@ -3632,37 +3456,48 @@ impl ManagedStore {
         validate_principal_id(principal_id)?;
         validate_actor(actor)?;
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let method = oidc_login_method_for_principal(&tx, principal_id)
+                .await?
+                .ok_or(ManagedStoreError::OidcLoginMethodConflict)?;
+            revoke_browser_sessions_by_login_method_id_tx(
+                &tx,
+                &method.login_method_id,
+                actor,
+                &now,
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM external_principal_groups WHERE login_method_id = $1",
+                bind![method.login_method_id],
+            )
+            .await
             .map_err(sql_unavailable)?;
-        let method = oidc_login_method_for_principal(&tx, principal_id)?
-            .ok_or(ManagedStoreError::OidcLoginMethodConflict)?;
-        revoke_browser_sessions_by_login_method_id_tx(&tx, &method.login_method_id, actor, &now)?;
-        tx.execute(
-            "DELETE FROM external_principal_groups WHERE login_method_id = ?1",
-            params![method.login_method_id],
-        )
-        .map_err(sql_unavailable)?;
-        tx.execute(
-            "DELETE FROM oidc_membership_refresh_state WHERE login_method_id = ?1",
-            params![method.login_method_id],
-        )
-        .map_err(sql_unavailable)?;
-        oidc_membership_renewal::delete_for_method(&tx, &method.login_method_id)?;
-        tx.execute(
-            "DELETE FROM principal_login_methods WHERE login_method_id = ?1",
-            params![method.login_method_id],
-        )
-        .map_err(sql_unavailable)?;
-        tx.execute(
-            "UPDATE principals SET microsoft_blocked_at=NULL, microsoft_lifts_disable=0
-            WHERE principal_id=?1 AND microsoft_blocked_at IS NOT NULL",
-            [principal_id],
-        )
-        .map_err(sql_unavailable)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(())
+            tx.execute(
+                "DELETE FROM oidc_membership_refresh_state WHERE login_method_id = $1",
+                bind![method.login_method_id],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            oidc_membership_renewal::delete_for_method(&tx, &method.login_method_id).await?;
+            tx.execute(
+                "DELETE FROM principal_login_methods WHERE login_method_id = $1",
+                bind![method.login_method_id],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            tx.execute(
+                "UPDATE principals SET microsoft_blocked_at=NULL, microsoft_lifts_disable=0
+            WHERE principal_id=$1 AND microsoft_blocked_at IS NOT NULL",
+                bind![principal_id],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            Ok(())
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// Records a trusted sign-in whose group claim was incomplete: advances
@@ -3670,7 +3505,7 @@ impl ManagedStore {
     /// `observation_iat` to the ID token's raw `issued_at`. Flow order need
     /// not match Microsoft's issuance order, so a superseded flow's trusted
     /// observation raises it too. It changes no evidence and no renewal token.
-    pub fn record_trusted_incomplete_oidc_callback(
+    pub async fn record_trusted_incomplete_oidc_callback(
         &self,
         external_subject: &str,
         flow_sequence: u64,
@@ -3681,24 +3516,39 @@ impl ManagedStore {
         validate_oidc_external_subject(external_subject)?;
         let observed_at = normalize_optional_timestamp(Some(observed_at), "observedAt")?
             .expect("present timestamp normalizes to a value");
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_oidc_provider_generation(&tx, provider_generation)?;
-        let advanced =
-            advance_oidc_subject_watermark_tx(&tx, external_subject, flow_sequence, &observed_at)?;
-        oidc_membership_renewal::raise_observation_for_subject(
-            &tx,
-            external_subject,
-            issued_at,
-            &observed_at,
-        )?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(advanced)
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            require_oidc_provider_generation(&tx, provider_generation).await?;
+            let advanced = advance_oidc_subject_watermark_tx(
+                &tx,
+                external_subject,
+                flow_sequence,
+                &observed_at,
+            )
+            .await?;
+            oidc_membership_renewal::raise_observation_for_subject(
+                &tx,
+                external_subject,
+                issued_at,
+                &observed_at,
+            )
+            .await?;
+            Ok(advanced)
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn complete_oidc_login(
+    pub async fn complete_oidc_login(
+        &self,
+        hasher: &BrokerTokenHasher,
+        request: OidcCompleteLoginRequest,
+    ) -> Result<OidcCompletionOutcome, ManagedStoreError> {
+        // Keep the multi-stage future off the calling task’s stack.
+        Box::pin(self.complete_oidc_login_inner(hasher, request)).await
+    }
+
+    async fn complete_oidc_login_inner(
         &self,
         hasher: &BrokerTokenHasher,
         request: OidcCompleteLoginRequest,
@@ -3714,15 +3564,39 @@ impl ManagedStore {
         for group_id in request.external_group_ids.iter().flatten() {
             validate_external_group_id(group_id)?;
         }
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        #[cfg(test)]
-        if let Some(hook) = &self.oidc_completion_transaction_hook {
-            hook();
+        let tx = self.begin(Class::Exclusive).await?;
+        let outcome = self
+            .stage_oidc_login(&tx, hasher, request, evidence_at, callback_now)
+            .await;
+        match outcome {
+            Ok(OidcLoginWrite::Commit(result)) => {
+                // A successful callback writes the one account's methods,
+                // profile, group evidence, renewal state and browser session.
+                let tx = match &result {
+                    OidcCompletionOutcome::Succeeded { result, .. } => tx.changing(
+                        request_snapshot::Change::Principal(result.principal.principal_id.clone()),
+                    ),
+                    _ => tx,
+                };
+                tx.finish(Ok(result)).await
+            }
+            Ok(OidcLoginWrite::Rollback(result)) => {
+                tx.rollback().await?;
+                Ok(result)
+            }
+            Err(error) => tx.finish(Err(error)).await,
         }
-        let provider = require_oidc_provider_generation(&tx, request.provider_generation)?;
+    }
+
+    async fn stage_oidc_login(
+        &self,
+        tx: &Session,
+        hasher: &BrokerTokenHasher,
+        request: OidcCompleteLoginRequest,
+        evidence_at: String,
+        callback_now: String,
+    ) -> Result<OidcLoginWrite, ManagedStoreError> {
+        let provider = require_oidc_provider_generation(tx, request.provider_generation).await?;
         if !request
             .external_subject
             .starts_with(&format!("entra:v1:{}:", provider.tenant_id))
@@ -3732,23 +3606,25 @@ impl ManagedStore {
             ));
         }
         if !advance_oidc_subject_watermark_tx(
-            &tx,
+            tx,
             &request.external_subject,
             request.flow_sequence,
             &callback_now,
-        )? {
+        )
+        .await?
+        {
             // A superseded flow issues no session and records no evidence
             // or token, but its validated ID token is still a trusted
             // observation: flow order need not match Microsoft's issuance
             // order.
             oidc_membership_renewal::raise_observation_for_subject(
-                &tx,
+                tx,
                 &request.external_subject,
                 request.issued_at,
                 &callback_now,
-            )?;
-            tx.commit().map_err(sql_unavailable)?;
-            return Ok(OidcCompletionOutcome::Superseded);
+            )
+            .await?;
+            return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Superseded));
         }
         let evidence_at = if self.microsoft_directory {
             callback_now.clone()
@@ -3766,45 +3642,45 @@ impl ManagedStore {
             .as_ref()
             .is_some_and(|until| until <= &callback_now)
         {
-            tx.commit().map_err(sql_unavailable)?;
-            return Ok(OidcCompletionOutcome::Denied {
+            return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                 reason: "evidence_expired".to_string(),
-            });
+            }));
         }
-        let mut method = oidc_login_method_for_subject(&tx, &request.external_subject)?;
+        let mut method = oidc_login_method_for_subject(tx, &request.external_subject).await?;
         let existing_directory_account = self.microsoft_directory && method.is_some();
         if let Some(existing) = method.as_ref() {
-            let principal = principal_by_id_without_groups(&tx, &existing.principal_id)?;
+            let principal = principal_by_id_without_groups(tx, &existing.principal_id).await?;
             if principal.kind != "user" {
-                tx.commit().map_err(sql_unavailable)?;
-                return Ok(OidcCompletionOutcome::Denied {
+                return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                     reason: "principal_not_interactive".to_string(),
-                });
+                }));
             }
             if existing.status != "active" || principal.status != "active" {
-                tx.commit().map_err(sql_unavailable)?;
-                return Ok(OidcCompletionOutcome::Denied {
+                return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                     reason: "login_method_disabled".to_string(),
-                });
+                }));
             }
         }
         let pending = if method.is_none() {
-            microsoft_enrollments::find_match(&tx, &provider.tenant_id, request.email.as_deref())?
+            microsoft_enrollments::find_match(tx, &provider.tenant_id, request.email.as_deref())
+                .await?
         } else {
             None
         };
         if let Some(pending) = pending.as_ref() {
-            let principal = principal_by_id_without_groups(&tx, &pending.principal_id)?;
+            let principal = principal_by_id_without_groups(tx, &pending.principal_id).await?;
             if principal.kind != "user" {
                 return Err(ManagedStoreError::OidcLoginMethodConflict);
             }
             if principal.status != "active" {
-                tx.commit().map_err(sql_unavailable)?;
-                return Ok(OidcCompletionOutcome::Denied {
+                return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                     reason: "pending_enrollment_owner_disabled".into(),
-                });
+                }));
             }
-            if oidc_login_method_for_principal(&tx, &pending.principal_id)?.is_some() {
+            if oidc_login_method_for_principal(tx, &pending.principal_id)
+                .await?
+                .is_some()
+            {
                 return Err(ManagedStoreError::OidcLoginMethodConflict);
             }
         }
@@ -3815,10 +3691,13 @@ impl ManagedStore {
             if existing_directory_account || (jit_created && !request.jit_provisioning) {
                 Vec::new()
             } else {
+                // The directory result is still missing or unusable. No
+                // decision was made on this flow, so discard the staged
+                // subject watermark as well as the provisional data.
                 let Some(person) = request.directory.as_ref() else {
-                    return Ok(OidcCompletionOutcome::Denied {
+                    return Ok(OidcLoginWrite::Rollback(OidcCompletionOutcome::Denied {
                         reason: "directory_read_required".into(),
-                    });
+                    }));
                 };
                 if request.external_subject
                     != format!("entra:v1:{}:{}", provider.tenant_id, person.user.id)
@@ -3826,43 +3705,41 @@ impl ManagedStore {
                     return Err(ManagedStoreError::VersionConflict);
                 }
                 if !person.user.account_enabled {
-                    return Ok(OidcCompletionOutcome::Denied {
+                    return Ok(OidcLoginWrite::Rollback(OidcCompletionOutcome::Denied {
                         reason: "microsoft_account_disabled".into(),
-                    });
+                    }));
                 }
                 display_name = Some(person.user.name());
                 email = person.user.email();
-                match microsoft_directory::matched_directory_groups(&tx, person) {
+                match microsoft_directory::matched_directory_groups(tx, person).await {
                     Err(ManagedStoreError::DirectoryMembershipChanged) => {
-                        return Ok(OidcCompletionOutcome::Denied {
+                        return Ok(OidcLoginWrite::Rollback(OidcCompletionOutcome::Denied {
                             reason: "directory_read_required".into(),
-                        });
+                        }));
                     }
                     result => result?,
                 }
             }
         } else {
             match &request.external_group_ids {
-                Some(ids) => matched_external_group_bindings(&tx, ids)?,
+                Some(ids) => matched_external_group_bindings(tx, ids).await?,
                 None if jit_created => {
-                    tx.commit().map_err(sql_unavailable)?;
-                    return Ok(OidcCompletionOutcome::Denied {
+                    return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                         reason: "group_claims_incomplete".into(),
-                    });
+                    }));
                 }
                 None => Vec::new(),
             }
         };
         if jit_created && (!request.jit_provisioning || matched.is_empty()) {
-            tx.commit().map_err(sql_unavailable)?;
-            return Ok(OidcCompletionOutcome::Denied {
+            return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                 reason: if request.jit_provisioning {
                     "no_mapped_group"
                 } else {
                     "jit_disabled"
                 }
                 .to_string(),
-            });
+            }));
         }
         let enrollment_id = pending
             .as_ref()
@@ -3874,9 +3751,10 @@ impl ManagedStore {
                 // Mutual-exclusion triggers require consumption before insertion.
                 // The transaction restores the reservation if any later work fails.
                 tx.execute(
-                    "DELETE FROM pending_microsoft_enrollments WHERE enrollment_id = ?1",
-                    [&pending.enrollment_id],
+                    "DELETE FROM pending_microsoft_enrollments WHERE enrollment_id = $1",
+                    bind![&pending.enrollment_id],
                 )
+                .await
                 .map_err(sql_unavailable)?;
                 pending.principal_id.clone()
             } else {
@@ -3884,33 +3762,38 @@ impl ManagedStore {
                     "INSERT INTO principals
                      (principal_id, kind, display_name, email, external_subject, status,
                       created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance)
-                     VALUES (?1, 'user', ?2, ?3, NULL, 'active', ?4, ?4, NULL, ?5, 'user', 1, 'inherit')",
-                    params![
+                     VALUES ($1, 'user', $2, $3, NULL, 'active', $4, $4, NULL, $5, 'user', 1, 'inherit')",
+                    bind![
                         request.jit_principal_id,
                         normalized_optional_profile_value(display_name.as_deref()),
                         normalized_optional_profile_value(email.as_deref()),
                         callback_now,
                         request.created_by
                     ],
-                )
+                ).await
                 .map_err(sql_unavailable)?;
-                self.initialize_identity_token(&tx, &request.jit_principal_id, "user")?;
+                self.initialize_identity_token(tx, &request.jit_principal_id, "user")
+                    .await?;
                 created_account_username = account_usernames::derive_on_creation(
-                    &tx,
+                    tx,
                     &account_username_policy,
                     &request.jit_principal_id,
                     "user",
                     &request.created_by,
-                )?;
+                )
+                .await?;
                 request.jit_principal_id.clone()
             };
-            method = Some(insert_microsoft_login_method_tx(
-                &tx,
-                &principal_id,
-                &request.external_subject,
-                &normalized_timestamp(request.method_created_at),
-                &request.created_by,
-            )?);
+            method = Some(
+                insert_microsoft_login_method_tx(
+                    tx,
+                    &principal_id,
+                    &request.external_subject,
+                    &normalized_timestamp(request.method_created_at),
+                    &request.created_by,
+                )
+                .await?,
+            );
         }
         let method = method.expect("OIDC method resolved or created");
         let window = OidcEvidenceWindow {
@@ -3921,7 +3804,7 @@ impl ManagedStore {
         let directory_update = if self.microsoft_directory && !existing_directory_account {
             Some(
                 self.apply_directory_person_tx(
-                    &tx,
+                    tx,
                     &method,
                     request
                         .directory
@@ -3930,7 +3813,8 @@ impl ManagedStore {
                     &matched,
                     &window,
                     &request.created_by,
-                )?,
+                )
+                .await?,
             )
         } else {
             None
@@ -3941,11 +3825,12 @@ impl ManagedStore {
             !self.microsoft_directory
                 && !jit_created
                 && microsoft_enrollments::refresh_email(
-                    &tx,
+                    tx,
                     &method.principal_id,
                     email.as_deref(),
                     &callback_now,
-                )?
+                )
+                .await?
         };
         let display_name_updated = if let Some(update) = &directory_update {
             update.display_name_updated
@@ -3953,41 +3838,45 @@ impl ManagedStore {
             !self.microsoft_directory
                 && !jit_created
                 && microsoft_enrollments::refresh_display_name(
-                    &tx,
+                    tx,
                     &method.principal_id,
                     display_name.as_deref(),
                     &callback_now,
-                )?
+                )
+                .await?
         };
         let account_username_change = if let Some(update) = directory_update {
             update.account_username
         } else if email_updated {
             account_usernames::sync_after_email_change(
-                &tx,
+                tx,
                 &account_username_policy,
                 &method.principal_id,
                 "oidc-microsoft",
-            )?
+            )
+            .await?
         } else {
             None
         };
         let derived_account_username =
             created_account_username.or(account_usernames::derive_on_sign_in(
-                &tx,
+                tx,
                 &account_username_policy,
                 &method.principal_id,
-            )?);
+            )
+            .await?);
         let auto_enrolled_group_ids = microsoft_enrollments::enroll_initial_groups(
             self.microsoft_directory,
-            &tx,
+            tx,
             &method.principal_id,
             &callback_now,
             &request.created_by,
-        )?;
+        )
+        .await?;
         // Flow order breaks ties in Microsoft's raw iat only when sign-in
         // is the sole writer. An older token never replaces newer evidence.
         let (observation, has_renewal) =
-            oidc_membership_renewal::observation_iat(&tx, &method.login_method_id)?;
+            oidc_membership_renewal::observation_iat(tx, &method.login_method_id).await?;
         let membership_evidence = match observation {
             _ if self.microsoft_directory => OidcMembershipEvidence::Directory,
             Some(observed)
@@ -4001,12 +3890,13 @@ impl ManagedStore {
         };
         if !self.microsoft_directory && membership_evidence != OidcMembershipEvidence::KeptNewer {
             replace_oidc_membership_evidence_tx(
-                &tx,
+                tx,
                 &method.login_method_id,
                 &matched,
                 membership_evidence,
                 &window,
-            )?;
+            )
+            .await?;
         }
         // Every sign-in with renewal replaces the token version, fencing
         // any earlier attempt even when we keep the same refresh token.
@@ -4014,7 +3904,7 @@ impl ManagedStore {
             !self.microsoft_directory && provider.external_membership_ttl_seconds.is_some()
         }) {
             oidc_membership_renewal::record_sign_in(
-                &tx,
+                tx,
                 &method,
                 &provider,
                 sign_in,
@@ -4023,14 +3913,16 @@ impl ManagedStore {
                     .unwrap_or(request.issued_at)
                     .max(request.issued_at),
                 &callback_now,
-            )?;
+            )
+            .await?;
         }
         oidc_membership_renewal::raise_observation(
-            &tx,
+            tx,
             &method.login_method_id,
             request.issued_at,
             &callback_now,
-        )?;
+        )
+        .await?;
         let session_request = BrowserSessionIssueRequest {
             principal_id: method.principal_id.clone(),
             login_method: "oidc".to_string(),
@@ -4039,15 +3931,16 @@ impl ManagedStore {
             password_change_required: false,
             created_by: request.created_by,
         };
-        validate_browser_session_issue_request(&session_request)?;
-        let session = issue_browser_session_tx(&tx, hasher, &session_request, &callback_now)?;
+        validate_browser_session_issue_request(&session_request).await?;
+        let session = issue_browser_session_tx(tx, hasher, &session_request, &callback_now).await?;
         let membership = effective_membership_at_conn(
             self.microsoft_directory,
-            &tx,
+            tx,
             &method.principal_id,
             &callback_now,
-        )?;
-        let mut principal = principal_by_id_without_groups(&tx, &method.principal_id)?;
+        )
+        .await?;
+        let mut principal = principal_by_id_without_groups(tx, &method.principal_id).await?;
         principal.groups = membership.groups.clone();
         let result = OidcCompleteLoginResult {
             principal,
@@ -4062,81 +3955,81 @@ impl ManagedStore {
             membership_evidence,
             derived_account_username,
         };
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(OidcCompletionOutcome::Succeeded {
+        Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Succeeded {
             result: Box::new(result),
             jit_created,
-        })
+        }))
     }
 
     /// Enroll or replace a disabled local method. Never resets an active method.
     /// The admin HTTP boundary also requires explicit separate-sign-in consent.
-    pub fn enable_local_password(
+    pub async fn enable_local_password(
         &self,
         hasher: &LocalPasswordHasher,
         request: LocalPasswordWriteRequest,
     ) -> Result<EnabledLocalPassword, ManagedStoreError> {
         validate_local_password_write(&request)?;
-        let _work = self.try_acquire_admin_password_work()?;
-        let password_hash = hasher.hash_password(&request.password)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_interactive_principal(&principal_by_id_without_groups(
-            &tx,
-            &request.principal_id,
-        )?)?;
-        let existing = local_password_login_method(&tx, &request.principal_id)?;
-        if existing
-            .as_ref()
-            .is_some_and(|method| method.status == "active")
-        {
-            return Err(ManagedStoreError::LocalPasswordAlreadyEnabled);
+        let work = Arc::new(self.try_acquire_admin_password_work()?);
+        let password_hash = hasher.hash_in_worker(&request.password, &work).await?;
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            require_interactive_principal(
+                &principal_by_id_without_groups(&tx, &request.principal_id).await?,
+            )?;
+            let existing = local_password_login_method(&tx, &request.principal_id).await?;
+            if existing
+                .as_ref()
+                .is_some_and(|method| method.status == "active")
+            {
+                return Err(ManagedStoreError::LocalPasswordAlreadyEnabled);
+            }
+            let previous_status = if existing.is_some() {
+                SignInMethodStatus::Disabled
+            } else {
+                SignInMethodStatus::Absent
+            };
+            let method =
+                write_local_password_tx(&tx, &request, &password_hash, existing.as_ref()).await?;
+            Ok(EnabledLocalPassword {
+                method,
+                previous_status,
+            })
         }
-        let previous_status = if existing.is_some() {
-            SignInMethodStatus::Disabled
-        } else {
-            SignInMethodStatus::Absent
-        };
-        let method = write_local_password_tx(&tx, &request, &password_hash, existing.as_ref())?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(EnabledLocalPassword {
-            method,
-            previous_status,
-        })
+        .await;
+        tx.finish(result).await
     }
 
     /// Replace only an active credential; cannot enroll or re-enable.
-    pub fn reset_local_password(
+    pub async fn reset_local_password(
         &self,
         hasher: &LocalPasswordHasher,
         request: LocalPasswordWriteRequest,
     ) -> Result<LoginMethodRecord, ManagedStoreError> {
         validate_local_password_write(&request)?;
-        let _work = self.try_acquire_admin_password_work()?;
-        let password_hash = hasher.hash_password(&request.password)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_interactive_principal(&principal_by_id_without_groups(
-            &tx,
-            &request.principal_id,
-        )?)?;
-        let existing = local_password_login_method(&tx, &request.principal_id)?
-            .filter(|method| method.status == "active")
-            .ok_or(ManagedStoreError::LocalPasswordNotEnabled)?;
-        let method = write_local_password_tx(&tx, &request, &password_hash, Some(&existing))?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(method)
+        let work = Arc::new(self.try_acquire_admin_password_work()?);
+        let password_hash = hasher.hash_in_worker(&request.password, &work).await?;
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            require_interactive_principal(
+                &principal_by_id_without_groups(&tx, &request.principal_id).await?,
+            )?;
+            let existing = local_password_login_method(&tx, &request.principal_id)
+                .await?
+                .filter(|method| method.status == "active")
+                .ok_or(ManagedStoreError::LocalPasswordNotEnabled)?;
+            let method =
+                write_local_password_tx(&tx, &request, &password_hash, Some(&existing)).await?;
+            Ok(method)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// After hashing outside the store lock, credential recheck, mutation and
     /// any replacement local session share one write transaction. A concurrent
     /// reset/disable cannot resurrect stale authority.
     /// An OIDC caller keeps its original session and authentication provenance.
-    pub fn change_local_password(
+    pub async fn change_local_password(
         &self,
         password_hasher: &LocalPasswordHasher,
         token_hasher: &BrokerTokenHasher,
@@ -4154,210 +4047,202 @@ impl ManagedStore {
         };
         validate_local_password_write(&write)?;
         // Hashing the replacement does not depend on store state. Keep it out
-        // of the global connection lock and SQLite's write transaction.
-        let _work = self.try_acquire_work()?;
-        let password_hash = password_hasher.hash_password(&write.password)?;
-        let candidate = self.verify_local_password_outside_store(password_hasher, verify)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if local_password_failures::source_locked(
-            &tx,
-            &verify.principal_id,
-            &verify.source,
-            verify.lockout_ttl_seconds,
-            Utc::now(),
-        )? {
-            return Err(ManagedStoreError::LocalLoginLocked);
-        }
-        let Some(mut verified) = recheck_local_password_candidate(
-            self.microsoft_directory,
-            &tx,
-            candidate.as_ref(),
-            verify,
-        )?
-        else {
-            // Failed password changes must retain failure accounting. Drop this
-            // transaction before the failure counter's own write transaction.
-            drop(tx);
-            let locked = local_password_failures::record_failure(
-                &mut conn,
-                &verify.principal_id,
-                &verify.source,
-                verify.max_failed_attempts,
-                verify.lockout_ttl_seconds,
-                Utc::now(),
-            )?;
-            return Err(if locked {
-                ManagedStoreError::LocalLoginLocked
-            } else {
-                ManagedStoreError::LocalLoginFailed
-            });
-        };
-        // Capture all fallible access-policy response data before changing the
-        // password or revoking sessions. A projection failure must not hide a
-        // committed password change or strand its replacement session.
-        let agent_token_issuance_policy = issuance_authority
-            .map(|authority| {
-                agent_token_issuance::policy_at_conn(
-                    self.microsoft_directory,
-                    &tx,
-                    &principal_by_id_without_groups(&tx, &verified.principal_id)?,
-                    authority,
-                    &normalized_now_string(),
+        // of the exclusive transaction and off the async executor.
+        let work = Arc::new(self.try_acquire_work()?);
+        let password_hash = password_hasher
+            .hash_in_worker(&write.password, &work)
+            .await?;
+        let candidate = self
+            .verify_local_password_outside_store(password_hasher, verify, &work)
+            .await?;
+        let (tx, mut verified) = self
+            .lock_verified_local_password(verify, candidate.as_ref())
+            .await?;
+        let result = async {
+            // Capture all fallible access-policy response data before changing the
+            // password or revoking sessions. A projection failure must not hide a
+            // committed password change or strand its replacement session.
+            let agent_token_issuance_policy = if let Some(authority) = issuance_authority {
+                Some(
+                    agent_token_issuance::policy_at_conn(
+                        self.microsoft_directory,
+                        &tx,
+                        &principal_by_id_without_groups(&tx, &verified.principal_id).await?,
+                        authority,
+                        &normalized_now_string(),
+                    )
+                    .await?,
                 )
+            } else {
+                None
+            };
+            let existing = local_password_login_method(&tx, &verified.principal_id)
+                .await?
+                .ok_or(ManagedStoreError::LocalLoginFailed)?;
+            let method =
+                write_local_password_tx(&tx, &write, &password_hash, Some(&existing)).await?;
+            let replacement_session = if request.replace_local_session {
+                Some(
+                    issue_browser_session_tx(
+                        &tx,
+                        token_hasher,
+                        &BrowserSessionIssueRequest {
+                            principal_id: verified.principal_id.clone(),
+                            login_method: "local_password".to_string(),
+                            login_method_id: Some(method.login_method_id),
+                            ttl_seconds: request.session_ttl_seconds,
+                            password_change_required: false,
+                            created_by: verified.principal_id.clone(),
+                        },
+                        &normalized_now_string(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            verified.password_change_required = false;
+            Ok(ChangedLocalPassword {
+                verified,
+                replacement_session,
+                agent_token_issuance_policy,
             })
-            .transpose()?;
-        let existing = local_password_login_method(&tx, &verified.principal_id)?
-            .ok_or(ManagedStoreError::LocalLoginFailed)?;
-        let method = write_local_password_tx(&tx, &write, &password_hash, Some(&existing))?;
-        let replacement_session = if request.replace_local_session {
-            Some(issue_browser_session_tx(
-                &tx,
-                token_hasher,
-                &BrowserSessionIssueRequest {
-                    principal_id: verified.principal_id.clone(),
-                    login_method: "local_password".to_string(),
-                    login_method_id: Some(method.login_method_id),
-                    ttl_seconds: request.session_ttl_seconds,
-                    password_change_required: false,
-                    created_by: verified.principal_id.clone(),
-                },
-                &normalized_now_string(),
-            )?)
-        } else {
-            None
-        };
-        verified.password_change_required = false;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(ChangedLocalPassword {
-            verified,
-            replacement_session,
-            agent_token_issuance_policy,
-        })
-    }
-
-    pub fn disable_local_password(
-        &self,
-        principal_id: &str,
-        actor: &str,
-    ) -> Result<LoginMethodRecord, ManagedStoreError> {
-        validate_principal_id(principal_id)?;
-        validate_actor(actor)?;
-        let principal = self.principal(principal_id)?;
-        require_interactive_principal(&principal)?;
-        let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if principal_is_active_admin(&tx, principal_id)? && active_admin_principal_count(&tx)? <= 1
-        {
-            return Err(input_invalid(
-                "last active admin local password cannot be disabled",
-            ));
         }
-        let login_method_id: Option<String> = tx
-            .query_row(
-                "SELECT login_method_id
-                 FROM principal_login_methods
-                 WHERE principal_id = ?1 AND method = 'local_password'",
-                params![principal_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_unavailable)?;
-        let Some(login_method_id) = login_method_id else {
-            return Err(input_invalid(
-                "local password login method is not configured",
-            ));
-        };
-        tx.execute(
-            "UPDATE principal_login_methods
-             SET status = 'disabled',
-                 updated_at = ?3,
-                 updated_by = ?2
-             WHERE principal_id = ?1 AND method = 'local_password'",
-            params![principal_id, actor, now],
-        )
-        .map_err(sql_unavailable)?;
-        local_password_failures::clear_principal(&tx, principal_id)?;
-        revoke_browser_sessions_tx(&tx, principal_id, Some("local_password"), actor, &now)?;
-        let record = login_method_by_id(&tx, &login_method_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn unlock_local_password(
+    pub async fn disable_local_password(
         &self,
         principal_id: &str,
         actor: &str,
     ) -> Result<LoginMethodRecord, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         validate_actor(actor)?;
-        let principal = self.principal(principal_id)?;
+        let principal = self.principal(principal_id).await?;
         require_interactive_principal(&principal)?;
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let login_method_id: Option<String> = tx
-            .query_row(
-                "SELECT login_method_id
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            if principal_is_active_admin(&tx, principal_id).await?
+                && active_admin_principal_count(&tx).await? <= 1
+            {
+                return Err(input_invalid(
+                    "last active admin local password cannot be disabled",
+                ));
+            }
+            let login_method_id: Option<String> = tx
+                .fetch_optional(
+                    "SELECT login_method_id
                  FROM principal_login_methods
-                 WHERE principal_id = ?1 AND method = 'local_password'",
-                params![principal_id],
-                |row| row.get(0),
+                 WHERE principal_id = $1 AND method = 'local_password'",
+                    bind![principal_id],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            let Some(login_method_id) = login_method_id else {
+                return Err(input_invalid(
+                    "local password login method is not configured",
+                ));
+            };
+            tx.execute(
+                "UPDATE principal_login_methods
+             SET status = 'disabled',
+                 updated_at = $3,
+                 updated_by = $2
+             WHERE principal_id = $1 AND method = 'local_password'",
+                bind![principal_id, actor, now],
             )
-            .optional()
+            .await
             .map_err(sql_unavailable)?;
-        let Some(login_method_id) = login_method_id else {
-            return Err(input_invalid(
-                "local password login method is not configured",
-            ));
-        };
-        // Unlock clears the failure state of every source.
-        local_password_failures::clear_principal(&tx, principal_id)?;
-        tx.execute(
-            "UPDATE principal_login_methods
-             SET updated_at = ?3,
-                 updated_by = ?2
-             WHERE login_method_id = ?1",
-            params![login_method_id, actor, now],
-        )
-        .map_err(sql_unavailable)?;
-        let record = login_method_by_id(&tx, &login_method_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+            local_password_failures::clear_principal(&tx, principal_id).await?;
+            revoke_browser_sessions_tx(&tx, principal_id, Some("local_password"), actor, &now)
+                .await?;
+            let record = login_method_by_id(&tx, &login_method_id).await?;
+            Ok(record)
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    fn verify_local_password_outside_store(
+    pub async fn unlock_local_password(
+        &self,
+        principal_id: &str,
+        actor: &str,
+    ) -> Result<LoginMethodRecord, ManagedStoreError> {
+        validate_principal_id(principal_id)?;
+        validate_actor(actor)?;
+        let principal = self.principal(principal_id).await?;
+        require_interactive_principal(&principal)?;
+        let now = normalized_now_string();
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let login_method_id: Option<String> = tx
+                .fetch_optional(
+                    "SELECT login_method_id
+                 FROM principal_login_methods
+                 WHERE principal_id = $1 AND method = 'local_password'",
+                    bind![principal_id],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            let Some(login_method_id) = login_method_id else {
+                return Err(input_invalid(
+                    "local password login method is not configured",
+                ));
+            };
+            // Unlock clears the failure state of every source.
+            local_password_failures::clear_principal(&tx, principal_id).await?;
+            tx.execute(
+                "UPDATE principal_login_methods
+             SET updated_at = $3,
+                 updated_by = $2
+             WHERE login_method_id = $1",
+                bind![login_method_id, actor, now],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            let record = login_method_by_id(&tx, &login_method_id).await?;
+            Ok(record)
+        }
+        .await;
+        tx.finish(result).await
+    }
+
+    async fn verify_local_password_outside_store(
         &self,
         hasher: &LocalPasswordHasher,
         request: &LocalPasswordVerifyRequest,
+        work: &Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Option<LocalPasswordCandidate>, ManagedStoreError> {
         let candidate = {
-            let conn = self.connection.lock().unwrap();
-            if local_password_failures::source_locked(
-                &conn,
-                &request.principal_id,
-                &request.source,
-                request.lockout_ttl_seconds,
-                Utc::now(),
-            )? {
-                return Err(ManagedStoreError::LocalLoginLocked);
+            let conn = self.begin(Class::Snapshot).await?;
+            let result = async {
+                require_unlocked_source(&conn, request).await?;
+                local_password_candidate(&conn, request).await
             }
-            local_password_candidate(&conn, request)?
+            .await;
+            conn.finish(result).await?
         };
-        let hash = candidate
-            .as_ref()
-            .map(|candidate| candidate.password_hash_phc.as_str())
-            .unwrap_or_else(|| dummy_local_password_hash_phc());
-        if hasher.verify_password(&request.password, hash)? {
-            Ok(candidate)
-        } else {
-            Ok(None)
-        }
+        let work = Arc::clone(work);
+        let hasher = hasher.clone();
+        let password = zeroize::Zeroizing::new(request.password.clone());
+        tokio::task::spawn_blocking(move || {
+            let _work = work;
+            let hash = candidate
+                .as_ref()
+                .map(|c| c.password_hash_phc.as_str())
+                .unwrap_or_else(|| dummy_local_password_hash_phc());
+            Ok(if hasher.verify_password(&password, hash)? {
+                candidate
+            } else {
+                None
+            })
+        })
+        .await
+        .map_err(|_| ManagedStoreError::Unavailable("password verification worker failed".into()))?
     }
 
     /// Verifies a local password, counting failures per `(principal, source)`.
@@ -4369,41 +4254,58 @@ impl ManagedStore {
     /// the principal's overflow row once it has the maximum number of
     /// per-source rows), so a lockout response does not reveal whether the
     /// principal exists. Success clears only the verifying source's counter.
-    pub fn verify_local_password(
+    pub async fn verify_local_password(
         &self,
         hasher: &LocalPasswordHasher,
         request: LocalPasswordVerifyRequest,
     ) -> Result<VerifiedLocalPassword, ManagedStoreError> {
         validate_local_password_verify_request(&request)?;
-        let _work = self.try_acquire_work()?;
-        let candidate = self.verify_local_password_outside_store(hasher, &request)?;
-        let mut conn = self.connection.lock().unwrap();
-        if local_password_failures::source_locked(
-            &conn,
-            &request.principal_id,
-            &request.source,
-            request.lockout_ttl_seconds,
-            Utc::now(),
-        )? {
-            return Err(ManagedStoreError::LocalLoginLocked);
+        let work = Arc::new(self.try_acquire_work()?);
+        let candidate = self
+            .verify_local_password_outside_store(hasher, &request, &work)
+            .await?;
+        let (tx, verified) = self
+            .lock_verified_local_password(&request, candidate.as_ref())
+            .await?;
+        let result =
+            local_password_failures::clear_source(&tx, &request.principal_id, &request.source)
+                .await
+                .map(|()| verified);
+        tx.finish(result).await
+    }
+
+    // Recheck after hashing. On success, keep the guard through the
+    // password change or session issue. On failure, finish this transaction
+    // before recording the failed attempt in its own transaction.
+    async fn lock_verified_local_password(
+        &self,
+        request: &LocalPasswordVerifyRequest,
+        candidate: Option<&LocalPasswordCandidate>,
+    ) -> Result<(Session, VerifiedLocalPassword), ManagedStoreError> {
+        let tx = self.begin(Class::Exclusive).await?;
+        let checked = async {
+            require_unlocked_source(&tx, request).await?;
+            recheck_local_password_candidate(self.microsoft_directory, &tx, candidate, request)
+                .await
         }
-        if let Some(verified) = recheck_local_password_candidate(
-            self.microsoft_directory,
-            &conn,
-            candidate.as_ref(),
-            &request,
-        )? {
-            local_password_failures::clear_source(&conn, &request.principal_id, &request.source)?;
-            return Ok(verified);
+        .await;
+        match checked {
+            Ok(Some(verified)) => return Ok((tx, verified)),
+            Ok(None) => tx.rollback().await?,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
         }
         let locked = local_password_failures::record_failure(
-            &mut conn,
+            self,
             &request.principal_id,
             &request.source,
             request.max_failed_attempts,
             request.lockout_ttl_seconds,
             Utc::now(),
-        )?;
+        )
+        .await?;
         if locked {
             Err(ManagedStoreError::LocalLoginLocked)
         } else {
@@ -4411,10 +4313,10 @@ impl ManagedStore {
         }
     }
 
-    /// Hash outside the connection lock, then recheck the credential and issue
-    /// its session in one immediate transaction. Reset/disable invalidates an
+    /// Hash outside the transaction, then recheck the credential and issue
+    /// its session in one guarded transaction. Reset/disable invalidates an
     /// in-progress verification; a later reset revokes the issued session.
-    pub fn authenticate_local_password_session(
+    pub async fn authenticate_local_password_session(
         &self,
         password_hasher: &LocalPasswordHasher,
         token_hasher: &BrokerTokenHasher,
@@ -4422,27 +4324,32 @@ impl ManagedStore {
         session_ttl_seconds: u64,
         issuance_authority: Option<&AgentTokenIssuanceEnvironment>,
     ) -> Result<AuthenticatedLocalPassword, ManagedStoreError> {
-        let attempt = self.verify_local_password_attempt(password_hasher, request)?;
+        let attempt = self
+            .verify_local_password_attempt(password_hasher, request)
+            .await?;
         self.complete_local_password_session(
             token_hasher,
             attempt,
             session_ttl_seconds,
             issuance_authority,
         )
+        .await
     }
 
     /// The first half of a local sign-in: hashes the submitted password
-    /// outside the connection lock and any transaction. Nothing is written
+    /// outside any transaction. Nothing is written
     /// and nothing is decided: `complete_local_password_session` rechecks the
     /// method, counts a failure or issues the session.
-    pub fn verify_local_password_attempt(
+    pub async fn verify_local_password_attempt(
         &self,
         password_hasher: &LocalPasswordHasher,
         request: LocalPasswordVerifyRequest,
     ) -> Result<LocalPasswordAttempt, ManagedStoreError> {
         validate_local_password_verify_request(&request)?;
-        let work = self.try_acquire_work()?;
-        let candidate = self.verify_local_password_outside_store(password_hasher, &request)?;
+        let work = Arc::new(self.try_acquire_work()?);
+        let candidate = self
+            .verify_local_password_outside_store(password_hasher, &request, &work)
+            .await?;
         Ok(LocalPasswordAttempt {
             request,
             candidate,
@@ -4455,7 +4362,7 @@ impl ManagedStore {
     /// session and the first sign-in's username derivation. A caller that
     /// serves reloadable configuration runs it under its reload fence, so the
     /// derivation uses the username settings of the current generation.
-    pub fn complete_local_password_session(
+    pub async fn complete_local_password_session(
         &self,
         token_hasher: &BrokerTokenHasher,
         attempt: LocalPasswordAttempt,
@@ -4467,157 +4374,98 @@ impl ManagedStore {
             candidate,
             _work,
         } = attempt;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if local_password_failures::source_locked(
-            &tx,
-            &request.principal_id,
-            &request.source,
-            request.lockout_ttl_seconds,
-            Utc::now(),
-        )? {
-            return Err(ManagedStoreError::LocalLoginLocked);
-        }
-        let Some(verified) = recheck_local_password_candidate(
-            self.microsoft_directory,
-            &tx,
-            candidate.as_ref(),
-            &request,
-        )?
-        else {
-            // Failure accounting owns its own immediate transaction.
-            drop(tx);
-            let locked = local_password_failures::record_failure(
-                &mut conn,
-                &request.principal_id,
-                &request.source,
-                request.max_failed_attempts,
-                request.lockout_ttl_seconds,
-                Utc::now(),
-            )?;
-            return Err(if locked {
-                ManagedStoreError::LocalLoginLocked
-            } else {
-                ManagedStoreError::LocalLoginFailed
-            });
-        };
-        // Authentication failure accounting stays independent of policy
-        // projection. On success, resolve policy before clearing counters or
-        // inserting the session so projection errors cannot orphan a session.
-        let agent_token_issuance_policy = issuance_authority
-            .map(|authority| {
-                agent_token_issuance::policy_at_conn(
-                    self.microsoft_directory,
-                    &tx,
-                    &principal_by_id_without_groups(&tx, &verified.principal_id)?,
-                    authority,
-                    &normalized_now_string(),
+        let (tx, verified) = self
+            .lock_verified_local_password(&request, candidate.as_ref())
+            .await?;
+        let result = async {
+            // Authentication failure accounting stays independent of policy
+            // projection. On success, resolve policy before clearing counters or
+            // inserting the session so projection errors cannot orphan a session.
+            let agent_token_issuance_policy = if let Some(authority) = issuance_authority {
+                Some(
+                    agent_token_issuance::policy_at_conn(
+                        self.microsoft_directory,
+                        &tx,
+                        &principal_by_id_without_groups(&tx, &verified.principal_id).await?,
+                        authority,
+                        &normalized_now_string(),
+                    )
+                    .await?,
                 )
+            } else {
+                None
+            };
+            local_password_failures::clear_source(&tx, &request.principal_id, &request.source)
+                .await?;
+            let session = issue_browser_session_tx(
+                &tx,
+                token_hasher,
+                &BrowserSessionIssueRequest {
+                    principal_id: verified.principal_id.clone(),
+                    login_method: "local_password".into(),
+                    login_method_id: Some(verified.login_method_id.clone()),
+                    ttl_seconds: session_ttl_seconds,
+                    password_change_required: verified.password_change_required,
+                    created_by: verified.principal_id.clone(),
+                },
+                &normalized_now_string(),
+            )
+            .await?;
+            // A sign-in names a person who follows their email and holds none.
+            let derived_account_username = account_usernames::derive_on_sign_in(
+                &tx,
+                &self.account_username_policy(),
+                &verified.principal_id,
+            )
+            .await?;
+            Ok(AuthenticatedLocalPassword {
+                verified,
+                session,
+                agent_token_issuance_policy,
+                derived_account_username,
             })
-            .transpose()?;
-        local_password_failures::clear_source(&tx, &request.principal_id, &request.source)?;
-        let session = issue_browser_session_tx(
-            &tx,
-            token_hasher,
-            &BrowserSessionIssueRequest {
-                principal_id: verified.principal_id.clone(),
-                login_method: "local_password".into(),
-                login_method_id: Some(verified.login_method_id.clone()),
-                ttl_seconds: session_ttl_seconds,
-                password_change_required: verified.password_change_required,
-                created_by: verified.principal_id.clone(),
-            },
-            &normalized_now_string(),
-        )?;
-        // A sign-in names a person who follows their email and holds none.
-        let derived_account_username = account_usernames::derive_on_sign_in(
-            &tx,
-            &self.account_username_policy(),
-            &verified.principal_id,
-        )?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(AuthenticatedLocalPassword {
-            verified,
-            session,
-            agent_token_issuance_policy,
-            derived_account_username,
-        })
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn issue_browser_session(
+    pub async fn issue_browser_session(
         &self,
         hasher: &BrokerTokenHasher,
         request: BrowserSessionIssueRequest,
     ) -> Result<IssuedBrowserSession, ManagedStoreError> {
-        validate_browser_session_issue_request(&request)?;
+        validate_browser_session_issue_request(&request).await?;
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let issued = issue_browser_session_tx(&tx, hasher, &request, &now)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(issued)
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = issue_browser_session_tx(&tx, hasher, &request, &now).await;
+        tx.finish(result).await
     }
 
-    pub fn resolve_browser_session(
+    pub async fn resolve_browser_session(
         &self,
         hasher: &BrokerTokenHasher,
         raw_token: &str,
     ) -> Result<BrowserSessionIdentity, ManagedStoreError> {
-        let token_identity = self.resolve_broker_token(hasher, raw_token)?;
-        if token_identity.token_class != BrokerTokenClass::UserManage {
-            return Err(ManagedStoreError::BrokerTokenClassDenied);
+        self.record_live_browser_session_lookup();
+        let token_hash = hasher.lookup_hash(raw_token)?;
+        // Keep the usage update provisional until the browser session and
+        // its login method pass the same guarded check. An ordinary bearer
+        // presented as a cookie must not acquire a last-used timestamp.
+        let (tx, locked) = self
+            .begin_usage(UsageLookup::BrokerToken(&token_hash))
+            .await?;
+        let result = async {
+            let identity = self.resolve_locked_token(&tx, locked, &token_hash).await?;
+            if identity.token_class != BrokerTokenClass::UserManage {
+                return Err(ManagedStoreError::BrokerTokenClassDenied);
+            }
+            browser_identity(&tx, identity).await
         }
-        let conn = self.connection.lock().unwrap();
-        let session = browser_session_by_token_id(&conn, &token_identity.token_id)?;
-        if session.principal_id != token_identity.principal_id {
-            return Err(ManagedStoreError::BrokerTokenRevoked);
-        }
-        let login_method_id = session
-            .login_method_id
-            .as_deref()
-            .ok_or(ManagedStoreError::BrokerTokenRevoked)?;
-        let method = login_method_by_id(&conn, login_method_id)?;
-        if method.principal_id != session.principal_id || method.method != session.login_method {
-            return Err(ManagedStoreError::BrokerTokenRevoked);
-        }
-        if method.status != "active" {
-            return Err(ManagedStoreError::BrokerTokenRevoked);
-        }
-        if let Some(password_set_at) = method.password_set_at.as_deref()
-            && password_set_at > session.auth_time.as_str()
-        {
-            return Err(ManagedStoreError::BrokerTokenRevoked);
-        }
-        let principal = principal_by_id_without_groups(&conn, &session.principal_id)?;
-        if principal.kind != "user" {
-            return Err(ManagedStoreError::BrokerTokenRevoked);
-        }
-        Ok(BrowserSessionIdentity {
-            sign_in_methods: principal.sign_in_methods,
-            principal_id: token_identity.principal_id,
-            display_name: principal.display_name,
-            email: principal.email,
-            groups: token_identity.groups,
-            policy_groups: token_identity.policy_groups,
-            membership_renewal: token_identity.membership_renewal,
-            role: token_identity.role,
-            self_service_enabled: token_identity.self_service_enabled,
-            token_id: token_identity.token_id,
-            scopes: token_identity.scopes,
-            expires_at: token_identity.expires_at,
-            login_method: session.login_method,
-            login_method_id: session.login_method_id,
-            auth_time: session.auth_time,
-            password_change_required: session.password_change_required
-                || method.must_change_password,
-        })
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn revoke_browser_session(
+    pub async fn revoke_browser_session(
         &self,
         token_id: &str,
         actor: &str,
@@ -4625,38 +4473,44 @@ impl ManagedStore {
         validate_uuid_id(token_id, "tokenId")?;
         validate_actor(actor)?;
         let now = normalized_now_string();
-        let conn = self.connection.lock().unwrap();
-        let exists: Option<String> = conn
-            .query_row(
-                "SELECT token_id FROM browser_sessions WHERE token_id = ?1",
-                params![token_id],
-                |row| row.get(0),
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let exists: Option<String> = conn
+                .fetch_optional(
+                    "SELECT token_id FROM browser_sessions WHERE token_id = $1",
+                    bind![token_id],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if exists.is_none() {
+                return Err(ManagedStoreError::BrokerTokenNotFound);
+            }
+            conn.execute(
+                "UPDATE broker_tokens
+             SET revoked_at = COALESCE(revoked_at, $2), revoked_by = COALESCE(revoked_by, $3)
+             WHERE token_id = $1",
+                bind![token_id, now, actor],
             )
-            .optional()
+            .await
             .map_err(sql_unavailable)?;
-        if exists.is_none() {
-            return Err(ManagedStoreError::BrokerTokenNotFound);
+            broker_token_by_id(&conn, token_id).await
         }
-        conn.execute(
-            "UPDATE broker_tokens
-             SET revoked_at = COALESCE(revoked_at, ?2), revoked_by = COALESCE(revoked_by, ?3)
-             WHERE token_id = ?1",
-            params![token_id, now, actor],
-        )
-        .map_err(sql_unavailable)?;
-        broker_token_by_id(&conn, token_id)
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn issue_self_agent_token(
+    pub async fn issue_self_agent_token(
         &self,
         hasher: &BrokerTokenHasher,
         request: SelfAgentTokenIssueRequest,
         authority: &AgentTokenIssuanceEnvironment,
     ) -> Result<IssuedBrokerToken, ManagedStoreError> {
         self.issue_self_agent_token_with_catalog(hasher, request, authority, None)
+            .await
     }
 
-    pub fn issue_self_agent_token_with_catalog(
+    pub async fn issue_self_agent_token_with_catalog(
         &self,
         hasher: &BrokerTokenHasher,
         request: SelfAgentTokenIssueRequest,
@@ -4677,66 +4531,79 @@ impl ManagedStore {
             Some(authority),
             catalog,
         )
+        .await
     }
 
-    pub fn issue_broker_token_with_catalog(
+    pub async fn issue_broker_token_with_catalog(
         &self,
         hasher: &BrokerTokenHasher,
         request: BrokerTokenIssueRequest,
         catalog: Option<&ManagedResourceCatalog>,
     ) -> Result<IssuedBrokerToken, ManagedStoreError> {
         self.issue_broker_token_inner(hasher, request, None, catalog)
+            .await
     }
 
-    pub fn list_self_agent_tokens(
+    pub async fn list_self_agent_tokens(
         &self,
         principal_id: &str,
         include_revoked: bool,
         include_expired: bool,
     ) -> Result<Vec<BrokerTokenRecord>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        let now = normalized_now_string();
-        let conn = self.connection.lock().unwrap();
-        let mut statement = conn
-            .prepare(
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let statement =
                 "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
                         created_at, expires_at, revoked_at, revoked_by, paused_at, paused_by,
                         last_used_at, created_by
                  FROM broker_tokens
-                 WHERE principal_id = ?1
+                 WHERE principal_id = $1
                    AND token_class = 'agent_invoke'
                    AND application_access_id IS NULL
-                   AND (?2 OR revoked_at IS NULL)
-                   AND (?3 OR expires_at IS NULL OR expires_at > ?4)
-                 ORDER BY created_at DESC, token_id",
-            )
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map(
-                params![principal_id, include_revoked, include_expired, now],
-                broker_token_from_row,
-            )
-            .map_err(sql_unavailable)?;
-        collect_rows(rows)
+                   AND ($2=1 OR revoked_at IS NULL)
+                 ORDER BY created_at DESC, token_id";
+            let rows = conn
+                .fetch(
+                    statement,
+                    bind![principal_id, include_revoked],
+                    broker_token_from_row,
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            let mut tokens = collect_rows(rows)?;
+            if !include_expired {
+                let now = Utc::now();
+                tokens.retain(|token| !expired_at(token.expires_at.as_deref(), now));
+            }
+            Ok(tokens)
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn self_agent_token(
+    pub async fn self_agent_token(
         &self,
         principal_id: &str,
         token_id: &str,
     ) -> Result<BrokerTokenRecord, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         validate_uuid_id(token_id, "tokenId")?;
-        let conn = self.connection.lock().unwrap();
-        broker_token_by_id_principal_class(
-            &conn,
-            token_id,
-            principal_id,
-            BrokerTokenClass::AgentInvoke,
-        )
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            broker_token_by_id_principal_class(
+                &conn,
+                token_id,
+                principal_id,
+                BrokerTokenClass::AgentInvoke,
+            )
+            .await
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn revoke_self_agent_token(
+    pub async fn revoke_self_agent_token(
         &self,
         principal_id: &str,
         token_id: &str,
@@ -4746,29 +4613,35 @@ impl ManagedStore {
         validate_uuid_id(token_id, "tokenId")?;
         validate_actor(actor)?;
         let now = now_string();
-        let conn = self.connection.lock().unwrap();
-        let changed = conn
-            .execute(
-                "UPDATE broker_tokens
-                 SET revoked_at = COALESCE(revoked_at, ?3), revoked_by = COALESCE(revoked_by, ?4)
-                 WHERE token_id = ?1
-                   AND principal_id = ?2
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let changed = conn
+                .execute(
+                    "UPDATE broker_tokens
+                 SET revoked_at = COALESCE(revoked_at, $3), revoked_by = COALESCE(revoked_by, $4)
+                 WHERE token_id = $1
+                   AND principal_id = $2
                    AND token_class = 'agent_invoke'",
-                params![token_id, principal_id, now, actor],
+                    bind![token_id, principal_id, now, actor],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if changed == 0 {
+                return Err(ManagedStoreError::BrokerTokenNotFound);
+            }
+            broker_token_by_id_principal_class(
+                &conn,
+                token_id,
+                principal_id,
+                BrokerTokenClass::AgentInvoke,
             )
-            .map_err(sql_unavailable)?;
-        if changed == 0 {
-            return Err(ManagedStoreError::BrokerTokenNotFound);
+            .await
         }
-        broker_token_by_id_principal_class(
-            &conn,
-            token_id,
-            principal_id,
-            BrokerTokenClass::AgentInvoke,
-        )
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn pause_principal_agent_token(
+    pub async fn pause_principal_agent_token(
         &self,
         principal_id: &str,
         token_id: &str,
@@ -4784,9 +4657,10 @@ impl ManagedStore {
             None,
             purpose,
         )
+        .await
     }
 
-    pub fn resume_principal_agent_token(
+    pub async fn resume_principal_agent_token(
         &self,
         principal_id: &str,
         token_id: &str,
@@ -4794,9 +4668,10 @@ impl ManagedStore {
         purpose: AgentTokenManagementPurpose,
     ) -> Result<BrokerTokenRecord, ManagedStoreError> {
         self.resume_principal_agent_token_with_catalog(principal_id, token_id, actor, None, purpose)
+            .await
     }
 
-    pub fn resume_broker_token_with_catalog(
+    pub async fn resume_broker_token_with_catalog(
         &self,
         token_id: &str,
         actor: &str,
@@ -4810,9 +4685,10 @@ impl ManagedStore {
             catalog,
             AgentTokenManagementPurpose::Administrative,
         )
+        .await
     }
 
-    pub fn resume_principal_agent_token_with_catalog(
+    pub async fn resume_principal_agent_token_with_catalog(
         &self,
         principal_id: &str,
         token_id: &str,
@@ -4829,9 +4705,10 @@ impl ManagedStore {
             catalog,
             purpose,
         )
+        .await
     }
 
-    fn transition_agent_token_pause(
+    async fn transition_agent_token_pause(
         &self,
         token_id: &str,
         principal_id: Option<&str>,
@@ -4843,62 +4720,71 @@ impl ManagedStore {
         validate_uuid_id(token_id, "tokenId")?;
         validate_actor(actor)?;
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if purpose == AgentTokenManagementPurpose::Personal {
-            let record = broker_token_by_id(&tx, token_id)?;
-            ensure_agent_token_transition_scope(&record, principal_id)?;
-            require_self_service(&tx, &record.principal_id)?;
+        let tx = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Token(token_id.to_owned()));
+        let result = async {
+            if purpose == AgentTokenManagementPurpose::Personal {
+                let record = broker_token_by_id(&tx, token_id).await?;
+                ensure_agent_token_transition_scope(&record, principal_id)?;
+                require_self_service(&tx, &record.principal_id).await?;
+            }
+            let record = transition_agent_token_pause_tx(
+                &tx,
+                token_id,
+                principal_id,
+                actor,
+                &now,
+                transition,
+                catalog,
+            )
+            .await?;
+            Ok(record)
         }
-        let record = transition_agent_token_pause_tx(
-            &tx,
-            token_id,
-            principal_id,
-            actor,
-            &now,
-            transition,
-            catalog,
-        )?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn grant_right(
+    pub async fn grant_right(
         &self,
         request: RightGrantRequest,
     ) -> Result<RightRecord, ManagedStoreError> {
         validate_right_grant_request(&request)?;
-        self.active_principal(&request.principal_id)?;
+        self.active_principal(&request.principal_id).await?;
         if request.resource_scope_json.is_some() {
             return Err(input_invalid("resource_scope_json is reserved in V1"));
         }
         let right_id = Uuid::new_v4().to_string();
         let expires_at = normalize_optional_timestamp(request.expires_at.as_deref(), "expiresAt")?;
-        let conn = self.connection.lock().unwrap();
-        conn.execute(
-            "INSERT INTO rights
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            conn.execute(
+                "INSERT INTO rights
              (right_id, principal_id, right_name, service, credential_name, resource_scope_json,
               created_by, created_at, expires_at, revoked_at, revoked_by, reason)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, NULL, NULL, ?9)",
-            params![
-                right_id,
-                request.principal_id,
-                request.right,
-                request.service,
-                request.credential_name,
-                request.created_by,
-                now_string(),
-                expires_at,
-                request.reason
-            ],
-        )
-        .map_err(sql_unavailable)?;
-        right_by_id(&conn, &right_id)
+             VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, $8, NULL, NULL, $9)",
+                bind![
+                    right_id,
+                    request.principal_id,
+                    request.right,
+                    request.service,
+                    request.credential_name,
+                    request.created_by,
+                    now_string(),
+                    expires_at,
+                    request.reason
+                ],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            right_by_id(&conn, &right_id).await
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn revoke_right(
+    pub async fn revoke_right(
         &self,
         right_id: &str,
         actor: &str,
@@ -4906,61 +4792,65 @@ impl ManagedStore {
         validate_uuid_id(right_id, "rightId")?;
         validate_actor(actor)?;
         let now = now_string();
-        let conn = self.connection.lock().unwrap();
-        let changed = conn
-            .execute(
-                "UPDATE rights
-                 SET revoked_at = COALESCE(revoked_at, ?2), revoked_by = COALESCE(revoked_by, ?3)
-                 WHERE right_id = ?1",
-                params![right_id, now, actor],
-            )
-            .map_err(sql_unavailable)?;
-        if changed == 0 {
-            return Err(ManagedStoreError::RightMissing);
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let changed = conn
+                .execute(
+                    "UPDATE rights
+                 SET revoked_at = COALESCE(revoked_at, $2), revoked_by = COALESCE(revoked_by, $3)
+                 WHERE right_id = $1",
+                    bind![right_id, now, actor],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if changed == 0 {
+                return Err(ManagedStoreError::RightMissing);
+            }
+            right_by_id(&conn, right_id).await
         }
-        right_by_id(&conn, right_id)
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn list_rights(
+    pub async fn list_rights(
         &self,
         principal_id: Option<&str>,
     ) -> Result<Vec<RightRecord>, ManagedStoreError> {
         if let Some(principal_id) = principal_id {
             validate_principal_id(principal_id)?;
         }
-        let conn = self.connection.lock().unwrap();
-        if let Some(principal_id) = principal_id {
-            let mut statement = conn
-                .prepare(
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            if let Some(principal_id) = principal_id {
+                let statement =
                     "SELECT right_id, principal_id, right_name, service, credential_name,
                             resource_scope_json, created_by, created_at, expires_at, revoked_at,
                             revoked_by, reason
                      FROM rights
-                     WHERE principal_id = ?1
-                     ORDER BY created_at DESC, right_id",
-                )
-                .map_err(sql_unavailable)?;
-            let rows = statement
-                .query_map(params![principal_id], right_from_row)
-                .map_err(sql_unavailable)?;
-            return collect_rows(rows);
-        }
-        let mut statement = conn
-            .prepare(
-                "SELECT right_id, principal_id, right_name, service, credential_name,
+                     WHERE principal_id = $1
+                     ORDER BY created_at DESC, right_id";
+                let rows = conn
+                    .fetch(statement, bind![principal_id], right_from_row)
+                    .await
+                    .map_err(sql_unavailable)?;
+                return collect_rows(rows);
+            }
+            let statement = "SELECT right_id, principal_id, right_name, service, credential_name,
                         resource_scope_json, created_by, created_at, expires_at, revoked_at,
                         revoked_by, reason
                  FROM rights
-                 ORDER BY created_at DESC, right_id",
-            )
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map([], right_from_row)
-            .map_err(sql_unavailable)?;
-        collect_rows(rows)
+                 ORDER BY created_at DESC, right_id";
+            let rows = conn
+                .fetch(statement, bind![], right_from_row)
+                .await
+                .map_err(sql_unavailable)?;
+            collect_rows(rows)
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn has_credential_right(
+    pub async fn has_credential_right(
         &self,
         principal_id: &str,
         right: &str,
@@ -4970,50 +4860,59 @@ impl ManagedStore {
         validate_principal_id(principal_id)?;
         validate_right_name(right)?;
         validate_service_and_name(service, credential_name)?;
-        let conn = self.connection.lock().unwrap();
-        let now = normalized_now_string();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(1)
-                 FROM rights
-                 WHERE principal_id = ?1
-                   AND right_name = ?2
-                   AND (service IS NULL OR service = ?3)
-                   AND (credential_name IS NULL OR credential_name = ?4)
-                   AND resource_scope_json IS NULL
-                   AND revoked_at IS NULL
-                   AND (expires_at IS NULL OR expires_at > ?5)",
-                params![principal_id, right, service, credential_name, now],
-                |row| row.get(0),
-            )
-            .map_err(sql_unavailable)?;
-        Ok(count > 0)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let expirations = conn
+                .fetch(
+                    "SELECT expires_at FROM rights
+                   WHERE principal_id=$1 AND right_name=$2
+                     AND (service IS NULL OR service=$3)
+                     AND (credential_name IS NULL OR credential_name=$4)
+                     AND resource_scope_json IS NULL AND revoked_at IS NULL",
+                    bind![principal_id, right, service, credential_name],
+                    |row| row.get::<Option<String>>(0),
+                )
+                .await?;
+            let now = Utc::now();
+            for expiration in expirations {
+                if !expired_at(expiration?.as_deref(), now) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn require_credential_right(
+    pub async fn require_credential_right(
         &self,
         principal_id: &str,
         right: &str,
         service: &str,
         credential_name: &str,
     ) -> Result<(), ManagedStoreError> {
-        if self.has_credential_right(principal_id, right, service, credential_name)? {
+        if self
+            .has_credential_right(principal_id, right, service, credential_name)
+            .await?
+        {
             Ok(())
         } else {
             Err(ManagedStoreError::RightMissing)
         }
     }
 
-    pub fn upsert_user_credential(
+    pub async fn upsert_user_credential(
         &self,
         key_ring: &CredentialKeyRing,
         request: CredentialWriteRequest,
         purpose: CredentialManagementPurpose,
     ) -> Result<CredentialMetadata, ManagedStoreError> {
         self.upsert_user_credential_with_contract(key_ring, request, purpose, None)
+            .await
     }
 
-    pub fn upsert_imported_user_credential(
+    pub async fn upsert_imported_user_credential(
         &self,
         key_ring: &CredentialKeyRing,
         request: CredentialWriteRequest,
@@ -5021,9 +4920,10 @@ impl ManagedStore {
         contract: &crate::PreparedImportedCredentialContract,
     ) -> Result<CredentialMetadata, ManagedStoreError> {
         self.upsert_user_credential_with_contract(key_ring, request, purpose, Some(contract))
+            .await
     }
 
-    fn upsert_user_credential_with_contract(
+    async fn upsert_user_credential_with_contract(
         &self,
         key_ring: &CredentialKeyRing,
         request: CredentialWriteRequest,
@@ -5034,94 +4934,93 @@ impl ManagedStore {
         validate_credential_metadata(&request.metadata)?;
         validate_credential_secret(&request.credential_kind, &request.secret)?;
         let now = now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let mut proofs = self.credential_material_proofs.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        purpose.check_active_owner(&tx, &request.owner_principal_id)?;
-        match (
-            imported_store::service_record(&tx, &request.service)?,
-            contract,
-        ) {
-            (Some(record), Some(contract)) => {
-                let requirement = contract.validate(
-                    imported_store::revision(&tx)?,
-                    &record,
-                    crate::imports::ImportedCredentialPurpose::Execution,
-                    true,
-                )?;
-                let kind = requirement.require_kind()?;
-                if request.profile != kind.personal_profile()
-                    || request.credential_kind != kind.credential_kind()
-                {
-                    return Err(ManagedStoreError::CredentialInvalid(
-                        "imported credential profile does not match its contract".into(),
-                    ));
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            purpose
+                .check_active_owner(&tx, &request.owner_principal_id)
+                .await?;
+            match (
+                imported_store::service_record(&tx, &request.service).await?,
+                contract,
+            ) {
+                (Some(record), Some(contract)) => {
+                    let requirement = contract.validate(
+                        imported_store::revision(&tx).await?,
+                        &record,
+                        crate::imports::ImportedCredentialPurpose::Execution,
+                        true,
+                    )?;
+                    let kind = requirement.require_kind()?;
+                    if request.profile != kind.personal_profile()
+                        || request.credential_kind != kind.credential_kind()
+                    {
+                        return Err(ManagedStoreError::CredentialInvalid(
+                            "imported credential profile does not match its contract".into(),
+                        ));
+                    }
+                    requirement.validate_secret(&request.credential_kind, &request.secret)?;
                 }
-                requirement.validate_secret(&request.credential_kind, &request.secret)?;
+                (None, None) => {}
+                _ => return Err(ManagedStoreError::VersionConflict),
             }
-            (None, None) => {}
-            _ => return Err(ManagedStoreError::VersionConflict),
-        }
 
-        let existing: Option<(String, String, String, String)> = tx
-            .query_row(
-                "SELECT credential_id, created_at, secret_backend, secret_ref
+            let existing: Option<(String, String, String, String)> = tx
+                .fetch_optional(
+                    "SELECT credential_id, created_at, secret_backend, secret_ref
                  FROM credentials
                  WHERE owner_kind = 'user'
-                   AND owner_principal_id = ?1
-                   AND service = ?2
-                   AND name = ?3",
-                params![request.owner_principal_id, request.service, request.name],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()
-            .map_err(sql_unavailable)?;
-        let (credential_id, created_at, secret_backend, secret_ref) = match existing {
-            Some((credential_id, created_at, secret_backend, secret_ref)) => {
-                if secret_backend != SQLITE_ENCRYPTED_BACKEND {
-                    return Err(ManagedStoreError::CredentialInvalid(
-                        "credential secret backend is not supported".to_string(),
-                    ));
+                   AND owner_principal_id = $1
+                   AND service = $2
+                   AND name = $3",
+                    bind![request.owner_principal_id, request.service, request.name],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            let (credential_id, created_at, secret_backend, secret_ref) = match existing {
+                Some((credential_id, created_at, secret_backend, secret_ref)) => {
+                    if secret_backend != SQLITE_ENCRYPTED_BACKEND {
+                        return Err(ManagedStoreError::CredentialInvalid(
+                            "credential secret backend is not supported".to_string(),
+                        ));
+                    }
+                    validate_sqlite_secret_ref(&secret_ref)?;
+                    (credential_id, created_at, secret_backend, secret_ref)
                 }
-                validate_sqlite_secret_ref(&secret_ref)?;
-                (credential_id, created_at, secret_backend, secret_ref)
-            }
-            None => (
-                Uuid::new_v4().to_string(),
-                now.clone(),
-                SQLITE_ENCRYPTED_BACKEND.to_string(),
-                new_sqlite_secret_ref(),
-            ),
-        };
-        let material_version = Uuid::new_v4().to_string();
-        let key_id = key_ring.active_key_id().to_string();
-        let aad = CredentialAad {
-            credential_id: credential_id.clone(),
-            owner_kind: "user".to_string(),
-            owner_principal_id: request.owner_principal_id.clone(),
-            service: request.service.clone(),
-            name: request.name.clone(),
-            profile: request.profile.clone(),
-            credential_kind: request.credential_kind.clone(),
-            secret_backend: secret_backend.clone(),
-            secret_ref: secret_ref.clone(),
-            material_version: material_version.clone(),
-            key_id: key_id.clone(),
-        };
-        let encrypted = key_ring.encrypt(&request.secret, &aad)?;
-        let metadata_json = serde_json::to_string(&request.metadata)
-            .map_err(|_| input_invalid("metadata must be JSON serializable"))?;
-        tx.execute(
-            "INSERT INTO credentials
+                None => (
+                    Uuid::new_v4().to_string(),
+                    now.clone(),
+                    SQLITE_ENCRYPTED_BACKEND.to_string(),
+                    new_sqlite_secret_ref(),
+                ),
+            };
+            let material_version = Uuid::new_v4().to_string();
+            let key_id = key_ring.active_key_id().to_string();
+            let aad = CredentialAad {
+                credential_id: credential_id.clone(),
+                owner_kind: "user".to_string(),
+                owner_principal_id: request.owner_principal_id.clone(),
+                service: request.service.clone(),
+                name: request.name.clone(),
+                profile: request.profile.clone(),
+                credential_kind: request.credential_kind.clone(),
+                secret_backend: secret_backend.clone(),
+                secret_ref: secret_ref.clone(),
+                material_version: material_version.clone(),
+                key_id: key_id.clone(),
+            };
+            let encrypted = key_ring.encrypt(&request.secret, &aad)?;
+            let metadata_json = serde_json::to_string(&request.metadata)
+                .map_err(|_| input_invalid("metadata must be JSON serializable"))?;
+            tx.execute(
+                "INSERT INTO credentials
              (credential_id, owner_principal_id, owner_kind, service, name, profile,
               credential_kind, metadata_json, secret_backend, secret_ref, material_version,
               status, created_at, updated_at, created_by, updated_by, last_used_at,
               last_verified_at, verification_status, last_verification_attempt_at,
               last_verification_error_code)
-             VALUES (?1, ?2, 'user', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active',
-                     ?11, ?12, ?13, ?14, NULL, NULL, 'not_verified', NULL, NULL)
+             VALUES ($1, $2, 'user', $3, $4, $5, $6, $7, $8, $9, $10, 'active',
+                     $11, $12, $13, $14, NULL, NULL, 'not_verified', NULL, NULL)
              ON CONFLICT(owner_kind, owner_principal_id, service, name)
              DO UPDATE SET profile = excluded.profile,
                            credential_kind = excluded.credential_kind,
@@ -5136,30 +5035,31 @@ impl ManagedStore {
                            verification_status = 'not_verified',
                            last_verification_attempt_at = NULL,
                            last_verification_error_code = NULL",
-            params![
-                credential_id,
-                request.owner_principal_id,
-                request.service,
-                request.name,
-                request.profile,
-                request.credential_kind,
-                metadata_json,
-                secret_backend,
-                secret_ref,
-                material_version,
-                created_at,
-                now,
-                request.actor,
-                request.actor
-            ],
-        )
-        .map_err(sql_unavailable)?;
-        let material_changed = tx
-            .execute(
-                "INSERT INTO credential_secret_material
+                bind![
+                    credential_id,
+                    request.owner_principal_id,
+                    request.service,
+                    request.name,
+                    request.profile,
+                    request.credential_kind,
+                    metadata_json,
+                    secret_backend,
+                    secret_ref,
+                    material_version,
+                    created_at,
+                    now,
+                    request.actor,
+                    request.actor
+                ],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            let material_changed = tx
+                .execute(
+                    "INSERT INTO credential_secret_material
              (secret_ref, credential_id, backend, secret_ciphertext, secret_nonce, key_id,
               created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT(secret_ref)
              DO UPDATE SET credential_id = excluded.credential_id,
                            backend = excluded.backend,
@@ -5168,36 +5068,38 @@ impl ManagedStore {
                            key_id = excluded.key_id,
                            updated_at = excluded.updated_at
              WHERE credential_secret_material.credential_id = excluded.credential_id",
-                params![
-                    aad.secret_ref,
-                    credential_id,
-                    SQLITE_ENCRYPTED_BACKEND,
-                    encrypted.ciphertext,
-                    encrypted.nonce,
-                    encrypted.key_id,
-                    created_at,
-                    now
-                ],
+                    bind![
+                        aad.secret_ref,
+                        credential_id,
+                        SQLITE_ENCRYPTED_BACKEND,
+                        encrypted.ciphertext,
+                        encrypted.nonce,
+                        encrypted.key_id,
+                        created_at,
+                        now
+                    ],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if material_changed == 0 {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "credential secret material is inconsistent".to_string(),
+                ));
+            }
+            let metadata = credential_metadata_by_tuple(
+                &tx,
+                &request.owner_principal_id,
+                &request.service,
+                &request.name,
             )
-            .map_err(sql_unavailable)?;
-        if material_changed == 0 {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "credential secret material is inconsistent".to_string(),
-            ));
+            .await?;
+            Ok(metadata)
         }
-        let metadata = credential_metadata_by_tuple(
-            &tx,
-            &request.owner_principal_id,
-            &request.service,
-            &request.name,
-        )?;
-        let commit = proofs.prepare_commit(&credential_id);
-        tx.commit().map_err(sql_unavailable)?;
-        commit.committed();
-        Ok(metadata)
+        .await;
+        tx.finish_material(result).await
     }
 
-    pub fn credential_by_tuple(
+    pub async fn credential_by_tuple(
         &self,
         owner_principal_id: &str,
         service: &str,
@@ -5205,96 +5107,108 @@ impl ManagedStore {
     ) -> Result<CredentialMetadata, ManagedStoreError> {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
-        let conn = self.connection.lock().unwrap();
-        credential_metadata_by_tuple(&conn, owner_principal_id, service, name)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = credential_metadata_by_tuple(&conn, owner_principal_id, service, name).await;
+        conn.finish(result).await
     }
 
-    pub fn credential_by_id(
+    pub async fn credential_by_id(
         &self,
         credential_id: &str,
     ) -> Result<CredentialMetadata, ManagedStoreError> {
         validate_uuid_id(credential_id, "credentialId")?;
-        let conn = self.connection.lock().unwrap();
-        credential_metadata_by_id(&conn, credential_id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = credential_metadata_by_id(&conn, credential_id).await;
+        conn.finish(result).await
     }
 
-    pub fn credential_tuple_by_id(
+    pub async fn credential_tuple_by_id(
         &self,
         credential_id: &str,
     ) -> Result<(String, String, String), ManagedStoreError> {
         validate_uuid_id(credential_id, "credentialId")?;
-        let conn = self.connection.lock().unwrap();
-        let credential = credential_metadata_by_id(&conn, credential_id)?;
-        Ok((
-            credential.owner_principal,
-            credential.service,
-            credential.name,
-        ))
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let credential = credential_metadata_by_id(&conn, credential_id).await?;
+            Ok((
+                credential.owner_principal,
+                credential.service,
+                credential.name,
+            ))
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn list_credentials(
+    pub async fn list_credentials(
         &self,
         owner_principal_id: Option<&str>,
     ) -> Result<Vec<CredentialMetadata>, ManagedStoreError> {
         if let Some(owner_principal_id) = owner_principal_id {
             validate_principal_id(owner_principal_id)?;
         }
-        let conn = self.connection.lock().unwrap();
-        if let Some(owner_principal_id) = owner_principal_id {
-            let mut statement = conn
-                .prepare(
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            if let Some(owner_principal_id) = owner_principal_id {
+                let statement =
                     "SELECT credential_id, owner_principal_id, owner_kind, service, name,
                             profile, credential_kind, metadata_json, secret_backend, secret_ref,
                             material_version, status, created_at, updated_at, created_by,
                             updated_by, last_used_at, last_verified_at, verification_status,
                             last_verification_attempt_at, last_verification_error_code
                      FROM credentials
-                     WHERE owner_kind = 'user' AND owner_principal_id = ?1
-                     ORDER BY service, name",
-                )
-                .map_err(sql_unavailable)?;
-            let rows = statement
-                .query_map(params![owner_principal_id], credential_metadata_from_row)
-                .map_err(sql_unavailable)?;
-            return collect_rows(rows);
-        }
-        let mut statement = conn
-            .prepare(
-                "SELECT credential_id, owner_principal_id, owner_kind, service, name,
+                     WHERE owner_kind = 'user' AND owner_principal_id = $1
+                     ORDER BY service, name";
+                let rows = conn
+                    .fetch(
+                        statement,
+                        bind![owner_principal_id],
+                        credential_metadata_from_row,
+                    )
+                    .await
+                    .map_err(sql_unavailable)?;
+                return collect_rows(rows);
+            }
+            let statement = "SELECT credential_id, owner_principal_id, owner_kind, service, name,
                         profile, credential_kind, metadata_json, secret_backend, secret_ref,
                         material_version, status, created_at, updated_at, created_by,
                         updated_by, last_used_at, last_verified_at, verification_status,
                         last_verification_attempt_at, last_verification_error_code
                  FROM credentials
-                 ORDER BY owner_principal_id, service, name",
-            )
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map([], credential_metadata_from_row)
-            .map_err(sql_unavailable)?;
-        collect_rows(rows)
+                 ORDER BY owner_principal_id, service, name";
+            let rows = conn
+                .fetch(statement, bind![], credential_metadata_from_row)
+                .await
+                .map_err(sql_unavailable)?;
+            collect_rows(rows)
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn list_credentials_readable_by(
+    pub async fn list_credentials_readable_by(
         &self,
         principal_id: &str,
     ) -> Result<Vec<CredentialMetadata>, ManagedStoreError> {
-        let credentials = self.list_credentials(Some(principal_id))?;
+        let credentials = self.list_credentials(Some(principal_id)).await?;
         let mut readable = Vec::new();
         for credential in credentials {
-            if self.has_credential_right(
-                principal_id,
-                "credentials:self:read_metadata",
-                &credential.service,
-                &credential.name,
-            )? {
+            if self
+                .has_credential_right(
+                    principal_id,
+                    "credentials:self:read_metadata",
+                    &credential.service,
+                    &credential.name,
+                )
+                .await?
+            {
                 readable.push(credential);
             }
         }
         Ok(readable)
     }
 
-    pub fn delete_user_credential(
+    pub async fn delete_user_credential(
         &self,
         owner_principal_id: &str,
         service: &str,
@@ -5303,58 +5217,55 @@ impl ManagedStore {
     ) -> Result<CredentialMetadata, ManagedStoreError> {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
-        let mut conn = self.connection.lock().unwrap();
-        let mut proofs = self.credential_material_proofs.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            if purpose == CredentialManagementPurpose::Personal {
+                require_self_service(&tx, owner_principal_id).await?;
+            }
+            let metadata =
+                credential_metadata_by_tuple(&tx, owner_principal_id, service, name).await?;
+            tx.execute(
+                "DELETE FROM credentials WHERE credential_id = $1",
+                bind![metadata.credential_id],
+            )
+            .await
             .map_err(sql_unavailable)?;
-        if purpose == CredentialManagementPurpose::Personal {
-            require_self_service(&tx, owner_principal_id)?;
+            Ok(metadata)
         }
-        let metadata = credential_metadata_by_tuple(&tx, owner_principal_id, service, name)?;
-        tx.execute(
-            "DELETE FROM credentials WHERE credential_id = ?1",
-            params![metadata.credential_id],
-        )
-        .map_err(sql_unavailable)?;
-        let commit = proofs.prepare_commit(&metadata.credential_id);
-        tx.commit().map_err(sql_unavailable)?;
-        commit.committed();
-        Ok(metadata)
+        .await;
+        tx.finish_material(result).await
     }
 
-    pub fn delete_user_credential_by_id(
+    pub async fn delete_user_credential_by_id(
         &self,
         credential_id: &str,
         purpose: CredentialManagementPurpose,
     ) -> Result<CredentialMetadata, ManagedStoreError> {
         validate_uuid_id(credential_id, "credentialId")?;
-        let mut conn = self.connection.lock().unwrap();
-        let mut proofs = self.credential_material_proofs.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let metadata = credential_metadata_by_id(&tx, credential_id).await?;
+            if purpose == CredentialManagementPurpose::Personal {
+                require_self_service(&tx, &metadata.owner_principal).await?;
+            }
+            if metadata.owner_kind != "user" {
+                return Err(ManagedStoreError::CredentialInvalid(
+                    "only user credentials are supported in V1".to_string(),
+                ));
+            }
+            tx.execute(
+                "DELETE FROM credentials WHERE credential_id = $1",
+                bind![metadata.credential_id],
+            )
+            .await
             .map_err(sql_unavailable)?;
-        let metadata = credential_metadata_by_id(&tx, credential_id)?;
-        if purpose == CredentialManagementPurpose::Personal {
-            require_self_service(&tx, &metadata.owner_principal)?;
+            Ok(metadata)
         }
-        if metadata.owner_kind != "user" {
-            return Err(ManagedStoreError::CredentialInvalid(
-                "only user credentials are supported in V1".to_string(),
-            ));
-        }
-        tx.execute(
-            "DELETE FROM credentials WHERE credential_id = ?1",
-            params![metadata.credential_id],
-        )
-        .map_err(sql_unavailable)?;
-        let commit = proofs.prepare_commit(&metadata.credential_id);
-        tx.commit().map_err(sql_unavailable)?;
-        commit.committed();
-        Ok(metadata)
+        .await;
+        tx.finish_material(result).await
     }
 
-    pub fn resolve_user_credential(
+    pub async fn resolve_user_credential(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5370,9 +5281,10 @@ impl ManagedStore {
             accepted_profiles,
             None,
         )
+        .await
     }
 
-    pub fn resolve_user_credential_with_imported_contract(
+    pub async fn resolve_user_credential_with_imported_contract(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5389,12 +5301,13 @@ impl ManagedStore {
             accepted_profiles,
             requirement,
         )
+        .await
         .map(|(credential, _)| credential)
     }
 
     /// Capture the selected plaintext and its immutable material identity under
     /// one store lock. Rewrap changes encryption, never this identity.
-    pub(crate) fn resolve_user_credential_with_material_fence(
+    pub(crate) async fn resolve_user_credential_with_material_fence(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5406,92 +5319,165 @@ impl ManagedStore {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
         validate_profiles(accepted_profiles)?;
-        let conn = self.connection.lock().unwrap();
-        let mut proofs = self.credential_material_proofs.lock().unwrap();
-        if imported_store::contains_service(&conn, service)? != requirement.is_some() {
-            return Err(ManagedStoreError::CredentialInvalid(
-                "imported credential contract is required exactly for imported connections".into(),
-            ));
-        }
-        let row = encrypted_credential_by_tuple(&conn, owner_principal_id, service, name)?;
-        let credential = execution_credential_from_encrypted_row_with_imported_contract(
+        if let Some((credential, fence)) = self.snapshot_credential(
             key_ring,
-            &row,
             accepted_profiles,
-            requirement,
-        )?;
-        conn.execute(
-            "UPDATE credentials SET last_used_at = ?2 WHERE credential_id = ?1",
-            params![row.credential_id, now_string()],
-        )
-        .map_err(sql_unavailable)?;
-        Ok((
-            credential,
-            CredentialMaterialFence {
-                current: proofs.capture(&row.credential_id, &row.material_version),
-                expires_at: credential_metadata_expires_at(&row.metadata),
-                credential_id: row.credential_id,
-                material_version: row.material_version,
-                owner_principal_id: owner_principal_id.to_owned(),
-                service: service.to_owned(),
-                name: name.to_owned(),
+            owner_principal_id,
+            service,
+            name,
+            CredentialLookup::Execution(requirement),
+        )? {
+            self.binding
+                .touches
+                .credential(&fence.credential_id, &fence.material_version);
+            return Ok((credential, fence));
+        }
+        self.use_personal_credential(
+            owner_principal_id,
+            service,
+            name,
+            accepted_profiles,
+            |row, imported| {
+                if imported != requirement.is_some() {
+                    return Err(imported_contract_mismatch());
+                }
+                execution_credential_from_encrypted_row_with_imported_contract(
+                    key_ring,
+                    row,
+                    accepted_profiles,
+                    requirement,
+                )
             },
-        ))
+        )
+        .await
+    }
+
+    async fn use_personal_credential<T>(
+        &self,
+        owner_principal_id: &str,
+        service: &str,
+        name: &str,
+        accepted_profiles: &[String],
+        decrypt: impl FnOnce(&EncryptedCredentialRow, bool) -> Result<T, ManagedStoreError>,
+    ) -> Result<(T, CredentialMaterialFence), ManagedStoreError> {
+        validate_principal_id(owner_principal_id)?;
+        validate_service_and_name(service, name)?;
+        validate_profiles(accepted_profiles)?;
+        let (conn, locked) = self
+            .begin_usage(UsageLookup::PersonalCredential {
+                principal: owner_principal_id,
+                service,
+                name,
+            })
+            .await?;
+        let result = async {
+            // Rotation, replacement and imported-contract changes all need
+            // the exclusive guard. Only another touch of this tuple can
+            // race us under the shared guard. Sample time after its row lock.
+            let record = locked.ok_or(ManagedStoreError::CredentialNotFound)?;
+            let row = encrypted_credential_from_row(&record)?;
+            let previous = record.get::<Option<String>>(15)?;
+            let imported = record.get::<bool>(16)?;
+            let credential = decrypt(&row, imported)?;
+            let term = self.term().id();
+            if conn
+                .execute(
+                    "UPDATE credentials SET last_used_at=$2
+                  WHERE credential_id=$1 AND material_version=$3 AND status='active'
+                    AND EXISTS (SELECT FROM main.broker_ownership WHERE singleton
+                        AND holder_id=$4 AND generation=$5 AND lease_until>clock_timestamp())",
+                    bind![
+                        row.credential_id,
+                        usage_timestamp(previous.as_deref(), Utc::now())?,
+                        row.material_version,
+                        term.holder_id,
+                        term.generation
+                    ],
+                )
+                .await?
+                != 1
+            {
+                conn.recheck().await?;
+                return Err(ManagedStoreError::CredentialInvalid(
+                    "selected credential material is no longer available".into(),
+                ));
+            }
+            Ok((
+                credential,
+                CredentialMaterialFence {
+                    current: self
+                        .binding
+                        .proofs
+                        .lock()
+                        .unwrap()
+                        .capture(&row.credential_id, &row.material_version),
+                    expires_at: credential_metadata_expires_at(&row.metadata),
+                    credential_id: row.credential_id,
+                    material_version: row.material_version,
+                    owner_principal_id: owner_principal_id.to_owned(),
+                    service: service.to_owned(),
+                    name: name.to_owned(),
+                },
+            ))
+        }
+        .await;
+        let (credential, fence) = conn.finish(result).await?;
+        fence.validate_current()?;
+        Ok((credential, fence))
     }
 
     /// Recheck metadata only; never resolve replacement secret material for an
     /// already admitted request. Missing, disabled, replaced and rotated rows
     /// have the same value-free refusal.
-    pub(crate) fn validate_credential_material_fence(
+    pub(crate) async fn validate_credential_material_fence(
         &self,
         fence: &CredentialMaterialFence,
     ) -> Result<(), ManagedStoreError> {
         fence.validate_current()?;
-        let conn = self.connection.lock().unwrap();
-        let current: Option<Value> = conn
-            .query_row(
-                "SELECT c.metadata_json FROM credentials c
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let current: Option<Value> = conn
+                .fetch_optional(
+                    "SELECT c.metadata_json FROM credentials c
              INNER JOIN credential_secret_material m ON m.secret_ref = c.secret_ref
-             WHERE c.owner_kind = 'user' AND c.owner_principal_id = ?1
-               AND c.service = ?2 AND c.name = ?3 AND c.credential_id = ?4
-               AND c.material_version = ?5 AND c.status = 'active'",
-                params![
-                    fence.owner_principal_id,
-                    fence.service,
-                    fence.name,
-                    fence.credential_id,
-                    fence.material_version
-                ],
-                |row| {
-                    let raw: String = row.get(0)?;
-                    serde_json::from_str(&raw).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql_unavailable)?;
-        let metadata = current.ok_or_else(|| {
-            fence.current.store(MATERIAL_RETIRED, Ordering::Release);
-            ManagedStoreError::CredentialInvalid(
-                "selected credential material is no longer available".into(),
-            )
-        })?;
-        if credential_metadata_expires_at(&metadata).is_some_and(|expires| expires <= Utc::now()) {
-            return Err(ManagedStoreError::CredentialExpired);
+             WHERE c.owner_kind = 'user' AND c.owner_principal_id = $1
+               AND c.service = $2 AND c.name = $3 AND c.credential_id = $4
+               AND c.material_version = $5 AND c.status = 'active'",
+                    bind![
+                        fence.owner_principal_id,
+                        fence.service,
+                        fence.name,
+                        fence.credential_id,
+                        fence.material_version
+                    ],
+                    |row| {
+                        let raw: String = row.get(0)?;
+                        serde_json::from_str(&raw).map_err(|_| DriverError::failed())
+                    },
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            let metadata = current.ok_or_else(|| {
+                fence.current.store(MATERIAL_RETIRED, Ordering::Release);
+                ManagedStoreError::CredentialInvalid(
+                    "selected credential material is no longer available".into(),
+                )
+            })?;
+            if credential_metadata_expires_at(&metadata)
+                .is_some_and(|expires| expires <= Utc::now())
+            {
+                return Err(ManagedStoreError::CredentialExpired);
+            }
+            Ok(())
         }
+        .await;
+        conn.finish(result).await?;
         fence.validate_current()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_credential_test_connection_lock(&self, operation: impl FnOnce()) {
-        let _connection = self.connection.lock().unwrap();
-        operation();
     }
 
     /// Check the same stored material as execution, without recording use or
     /// applying management permissions. Discovery is not a verification attempt.
-    pub(crate) fn check_user_credential_with_imported_contract(
+    pub(crate) async fn check_user_credential_with_imported_contract(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5503,26 +5489,42 @@ impl ManagedStore {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
         validate_profiles(accepted_profiles)?;
-        let conn = self.connection.lock().unwrap();
-        if imported_store::contains_service(&conn, service)? != requirement.is_some() {
-            return Err(ManagedStoreError::CredentialInvalid(
-                "imported credential contract is required exactly for imported connections".into(),
-            ));
+        if self
+            .snapshot_credential(
+                key_ring,
+                accepted_profiles,
+                owner_principal_id,
+                service,
+                name,
+                CredentialLookup::Discovery(requirement),
+            )?
+            .is_some()
+        {
+            return Ok(());
         }
-        let row = encrypted_credential_by_tuple(&conn, owner_principal_id, service, name)?;
-        execution_credential_from_encrypted_row_with_imported_contract(
-            key_ring,
-            &row,
-            accepted_profiles,
-            requirement,
-        )
-        .map(drop)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            if imported_store::contains_service(&conn, service).await? != requirement.is_some() {
+                return Err(imported_contract_mismatch());
+            }
+            let row =
+                encrypted_credential_by_tuple(&conn, owner_principal_id, service, name).await?;
+            execution_credential_from_encrypted_row_with_imported_contract(
+                key_ring,
+                &row,
+                accepted_profiles,
+                requirement,
+            )
+            .map(drop)
+        }
+        .await;
+        conn.finish(result).await
     }
 
     /// The caller's personal credential as a command import receives it,
     /// read and checked as [`Self::resolve_user_credential`] reads it for
     /// execution, which it records as a use.
-    pub(crate) fn resolve_user_command_credential(
+    pub(crate) async fn resolve_user_command_credential(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5530,24 +5532,21 @@ impl ManagedStore {
         name: &str,
         accepted_profiles: &[String],
     ) -> Result<crate::imports::CommandCredential, ManagedStoreError> {
-        validate_principal_id(owner_principal_id)?;
-        validate_service_and_name(service, name)?;
-        validate_profiles(accepted_profiles)?;
-        let conn = self.connection.lock().unwrap();
-        let row = encrypted_credential_by_tuple(&conn, owner_principal_id, service, name)?;
-        let credential = command_credential_from_encrypted_row(key_ring, &row, accepted_profiles)?;
-        conn.execute(
-            "UPDATE credentials SET last_used_at = ?2 WHERE credential_id = ?1",
-            params![row.credential_id, now_string()],
+        self.use_personal_credential(
+            owner_principal_id,
+            service,
+            name,
+            accepted_profiles,
+            |row, _| command_credential_from_encrypted_row(key_ring, row, accepted_profiles),
         )
-        .map_err(sql_unavailable)?;
-        Ok(credential)
+        .await
+        .map(|(credential, _)| credential)
     }
 
     /// The personal credential a verification resolved as `target`, as a
     /// command import's `verify` receives it. A credential replaced or
     /// rotated since then fails `VersionConflict`; nothing records a use.
-    pub(crate) fn resolve_user_command_credential_for_verification(
+    pub(crate) async fn resolve_user_command_credential_for_verification(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5559,17 +5558,22 @@ impl ManagedStore {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
         validate_profiles(accepted_profiles)?;
-        let conn = self.connection.lock().unwrap();
-        let row = encrypted_credential_by_tuple(&conn, owner_principal_id, service, name)?;
-        if row.credential_id != target.credential_id
-            || row.material_version != target.material_version
-        {
-            return Err(ManagedStoreError::VersionConflict);
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let row =
+                encrypted_credential_by_tuple(&conn, owner_principal_id, service, name).await?;
+            if row.credential_id != target.credential_id
+                || row.material_version != target.material_version
+            {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            command_credential_from_encrypted_row(key_ring, &row, accepted_profiles)
         }
-        command_credential_from_encrypted_row(key_ring, &row, accepted_profiles)
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn resolve_user_credential_for_verification(
+    pub async fn resolve_user_credential_for_verification(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5587,11 +5591,12 @@ impl ManagedStore {
             purpose,
             None,
         )
+        .await
     }
 
     // Keep the existing verification tuple together with its imported policy.
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_user_credential_for_verification_with_imported_contract(
+    pub async fn resolve_user_credential_for_verification_with_imported_contract(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5604,31 +5609,35 @@ impl ManagedStore {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
         validate_profiles(accepted_profiles)?;
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection.transaction().map_err(sql_unavailable)?;
-        purpose.check_active_owner(&conn, owner_principal_id)?;
-        if imported_store::contains_service(&conn, service)? != requirement.is_some() {
-            return Err(ManagedStoreError::CredentialInvalid(
-                "imported credential contract is required exactly for imported connections".into(),
-            ));
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            purpose
+                .check_active_owner(&conn, owner_principal_id)
+                .await?;
+            if imported_store::contains_service(&conn, service).await? != requirement.is_some() {
+                return Err(imported_contract_mismatch());
+            }
+            let row =
+                encrypted_credential_by_tuple(&conn, owner_principal_id, service, name).await?;
+            let credential = execution_credential_from_encrypted_row_with_imported_contract(
+                key_ring,
+                &row,
+                accepted_profiles,
+                requirement,
+            )?;
+            Ok(CredentialVerificationCandidate {
+                credential,
+                target: CredentialVerificationTarget {
+                    credential_id: row.credential_id,
+                    material_version: row.material_version,
+                },
+            })
         }
-        let row = encrypted_credential_by_tuple(&conn, owner_principal_id, service, name)?;
-        let credential = execution_credential_from_encrypted_row_with_imported_contract(
-            key_ring,
-            &row,
-            accepted_profiles,
-            requirement,
-        )?;
-        Ok(CredentialVerificationCandidate {
-            credential,
-            target: CredentialVerificationTarget {
-                credential_id: row.credential_id,
-                material_version: row.material_version,
-            },
-        })
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn verify_user_credential(
+    pub async fn verify_user_credential(
         &self,
         key_ring: &CredentialKeyRing,
         owner_principal_id: &str,
@@ -5637,18 +5646,21 @@ impl ManagedStore {
         accepted_profiles: &[String],
         purpose: CredentialManagementPurpose,
     ) -> Result<CredentialMetadata, ManagedStoreError> {
-        let candidate = self.resolve_user_credential_for_verification(
-            key_ring,
-            owner_principal_id,
-            service,
-            name,
-            accepted_profiles,
-            purpose,
-        )?;
+        let candidate = self
+            .resolve_user_credential_for_verification(
+                key_ring,
+                owner_principal_id,
+                service,
+                name,
+                accepted_profiles,
+                purpose,
+            )
+            .await?;
         self.mark_user_credential_verified_if_current(&candidate.target, "local_verified", purpose)
+            .await
     }
 
-    pub fn mark_user_credential_verified_if_current(
+    pub async fn mark_user_credential_verified_if_current(
         &self,
         target: &CredentialVerificationTarget,
         verification_status: &str,
@@ -5658,41 +5670,44 @@ impl ManagedStore {
         validate_uuid_id(&target.material_version, "materialVersion")?;
         validate_credential_verification_status(verification_status)?;
         let now = now_string();
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if purpose == CredentialManagementPurpose::Personal {
-            let owner = credential_metadata_by_id(&conn, &target.credential_id)?.owner_principal;
-            require_self_service(&conn, &owner)?;
-        }
-        let updated = conn
-            .execute(
-                "UPDATE credentials
-                 SET last_verified_at = ?3,
-                     last_verification_attempt_at = ?3,
-                     verification_status = ?4,
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            if purpose == CredentialManagementPurpose::Personal {
+                let owner = credential_metadata_by_id(&conn, &target.credential_id)
+                    .await?
+                    .owner_principal;
+                require_self_service(&conn, &owner).await?;
+            }
+            let updated = conn
+                .execute(
+                    "UPDATE credentials
+                 SET last_verified_at = $3,
+                     last_verification_attempt_at = $3,
+                     verification_status = $4,
                      last_verification_error_code = NULL
-                 WHERE credential_id = ?1
-                   AND material_version = ?2
+                 WHERE credential_id = $1
+                   AND material_version = $2
                    AND status = 'active'",
-                params![
-                    &target.credential_id,
-                    &target.material_version,
-                    now,
-                    verification_status
-                ],
-            )
-            .map_err(sql_unavailable)?;
-        if updated == 0 {
-            return Err(ManagedStoreError::VersionConflict);
+                    bind![
+                        &target.credential_id,
+                        &target.material_version,
+                        now,
+                        verification_status
+                    ],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if updated == 0 {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let result = credential_metadata_by_id(&conn, &target.credential_id).await?;
+            Ok(result)
         }
-        let result = credential_metadata_by_id(&conn, &target.credential_id)?;
-        conn.commit().map_err(sql_unavailable)?;
-        Ok(result)
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn mark_user_credential_verification_failed_if_current(
+    pub async fn mark_user_credential_verification_failed_if_current(
         &self,
         target: &CredentialVerificationTarget,
         error_code: &str,
@@ -5702,319 +5717,101 @@ impl ManagedStore {
         validate_uuid_id(&target.material_version, "materialVersion")?;
         validate_credential_verification_error_code(error_code)?;
         let now = now_string();
-        let mut connection = self.connection.lock().unwrap();
-        let conn = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        if purpose == CredentialManagementPurpose::Personal {
-            let owner = credential_metadata_by_id(&conn, &target.credential_id)?.owner_principal;
-            require_self_service(&conn, &owner)?;
-        }
-        let updated = conn
-            .execute(
-                "UPDATE credentials
-                 SET last_verification_attempt_at = ?3,
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            if purpose == CredentialManagementPurpose::Personal {
+                let owner = credential_metadata_by_id(&conn, &target.credential_id)
+                    .await?
+                    .owner_principal;
+                require_self_service(&conn, &owner).await?;
+            }
+            let updated = conn
+                .execute(
+                    "UPDATE credentials
+                 SET last_verification_attempt_at = $3,
                      verification_status = 'verification_failed',
-                     last_verification_error_code = ?4
-                 WHERE credential_id = ?1
-                   AND material_version = ?2
+                     last_verification_error_code = $4
+                 WHERE credential_id = $1
+                   AND material_version = $2
                    AND status = 'active'",
-                params![
-                    &target.credential_id,
-                    &target.material_version,
-                    now,
-                    error_code
-                ],
-            )
-            .map_err(sql_unavailable)?;
-        if updated == 0 {
-            return Err(ManagedStoreError::VersionConflict);
+                    bind![
+                        &target.credential_id,
+                        &target.material_version,
+                        now,
+                        error_code
+                    ],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if updated == 0 {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let result = credential_metadata_by_id(&conn, &target.credential_id).await?;
+            Ok(result)
         }
-        let result = credential_metadata_by_id(&conn, &target.credential_id)?;
-        conn.commit().map_err(sql_unavailable)?;
-        Ok(result)
+        .await;
+        conn.finish(result).await
     }
 
-    pub fn rewrap_credentials(
+    pub async fn rewrap_credentials(
         &self,
         key_ring: &CredentialKeyRing,
         from_key: &str,
         to_key: &str,
         actor: &str,
     ) -> Result<RewrapSummary, ManagedStoreError> {
-        validate_safe_key_id(from_key)?;
-        validate_safe_key_id(to_key)?;
-        validate_actor(actor)?;
-        if !key_ring.has_key(from_key) {
-            return Err(ManagedStoreError::EncryptionKeyMissing(
-                from_key.to_string(),
-            ));
-        }
-        if !key_ring.has_key(to_key) {
-            return Err(ManagedStoreError::EncryptionKeyMissing(to_key.to_string()));
-        }
-        let mut conn = self.connection.lock().unwrap();
-        let secret_refs = credential_secret_refs_by_key(&conn, from_key)?;
-        let mut rewrapped = 0_u64;
-        let mut conflicts = 0_u64;
-        for secret_ref in secret_refs {
-            let tx = conn.transaction().map_err(sql_unavailable)?;
-            let Some(row) = encrypted_credential_by_secret_ref_and_key(&tx, &secret_ref, from_key)?
-            else {
-                conflicts += 1;
-                tx.commit().map_err(sql_unavailable)?;
-                continue;
-            };
-            let old_aad = CredentialAad {
-                credential_id: row.credential_id.clone(),
-                owner_kind: row.owner_kind.clone(),
-                owner_principal_id: row.owner_principal_id.clone(),
-                service: row.service.clone(),
-                name: row.name.clone(),
-                profile: row.profile.clone(),
-                credential_kind: row.credential_kind.clone(),
-                secret_backend: row.secret_backend.clone(),
-                secret_ref: row.secret_ref.clone(),
-                material_version: row.material_version.clone(),
-                key_id: row.key_id.clone(),
-            };
-            let secret = key_ring.decrypt(
-                &row.key_id,
-                &row.secret_nonce,
-                &row.secret_ciphertext,
-                &old_aad,
-            )?;
-            let new_aad = CredentialAad {
-                key_id: to_key.to_string(),
-                ..old_aad
-            };
-            let encrypted = key_ring.encrypt_with_key(to_key, &secret, &new_aad)?;
-            let updated = tx
-                .execute(
-                    "UPDATE credential_secret_material
-                     SET secret_ciphertext = ?5, secret_nonce = ?6, key_id = ?7, updated_at = ?8
-                     WHERE secret_ref = ?1
-                       AND credential_id = ?2
-                       AND key_id = ?3
-                       AND secret_nonce = ?4",
-                    params![
-                        row.secret_ref,
-                        row.credential_id,
-                        row.key_id,
-                        row.secret_nonce,
-                        encrypted.ciphertext,
-                        encrypted.nonce,
-                        encrypted.key_id,
-                        now_string()
-                    ],
-                )
-                .map_err(sql_unavailable)?;
-            if updated == 0 {
-                conflicts += 1;
-                tx.commit().map_err(sql_unavailable)?;
-                continue;
-            }
-            rewrapped += 1;
-            tx.commit().map_err(sql_unavailable)?;
-        }
-        rewrapped += identity_tokens::rewrap(&mut conn, key_ring, from_key, to_key)?;
-        rewrapped += oauth::rewrap(&mut conn, key_ring, from_key, to_key)?;
-        rewrapped += oauth_revocation::rewrap(&mut conn, key_ring, from_key, to_key)?;
-        rewrapped += oidc_membership_renewal::rewrap(&mut conn, key_ring, from_key, to_key)?;
-        rewrapped += resource_attributes::rewrap(&mut conn, key_ring, from_key, to_key)?;
-        rewrapped += imported_store::rewrap(&mut conn, key_ring, from_key, to_key)?;
-        Ok(RewrapSummary {
-            from_key: from_key.to_string(),
-            to_key: to_key.to_string(),
-            rewrapped,
-            conflicts,
-        })
-    }
-}
-
-impl From<SqliteAdmissionError> for ManagedStoreError {
-    fn from(error: SqliteAdmissionError) -> Self {
-        match error {
-            SqliteAdmissionError::Unavailable(message) => Self::Unavailable(message),
-            SqliteAdmissionError::MigrationRequired => Self::MigrationRequired,
-            SqliteAdmissionError::SchemaInvalid(message) => Self::SchemaInvalid(message),
-        }
-    }
-}
-
-fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
-    let deadline = Instant::now() + MANAGED_STORE_BUSY_TIMEOUT;
-    loop {
-        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
-            Ok(()) => return conn.busy_timeout(MANAGED_STORE_BUSY_TIMEOUT),
-            Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
-                // SQLite can skip the busy handler on a lock upgrade. Retry the
-                // standalone statement after it has released its locks.
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(error);
+        // All pages belong to the same local admission. A reload or
+        // ownership change stops the job before a new page can begin.
+        let permit = self.term().admit()?;
+        permit
+            .scope(Box::pin(async move {
+                validate_safe_key_id(from_key)?;
+                validate_safe_key_id(to_key)?;
+                validate_actor(actor)?;
+                if !key_ring.has_key(from_key) {
+                    return Err(ManagedStoreError::EncryptionKeyMissing(
+                        from_key.to_string(),
+                    ));
                 }
-                std::thread::sleep(remaining.min(StdDuration::from_millis(10)));
-                conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))?;
-            }
-            Err(error) => return Err(error),
-        }
+                if !key_ring.has_key(to_key) {
+                    return Err(ManagedStoreError::EncryptionKeyMissing(to_key.to_string()));
+                }
+                // A rewrap can commit in several steps. Do not let a concurrent
+                // integrity sweep publish evidence from an intermediate key set.
+                let mut rewrap = self.binding.rewrap.lock().await;
+                self.invalidate_integrity();
+                *rewrap = true;
+                let (mut rewrapped, conflicts) =
+                    credential_rewrap::rotate(self, key_ring, from_key, to_key).await?;
+                rewrapped += identity_tokens::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += oauth::rewrap(self, key_ring, from_key, to_key).await?;
+                let (revocations, revocation_conflicts) =
+                    oauth_revocation::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += revocations;
+                rewrapped +=
+                    oidc_membership_renewal::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += resource_attributes::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += imported_store::rewrap(self, key_ring, from_key, to_key).await?;
+                *rewrap = false;
+                Ok(RewrapSummary {
+                    from_key: from_key.to_string(),
+                    to_key: to_key.to_string(),
+                    rewrapped,
+                    conflicts: conflicts + revocation_conflicts,
+                })
+            }))
+            .await
     }
 }
 
-fn admit_schema(
-    conn: &Connection,
-    catalog: ManagedStoreMigrationCatalog<'_>,
-    allow_migration: bool,
-    registry: &ConfiguredExecutionContexts,
-) -> Result<BTreeSet<String>, ManagedStoreError> {
-    sqlite_support::admit_schema(
-        conn,
-        catalog.migrations,
-        MANAGED_STORE_LABEL,
-        allow_migration,
-        registry,
-    )
-}
-
-#[cfg(test)]
-fn read_validated_ledger(
-    conn: &Connection,
-    catalog: ManagedStoreMigrationCatalog<'_>,
-) -> Result<ValidatedLedger, ManagedStoreError> {
-    sqlite_support::read_validated_ledger(conn, catalog.migrations, MANAGED_STORE_LABEL)
-}
-
-fn check_schema_ready(
-    conn: &Connection,
-    schema_version: &str,
-    latest_migration_checksum: &str,
-) -> Result<(), ManagedStoreError> {
-    if !migrations_table_exists(conn)? {
-        return Err(ManagedStoreError::MigrationRequired);
-    }
-    let migration: Option<(String, String)> = conn
-        .query_row(
-            "SELECT version, checksum FROM schema_migrations ORDER BY version DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_unavailable)?;
-    match migration {
-        Some((version, checksum))
-            if version == schema_version && checksum == latest_migration_checksum =>
-        {
-            Ok(())
-        }
-        Some(_) | None => Err(ManagedStoreError::MigrationRequired),
-    }
-}
-
-fn migrations_table_exists(conn: &Connection) -> Result<bool, ManagedStoreError> {
-    Ok(sqlite_support::migrations_table_exists(conn)?)
-}
-
-fn sqlite_object_exists(
-    conn: &Connection,
-    object_type: &str,
-    name: &str,
-) -> Result<bool, ManagedStoreError> {
-    Ok(sqlite_support::sqlite_object_exists(
-        conn,
-        object_type,
-        name,
-    )?)
-}
-
-fn validate_baseline_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    let expected = Connection::open_in_memory().map_err(sql_unavailable)?;
-    expected
-        .execute_batch(MANAGED_STORE_BASELINE_SQL)
-        .map_err(sql_unavailable)?;
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_policy_revision_ready(conn)
-}
-fn validate_principal_service_limits_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    let expected = expected_schema_connection(true, true)?;
-    for sql in [
-        OAUTH_SQL,
-        REGISTERED_RESOURCE_TYPES_SQL,
-        RESOURCE_ATTRIBUTES_SQL,
-        LOCAL_PASSWORD_FAILURES_SQL,
-        PRINCIPAL_SERVICE_LIMITS_SQL,
-    ] {
-        expected.execute_batch(sql).map_err(sql_unavailable)?;
-    }
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_secret_material_ready(conn, None)?;
-    check_policy_revision_ready(conn)
-}
-
-fn validate_resource_attributes_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    let expected = expected_schema_connection(true, true)?;
-    expected.execute_batch(OAUTH_SQL).map_err(sql_unavailable)?;
-    expected
-        .execute_batch(REGISTERED_RESOURCE_TYPES_SQL)
-        .map_err(sql_unavailable)?;
-    expected
-        .execute_batch(RESOURCE_ATTRIBUTES_SQL)
-        .map_err(sql_unavailable)?;
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_secret_material_ready(conn, None)?;
-    check_policy_revision_ready(conn)
-}
-
-fn validate_registered_resource_types_structure(
-    conn: &Connection,
-) -> Result<(), ManagedStoreError> {
-    let expected = expected_schema_connection(true, true)?;
-    expected.execute_batch(OAUTH_SQL).map_err(sql_unavailable)?;
-    expected
-        .execute_batch(REGISTERED_RESOURCE_TYPES_SQL)
-        .map_err(sql_unavailable)?;
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_secret_material_ready(conn, None)?;
-    check_policy_revision_ready(conn)
-}
-
-fn validate_oauth_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    let expected = expected_schema_connection(true, true)?;
-    expected.execute_batch(OAUTH_SQL).map_err(sql_unavailable)?;
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_secret_material_ready(conn, None)?;
-    check_policy_revision_ready(conn)
-}
-fn validate_managed_store_latest_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    validate_managed_store_structure(conn, true, true)?;
-    check_policy_revision_ready(conn)
-}
-fn validate_cloudbees_ci_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    validate_managed_store_structure(conn, true, false)?;
-    check_policy_revision_ready(conn)
-}
-fn validate_identity_tokens_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    validate_managed_store_structure(conn, false, false)?;
-    check_policy_revision_ready(conn)
-}
-
-fn check_policy_revision_ready(conn: &Connection) -> Result<(), ManagedStoreError> {
+async fn check_policy_revision_ready(conn: &Session) -> Result<(), ManagedStoreError> {
     let (row_count, minimum_id, maximum_id): (i64, Option<i64>, Option<i64>) = conn
-        .query_row(
+        .fetch_one(
             "SELECT COUNT(1), MIN(id), MAX(id) FROM policy_revisions",
-            [],
+            bind![],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
+        .await
         .map_err(sql_unavailable)?;
     if row_count != 1 || minimum_id != Some(1) || maximum_id != Some(1) {
         return Err(ManagedStoreError::SchemaInvalid(
@@ -6022,11 +5819,12 @@ fn check_policy_revision_ready(conn: &Connection) -> Result<(), ManagedStoreErro
         ));
     }
     let generation: i64 = conn
-        .query_row(
+        .fetch_one(
             "SELECT generation FROM policy_revisions WHERE id = 1",
-            [],
+            bind![],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     if generation < 0 {
         return Err(ManagedStoreError::SchemaInvalid(
@@ -6036,219 +5834,116 @@ fn check_policy_revision_ready(conn: &Connection) -> Result<(), ManagedStoreErro
     Ok(())
 }
 
-fn validate_managed_store_structure(
-    conn: &Connection,
-    include_cloudbees_ci: bool,
-    remove_shell_approval: bool,
-) -> Result<(), ManagedStoreError> {
-    let expected = expected_schema_connection(include_cloudbees_ci, remove_shell_approval)?;
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_secret_material_ready(conn, None)?;
-    Ok(())
-}
-
-fn expected_schema_connection(
-    include_cloudbees_ci: bool,
-    remove_shell_approval: bool,
-) -> Result<Connection, ManagedStoreError> {
-    let expected = Connection::open_in_memory().map_err(sql_unavailable)?;
-    expected
-        .execute_batch(MANAGED_STORE_BASELINE_SQL)
-        .map_err(sql_unavailable)?;
-    expected
-        .execute_batch(IDENTITY_TOKENS_SQL)
-        .map_err(sql_unavailable)?;
-    if include_cloudbees_ci {
-        expected
-            .execute_batch(CLOUDBEES_CI_JOB_NAMESPACE_SQL)
-            .map_err(sql_unavailable)?;
-    }
-    if remove_shell_approval {
-        expected
-            .execute_batch(REMOVE_SHELL_APPROVAL_SQL)
-            .map_err(sql_unavailable)?;
-    }
-    Ok(expected)
-}
-
-fn compare_schema(actual: &Connection, expected: &Connection) -> Result<(), ManagedStoreError> {
-    Ok(sqlite_support::compare_schema(
-        actual,
-        expected,
-        MANAGED_STORE_LABEL,
-    )?)
-}
-
-#[cfg(test)]
-fn table_info(
-    conn: &Connection,
-    table: &str,
-) -> Result<Vec<sqlite_support::ColumnInfo>, ManagedStoreError> {
-    Ok(sqlite_support::table_info(conn, table)?)
-}
-
-fn run_foreign_key_check(conn: &Connection) -> Result<(), ManagedStoreError> {
-    Ok(sqlite_support::run_foreign_key_check(
-        conn,
-        MANAGED_STORE_LABEL,
-    )?)
-}
-
-fn run_quick_check(conn: &Connection) -> Result<(), ManagedStoreError> {
-    Ok(sqlite_support::run_quick_check(conn, MANAGED_STORE_LABEL)?)
-}
-
-fn count_table(conn: &Connection, table: &str) -> Result<u64, ManagedStoreError> {
+async fn count_table(conn: &Session, table: &str) -> Result<u64, ManagedStoreError> {
     let sql = format!("SELECT COUNT(1) FROM {table}");
     let count: i64 = conn
-        .query_row(&sql, [], |row| row.get(0))
+        .fetch_one(&sql, bind![], |row| row.get(0))
+        .await
         .map_err(sql_unavailable)?;
     Ok(count as u64)
 }
 
-fn count_table_if_exists(conn: &Connection, table: &str) -> Result<u64, ManagedStoreError> {
-    if sqlite_object_exists(conn, "table", table)? {
-        count_table(conn, table)
-    } else {
-        Ok(0)
-    }
-}
-
-fn active_credential_key_ids(conn: &Connection) -> Result<Vec<String>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT DISTINCT m.key_id
+async fn active_credential_key_ids(conn: &Session) -> Result<Vec<String>, ManagedStoreError> {
+    let statement = "SELECT DISTINCT m.key_id
              FROM credential_secret_material m
              INNER JOIN credentials c ON c.credential_id = m.credential_id
              WHERE c.status = 'active'
              UNION SELECT key_id FROM principal_identity_tokens WHERE key_id IS NOT NULL
              UNION SELECT key_id FROM oauth_slots
              UNION SELECT key_id FROM oauth_revocations WHERE key_id IS NOT NULL
+             UNION SELECT COALESCE(r.key_id,p.issued_key_id)
+                   FROM oauth_refresh_permits p LEFT JOIN oauth_refresh_results r USING (attempt_id)
              UNION SELECT key_id FROM oidc_membership_renewals WHERE key_id IS NOT NULL
              UNION SELECT key_id FROM resource_secret_material
              UNION SELECT key_id FROM imported_secret_material
-             ORDER BY key_id",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
+             ORDER BY key_id";
+    let rows = conn
+        .fetch(statement, bind![], |row| row.get::<String>(0))
+        .await
         .map_err(sql_unavailable)?;
     collect_rows(rows)
 }
 
-fn check_secret_material_ready(
-    conn: &Connection,
+async fn check_secret_material_ready(
+    conn: &Session,
     key_ring: Option<&CredentialKeyRing>,
 ) -> Result<(), ManagedStoreError> {
-    let mut credentials = conn
-        .prepare(
-            "SELECT credential_id, metadata_json, secret_backend, secret_ref, material_version,
-                    profile, credential_kind
-             FROM credentials
-             WHERE status = 'active'
-             ORDER BY credential_id",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = credentials
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-            ))
-        })
-        .map_err(sql_unavailable)?;
-    for row in rows {
-        let (
-            credential_id,
-            metadata_json,
-            secret_backend,
-            secret_ref,
-            material_version,
-            profile,
-            credential_kind,
-        ) = row.map_err(sql_unavailable)?;
-        serde_json::from_str::<Value>(&metadata_json).map_err(|_| {
-            ManagedStoreError::SchemaInvalid("credential metadata is malformed".to_string())
-        })?;
-        if !is_safe_identifier(&profile) {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "credential profile is malformed".to_string(),
-            ));
-        }
-        if !matches!(credential_kind.as_str(), "basic_api_token" | "bearer_token") {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "credential kind is unsupported".to_string(),
-            ));
-        }
-        if secret_backend != SQLITE_ENCRYPTED_BACKEND {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "credential secret backend is unsupported".to_string(),
-            ));
-        }
-        validate_sqlite_secret_ref_for_schema(&secret_ref)?;
-        validate_uuid_for_schema(&material_version, "credential material version")?;
-        let material = conn
-            .query_row(
-                "SELECT credential_id, backend, key_id, secret_nonce, secret_ciphertext
-                 FROM credential_secret_material
-                 WHERE secret_ref = ?1",
-                params![secret_ref],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                        row.get::<_, Vec<u8>>(4)?,
-                    ))
-                },
+    // Page the joined rows to avoid both a round trip per credential
+    // and retaining the entire encrypted store in a single driver result.
+    let mut after: Option<String> = None;
+    loop {
+        let rows = conn
+            .records(
+                "SELECT c.credential_id,c.owner_principal_id,c.owner_kind,c.service,c.name,
+                    c.profile,c.credential_kind,c.metadata_json,c.secret_backend,c.secret_ref,
+                    c.material_version,c.status,m.secret_ciphertext,m.secret_nonce,m.key_id,
+                    m.credential_id,m.backend
+             FROM credentials c LEFT JOIN credential_secret_material m ON m.secret_ref=c.secret_ref
+             WHERE c.status='active' AND ($1 IS NULL OR c.credential_id>$1)
+             ORDER BY c.credential_id LIMIT 128",
+                bind![after],
             )
-            .optional()
-            .map_err(sql_unavailable)?;
-        let Some((material_credential_id, material_backend, key_id, nonce, ciphertext)) = material
-        else {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "credential secret material is missing".to_string(),
-            ));
-        };
-        if material_credential_id != credential_id {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "credential secret material does not match credential".to_string(),
-            ));
+            .await?;
+        let full = rows.len() == 128;
+        for record in rows {
+            let Some(material_id) = record.get::<Option<String>>(15)? else {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "credential secret material is missing".into(),
+                ));
+            };
+            let row = encrypted_credential_from_row(&record).map_err(|_| {
+                ManagedStoreError::SchemaInvalid("credential metadata is malformed".into())
+            })?;
+            if row.credential_id != material_id {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "credential secret material does not match credential".into(),
+                ));
+            }
+            if !is_safe_identifier(&row.profile) {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "credential profile is malformed".into(),
+                ));
+            }
+            if !matches!(
+                row.credential_kind.as_str(),
+                "basic_api_token" | "bearer_token"
+            ) {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "credential kind is unsupported".into(),
+                ));
+            }
+            if row.secret_backend != SQLITE_ENCRYPTED_BACKEND {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "credential secret backend is unsupported".into(),
+                ));
+            }
+            if record.get::<String>(16)? != SQLITE_ENCRYPTED_BACKEND {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "credential secret material backend is unsupported".into(),
+                ));
+            }
+            validate_sqlite_secret_ref_for_schema(&row.secret_ref)?;
+            validate_uuid_for_schema(&row.material_version, "credential material version")?;
+            validate_safe_key_id(&row.key_id)?;
+            if row.secret_nonce.len() != 12 || row.secret_ciphertext.len() < 16 {
+                return Err(ManagedStoreError::SchemaInvalid(
+                    "credential secret material is malformed".into(),
+                ));
+            }
+            if let Some(ring) = key_ring {
+                // Retained material is checked independently of expiry and
+                // the provider's currently configured profile.
+                decrypt_execution_credential(ring, &row)?;
+            }
+            after = Some(row.credential_id);
         }
-        if material_backend != SQLITE_ENCRYPTED_BACKEND {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "credential secret material backend is unsupported".to_string(),
-            ));
-        }
-        validate_safe_key_id(&key_id)?;
-        if nonce.len() != 12 || ciphertext.len() < 16 {
-            return Err(ManagedStoreError::SchemaInvalid(
-                "credential secret material is malformed".to_string(),
-            ));
-        }
-        if let Some(key_ring) = key_ring {
-            let encrypted = encrypted_credential_by_secret_ref_and_key(conn, &secret_ref, &key_id)?
-                .ok_or_else(|| {
-                    ManagedStoreError::SchemaInvalid(
-                        "credential secret material does not match credential".to_string(),
-                    )
-                })?;
-            // Readiness checks retained material integrity, independently of
-            // expiry or the provider's configured credential profile.
-            decrypt_execution_credential(key_ring, &encrypted)?;
+        if !full {
+            break;
         }
     }
 
     let invalid_material: Option<String> = conn
-        .query_row(
+        .fetch_optional(
             "SELECT m.secret_ref
              FROM credential_secret_material m
              LEFT JOIN credentials c ON c.credential_id = m.credential_id
@@ -6256,10 +5951,10 @@ fn check_secret_material_ready(
                 OR c.secret_ref <> m.secret_ref
                 OR m.backend <> 'sqlite_encrypted'
              LIMIT 1",
-            [],
+            bind![],
             |row| row.get(0),
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?;
     if invalid_material.is_some() {
         return Err(ManagedStoreError::SchemaInvalid(
@@ -6485,6 +6180,14 @@ impl std::fmt::Debug for BrokerTokenHasher {
 }
 
 impl BrokerTokenHasher {
+    fn lookup_hash(&self, raw_token: &str) -> Result<String, ManagedStoreError> {
+        // An access key is never a Broker token, whatever the table holds.
+        if has_access_key_prefix(raw_token) {
+            return Err(ManagedStoreError::BrokerTokenNotFound);
+        }
+        self.hash(raw_token)
+    }
+
     pub fn load(config: &BrokerTokensConfig) -> Result<Self, ManagedStoreError> {
         Ok(Self {
             key: Arc::new(load_base64url_32_byte_secret(
@@ -6555,6 +6258,24 @@ impl LocalPasswordHasher {
                 "local password pepper",
             )?),
         })
+    }
+
+    // A cancelled request can outlive its task on the blocking pool. Keep the
+    // permit through both hashing and the caller's transactional recheck.
+    async fn hash_in_worker(
+        &self,
+        password: &str,
+        work: &Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<String, ManagedStoreError> {
+        let work = Arc::clone(work);
+        let hasher = self.clone();
+        let password = zeroize::Zeroizing::new(password.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let _work = work;
+            hasher.hash_password(&password)
+        })
+        .await
+        .map_err(|_| ManagedStoreError::Unavailable("password hashing worker failed".into()))?
     }
 
     pub fn hash_password(&self, password: &str) -> Result<String, ManagedStoreError> {
@@ -6727,10 +6448,20 @@ impl std::str::FromStr for BrokerTokenClass {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ManagedStoreLocation {
+    Postgresql { deployment_id: Uuid },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedStoreStatus {
-    pub path: String,
+    pub location: ManagedStoreLocation,
     pub schema_version: String,
     pub schema_checksum: String,
     pub principals: u64,
@@ -7065,6 +6796,37 @@ pub struct BrokerTokenRecord {
     pub created_by: String,
 }
 
+/// Normalized stored `agent_invoke` caveats cached lazily on hot tokens
+/// (bounded by wire size) so warm admission and policy checks avoid repeating
+/// JSON deserialization and canonicalization.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedTokenCaveats {
+    pub(crate) normalized_scopes: Value,
+    pub(crate) caveats: Arc<AgentInvokeTokenCaveats>,
+}
+
+/// Sampled with the exact effective groups used to admit the request.
+#[derive(Debug)]
+pub(crate) struct SnapshotEvidence {
+    application_id: Option<String>,
+    view_generation: u64,
+    read_at: DateTime<Utc>,
+    membership_until: Option<DateTime<Utc>>,
+    cached_caveats: Option<CachedTokenCaveats>,
+}
+
+/// Preserve the snapshot's time floor even if the wall clock stepped back
+/// before admission. The operation keeps this evidence across later refreshes.
+pub(crate) struct SnapshotAdmission {
+    pub(crate) application_id: Option<String>,
+    pub(crate) view_generation: u64,
+    pub(crate) hash: String,
+    pub(crate) read_at: DateTime<Utc>,
+    pub(crate) membership_until: Option<DateTime<Utc>>,
+    pub(crate) cached_caveats: Option<CachedTokenCaveats>,
+    pub(crate) age: crate::postgresql::ownership::Elapsed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerTokenIdentity {
     pub principal_id: String,
@@ -7126,7 +6888,7 @@ pub struct AuthenticatedLocalPassword {
 pub struct LocalPasswordAttempt {
     request: LocalPasswordVerifyRequest,
     candidate: Option<LocalPasswordCandidate>,
-    _work: tokio::sync::OwnedSemaphorePermit,
+    _work: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
 pub enum PrincipalMicrosoftCreation<'a> {
@@ -7393,6 +7155,13 @@ pub enum OidcCompletionOutcome {
     Superseded,
 }
 
+// Most completed denials must persist their subject watermark. A caller
+// awaiting directory data must be able to repeat the same validated flow.
+enum OidcLoginWrite {
+    Commit(OidcCompletionOutcome),
+    Rollback(OidcCompletionOutcome),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveMembershipRecord {
@@ -7526,6 +7295,17 @@ pub struct RewrapSummary {
     pub conflicts: u64,
 }
 
+enum CredentialLookup<'a> {
+    Discovery(Option<&'a crate::imports::ImportedCredentialRequirement>),
+    Execution(Option<&'a crate::imports::ImportedCredentialRequirement>),
+}
+
+fn imported_contract_mismatch() -> ManagedStoreError {
+    ManagedStoreError::CredentialInvalid(
+        "imported credential contract is required exactly for imported connections".into(),
+    )
+}
+
 /// Private execution fence; contains identifiers only and exposes no material.
 #[derive(Clone)]
 pub(crate) struct CredentialMaterialFence {
@@ -7539,12 +7319,16 @@ pub(crate) struct CredentialMaterialFence {
 }
 impl CredentialMaterialFence {
     pub(crate) fn validate_current(&self) -> Result<(), ManagedStoreError> {
+        self.validate_current_at(Utc::now())
+    }
+
+    pub(crate) fn validate_current_at(&self, now: DateTime<Utc>) -> Result<(), ManagedStoreError> {
         if self.current.load(Ordering::Acquire) != MATERIAL_CURRENT {
             return Err(ManagedStoreError::CredentialInvalid(
                 "selected credential material is no longer available".into(),
             ));
         }
-        if self.expires_at.is_some_and(|expires| expires <= Utc::now()) {
+        if self.expires_at.is_some_and(|expires| expires <= now) {
             return Err(ManagedStoreError::CredentialExpired);
         }
         Ok(())
@@ -8021,7 +7805,7 @@ fn validate_local_password_verify_request(
     Ok(())
 }
 
-fn validate_browser_session_issue_request(
+async fn validate_browser_session_issue_request(
     request: &BrowserSessionIssueRequest,
 ) -> Result<(), ManagedStoreError> {
     validate_principal_id(&request.principal_id)?;
@@ -8508,50 +8292,40 @@ fn command_credential_from_secret(
     }
 }
 
-/// One query for list summaries, or a bounded query for a single principal.
-/// Only enrollment state is projected; no credential material is selected.
-fn sign_in_methods_by_principal(
-    conn: &Connection,
-    principal_id: Option<&str>,
-) -> Result<BTreeMap<String, SignInMethods>, ManagedStoreError> {
-    let sql = if principal_id.is_some() {
-        "SELECT principal_id, method, status FROM principal_login_methods
-         WHERE principal_id = ?1
-           AND (method = 'local_password' OR (method = 'oidc' AND external_provider = 'microsoft'))"
-    } else {
-        "SELECT principal_id, method, status FROM principal_login_methods
-         WHERE method = 'local_password' OR (method = 'oidc' AND external_provider = 'microsoft')"
-    };
-    let mut statement = conn.prepare(sql).map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(principal_id), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(sql_unavailable)?;
-    let mut result = BTreeMap::<String, SignInMethods>::new();
+fn sign_in_status(status: Option<&str>) -> Result<SignInMethodStatus, ManagedStoreError> {
+    match status {
+        None => Ok(SignInMethodStatus::Absent),
+        Some("active") => Ok(SignInMethodStatus::Active),
+        Some("disabled") => Ok(SignInMethodStatus::Disabled),
+        Some(_) => Err(ManagedStoreError::SchemaInvalid(
+            "invalid login method status".into(),
+        )),
+    }
+}
+
+/// Select enrollment status only. No credential material is needed.
+async fn sign_in_methods_by_principal(
+    conn: &Session,
+    principal_id: &str,
+) -> Result<SignInMethods, ManagedStoreError> {
+    let rows = conn
+        .records(
+            "SELECT method, status FROM principal_login_methods
+             WHERE principal_id = $1
+               AND (method = 'local_password' OR (method = 'oidc' AND external_provider = 'microsoft'))",
+            bind![principal_id],
+        )
+        .await?;
+    let mut summary = SignInMethods::default();
     for row in rows {
-        let (principal, method, status) = row.map_err(sql_unavailable)?;
-        let status = match status.as_str() {
-            "active" => SignInMethodStatus::Active,
-            "disabled" => SignInMethodStatus::Disabled,
-            _ => {
-                return Err(ManagedStoreError::SchemaInvalid(
-                    "invalid login method status".into(),
-                ));
-            }
-        };
-        let summary = result.entry(principal).or_default();
-        if method == "local_password" {
+        let status = sign_in_status(Some(&row.get::<String>(1)?))?;
+        if row.get::<String>(0)? == "local_password" {
             summary.local_password = status;
         } else {
             summary.microsoft = status;
         }
     }
-    Ok(result)
+    Ok(summary)
 }
 
 fn validate_local_password_write(
@@ -8568,8 +8342,8 @@ fn validate_local_password_write(
 }
 
 /// Caller holds an immediate transaction and has checked the operation's state.
-fn write_local_password_tx(
-    tx: &rusqlite::Transaction<'_>,
+async fn write_local_password_tx(
+    tx: &Session,
     request: &LocalPasswordWriteRequest,
     password_hash: &str,
     existing: Option<&LoginMethodRecord>,
@@ -8580,10 +8354,10 @@ fn write_local_password_tx(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     if existing.is_some() {
         tx.execute(
-            "UPDATE principal_login_methods SET status = 'active', password_hash_phc = ?2,
-             password_set_at = ?3, must_change_password = ?4, updated_at = ?3, updated_by = ?5
-             WHERE login_method_id = ?1",
-            params![
+            "UPDATE principal_login_methods SET status = 'active', password_hash_phc = $2,
+             password_set_at = $3, must_change_password = $4, updated_at = $3, updated_by = $5
+             WHERE login_method_id = $1",
+            bind![
                 method_id,
                 password_hash,
                 now,
@@ -8591,6 +8365,7 @@ fn write_local_password_tx(
                 request.actor
             ],
         )
+        .await
         .map_err(sql_unavailable)?;
     } else {
         tx.execute(
@@ -8598,8 +8373,8 @@ fn write_local_password_tx(
              (login_method_id, principal_id, method, external_provider, external_subject,
               status, password_hash_phc, password_set_at, must_change_password, created_at,
               updated_at, created_by, updated_by)
-             VALUES (?1, ?2, 'local_password', NULL, NULL, 'active', ?3, ?4, ?5, ?4, ?4, ?6, ?6)",
-            params![
+             VALUES ($1, $2, 'local_password', NULL, NULL, 'active', $3, $4, $5, $4, $4, $6, $6)",
+            bind![
                 method_id,
                 request.principal_id,
                 password_hash,
@@ -8608,17 +8383,19 @@ fn write_local_password_tx(
                 request.actor
             ],
         )
+        .await
         .map_err(sql_unavailable)?;
     }
-    local_password_failures::clear_principal(tx, &request.principal_id)?;
+    local_password_failures::clear_principal(tx, &request.principal_id).await?;
     revoke_browser_sessions_tx(
         tx,
         &request.principal_id,
         Some("local_password"),
         &request.actor,
         &now,
-    )?;
-    login_method_by_id(tx, &method_id)
+    )
+    .await?;
+    login_method_by_id(tx, &method_id).await
 }
 
 /// Account fields needed to resolve an existing token. Issuance policy,
@@ -8630,24 +8407,17 @@ struct TokenPrincipal {
 }
 
 fn active_token_principal(
-    conn: &Connection,
-    principal_id: &str,
+    kind: String,
+    status: String,
+    role: String,
+    self_service_enabled: i64,
 ) -> Result<TokenPrincipal, ManagedStoreError> {
-    let (kind, status, role, self_service_enabled): (String, String, String, i64) = conn
-        .query_row(
-            "SELECT kind, status, role, self_service_enabled FROM principals WHERE principal_id = ?1",
-            [principal_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(sql_unavailable)?
-        .ok_or(ManagedStoreError::PrincipalNotFound)?;
     if status != "active" {
         return Err(ManagedStoreError::PrincipalDisabled);
     }
     let invalid = || ManagedStoreError::SchemaInvalid("invalid token principal access".into());
     let role = role.parse().map_err(|_| invalid())?;
-    // SQLite's bool conversion would grant self-service for any nonzero integer.
+    // Reject invalid flag values instead of treating any nonzero integer as true.
     let self_service_enabled = match self_service_enabled {
         0 => false,
         1 => true,
@@ -8661,72 +8431,64 @@ fn active_token_principal(
     })
 }
 
-fn principal_by_id(
+async fn principal_by_id(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     principal_id: &str,
 ) -> Result<PrincipalRecord, ManagedStoreError> {
-    let mut principal = principal_by_id_without_groups(conn, principal_id)?;
+    let mut principal = principal_by_id_without_groups(conn, principal_id).await?;
     let membership =
-        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())?;
+        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())
+            .await?;
     principal.groups = membership.groups;
     Ok(principal)
 }
 
-fn principal_by_id_without_groups(
-    conn: &Connection,
+async fn principal_by_id_without_groups(
+    conn: &Session,
     principal_id: &str,
 ) -> Result<PrincipalRecord, ManagedStoreError> {
     // The configured mode and child contexts must come from one read snapshot.
-    if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;
-        let principal = principal_by_id_without_groups(&tx, principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        return Ok(principal);
-    }
     let mut principal = conn
-        .query_row(
+        .fetch_optional(
             "SELECT principal_id, kind, display_name, email, external_subject, status,
                 created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance
          FROM principals
-         WHERE principal_id = ?1",
-            params![principal_id],
+         WHERE principal_id = $1",
+            bind![principal_id],
             principal_from_row,
-        )
-        .optional()
+        ).await
         .map_err(sql_unavailable)?
         .ok_or(ManagedStoreError::PrincipalNotFound)?;
-    hydrate_principal_issuance(conn, &mut principal)?;
-    principal.sign_in_methods = sign_in_methods_by_principal(conn, Some(principal_id))?
-        .remove(principal_id)
-        .unwrap_or_default();
-    principal.microsoft_enrollment = microsoft_enrollments::read(conn, principal_id)?;
+    hydrate_principal_issuance(conn, &mut principal).await?;
+    principal.sign_in_methods = sign_in_methods_by_principal(conn, principal_id).await?;
+    principal.microsoft_enrollment = microsoft_enrollments::read(conn, principal_id).await?;
     Ok(principal)
 }
 
-fn hydrate_principal_issuance(
-    conn: &Connection,
+async fn hydrate_principal_issuance(
+    conn: &Session,
     principal: &mut PrincipalRecord,
 ) -> Result<(), ManagedStoreError> {
     principal.agent_token_issuance = PrincipalAgentTokenIssuanceSetting::new(
         principal.agent_token_issuance.mode,
-        agent_token_issuance::load_contexts(conn, true, &principal.principal_id)?,
+        agent_token_issuance::load_contexts(conn, true, &principal.principal_id).await?,
     )
     .map_err(|_| agent_token_issuance::invalid_stored_policy())?;
     Ok(())
 }
-fn hydrate_group_issuance(
-    conn: &Connection,
+async fn hydrate_group_issuance(
+    conn: &Session,
     group: &mut GroupRecord,
 ) -> Result<(), ManagedStoreError> {
     group.agent_token_issuance = GroupAgentTokenIssuanceSetting::new(
         group.agent_token_issuance.mode,
-        agent_token_issuance::load_contexts(conn, false, &group.group_id)?,
+        agent_token_issuance::load_contexts(conn, false, &group.group_id).await?,
     )
     .map_err(|_| agent_token_issuance::invalid_stored_policy())?;
     Ok(())
 }
-fn principal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRecord> {
+fn principal_from_row(row: &Record) -> Decoded<PrincipalRecord> {
     Ok(PrincipalRecord {
         sign_in_methods: SignInMethods::default(),
         microsoft_enrollment: None,
@@ -8737,14 +8499,16 @@ fn principal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalReco
         external_subject: row.get(4)?,
         status: row.get(5)?,
         groups: Vec::new(),
-        role: row.get::<_, String>(10)?.parse().map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(10, Type::Text, Box::new(error))
-        })?,
+        role: row
+            .get::<String>(10)?
+            .parse()
+            .map_err(|_| DriverError::failed())?,
         self_service_enabled: row.get(11)?,
         agent_token_issuance: PrincipalAgentTokenIssuanceSetting {
-            mode: row.get::<_, String>(12)?.parse().map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(12, Type::Text, Box::new(error))
-            })?,
+            mode: row
+                .get::<String>(12)?
+                .parse()
+                .map_err(|_| DriverError::failed())?,
             allowed_execution_contexts: Vec::new(),
         },
         created_at: row.get(6)?,
@@ -8754,16 +8518,16 @@ fn principal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalReco
     })
 }
 
-fn policy_revision(conn: &Connection) -> Result<ManagedPolicyRevision, ManagedStoreError> {
+async fn policy_revision(conn: &Session) -> Result<ManagedPolicyRevision, ManagedStoreError> {
     let revision: Option<(i64, String, String)> = conn
-        .query_row(
+        .fetch_optional(
             "SELECT generation, updated_at, updated_by
              FROM policy_revisions
              WHERE id = 1",
-            [],
+            bind![],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?;
     let Some((generation, updated_at, updated_by)) = revision else {
         return Err(ManagedStoreError::SchemaInvalid(
@@ -8780,110 +8544,125 @@ fn policy_revision(conn: &Connection) -> Result<ManagedPolicyRevision, ManagedSt
     })
 }
 
-/// Load current active policy rows without taking the managed-store mutex again.
-pub(crate) fn active_policy_grants_at_conn(
-    conn: &Connection,
+/// Load active policy rows in the caller's transaction.
+pub(crate) async fn active_policy_grants_at_conn(
+    conn: &Session,
 ) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
-    policy_grants(conn, Some("active"))
+    policy_grants(conn, Some("active")).await
 }
 
-fn policy_grants(
-    conn: &Connection,
+// Ordered child projections keep all grants in one server exchange.
+// Joining both child tables directly would multiply subjects by contexts.
+const POLICY_GRANT_PROJECTION: &str = "SELECT g.grant_id, g.grant_order, g.service, g.actions_json,
+            g.resources_json, g.credential_mode, g.priority, g.status, g.description,
+            g.version, g.created_at, g.created_by, g.updated_at, g.updated_by,
+            g.disabled_at, g.deleted_at,
+            ARRAY(SELECT subject FROM policy_grant_subjects WHERE grant_id=g.grant_id
+                  ORDER BY subject_order),
+            ARRAY(SELECT execution_context FROM policy_grant_contexts WHERE grant_id=g.grant_id
+                  ORDER BY context_order),
+            ARRAY(SELECT context_order FROM policy_grant_contexts WHERE grant_id=g.grant_id
+                  ORDER BY context_order)
+     FROM policy_grants g";
+
+async fn policy_grants(
+    conn: &Session,
     status: Option<&str>,
 ) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
-    let rows = match status {
-        Some(status) => {
-            let mut statement = conn
-                .prepare(
-                    "SELECT grant_id, grant_order, service, actions_json,
-                            resources_json, credential_mode, priority, status, description,
-                            version, created_at, created_by, updated_at, updated_by,
-                            disabled_at, deleted_at
-                     FROM policy_grants
-                     WHERE status = ?1
-                     ORDER BY grant_order",
-                )
-                .map_err(sql_unavailable)?;
-            let rows = statement
-                .query_map(params![status], policy_grant_row_from_row)
-                .map_err(sql_unavailable)?;
-            collect_rows(rows)?
-        }
-        None => {
-            let mut statement = conn
-                .prepare(
-                    "SELECT grant_id, grant_order, service, actions_json,
-                            resources_json, credential_mode, priority, status, description,
-                            version, created_at, created_by, updated_at, updated_by,
-                            disabled_at, deleted_at
-                     FROM policy_grants
-                     ORDER BY grant_order",
-                )
-                .map_err(sql_unavailable)?;
-            let rows = statement
-                .query_map([], policy_grant_row_from_row)
-                .map_err(sql_unavailable)?;
-            collect_rows(rows)?
-        }
-    };
-    rows.into_iter()
-        .map(|row| policy_grant_from_row(conn, row))
+    let statement =
+        format!("{POLICY_GRANT_PROJECTION} WHERE $1 IS NULL OR g.status=$1 ORDER BY g.grant_order");
+    conn.records(&statement, bind![status])
+        .await?
+        .iter()
+        .map(policy_grant_from_row)
         .collect()
 }
 
-fn policy_subject_catalog(
-    conn: &Connection,
+async fn policy_subject_catalog(
+    conn: &Session,
 ) -> Result<ManagedPolicySubjectCatalog, ManagedStoreError> {
     let principals = {
-        let mut statement = conn
-            .prepare("SELECT principal_id FROM principals ORDER BY principal_id")
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
+        let statement = "SELECT principal_id FROM principals ORDER BY principal_id";
+        let rows = conn
+            .fetch(statement, bind![], |row| row.get::<String>(0))
+            .await
             .map_err(sql_unavailable)?;
         collect_rows(rows)?.into_iter().collect()
     };
     let groups = {
-        let mut statement = conn
-            .prepare("SELECT group_id FROM groups ORDER BY group_id")
-            .map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
+        let statement = "SELECT group_id FROM groups ORDER BY group_id";
+        let rows = conn
+            .fetch(statement, bind![], |row| row.get::<String>(0))
+            .await
             .map_err(sql_unavailable)?;
         collect_rows(rows)?.into_iter().collect()
     };
     Ok(ManagedPolicySubjectCatalog { principals, groups })
 }
 
-struct ManagedPolicyGrantRow {
-    grant_id: String,
-    grant_order: i64,
-    service: String,
-    actions_json: String,
-    resources_json: String,
-    credential_mode: String,
-    priority: Option<i32>,
-    status: String,
-    description: Option<String>,
-    version: i64,
-    created_at: String,
-    created_by: String,
-    updated_at: String,
-    updated_by: String,
-    disabled_at: Option<String>,
-    deleted_at: Option<String>,
+async fn policy_grant_by_id(
+    conn: &Session,
+    grant_id: &str,
+) -> Result<ManagedPolicyGrantRecord, ManagedStoreError> {
+    let statement = format!("{POLICY_GRANT_PROJECTION} WHERE g.grant_id=$1");
+    let rows = conn.records(&statement, bind![grant_id]).await?;
+    policy_grant_from_row(rows.first().ok_or(ManagedStoreError::PolicyGrantNotFound)?)
 }
 
-fn policy_grant_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedPolicyGrantRow> {
-    Ok(ManagedPolicyGrantRow {
-        grant_id: row.get(0)?,
+fn policy_grant_from_row(row: &Record) -> Result<ManagedPolicyGrantRecord, ManagedStoreError> {
+    let grant_id: String = row.get(0)?;
+    let status: String = row.get(7)?;
+    let subjects: Vec<String> = row.get(16)?;
+    let execution_contexts: Vec<String> = row.get(17)?;
+    let orders: Vec<i64> = row.get(18)?;
+    if subjects.is_empty() && status == "active" {
+        return Err(ManagedStoreError::SchemaInvalid(format!(
+            "active policy grant {grant_id} has no subjects"
+        )));
+    }
+    if execution_contexts.is_empty() {
+        return Err(ManagedStoreError::SchemaInvalid(format!(
+            "policy grant {grant_id} has no execution contexts"
+        )));
+    }
+    if execution_contexts.len() > EXECUTION_CONTEXT_MAX_VALUES {
+        return Err(ManagedStoreError::SchemaInvalid(format!(
+            "policy grant {grant_id} has too many execution contexts"
+        )));
+    }
+    if orders.len() != execution_contexts.len()
+        || orders
+            .iter()
+            .enumerate()
+            .any(|(i, order)| usize::try_from(*order) != Ok(i))
+        || execution_contexts
+            .iter()
+            .any(|v| !is_valid_execution_context_value(v))
+    {
+        return Err(ManagedStoreError::SchemaInvalid(format!(
+            "policy grant {grant_id} execution contexts are malformed"
+        )));
+    }
+    let actions = serde_json::from_str(&row.get::<String>(3)?).map_err(|_| {
+        ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
+    })?;
+    let crate::ObjectOnly(resources) =
+        serde_json::from_str(&row.get::<String>(4)?).map_err(|_| {
+            ManagedStoreError::SchemaInvalid(
+                "policy grant resource scopes are malformed".to_string(),
+            )
+        })?;
+    Ok(ManagedPolicyGrantRecord {
+        grant_id,
+        subjects,
+        execution_contexts,
         grant_order: row.get(1)?,
         service: row.get(2)?,
-        actions_json: row.get(3)?,
-        resources_json: row.get(4)?,
+        actions,
+        resources,
         credential_mode: row.get(5)?,
         priority: row.get(6)?,
-        status: row.get(7)?,
+        status,
         description: row.get(8)?,
         version: row.get(9)?,
         created_at: row.get(10)?,
@@ -8895,149 +8674,25 @@ fn policy_grant_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Manage
     })
 }
 
-fn policy_grant_from_row(
-    conn: &Connection,
-    row: ManagedPolicyGrantRow,
-) -> Result<ManagedPolicyGrantRecord, ManagedStoreError> {
-    let subjects = policy_grant_subjects(conn, &row.grant_id, &row.status)?;
-    let execution_contexts = policy_grant_contexts(conn, &row.grant_id)?;
-    let actions = serde_json::from_str(&row.actions_json).map_err(|_| {
-        ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
-    })?;
-    let crate::ObjectOnly(resources) = serde_json::from_str(&row.resources_json).map_err(|_| {
-        ManagedStoreError::SchemaInvalid("policy grant resource scopes are malformed".to_string())
-    })?;
-    Ok(ManagedPolicyGrantRecord {
-        grant_id: row.grant_id,
-        grant_order: row.grant_order,
-        subjects,
-        execution_contexts,
-        service: row.service,
-        actions,
-        resources,
-        credential_mode: row.credential_mode,
-        priority: row.priority,
-        status: row.status,
-        description: row.description,
-        version: row.version,
-        created_at: row.created_at,
-        created_by: row.created_by,
-        updated_at: row.updated_at,
-        updated_by: row.updated_by,
-        disabled_at: row.disabled_at,
-        deleted_at: row.deleted_at,
-    })
-}
-
-fn policy_grant_by_id(
-    conn: &Connection,
-    grant_id: &str,
-) -> Result<ManagedPolicyGrantRecord, ManagedStoreError> {
-    let row = conn
-        .query_row(
-            "SELECT grant_id, grant_order, service, actions_json,
-                    resources_json, credential_mode, priority, status, description,
-                    version, created_at, created_by, updated_at, updated_by,
-                    disabled_at, deleted_at
-             FROM policy_grants
-             WHERE grant_id = ?1",
-            params![grant_id],
-            policy_grant_row_from_row,
-        )
-        .optional()
-        .map_err(sql_unavailable)?
-        .ok_or(ManagedStoreError::PolicyGrantNotFound)?;
-    policy_grant_from_row(conn, row)
-}
-
-fn policy_grant_subjects(
-    conn: &Connection,
-    grant_id: &str,
-    grant_status: &str,
-) -> Result<Vec<String>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT subject
-             FROM policy_grant_subjects
-             WHERE grant_id = ?1
-             ORDER BY subject_order",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map(params![grant_id], |row| row.get::<_, String>(0))
-        .map_err(sql_unavailable)?;
-    let subjects = collect_rows(rows)?;
-    if subjects.is_empty() && grant_status == "active" {
-        return Err(ManagedStoreError::SchemaInvalid(format!(
-            "active policy grant {grant_id} has no subjects"
-        )));
-    }
-    Ok(subjects)
-}
-
-fn policy_grant_contexts(
-    conn: &Connection,
-    grant_id: &str,
-) -> Result<Vec<String>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT execution_context, context_order
-             FROM policy_grant_contexts
-             WHERE grant_id = ?1
-             ORDER BY context_order",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map(params![grant_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
-        .map_err(sql_unavailable)?;
-    let rows = collect_rows(rows)?;
-    if rows.is_empty() {
-        return Err(ManagedStoreError::SchemaInvalid(format!(
-            "policy grant {grant_id} has no execution contexts"
-        )));
-    }
-    if rows.len() > EXECUTION_CONTEXT_MAX_VALUES {
-        return Err(ManagedStoreError::SchemaInvalid(format!(
-            "policy grant {grant_id} has too many execution contexts"
-        )));
-    }
-    let mut execution_contexts = Vec::with_capacity(rows.len());
-    for (index, (execution_context, context_order)) in rows.into_iter().enumerate() {
-        let expected_order = i64::try_from(index).map_err(|_| {
-            ManagedStoreError::SchemaInvalid(
-                "policy grant execution context order overflow".to_string(),
-            )
-        })?;
-        if context_order != expected_order || !is_valid_execution_context_value(&execution_context)
-        {
-            return Err(ManagedStoreError::SchemaInvalid(format!(
-                "policy grant {grant_id} execution contexts are malformed"
-            )));
-        }
-        execution_contexts.push(execution_context);
-    }
-    Ok(execution_contexts)
-}
-
-fn policy_grant_exists(conn: &Connection, grant_id: &str) -> Result<bool, ManagedStoreError> {
+async fn policy_grant_exists(conn: &Session, grant_id: &str) -> Result<bool, ManagedStoreError> {
     let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(1) FROM policy_grants WHERE grant_id = ?1",
-            params![grant_id],
+        .fetch_one(
+            "SELECT COUNT(1) FROM policy_grants WHERE grant_id = $1",
+            bind![grant_id],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     Ok(count > 0)
 }
 
-fn next_policy_grant_order(conn: &Connection) -> Result<i64, ManagedStoreError> {
-    conn.query_row(
+async fn next_policy_grant_order(conn: &Session) -> Result<i64, ManagedStoreError> {
+    conn.fetch_one(
         "SELECT COALESCE(MAX(grant_order), -1) + 1 FROM policy_grants",
-        [],
+        bind![],
         |row| row.get(0),
     )
+    .await
     .map_err(sql_unavailable)
 }
 
@@ -9066,12 +8721,12 @@ fn ensure_policy_grant_version(
     Ok(())
 }
 
-fn active_policy_grants_with_replacement(
-    conn: &Connection,
+async fn active_policy_grants_with_replacement(
+    conn: &Session,
     replacement: Option<ManagedPolicyGrantRecord>,
     remove_grant_id: Option<&str>,
 ) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
-    let mut grants = policy_grants(conn, Some("active"))?;
+    let mut grants = policy_grants(conn, Some("active")).await?;
     if let Some(remove_grant_id) = remove_grant_id {
         grants.retain(|grant| grant.grant_id != remove_grant_id);
     }
@@ -9089,8 +8744,8 @@ fn policy_grant_json<T: Serialize>(value: &T, label: &str) -> Result<String, Man
     serde_json::to_string(value).map_err(|_| input_invalid(format!("{label} is not serializable")))
 }
 
-fn insert_policy_grant(
-    conn: &Connection,
+async fn insert_policy_grant(
+    conn: &Session,
     grant: &ManagedPolicyGrantRecord,
 ) -> Result<(), ManagedStoreError> {
     let actions_json = policy_grant_json(&grant.actions, "actions")?;
@@ -9100,8 +8755,8 @@ fn insert_policy_grant(
          (grant_id, grant_order, service, actions_json, resources_json,
           credential_mode, priority, status, description, version, created_at, created_by,
           updated_at, updated_by, disabled_at, deleted_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        params![
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+        bind![
             grant.grant_id,
             grant.grant_order,
             grant.service,
@@ -9120,14 +8775,15 @@ fn insert_policy_grant(
             grant.deleted_at,
         ],
     )
+    .await
     .map_err(sql_unavailable)?;
-    insert_policy_grant_subjects(conn, grant)?;
-    insert_policy_grant_contexts(conn, grant)?;
+    insert_policy_grant_subjects(conn, grant).await?;
+    insert_policy_grant_contexts(conn, grant).await?;
     Ok(())
 }
 
-fn insert_policy_grant_subjects(
-    conn: &Connection,
+async fn insert_policy_grant_subjects(
+    conn: &Session,
     grant: &ManagedPolicyGrantRecord,
 ) -> Result<(), ManagedStoreError> {
     for (index, subject) in grant.subjects.iter().enumerate() {
@@ -9136,16 +8792,17 @@ fn insert_policy_grant_subjects(
         })?;
         conn.execute(
             "INSERT INTO policy_grant_subjects (grant_id, subject, subject_order)
-             VALUES (?1, ?2, ?3)",
-            params![grant.grant_id, subject, subject_order],
+             VALUES ($1, $2, $3)",
+            bind![grant.grant_id, subject, subject_order],
         )
+        .await
         .map_err(sql_unavailable)?;
     }
     Ok(())
 }
 
-fn insert_policy_grant_contexts(
-    conn: &Connection,
+async fn insert_policy_grant_contexts(
+    conn: &Session,
     grant: &ManagedPolicyGrantRecord,
 ) -> Result<(), ManagedStoreError> {
     for (index, execution_context) in grant.execution_contexts.iter().enumerate() {
@@ -9157,16 +8814,17 @@ fn insert_policy_grant_contexts(
         conn.execute(
             "INSERT INTO policy_grant_contexts
              (grant_id, execution_context, context_order)
-             VALUES (?1, ?2, ?3)",
-            params![grant.grant_id, execution_context, context_order],
+             VALUES ($1, $2, $3)",
+            bind![grant.grant_id, execution_context, context_order],
         )
+        .await
         .map_err(sql_unavailable)?;
     }
     Ok(())
 }
 
-fn update_policy_grant_record(
-    conn: &Connection,
+async fn update_policy_grant_record(
+    conn: &Session,
     grant: &ManagedPolicyGrantRecord,
 ) -> Result<(), ManagedStoreError> {
     let actions_json = policy_grant_json(&grant.actions, "actions")?;
@@ -9174,20 +8832,20 @@ fn update_policy_grant_record(
     let updated = conn
         .execute(
             "UPDATE policy_grants
-             SET service = ?2,
-                 actions_json = ?3,
-                 resources_json = ?4,
-                 credential_mode = ?5,
-                 priority = ?6,
-                 status = ?7,
-                 description = ?8,
-                 version = ?9,
-                 updated_at = ?10,
-                 updated_by = ?11,
-                 disabled_at = ?12,
-                 deleted_at = ?13
-             WHERE grant_id = ?1",
-            params![
+             SET service = $2,
+                 actions_json = $3,
+                 resources_json = $4,
+                 credential_mode = $5,
+                 priority = $6,
+                 status = $7,
+                 description = $8,
+                 version = $9,
+                 updated_at = $10,
+                 updated_by = $11,
+                 disabled_at = $12,
+                 deleted_at = $13
+             WHERE grant_id = $1",
+            bind![
                 grant.grant_id,
                 grant.service,
                 actions_json,
@@ -9203,27 +8861,30 @@ fn update_policy_grant_record(
                 grant.deleted_at,
             ],
         )
+        .await
         .map_err(sql_unavailable)?;
     if updated == 0 {
         return Err(ManagedStoreError::VersionConflict);
     }
     conn.execute(
-        "DELETE FROM policy_grant_subjects WHERE grant_id = ?1",
-        params![grant.grant_id],
+        "DELETE FROM policy_grant_subjects WHERE grant_id = $1",
+        bind![grant.grant_id],
     )
+    .await
     .map_err(sql_unavailable)?;
-    insert_policy_grant_subjects(conn, grant)?;
+    insert_policy_grant_subjects(conn, grant).await?;
     conn.execute(
-        "DELETE FROM policy_grant_contexts WHERE grant_id = ?1",
-        params![grant.grant_id],
+        "DELETE FROM policy_grant_contexts WHERE grant_id = $1",
+        bind![grant.grant_id],
     )
+    .await
     .map_err(sql_unavailable)?;
-    insert_policy_grant_contexts(conn, grant)?;
+    insert_policy_grant_contexts(conn, grant).await?;
     Ok(())
 }
 
-fn update_policy_revision(
-    conn: &Connection,
+async fn update_policy_revision(
+    conn: &Session,
     revision: &ManagedPolicyRevision,
 ) -> Result<(), ManagedStoreError> {
     let generation = i64::try_from(revision.generation).map_err(|_| {
@@ -9232,10 +8893,11 @@ fn update_policy_revision(
     let updated = conn
         .execute(
             "UPDATE policy_revisions
-             SET generation = ?1, updated_at = ?2, updated_by = ?3
+             SET generation = $1, updated_at = $2, updated_by = $3
              WHERE id = 1",
-            params![generation, revision.updated_at, revision.updated_by],
+            bind![generation, revision.updated_at, revision.updated_by],
         )
+        .await
         .map_err(sql_unavailable)?;
     if updated != 1 {
         return Err(ManagedStoreError::SchemaInvalid(
@@ -9245,8 +8907,8 @@ fn update_policy_revision(
     Ok(())
 }
 
-fn finalize_policy_mutation<F, P>(
-    tx: rusqlite::Transaction<'_>,
+async fn finalize_policy_mutation<F, P>(
+    tx: &Session,
     previous_revision: ManagedPolicyRevision,
     revision: ManagedPolicyRevision,
     active_grants: Vec<ManagedPolicyGrantRecord>,
@@ -9261,21 +8923,20 @@ where
         &ManagedPolicySubjectCatalog,
         &ManagedResourceCatalog,
     ) -> Result<(), ManagedStoreError>,
-    P: FnOnce(
-        &Connection,
+    P: AsyncFnOnce(
+        &Session,
         &ManagedPolicyRevision,
     ) -> Result<ManagedPolicyGrantRecord, ManagedStoreError>,
 {
-    let subjects = policy_subject_catalog(&tx)?;
-    let catalog = resource_catalog(&tx)?;
+    let subjects = policy_subject_catalog(tx).await?;
+    let catalog = resource_catalog(tx).await?;
     validate_grant_resource_references(&active_grants, &catalog)?;
     validate_candidate(&active_grants, &revision, &subjects, &catalog)?;
     if let Some(grant) = inactive_validation_grant.as_ref() {
         validate_grant_resource_references(std::slice::from_ref(grant), &catalog)?;
         validate_candidate(std::slice::from_ref(grant), &revision, &subjects, &catalog)?;
     }
-    let grant = persist(&tx, &revision)?;
-    tx.commit().map_err(sql_unavailable)?;
+    let grant = persist(tx, &revision).await?;
     Ok(ManagedPolicyMutationResult {
         catalog,
         previous_revision,
@@ -9288,10 +8949,26 @@ where
 /// A transferred observation can confer ordinary access only until its
 /// first deadline. Only a current Graph confirmation qualifies for keys.
 fn microsoft_contributions(directory_on: bool) -> String {
+    microsoft_contribution_rows(MembershipRead::Live { directory_on })
+}
+
+enum MembershipRead {
+    Live { directory_on: bool },
+    Preload,
+}
+
+/// A standby loads the same eligible sources before the runtime is active.
+/// Defer the directory setting and the time comparison to each snapshot hit.
+/// Retain the live query's distinction between no deadline and no evidence.
+fn microsoft_contribution_rows(read: MembershipRead) -> String {
+    let (directory_on, directory_enabled, unexpired) = match read {
+        MembershipRead::Live { directory_on } => (directory_on, "$2 = 1", "> $1"),
+        MembershipRead::Preload => (true, "TRUE", "IS NOT NULL"),
+    };
     let confirmed = if directory_on {
         "(ps.directory_applied=1 AND epg.directory_confirmed=1 AND epg.transition_until IS NULL)"
     } else {
-        "0"
+        "FALSE"
     };
     format!(
         "
@@ -9299,8 +8976,8 @@ fn microsoft_contributions(directory_on: bool) -> String {
         epg.observed_at,
         CASE WHEN {confirmed} THEN NULL
              WHEN epg.transition_until IS NOT NULL
-             THEN min(epg.transition_until, coalesce(epg.valid_until, epg.transition_until))
-             ELSE min(rs.valid_until, epg.valid_until) END AS valid_until,
+             THEN LEAST(epg.transition_until, epg.valid_until)
+             WHEN rs.valid_until IS NULL OR epg.valid_until IS NULL THEN NULL ELSE LEAST(rs.valid_until, epg.valid_until) END AS valid_until,
         {confirmed} AS directory_applied
  FROM principal_login_methods lm
  JOIN external_principal_groups epg ON epg.login_method_id=lm.login_method_id
@@ -9309,11 +8986,11 @@ fn microsoft_contributions(directory_on: bool) -> String {
  LEFT JOIN oidc_membership_refresh_state rs ON rs.login_method_id=lm.login_method_id
  WHERE lm.method='oidc' AND lm.external_provider='microsoft' AND lm.status='active'
    AND ps.enabled=1 AND b.status='active'
-   AND ((:directory_on AND {confirmed})
-        OR (epg.transition_until > :now AND (epg.valid_until IS NULL OR epg.valid_until > :now))
+   AND ((({directory_enabled}) AND {confirmed})
+        OR (epg.transition_until {unexpired} AND (epg.valid_until IS NULL OR epg.valid_until {unexpired}))
         OR (epg.transition_until IS NULL AND epg.directory_confirmed=0 AND ps.directory_applied=0
             AND rs.groups_received=1
-            AND ((rs.valid_until > :now AND epg.valid_until > :now)
+            AND ((rs.valid_until {unexpired} AND epg.valid_until {unexpired})
               OR (ps.external_membership_ttl_s IS NULL AND rs.valid_until IS NULL AND epg.valid_until IS NULL))))"
     )
 }
@@ -9321,29 +8998,27 @@ fn microsoft_contributions(directory_on: bool) -> String {
 /// Active groups available to keys and the identity-token resolver. Their
 /// directory contribution starts only once the on transition has committed.
 fn key_groups_sql(directory_on: bool) -> String {
+    key_groups_sql_for(directory_on, "$3")
+}
+
+fn key_groups_sql_for(directory_on: bool, subject: &'static str) -> String {
     let contributions = microsoft_contributions(directory_on);
     format!(
         "SELECT g.group_id FROM groups g JOIN (
-        SELECT group_id FROM principal_groups WHERE principal_id=:principal
+        SELECT group_id FROM principal_groups WHERE principal_id={subject}
         UNION SELECT group_id FROM ({contributions})
-              WHERE principal_id=:principal AND :directory_on AND directory_applied=1
+              WHERE principal_id={subject} AND ($2 = 1) AND directory_applied
      ) held USING(group_id) WHERE g.status='active'"
     )
 }
-fn group_by_id(
+async fn group_by_id(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     group_id: &str,
 ) -> Result<GroupRecord, ManagedStoreError> {
-    if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;
-        let group = group_by_id(directory_on, &tx, group_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        return Ok(group);
-    }
     let resolved_at = normalized_now_string();
     let contributions = microsoft_contributions(directory_on);
-    let mut group = conn.query_row(
+    let mut group = conn.fetch_optional(
         &format!("WITH effective(principal_id, group_id) AS (
            SELECT principal_id, group_id FROM principal_groups
            UNION
@@ -9354,27 +9029,27 @@ fn group_by_id(
                 COUNT(e.principal_id) AS member_count, g.auto_enroll_new_microsoft_users, g.agent_token_issuance
          FROM groups g
          LEFT JOIN effective e ON e.group_id = g.group_id
-         WHERE g.group_id = :group
+         WHERE g.group_id = $3
          GROUP BY g.group_id, g.display_name, g.description, g.status, g.created_at,
                   g.created_by, g.updated_at, g.updated_by, g.disabled_at,
                   g.auto_enroll_new_microsoft_users, g.agent_token_issuance"),
-        rusqlite::named_params! {":group": group_id, ":now": resolved_at, ":directory_on": directory_on},
+        bind![resolved_at, directory_on, group_id],
         group_from_row,
-    )
-    .optional()
+    ).await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::GroupNotFound)?;
-    hydrate_group_issuance(conn, &mut group)?;
+    hydrate_group_issuance(conn, &mut group).await?;
     Ok(group)
 }
 
-fn require_manual_membership(conn: &Connection, group: &str) -> Result<(), ManagedStoreError> {
+async fn require_manual_membership(conn: &Session, group: &str) -> Result<(), ManagedStoreError> {
     let linked: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM external_group_bindings WHERE group_id=?1)",
-            [group],
+        .fetch_one(
+            "SELECT EXISTS(SELECT 1 FROM external_group_bindings WHERE group_id=$1)",
+            bind![group],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     if linked {
         Err(ManagedStoreError::GroupMembershipManagedByMicrosoft)
@@ -9383,19 +9058,19 @@ fn require_manual_membership(conn: &Connection, group: &str) -> Result<(), Manag
     }
 }
 
-fn group_exists(conn: &Connection, group_id: &str) -> Result<bool, ManagedStoreError> {
+async fn group_exists(conn: &Session, group_id: &str) -> Result<bool, ManagedStoreError> {
     let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM groups WHERE group_id = ?1 LIMIT 1",
-            params![group_id],
+        .fetch_optional(
+            "SELECT 1 FROM groups WHERE group_id = $1 LIMIT 1",
+            bind![group_id],
             |row| row.get(0),
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?;
     Ok(exists.is_some())
 }
 
-fn group_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupRecord> {
+fn group_from_row(row: &Record) -> Decoded<GroupRecord> {
     let member_count: i64 = row.get(9)?;
     Ok(GroupRecord {
         group_id: row.get(0)?,
@@ -9410,147 +9085,178 @@ fn group_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupRecord> {
         member_count: member_count as u64,
         auto_enroll_new_microsoft_users: row.get(10)?,
         agent_token_issuance: GroupAgentTokenIssuanceSetting {
-            mode: row.get::<_, String>(11)?.parse().map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(11, Type::Text, Box::new(error))
-            })?,
+            mode: row
+                .get::<String>(11)?
+                .parse()
+                .map_err(|_| DriverError::failed())?,
             allowed_execution_contexts: Vec::new(),
         },
     })
 }
 
-fn active_admin_principal_count(conn: &Connection) -> Result<u64, ManagedStoreError> {
+async fn active_admin_principal_count(conn: &Session) -> Result<u64, ManagedStoreError> {
     let count: i64 = conn
-        .query_row(
+        .fetch_one(
             "SELECT COUNT(1)
              FROM principals p
              WHERE p.kind = 'user' AND p.status = 'active' AND p.role = 'admin'",
-            [],
+            bind![],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     Ok(count as u64)
 }
 
-fn principal_is_active_admin(
-    conn: &Connection,
+async fn principal_is_active_admin(
+    conn: &Session,
     principal_id: &str,
 ) -> Result<bool, ManagedStoreError> {
     let exists: Option<i64> = conn
-        .query_row(
+        .fetch_optional(
             "SELECT 1
              FROM principals p
-             WHERE p.principal_id = ?1 AND p.kind = 'user'
+             WHERE p.principal_id = $1 AND p.kind = 'user'
                    AND p.status = 'active' AND p.role = 'admin'
              LIMIT 1",
-            params![principal_id],
+            bind![principal_id],
             |row| row.get(0),
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?;
     Ok(exists.is_some())
 }
 
-fn principal_groups(
+async fn principal_groups(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     principal_id: &str,
 ) -> Result<Vec<String>, ManagedStoreError> {
     Ok(
-        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())?
+        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())
+            .await?
             .groups,
     )
 }
 
 /// Resolve current policy membership on an already-open store connection,
 /// including expiry of externally supplied group evidence.
-pub(crate) fn principal_policy_groups(
+pub(crate) async fn principal_policy_groups(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     principal_id: &str,
 ) -> Result<Vec<String>, ManagedStoreError> {
     Ok(
-        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())?
+        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())
+            .await?
             .policy_groups,
     )
 }
 
 /// The stored kind of `principal_id` on `conn`; `None` for a principal the
 /// store does not hold, such as a configured static principal.
-pub(crate) fn principal_kind_at_conn(
-    conn: &Connection,
+pub(crate) async fn principal_kind_at_conn(
+    conn: &Session,
     principal_id: &str,
 ) -> Result<Option<crate::PrincipalKind>, ManagedStoreError> {
     let kind: Option<String> = conn
-        .query_row(
-            "SELECT kind FROM principals WHERE principal_id = ?1",
-            params![principal_id],
+        .fetch_optional(
+            "SELECT kind FROM principals WHERE principal_id = $1",
+            bind![principal_id],
             |row| row.get(0),
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?;
     Ok(kind.as_deref().and_then(crate::PrincipalKind::from_stored))
 }
 
-fn effective_membership_at_conn(
+#[derive(Default)]
+struct MembershipContributions {
+    local: Option<LocalMembershipContributionRecord>,
+    microsoft: Vec<MicrosoftMembershipContributionRecord>,
+}
+
+impl MembershipContributions {
+    fn membership(self, group_id: String) -> EffectiveGroupMembershipRecord {
+        let source = match (self.local.is_some(), self.microsoft.is_empty()) {
+            (true, false) => "local_and_microsoft",
+            (true, true) => "local",
+            (false, false) => "microsoft",
+            (false, true) => unreachable!("effective membership has at least one contribution"),
+        };
+        EffectiveGroupMembershipRecord {
+            group_id,
+            effective: true,
+            source: source.to_string(),
+            local: self.local,
+            microsoft: self.microsoft,
+        }
+    }
+}
+
+fn microsoft_contribution(
+    row: &Record,
+    binding_id: String,
+    start: usize,
+) -> Decoded<MicrosoftMembershipContributionRecord> {
+    Ok(MicrosoftMembershipContributionRecord {
+        binding_id,
+        external_group_id: row.get(start)?,
+        observed_at: row.get(start + 1)?,
+        valid_until: row.get(start + 2)?,
+        current: true,
+    })
+}
+
+async fn effective_membership_at_conn(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     principal_id: &str,
     resolved_at: &str,
 ) -> Result<EffectiveMembershipRecord, ManagedStoreError> {
-    let mut details = BTreeMap::<String, EffectiveGroupMembershipRecord>::new();
+    let mut details = BTreeMap::<String, MembershipContributions>::new();
     let mut policy_groups = BTreeSet::<String>::new();
-    let mut local = conn
-        .prepare(
-            "SELECT g.group_id, g.status, pg.created_at, pg.created_by
+    let local = "SELECT g.group_id, g.status, pg.created_at, pg.created_by
              FROM principal_groups pg JOIN groups g ON g.group_id = pg.group_id
-             WHERE pg.principal_id = ?1 ORDER BY g.group_id",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = local
-        .query_map(params![principal_id], |row| {
+             WHERE pg.principal_id = $1 ORDER BY g.group_id";
+    let rows = conn
+        .fetch(local, bind![principal_id], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<String>(2)?,
+                row.get::<String>(3)?,
             ))
         })
+        .await
         .map_err(sql_unavailable)?;
     for row in rows {
         let (group_id, group_status, added_at, added_by) = row.map_err(sql_unavailable)?;
         if group_status == "active" {
             policy_groups.insert(group_id.clone());
         }
-        details.insert(
-            group_id.clone(),
-            EffectiveGroupMembershipRecord {
-                group_id,
-                effective: true,
-                source: "local".to_string(),
-                local: Some(LocalMembershipContributionRecord { added_at, added_by }),
-                microsoft: Vec::new(),
-            },
-        );
+        details.entry(group_id).or_default().local =
+            Some(LocalMembershipContributionRecord { added_at, added_by });
     }
     let contributions = microsoft_contributions(directory_on);
-    let mut external = conn.prepare(&format!(
+    let external = &format!(
         "SELECT g.group_id, g.status, c.binding_id, c.external_group_id, c.observed_at, c.valid_until
          FROM ({contributions}) c JOIN groups g USING(group_id)
-         WHERE c.principal_id=:principal ORDER BY g.group_id, c.binding_id"
-    )).map_err(sql_unavailable)?;
-    let rows = external.query_map(rusqlite::named_params! {":principal": principal_id, ":now": resolved_at, ":directory_on": directory_on}, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                MicrosoftMembershipContributionRecord {
-                    binding_id: row.get(2)?,
-                    external_group_id: row.get(3)?,
-                    observed_at: row.get(4)?,
-                    valid_until: row.get(5)?,
-                    current: true,
-                },
-            ))
-        })
+         WHERE c.principal_id=$3 ORDER BY g.group_id, c.binding_id"
+    );
+    let rows = conn
+        .fetch(
+            external,
+            bind![resolved_at, directory_on, principal_id],
+            |row| {
+                Ok((
+                    row.get::<String>(0)?,
+                    row.get::<String>(1)?,
+                    microsoft_contribution(row, row.get(2)?, 3)?,
+                ))
+            },
+        )
+        .await
         .map_err(sql_unavailable)?;
     for row in rows {
         let (group_id, group_status, contribution) = row.map_err(sql_unavailable)?;
@@ -9558,27 +9264,15 @@ fn effective_membership_at_conn(
             policy_groups.insert(group_id.clone());
         }
         details
-            .entry(group_id.clone())
-            .or_insert_with(|| EffectiveGroupMembershipRecord {
-                group_id,
-                effective: true,
-                source: "microsoft".to_string(),
-                local: None,
-                microsoft: Vec::new(),
-            })
+            .entry(group_id)
+            .or_default()
             .microsoft
             .push(contribution);
     }
-    for detail in details.values_mut() {
-        detail.source = match (detail.local.is_some(), detail.microsoft.is_empty()) {
-            (true, false) => "local_and_microsoft",
-            (true, true) => "local",
-            (false, false) => "microsoft",
-            (false, true) => unreachable!("effective membership has at least one contribution"),
-        }
-        .to_string();
-    }
-    let details = details.into_values().collect::<Vec<_>>();
+    let details = details
+        .into_iter()
+        .map(|(group_id, evidence)| evidence.membership(group_id))
+        .collect::<Vec<_>>();
     let groups = details
         .iter()
         .map(|detail| detail.group_id.clone())
@@ -9591,108 +9285,60 @@ fn effective_membership_at_conn(
     })
 }
 
-fn group_members(
-    directory_on: bool,
-    conn: &Connection,
-    group_id: &str,
-) -> Result<Vec<GroupMemberRecord>, ManagedStoreError> {
-    let resolved_at = normalized_now_string();
-    let contributions = microsoft_contributions(directory_on);
-    let mut statement = conn
-        .prepare(&format!(
-            "WITH contributions(principal_id, created_at, created_by) AS (
-               SELECT pg.principal_id, pg.created_at, pg.created_by
-               FROM principal_groups pg WHERE pg.group_id = :group
-               UNION ALL
-               SELECT principal_id, observed_at, 'oidc-microsoft' FROM ({contributions})
-               WHERE group_id = :group
-             )
-             SELECT p.principal_id, p.kind, p.display_name, p.email, p.status,
-                    MIN(c.created_at), MIN(c.created_by)
-             FROM contributions c JOIN principals p ON p.principal_id = c.principal_id
-             GROUP BY p.principal_id, p.kind, p.display_name, p.email, p.status
-             ORDER BY p.principal_id"
-        ))
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map(rusqlite::named_params! {":group":group_id, ":now":resolved_at, ":directory_on":directory_on}, |row| {
-            Ok(GroupMemberRecord {
-                principal_id: row.get(0)?,
-                kind: Some(row.get(1)?),
-                display_name: row.get(2)?,
-                email: row.get(3)?,
-                status: Some(row.get(4)?),
-                created_at: row.get(5)?,
-                created_by: row.get(6)?,
-                membership: None,
-            })
-        })
-        .map_err(sql_unavailable)?;
-    let mut members = collect_rows(rows)?;
-    for member in &mut members {
-        member.membership =
-            effective_membership_at_conn(directory_on, conn, &member.principal_id, &resolved_at)?
-                .details
-                .into_iter()
-                .find(|membership| membership.group_id == group_id);
-    }
-    Ok(members)
-}
-
-fn broker_token_by_id(
-    conn: &Connection,
+async fn broker_token_by_id(
+    conn: &Session,
     token_id: &str,
 ) -> Result<BrokerTokenRecord, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
                 created_at, expires_at, revoked_at, revoked_by, paused_at, paused_by,
                 last_used_at, created_by
          FROM broker_tokens
-         WHERE token_id = ?1",
-        params![token_id],
+         WHERE token_id = $1",
+        bind![token_id],
         broker_token_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::BrokerTokenNotFound)
 }
 
-fn broker_token_by_id_principal_class(
-    conn: &Connection,
+async fn broker_token_by_id_principal_class(
+    conn: &Session,
     token_id: &str,
     principal_id: &str,
     token_class: BrokerTokenClass,
 ) -> Result<BrokerTokenRecord, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
                 created_at, expires_at, revoked_at, revoked_by, paused_at, paused_by,
                 last_used_at, created_by
          FROM broker_tokens
-         WHERE token_id = ?1
-           AND principal_id = ?2
-           AND token_class = ?3",
-        params![token_id, principal_id, token_class.as_str()],
+         WHERE token_id = $1
+           AND principal_id = $2
+           AND token_class = $3",
+        bind![token_id, principal_id, token_class.as_str()],
         broker_token_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::BrokerTokenNotFound)
 }
 
-fn broker_token_by_hash(
-    conn: &Connection,
+async fn broker_token_by_hash(
+    conn: &Session,
     token_hash: &str,
 ) -> Result<Option<BrokerTokenRecord>, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
                 created_at, expires_at, revoked_at, revoked_by, paused_at, paused_by,
                 last_used_at, created_by
          FROM broker_tokens
-         WHERE token_hash = ?1",
-        params![token_hash],
+         WHERE token_hash = $1",
+        bind![token_hash],
         broker_token_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)
 }
 
@@ -9702,8 +9348,8 @@ enum TokenPauseTransition {
     Resume,
 }
 
-fn transition_agent_token_pause_tx(
-    tx: &rusqlite::Transaction<'_>,
+async fn transition_agent_token_pause_tx(
+    tx: &Session,
     token_id: &str,
     principal_id: Option<&str>,
     actor: &str,
@@ -9711,11 +9357,11 @@ fn transition_agent_token_pause_tx(
     transition: TokenPauseTransition,
     catalog: Option<&ManagedResourceCatalog>,
 ) -> Result<BrokerTokenRecord, ManagedStoreError> {
-    let record = broker_token_by_id(tx, token_id)?;
+    let record = broker_token_by_id(tx, token_id).await?;
     ensure_agent_token_transition_scope(&record, principal_id)?;
     ensure_agent_token_transition_not_terminal(&record)?;
     if matches!(transition, TokenPauseTransition::Resume) {
-        validate_token_resource_references(tx, &record.scopes, catalog)?;
+        validate_token_resource_references(tx, &record.scopes, catalog).await?;
     }
 
     let already_desired = match transition {
@@ -9726,29 +9372,37 @@ fn transition_agent_token_pause_tx(
         return Ok(record);
     }
 
+    // Expiry was checked as a parsed instant under the exclusive guard.
+    // Match the original literal here, including any imported offset.
     let changed = match transition {
-        TokenPauseTransition::Pause => tx.execute(
-            "UPDATE broker_tokens
-             SET paused_at = ?2, paused_by = ?3
-             WHERE token_id = ?1
+        TokenPauseTransition::Pause => {
+            tx.execute(
+                "UPDATE broker_tokens
+             SET paused_at = $2, paused_by = $3
+             WHERE token_id = $1
                AND paused_at IS NULL
                AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > ?2)",
-            params![token_id, now, actor],
-        ),
-        TokenPauseTransition::Resume => tx.execute(
-            "UPDATE broker_tokens
+               AND expires_at IS NOT DISTINCT FROM $4",
+                bind![token_id, now, actor, record.expires_at],
+            )
+            .await
+        }
+        TokenPauseTransition::Resume => {
+            tx.execute(
+                "UPDATE broker_tokens
              SET paused_at = NULL, paused_by = NULL
-             WHERE token_id = ?1
+             WHERE token_id = $1
                AND paused_at IS NOT NULL
                AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > ?2)",
-            params![token_id, now],
-        ),
+               AND expires_at IS NOT DISTINCT FROM $2",
+                bind![token_id, record.expires_at],
+            )
+            .await
+        }
     }
     .map_err(sql_unavailable)?;
 
-    let result = broker_token_by_id(tx, token_id)?;
+    let result = broker_token_by_id(tx, token_id).await?;
     ensure_agent_token_transition_scope(&result, principal_id)?;
     if changed == 0 {
         ensure_agent_token_transition_not_terminal(&result)?;
@@ -9786,22 +9440,13 @@ fn ensure_agent_token_transition_not_terminal(
     }
 }
 
-fn broker_token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerTokenRecord> {
+fn broker_token_from_row(row: &Record) -> Decoded<BrokerTokenRecord> {
     let token_class_raw: String = row.get(4)?;
     let scopes_raw: String = row.get(5)?;
-    let token_class = token_class_raw.parse().map_err(|()| {
-        rusqlite::Error::FromSqlConversionFailure(
-            4,
-            Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid broker token class: {token_class_raw}"),
-            )),
-        )
-    })?;
-    let scopes = serde_json::from_str(&scopes_raw).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(error))
-    })?;
+    let token_class = token_class_raw
+        .parse()
+        .map_err(|()| DriverError::failed())?;
+    let scopes = serde_json::from_str(&scopes_raw).map_err(|_| DriverError::failed())?;
     let paused_at: Option<String> = row.get(10)?;
     let paused_by: Option<String> = row.get(11)?;
     if paused_at.is_some() != paused_by.is_some()
@@ -9812,14 +9457,7 @@ fn broker_token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerToke
             .as_deref()
             .is_some_and(|value| validate_actor(value).is_err())
     {
-        return Err(rusqlite::Error::FromSqlConversionFailure(
-            10,
-            Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid broker token pause metadata",
-            )),
-        ));
+        return Err(DriverError::failed());
     }
     Ok(BrokerTokenRecord {
         token_id: row.get(0)?,
@@ -9839,78 +9477,80 @@ fn broker_token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerToke
     })
 }
 
-fn browser_session_token_exists(
-    conn: &Connection,
+async fn browser_session_token_exists(
+    conn: &Session,
     token_id: &str,
 ) -> Result<bool, ManagedStoreError> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM browser_sessions WHERE token_id = ?1)",
-        params![token_id],
-        |row| row.get::<_, bool>(0),
+    conn.fetch_one(
+        "SELECT EXISTS(SELECT 1 FROM browser_sessions WHERE token_id = $1)",
+        bind![token_id],
+        |row| row.get::<bool>(0),
     )
+    .await
     .map_err(sql_unavailable)
 }
 
-fn login_method_by_id(
-    conn: &Connection,
+async fn login_method_by_id(
+    conn: &Session,
     login_method_id: &str,
 ) -> Result<LoginMethodRecord, ManagedStoreError> {
-    conn.query_row(
-        "SELECT login_method_id, principal_id, method, external_provider, external_subject,
+    let mut record = conn
+        .fetch_optional(
+            "SELECT login_method_id, principal_id, method, external_provider, external_subject,
                 status, password_set_at, must_change_password, created_at, updated_at,
                 created_by, updated_by
          FROM principal_login_methods
-         WHERE login_method_id = ?1",
-        params![login_method_id],
-        login_method_from_row,
-    )
-    .optional()
-    .map_err(sql_unavailable)?
-    .ok_or_else(|| input_invalid("login method is not configured"))
-    .and_then(|mut record| {
-        local_password_failures::attach_lockout(conn, &mut record)?;
-        Ok(record)
-    })
+         WHERE login_method_id = $1",
+            bind![login_method_id],
+            login_method_from_row,
+        )
+        .await
+        .map_err(sql_unavailable)?
+        .ok_or_else(|| input_invalid("login method is not configured"))?;
+    local_password_failures::attach_lockout(conn, &mut record).await?;
+    Ok(record)
 }
 
-fn oidc_provider_state(
-    conn: &Connection,
+async fn oidc_provider_state(
+    conn: &Session,
 ) -> Result<Option<OidcProviderStateRecord>, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT provider_id, tenant_id, client_id, enabled, config_generation,
                 config_fingerprint, external_membership_ttl_s, updated_at
          FROM oidc_provider_state WHERE provider_id = 'microsoft'",
-        [],
+        bind![],
         |row| {
             Ok(OidcProviderStateRecord {
                 provider_id: row.get(0)?,
                 tenant_id: row.get(1)?,
                 client_id: row.get(2)?,
                 enabled: row.get(3)?,
-                config_generation: row.get::<_, i64>(4)? as u64,
+                config_generation: row.get::<i64>(4)? as u64,
                 config_fingerprint: row.get(5)?,
-                external_membership_ttl_seconds: row.get::<_, Option<u32>>(6)?.map(u64::from),
+                external_membership_ttl_seconds: row.get::<Option<u32>>(6)?.map(u64::from),
                 updated_at: row.get(7)?,
             })
         },
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)
 }
 
-fn require_oidc_provider_generation(
-    conn: &Connection,
+async fn require_oidc_provider_generation(
+    conn: &Session,
     generation: u64,
 ) -> Result<OidcProviderStateRecord, ManagedStoreError> {
-    let state = oidc_provider_state(conn)?.ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+    let state = oidc_provider_state(conn)
+        .await?
+        .ok_or(ManagedStoreError::OidcProviderUnavailable)?;
     if !state.enabled || state.config_generation != generation {
         return Err(ManagedStoreError::OidcProviderUnavailable);
     }
     Ok(state)
 }
 
-fn advance_oidc_subject_watermark_tx(
-    conn: &Connection,
+async fn advance_oidc_subject_watermark_tx(
+    conn: &Session,
     external_subject: &str,
     flow_sequence: u64,
     updated_at: &str,
@@ -9919,33 +9559,34 @@ fn advance_oidc_subject_watermark_tx(
         .execute(
             "INSERT INTO oidc_subject_flow_watermarks
              (external_subject, last_flow_sequence, updated_at)
-             VALUES (?1, ?2, ?3)
+             VALUES ($1, $2, $3)
              ON CONFLICT(external_subject) DO UPDATE SET
                last_flow_sequence = excluded.last_flow_sequence,
                updated_at = excluded.updated_at
              WHERE oidc_subject_flow_watermarks.last_flow_sequence < excluded.last_flow_sequence",
-            params![external_subject, flow_sequence as i64, updated_at],
+            bind![external_subject, flow_sequence as i64, updated_at],
         )
+        .await
         .map_err(sql_unavailable)?;
     Ok(changed != 0)
 }
 
-fn oidc_flow_by_sequence(
-    conn: &Connection,
+async fn oidc_flow_by_sequence(
+    conn: &Session,
     flow_sequence: i64,
 ) -> Result<OidcFlowRecord, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT flow_sequence, state_hash, browser_binding_hash, provider_generation,
                 encrypted_payload, encryption_nonce, return_path, created_at, expires_at,
                 consumed_at, outcome_code
-         FROM oidc_authorization_flows WHERE flow_sequence = ?1",
-        params![flow_sequence],
+         FROM oidc_authorization_flows WHERE flow_sequence = $1",
+        bind![flow_sequence],
         |row| {
             Ok(OidcFlowRecord {
-                flow_sequence: row.get::<_, i64>(0)? as u64,
+                flow_sequence: row.get::<i64>(0)? as u64,
                 state_hash: row.get(1)?,
                 browser_binding_hash: row.get(2)?,
-                provider_generation: row.get::<_, i64>(3)? as u64,
+                provider_generation: row.get::<i64>(3)? as u64,
                 encrypted_payload: row.get(4)?,
                 encryption_nonce: row.get(5)?,
                 return_path: row.get(6)?,
@@ -9956,29 +9597,26 @@ fn oidc_flow_by_sequence(
             })
         },
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::OidcFlowInvalid)
 }
 
 /// The active bindings, of active groups, whose external group IDs are in
 /// `external_group_ids`: what complete Microsoft groups grant.
-fn matched_external_group_bindings(
-    conn: &Connection,
+async fn matched_external_group_bindings(
+    conn: &Session,
     external_group_ids: &BTreeSet<String>,
 ) -> Result<Vec<(String, String)>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT b.binding_id, b.external_group_id
+    let statement = "SELECT b.binding_id, b.external_group_id
              FROM external_group_bindings b JOIN groups g ON g.group_id = b.group_id
              WHERE b.status = 'active' AND g.status = 'active'
-             ORDER BY b.binding_id",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+             ORDER BY b.binding_id";
+    let rows = conn
+        .fetch(statement, bind![], |row| {
+            Ok((row.get::<String>(0)?, row.get::<String>(1)?))
         })
+        .await
         .map_err(sql_unavailable)?;
     Ok(collect_rows(rows)?
         .into_iter()
@@ -9996,24 +9634,25 @@ struct OidcEvidenceWindow<'a> {
 
 /// Replaces a login method's evidence with the `matched` bindings, all
 /// valid for `window`; sign-in and renewal share it.
-fn replace_oidc_membership_evidence_tx(
-    conn: &Connection,
+async fn replace_oidc_membership_evidence_tx(
+    conn: &Session,
     login_method_id: &str,
     matched: &[(String, String)],
     evidence: OidcMembershipEvidence,
     window: &OidcEvidenceWindow<'_>,
 ) -> Result<(), ManagedStoreError> {
     conn.execute(
-        "DELETE FROM external_principal_groups WHERE login_method_id = ?1",
-        params![login_method_id],
+        "DELETE FROM external_principal_groups WHERE login_method_id = $1",
+        bind![login_method_id],
     )
+    .await
     .map_err(sql_unavailable)?;
     for (binding_id, _) in matched {
         conn.execute(
             "INSERT INTO external_principal_groups
              (login_method_id, binding_id, observed_at, evidence_at, valid_until, updated_at, directory_confirmed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6)",
-            params![
+             VALUES ($1, $2, $3, $4, $5, $3, $6)",
+            bind![
                 login_method_id,
                 binding_id,
                 window.observed_at,
@@ -10021,7 +9660,7 @@ fn replace_oidc_membership_evidence_tx(
                 window.valid_until,
                 evidence == OidcMembershipEvidence::Directory
             ],
-        )
+        ).await
         .map_err(sql_unavailable)?;
     }
     // Directory reads have independent per-binding freshness and cannot
@@ -10032,12 +9671,12 @@ fn replace_oidc_membership_evidence_tx(
     conn.execute(
         "INSERT INTO oidc_membership_refresh_state
          (login_method_id, observed_at, evidence_at, valid_until, updated_at, groups_received)
-         VALUES (?1, ?2, ?3, ?4, ?2, ?5)
+         VALUES ($1, $2, $3, $4, $2, $5)
          ON CONFLICT(login_method_id) DO UPDATE SET
            groups_received = excluded.groups_received,
            observed_at = excluded.observed_at, evidence_at = excluded.evidence_at,
            valid_until = excluded.valid_until, updated_at = excluded.updated_at",
-        params![
+        bind![
             login_method_id,
             window.observed_at,
             window.evidence_at,
@@ -10045,12 +9684,13 @@ fn replace_oidc_membership_evidence_tx(
             evidence == OidcMembershipEvidence::Replaced
         ],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(())
 }
 
-fn insert_microsoft_login_method_tx(
-    tx: &Connection,
+async fn insert_microsoft_login_method_tx(
+    tx: &Session,
     principal: &str,
     subject: &str,
     now: &str,
@@ -10061,85 +9701,82 @@ fn insert_microsoft_login_method_tx(
         "INSERT INTO principal_login_methods
         (login_method_id, principal_id, method, external_provider, external_subject,
          status, must_change_password, created_at, updated_at, created_by, updated_by)
-        VALUES (?1, ?2, 'oidc', 'microsoft', ?3, 'active', 0, ?4, ?4, ?5, ?5)",
-        params![id, principal, subject, now, actor],
+        VALUES ($1, $2, 'oidc', 'microsoft', $3, 'active', 0, $4, $4, $5, $5)",
+        bind![id, principal, subject, now, actor],
     )
+    .await
     .map_err(map_oidc_method_insert_error)?;
-    login_method_by_id(tx, &id)
+    login_method_by_id(tx, &id).await
 }
 
-fn oidc_login_method_for_principal(
-    conn: &Connection,
+async fn oidc_login_method_for_principal(
+    conn: &Session,
     principal_id: &str,
 ) -> Result<Option<LoginMethodRecord>, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT login_method_id, principal_id, method, external_provider, external_subject,
                 status, password_set_at, must_change_password, created_at, updated_at,
                 created_by, updated_by
          FROM principal_login_methods
-         WHERE principal_id = ?1 AND method = 'oidc' AND external_provider = 'microsoft'",
-        params![principal_id],
+         WHERE principal_id = $1 AND method = 'oidc' AND external_provider = 'microsoft'",
+        bind![principal_id],
         login_method_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)
 }
 
-fn oidc_login_method_for_subject(
-    conn: &Connection,
+async fn oidc_login_method_for_subject(
+    conn: &Session,
     external_subject: &str,
 ) -> Result<Option<LoginMethodRecord>, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT login_method_id, principal_id, method, external_provider, external_subject,
                 status, password_set_at, must_change_password, created_at, updated_at,
                 created_by, updated_by
          FROM principal_login_methods
-         WHERE method = 'oidc' AND external_provider = 'microsoft' AND external_subject = ?1",
-        params![external_subject],
+         WHERE method = 'oidc' AND external_provider = 'microsoft' AND external_subject = $1",
+        bind![external_subject],
         login_method_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)
 }
 
-fn external_group_binding_by_id(
-    conn: &Connection,
+async fn external_group_binding_by_id(
+    conn: &Session,
     binding_id: &str,
 ) -> Result<ExternalGroupBindingRecord, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT binding_id, external_group_id, group_id, status, created_at, created_by,
                 updated_at, updated_by
-         FROM external_group_bindings WHERE binding_id = ?1",
-        params![binding_id],
+         FROM external_group_bindings WHERE binding_id = $1",
+        bind![binding_id],
         external_group_binding_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::ExternalGroupBindingNotFound)
 }
 
-fn external_group_bindings(
-    conn: &Connection,
+async fn external_group_bindings(
+    conn: &Session,
     group_id: Option<&str>,
 ) -> Result<Vec<ExternalGroupBindingRecord>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT binding_id, external_group_id, group_id, status, created_at, created_by,
+    let statement =
+        "SELECT binding_id, external_group_id, group_id, status, created_at, created_by,
                     updated_at, updated_by
              FROM external_group_bindings
-             WHERE ?1 IS NULL OR group_id = ?1
-             ORDER BY group_id, external_group_id",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map(params![group_id], external_group_binding_from_row)
+             WHERE $1::text IS NULL OR group_id = $1
+             ORDER BY group_id, external_group_id";
+    let rows = conn
+        .fetch(statement, bind![group_id], external_group_binding_from_row)
+        .await
         .map_err(sql_unavailable)?;
     collect_rows(rows)
 }
 
-fn external_group_binding_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ExternalGroupBindingRecord> {
+fn external_group_binding_from_row(row: &Record) -> Decoded<ExternalGroupBindingRecord> {
     Ok(ExternalGroupBindingRecord {
         binding_id: row.get(0)?,
         external_group_id: row.get(1)?,
@@ -10152,20 +9789,20 @@ fn external_group_binding_from_row(
     })
 }
 
-fn local_password_login_method(
-    conn: &Connection,
+async fn local_password_login_method(
+    conn: &Session,
     principal_id: &str,
 ) -> Result<Option<LoginMethodRecord>, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT login_method_id, principal_id, method, external_provider, external_subject,
                 status, password_set_at, must_change_password, created_at, updated_at,
                 created_by, updated_by
          FROM principal_login_methods
-         WHERE principal_id = ?1 AND method = 'local_password'",
-        params![principal_id],
+         WHERE principal_id = $1 AND method = 'local_password'",
+        bind![principal_id],
         login_method_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)
 }
 
@@ -10177,11 +9814,11 @@ struct LocalPasswordCandidate {
     password_hash_phc: String,
 }
 
-fn local_password_candidate(
-    conn: &Connection,
+async fn local_password_candidate(
+    conn: &Session,
     request: &LocalPasswordVerifyRequest,
 ) -> Result<Option<LocalPasswordCandidate>, ManagedStoreError> {
-    let principal = match principal_by_id_without_groups(conn, &request.principal_id) {
+    let principal = match principal_by_id_without_groups(conn, &request.principal_id).await {
         Ok(principal) => principal,
         Err(ManagedStoreError::PrincipalNotFound) => return Ok(None),
         Err(error) => return Err(error),
@@ -10189,38 +9826,58 @@ fn local_password_candidate(
     if principal.status != "active" || principal.kind != "user" {
         return Ok(None);
     }
-    let Some(method) = local_password_login_method(conn, &request.principal_id)?
+    let Some(method) = local_password_login_method(conn, &request.principal_id)
+        .await?
         .filter(|method| method.status == "active")
     else {
         return Ok(None);
     };
     Ok(Some(LocalPasswordCandidate {
-        password_hash_phc: local_password_hash(conn, &method.login_method_id)?,
+        password_hash_phc: local_password_hash(conn, &method.login_method_id).await?,
         login_method_id: method.login_method_id,
     }))
 }
 
-fn recheck_local_password_candidate(
+async fn require_unlocked_source(
+    conn: &Session,
+    request: &LocalPasswordVerifyRequest,
+) -> Result<(), ManagedStoreError> {
+    if local_password_failures::source_locked(
+        conn,
+        &request.principal_id,
+        &request.source,
+        request.lockout_ttl_seconds,
+        Utc::now(),
+    )
+    .await?
+    {
+        return Err(ManagedStoreError::LocalLoginLocked);
+    }
+    Ok(())
+}
+
+async fn recheck_local_password_candidate(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     candidate: Option<&LocalPasswordCandidate>,
     request: &LocalPasswordVerifyRequest,
 ) -> Result<Option<VerifiedLocalPassword>, ManagedStoreError> {
     let Some(candidate) = candidate else {
         return Ok(None);
     };
-    if local_password_candidate(conn, request)?.as_ref() != Some(candidate) {
+    if local_password_candidate(conn, request).await?.as_ref() != Some(candidate) {
         return Ok(None);
     }
-    let principal = principal_by_id(directory_on, conn, &request.principal_id)?;
-    let method = local_password_login_method(conn, &request.principal_id)?
+    let principal = principal_by_id(directory_on, conn, &request.principal_id).await?;
+    let method = local_password_login_method(conn, &request.principal_id)
+        .await?
         .ok_or(ManagedStoreError::LocalLoginFailed)?;
     Ok(Some(VerifiedLocalPassword {
         sign_in_methods: principal.sign_in_methods,
         principal_id: request.principal_id.clone(),
         display_name: principal.display_name,
         email: principal.email,
-        policy_groups: principal_policy_groups(directory_on, conn, &request.principal_id)?,
+        policy_groups: principal_policy_groups(directory_on, conn, &request.principal_id).await?,
         groups: principal.groups,
         role: principal.role,
         self_service_enabled: principal.self_service_enabled,
@@ -10229,25 +9886,25 @@ fn recheck_local_password_candidate(
     }))
 }
 
-fn local_password_hash(
-    conn: &Connection,
+async fn local_password_hash(
+    conn: &Session,
     login_method_id: &str,
 ) -> Result<String, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT password_hash_phc
          FROM principal_login_methods
-         WHERE login_method_id = ?1 AND method = 'local_password'",
-        params![login_method_id],
+         WHERE login_method_id = $1 AND method = 'local_password'",
+        bind![login_method_id],
         |row| row.get(0),
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or_else(|| input_invalid("local password login method is not configured"))
 }
 
 /// Maps a login-method row. The lockout summary is filled separately by
 /// `local_password_failures::attach_lockout`.
-fn login_method_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LoginMethodRecord> {
+fn login_method_from_row(row: &Record) -> Decoded<LoginMethodRecord> {
     Ok(LoginMethodRecord {
         login_method_id: row.get(0)?,
         principal_id: row.get(1)?,
@@ -10266,24 +9923,92 @@ fn login_method_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LoginMetho
     })
 }
 
-fn browser_session_by_token_id(
-    conn: &Connection,
+/// Resolve just the session, profile and sign-in summaries. The two partial
+/// unique indexes on login methods bound this projection to one row.
+async fn browser_identity(
+    tx: &Session,
+    token: BrokerTokenIdentity,
+) -> Result<BrowserSessionIdentity, ManagedStoreError> {
+    let (session, display_name, email, usable, password_set_at, must_change, local, microsoft) = tx
+        .fetch_optional(
+            "SELECT b.token_id, b.principal_id, b.login_method, b.login_method_id,
+                    b.auth_time, b.created_at, b.password_change_required, p.display_name, p.email,
+                    (p.kind='user' AND m.principal_id=b.principal_id AND m.method=b.login_method
+                     AND m.status='active'), m.password_set_at, m.must_change_password,
+                    l.status, o.status
+               FROM browser_sessions b
+               JOIN principals p ON p.principal_id=b.principal_id
+               JOIN principal_login_methods m ON m.login_method_id=b.login_method_id
+               LEFT JOIN principal_login_methods l ON l.principal_id=p.principal_id AND l.method='local_password'
+               LEFT JOIN principal_login_methods o ON o.principal_id=p.principal_id
+                    AND o.method='oidc' AND o.external_provider='microsoft'
+              WHERE b.token_id=$1",
+            bind![token.token_id],
+            |row| Ok((
+                browser_session_from_row(row)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get::<bool>(9)?,
+                row.get::<Option<String>>(10)?,
+                row.get::<bool>(11)?,
+                row.get::<Option<String>>(12)?,
+                row.get::<Option<String>>(13)?,
+            )),
+        )
+        .await?
+        .ok_or(ManagedStoreError::BrokerTokenNotFound)?;
+    if session.principal_id != token.principal_id || !usable {
+        return Err(ManagedStoreError::BrokerTokenRevoked);
+    }
+    if let Some(password_set_at) = password_set_at {
+        let instant = |time: &str| {
+            DateTime::parse_from_rfc3339(time).map_err(|_| ManagedStoreError::BrokerTokenRevoked)
+        };
+        if instant(&password_set_at)? > instant(&session.auth_time)? {
+            return Err(ManagedStoreError::BrokerTokenRevoked);
+        }
+    }
+    Ok(BrowserSessionIdentity {
+        sign_in_methods: SignInMethods {
+            local_password: sign_in_status(local.as_deref())?,
+            microsoft: sign_in_status(microsoft.as_deref())?,
+        },
+        principal_id: token.principal_id,
+        display_name,
+        email,
+        groups: token.groups,
+        policy_groups: token.policy_groups,
+        membership_renewal: token.membership_renewal,
+        role: token.role,
+        self_service_enabled: token.self_service_enabled,
+        token_id: token.token_id,
+        scopes: token.scopes,
+        expires_at: token.expires_at,
+        login_method: session.login_method,
+        login_method_id: session.login_method_id,
+        auth_time: session.auth_time,
+        password_change_required: session.password_change_required || must_change,
+    })
+}
+
+async fn browser_session_by_token_id(
+    conn: &Session,
     token_id: &str,
 ) -> Result<BrowserSessionRecord, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT token_id, principal_id, login_method, login_method_id, auth_time, created_at,
                 password_change_required
          FROM browser_sessions
-         WHERE token_id = ?1",
-        params![token_id],
+         WHERE token_id = $1",
+        bind![token_id],
         browser_session_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::BrokerTokenNotFound)
 }
 
-fn browser_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserSessionRecord> {
+fn browser_session_from_row(row: &Record) -> Decoded<BrowserSessionRecord> {
     Ok(BrowserSessionRecord {
         token_id: row.get(0)?,
         principal_id: row.get(1)?,
@@ -10295,8 +10020,8 @@ fn browser_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Browser
     })
 }
 
-fn revoke_browser_sessions_tx(
-    tx: &Connection,
+async fn revoke_browser_sessions_tx(
+    tx: &Session,
     principal_id: &str,
     login_method: Option<&str>,
     actor: &str,
@@ -10304,21 +10029,22 @@ fn revoke_browser_sessions_tx(
 ) -> Result<(), ManagedStoreError> {
     tx.execute(
         "UPDATE broker_tokens
-         SET revoked_at = COALESCE(revoked_at, ?4),
-             revoked_by = COALESCE(revoked_by, ?3)
+         SET revoked_at = COALESCE(revoked_at, $4),
+             revoked_by = COALESCE(revoked_by, $3)
          WHERE token_id IN (
              SELECT token_id
              FROM browser_sessions
-             WHERE principal_id = ?1 AND (?2 IS NULL OR login_method = ?2)
+             WHERE principal_id = $1 AND ($2::text IS NULL OR login_method = $2)
          )",
-        params![principal_id, login_method, actor, now],
+        bind![principal_id, login_method, actor, now],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(())
 }
 
-fn revoke_browser_sessions_by_login_method_id_tx(
-    conn: &Connection,
+async fn revoke_browser_sessions_by_login_method_id_tx(
+    conn: &Session,
     login_method_id: &str,
     actor: &str,
     now: &str,
@@ -10326,95 +10052,106 @@ fn revoke_browser_sessions_by_login_method_id_tx(
     let changed = conn
         .execute(
             "UPDATE broker_tokens
-             SET revoked_at = COALESCE(revoked_at, ?3), revoked_by = COALESCE(revoked_by, ?2)
+             SET revoked_at = COALESCE(revoked_at, $3), revoked_by = COALESCE(revoked_by, $2)
              WHERE token_id IN (
-               SELECT token_id FROM browser_sessions WHERE login_method_id = ?1
+               SELECT token_id FROM browser_sessions WHERE login_method_id = $1
              )",
-            params![login_method_id, actor, now],
+            bind![login_method_id, actor, now],
         )
+        .await
         .map_err(sql_unavailable)?;
     Ok(changed as u64)
 }
 
-fn expire_all_oidc_membership_tx(
-    conn: &Connection,
+async fn expire_all_oidc_membership_tx(
+    conn: &Session,
     actor: &str,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
-    conn.execute("DELETE FROM external_principal_groups", [])
+    conn.execute("DELETE FROM external_principal_groups", bind![])
+        .await
         .map_err(sql_unavailable)?;
-    conn.execute("DELETE FROM oidc_membership_refresh_state", [])
+    conn.execute("DELETE FROM oidc_membership_refresh_state", bind![])
+        .await
         .map_err(sql_unavailable)?;
-    oidc_membership_renewal::delete_all(conn)?;
+    oidc_membership_renewal::delete_all(conn).await?;
     conn.execute(
         "UPDATE broker_tokens
-         SET revoked_at = COALESCE(revoked_at, ?2), revoked_by = COALESCE(revoked_by, ?1)
+         SET revoked_at = COALESCE(revoked_at, $2), revoked_by = COALESCE(revoked_by, $1)
          WHERE token_id IN (
            SELECT bs.token_id FROM browser_sessions bs
            JOIN principal_login_methods lm ON lm.login_method_id = bs.login_method_id
            WHERE lm.method = 'oidc' AND lm.external_provider = 'microsoft'
          )",
-        params![actor, now],
+        bind![actor, now],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(())
 }
 
-fn clamp_oidc_membership_ttl_tx(
-    conn: &Connection,
+async fn clamp_oidc_membership_ttl_tx(
+    conn: &Session,
     ttl_seconds: u64,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
     // A current Graph observation is timeless until the first transfer.
-    for (table, filter) in [
-        ("oidc_membership_refresh_state", ""),
-        (
-            "external_principal_groups",
-            "WHERE directory_confirmed=0 OR transition_until IS NOT NULL",
-        ),
-    ] {
-        let sql = format!("SELECT rowid, evidence_at, valid_until FROM {table} {filter}");
-        let mut statement = conn.prepare(&sql).map_err(sql_unavailable)?;
-        let rows = statement
-            .query_map([], |row| {
+    let rows = conn
+        .fetch(
+            "SELECT login_method_id, NULL::text, evidence_at, valid_until
+             FROM oidc_membership_refresh_state
+         UNION ALL
+         SELECT login_method_id, binding_id, evidence_at, valid_until
+             FROM external_principal_groups
+             WHERE directory_confirmed=0 OR transition_until IS NOT NULL",
+            bind![],
+            |row| {
                 Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<String>(0)?,
+                    row.get::<Option<String>>(1)?,
+                    row.get::<String>(2)?,
+                    row.get::<Option<String>>(3)?,
                 ))
-            })
-            .map_err(sql_unavailable)?;
-        let rows = collect_rows(rows)?;
-        drop(statement);
-        for (rowid, evidence_at, valid_until) in rows {
-            let evidence = DateTime::parse_from_rfc3339(&evidence_at)
-                .map_err(|_| {
-                    ManagedStoreError::SchemaInvalid(
-                        "OIDC evidence timestamp is malformed".to_string(),
-                    )
-                })?
-                .with_timezone(&Utc);
-            let ceiling = normalized_timestamp(evidence + Duration::seconds(ttl_seconds as i64));
-            if valid_until.is_none_or(|until| ceiling < until) {
-                let update = format!(
-                    "UPDATE {table} SET valid_until = ?2, updated_at = ?3 WHERE rowid = ?1"
-                );
-                conn.execute(&update, params![rowid, ceiling, now])
-                    .map_err(sql_unavailable)?;
+            },
+        )
+        .await?;
+    for row in rows {
+        let (login_method, binding, evidence_at, valid_until) = row?;
+        let evidence = DateTime::parse_from_rfc3339(&evidence_at)
+            .map_err(|_| {
+                ManagedStoreError::SchemaInvalid("OIDC evidence timestamp is malformed".to_string())
+            })?
+            .with_timezone(&Utc);
+        let ceiling = normalized_timestamp(evidence + Duration::seconds(ttl_seconds as i64));
+        if valid_until.is_none_or(|until| ceiling < until) {
+            if let Some(binding) = binding {
+                conn.execute(
+                    "UPDATE external_principal_groups SET valid_until = $2, updated_at = $3
+                     WHERE login_method_id = $1 AND binding_id = $4",
+                    bind![login_method, ceiling, now, binding],
+                )
+                .await?;
+            } else {
+                conn.execute(
+                    "UPDATE oidc_membership_refresh_state SET valid_until = $2, updated_at = $3
+                     WHERE login_method_id = $1",
+                    bind![login_method, ceiling, now],
+                )
+                .await?;
             }
         }
     }
     Ok(())
 }
 
-fn issue_browser_session_tx(
-    conn: &Connection,
+async fn issue_browser_session_tx(
+    conn: &Session,
     hasher: &BrokerTokenHasher,
     request: &BrowserSessionIssueRequest,
     now: &str,
 ) -> Result<IssuedBrowserSession, ManagedStoreError> {
-    validate_browser_session_issue_request(request)?;
-    let principal = principal_by_id_without_groups(conn, &request.principal_id)?;
+    validate_browser_session_issue_request(request).await?;
+    let principal = principal_by_id_without_groups(conn, &request.principal_id).await?;
     if principal.status != "active" {
         return Err(ManagedStoreError::PrincipalDisabled);
     }
@@ -10423,7 +10160,7 @@ fn issue_browser_session_tx(
         .login_method_id
         .as_deref()
         .ok_or_else(|| input_invalid("browser session login method is required"))?;
-    let login_method = login_method_by_id(conn, login_method_id)?;
+    let login_method = login_method_by_id(conn, login_method_id).await?;
     if login_method.principal_id != request.principal_id
         || login_method.method != request.login_method
         || login_method.status != "active"
@@ -10448,8 +10185,8 @@ fn issue_browser_session_tx(
         "INSERT INTO broker_tokens
          (token_id, token_hash, principal_id, name, token_class, scopes_json, created_at,
           expires_at, revoked_at, revoked_by, last_used_at, created_by)
-         VALUES (?1, ?2, ?3, ?4, 'user_manage', ?5, ?6, ?7, NULL, NULL, NULL, ?8)",
-        params![
+         VALUES ($1, $2, $3, $4, 'user_manage', $5, $6, $7, NULL, NULL, NULL, $8)",
+        bind![
             token_id,
             token_hash,
             request.principal_id,
@@ -10460,13 +10197,14 @@ fn issue_browser_session_tx(
             request.created_by
         ],
     )
+    .await
     .map_err(sql_unavailable)?;
     conn.execute(
         "INSERT INTO browser_sessions
          (token_id, principal_id, login_method, login_method_id, auth_time, created_at,
           password_change_required)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-        params![
+         VALUES ($1, $2, $3, $4, $5, $5, $6)",
+        bind![
             token_id,
             request.principal_id,
             request.login_method,
@@ -10475,30 +10213,31 @@ fn issue_browser_session_tx(
             request.password_change_required
         ],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(IssuedBrowserSession {
         token: raw_token,
-        record: broker_token_by_id(conn, &token_id)?,
-        session: browser_session_by_token_id(conn, &token_id)?,
+        record: broker_token_by_id(conn, &token_id).await?,
+        session: browser_session_by_token_id(conn, &token_id).await?,
     })
 }
 
-fn right_by_id(conn: &Connection, right_id: &str) -> Result<RightRecord, ManagedStoreError> {
-    conn.query_row(
+async fn right_by_id(conn: &Session, right_id: &str) -> Result<RightRecord, ManagedStoreError> {
+    conn.fetch_optional(
         "SELECT right_id, principal_id, right_name, service, credential_name,
                 resource_scope_json, created_by, created_at, expires_at, revoked_at,
                 revoked_by, reason
          FROM rights
-         WHERE right_id = ?1",
-        params![right_id],
+         WHERE right_id = $1",
+        bind![right_id],
         right_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::RightMissing)
 }
 
-fn right_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RightRecord> {
+fn right_from_row(row: &Record) -> Decoded<RightRecord> {
     Ok(RightRecord {
         right_id: row.get(0)?,
         principal_id: row.get(1)?,
@@ -10515,13 +10254,13 @@ fn right_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RightRecord> {
     })
 }
 
-fn credential_metadata_by_tuple(
-    conn: &Connection,
+async fn credential_metadata_by_tuple(
+    conn: &Session,
     owner_principal_id: &str,
     service: &str,
     name: &str,
 ) -> Result<CredentialMetadata, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT credential_id, owner_principal_id, owner_kind, service, name,
                 profile, credential_kind, metadata_json, secret_backend, secret_ref,
                 material_version, status, created_at, updated_at, created_by, updated_by,
@@ -10529,42 +10268,40 @@ fn credential_metadata_by_tuple(
                 last_verification_attempt_at, last_verification_error_code
          FROM credentials
          WHERE owner_kind = 'user'
-           AND owner_principal_id = ?1
-           AND service = ?2
-           AND name = ?3",
-        params![owner_principal_id, service, name],
+           AND owner_principal_id = $1
+           AND service = $2
+           AND name = $3",
+        bind![owner_principal_id, service, name],
         credential_metadata_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::CredentialNotFound)
 }
 
-fn credential_metadata_by_id(
-    conn: &Connection,
+async fn credential_metadata_by_id(
+    conn: &Session,
     credential_id: &str,
 ) -> Result<CredentialMetadata, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT credential_id, owner_principal_id, owner_kind, service, name,
                 profile, credential_kind, metadata_json, secret_backend, secret_ref,
                 material_version, status, created_at, updated_at, created_by, updated_by,
                 last_used_at, last_verified_at, verification_status,
                 last_verification_attempt_at, last_verification_error_code
          FROM credentials
-         WHERE credential_id = ?1",
-        params![credential_id],
+         WHERE credential_id = $1",
+        bind![credential_id],
         credential_metadata_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::CredentialNotFound)
 }
 
-fn credential_metadata_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CredentialMetadata> {
+fn credential_metadata_from_row(row: &Record) -> Decoded<CredentialMetadata> {
     let metadata_raw: String = row.get(7)?;
-    let metadata = serde_json::from_str(&metadata_raw).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(7, Type::Text, Box::new(error))
-    })?;
+    let metadata = serde_json::from_str(&metadata_raw).map_err(|_| DriverError::failed())?;
     Ok(CredentialMetadata {
         credential_id: row.get(0)?,
         owner_principal: row.get(1)?,
@@ -10590,76 +10327,33 @@ fn credential_metadata_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Cre
     })
 }
 
-fn encrypted_credential_by_tuple(
-    conn: &Connection,
+async fn encrypted_credential_by_tuple(
+    conn: &Session,
     owner_principal_id: &str,
     service: &str,
     name: &str,
 ) -> Result<EncryptedCredentialRow, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT c.credential_id, c.owner_principal_id, c.owner_kind, c.service, c.name,
                 c.profile, c.credential_kind, c.metadata_json, c.secret_backend, c.secret_ref,
                 c.material_version, c.status, m.secret_ciphertext, m.secret_nonce, m.key_id
          FROM credentials c
          INNER JOIN credential_secret_material m ON m.secret_ref = c.secret_ref
          WHERE c.owner_kind = 'user'
-           AND c.owner_principal_id = ?1
-           AND c.service = ?2
-           AND c.name = ?3",
-        params![owner_principal_id, service, name],
+           AND c.owner_principal_id = $1
+           AND c.service = $2
+           AND c.name = $3",
+        bind![owner_principal_id, service, name],
         encrypted_credential_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::CredentialNotFound)
 }
 
-fn credential_secret_refs_by_key(
-    conn: &Connection,
-    key_id: &str,
-) -> Result<Vec<String>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT m.secret_ref
-             FROM credential_secret_material m
-             INNER JOIN credentials c ON c.credential_id = m.credential_id
-             WHERE m.key_id = ?1 AND c.status = 'active'
-             ORDER BY c.credential_id, m.secret_ref",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map(params![key_id], |row| row.get::<_, String>(0))
-        .map_err(sql_unavailable)?;
-    collect_rows(rows)
-}
-
-fn encrypted_credential_by_secret_ref_and_key(
-    conn: &Connection,
-    secret_ref: &str,
-    key_id: &str,
-) -> Result<Option<EncryptedCredentialRow>, ManagedStoreError> {
-    conn.query_row(
-        "SELECT c.credential_id, c.owner_principal_id, c.owner_kind, c.service, c.name,
-                c.profile, c.credential_kind, c.metadata_json, c.secret_backend, c.secret_ref,
-                c.material_version, c.status, m.secret_ciphertext, m.secret_nonce, m.key_id
-         FROM credential_secret_material m
-         INNER JOIN credentials c ON c.credential_id = m.credential_id
-                                AND c.secret_ref = m.secret_ref
-         WHERE m.secret_ref = ?1 AND m.key_id = ?2 AND c.status = 'active'",
-        params![secret_ref, key_id],
-        encrypted_credential_from_row,
-    )
-    .optional()
-    .map_err(sql_unavailable)
-}
-
-fn encrypted_credential_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<EncryptedCredentialRow> {
+fn encrypted_credential_from_row(row: &Record) -> Decoded<EncryptedCredentialRow> {
     let metadata_raw: String = row.get(7)?;
-    let metadata = serde_json::from_str(&metadata_raw).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(7, Type::Text, Box::new(error))
-    })?;
+    let metadata = serde_json::from_str(&metadata_raw).map_err(|_| DriverError::failed())?;
     Ok(EncryptedCredentialRow {
         credential_id: row.get(0)?,
         owner_principal_id: row.get(1)?,
@@ -10781,16 +10475,18 @@ fn decrypt_execution_credential(
     })
 }
 
-fn collect_rows<T>(
-    rows: rusqlite::MappedRows<'_, impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>>,
-) -> Result<Vec<T>, ManagedStoreError> {
+fn collect_rows<T>(rows: query::Rows<T>) -> Result<Vec<T>, ManagedStoreError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(sql_unavailable)
 }
 
 fn timestamp_is_past(timestamp: Option<&str>) -> bool {
+    expired_at(timestamp, Utc::now())
+}
+
+fn expired_at(timestamp: Option<&str>, now: DateTime<Utc>) -> bool {
     match timestamp {
         Some(value) => DateTime::parse_from_rfc3339(value)
-            .map(|value| value.with_timezone(&Utc) <= Utc::now())
+            .map(|value| value <= now)
             .unwrap_or(true),
         None => false,
     }
@@ -10817,17 +10513,8 @@ fn input_invalid(message: impl Into<String>) -> ManagedStoreError {
     ManagedStoreError::InputInvalid(message.into())
 }
 
-fn map_oidc_flow_insert_error(error: rusqlite::Error) -> ManagedStoreError {
-    if matches!(
-        error,
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                ..
-            },
-            _
-        )
-    ) {
+fn map_oidc_flow_insert_error(error: DriverError) -> ManagedStoreError {
+    if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
         ManagedStoreError::OidcFlowInvalid
     } else {
         sql_unavailable(error)
@@ -10841,8 +10528,8 @@ pub struct DirectoryGroupLink {
     pub sequence: i64,
 }
 
-fn insert_external_binding(
-    tx: &Connection,
+async fn insert_external_binding(
+    tx: &Session,
     group: &str,
     object: &str,
     actor: &str,
@@ -10852,12 +10539,12 @@ fn insert_external_binding(
     validate_external_group_id(object)?;
     if link.is_some() {
         let owner: Option<String> = tx
-            .query_row(
-                "SELECT group_id FROM external_group_bindings WHERE external_group_id=?1",
-                [object],
+            .fetch_optional(
+                "SELECT group_id FROM external_group_bindings WHERE external_group_id=$1",
+                bind![object],
                 |r| r.get(0),
             )
-            .optional()
+            .await
             .map_err(sql_unavailable)?;
         if let Some(owner) = owner {
             return Err(ManagedStoreError::DirectoryGroupOwned(owner));
@@ -10866,38 +10553,20 @@ fn insert_external_binding(
     let id = Uuid::new_v4().to_string();
     tx.execute("INSERT INTO external_group_bindings
         (binding_id,external_group_id,group_id,status,created_at,created_by,updated_at,updated_by,directory_name,directory_read_seq)
-        VALUES (?1,?2,?3,'active',?4,?5,?4,?5,?6,?7)",params![id,object,group,now,actor,link.map(|v| &v.display_name),link.map_or(0,|v|v.sequence)]).map_err(map_external_binding_insert_error)?;
+        VALUES ($1,$2,$3,'active',$4,$5,$4,$5,$6,$7)",bind![id,object,group,now,actor,link.map(|v| &v.display_name),link.map_or(0,|v|v.sequence)]).await.map_err(map_external_binding_insert_error)?;
     Ok(id)
 }
 
-fn map_external_binding_insert_error(error: rusqlite::Error) -> ManagedStoreError {
-    if matches!(
-        error,
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                ..
-            },
-            _
-        )
-    ) {
+fn map_external_binding_insert_error(error: DriverError) -> ManagedStoreError {
+    if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
         ManagedStoreError::ExternalGroupBindingConflict
     } else {
         sql_unavailable(error)
     }
 }
 
-fn map_oidc_method_insert_error(error: rusqlite::Error) -> ManagedStoreError {
-    if matches!(
-        error,
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                ..
-            },
-            _
-        )
-    ) {
+fn map_oidc_method_insert_error(error: DriverError) -> ManagedStoreError {
+    if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
         ManagedStoreError::OidcLoginMethodConflict
     } else {
         sql_unavailable(error)
@@ -10912,25 +10581,29 @@ fn normalized_now_string() -> String {
     normalized_timestamp(Utc::now())
 }
 
+/// Update only after the usage row lock has been granted. Application
+/// timestamps retain offsets and arbitrary fractional precision on import.
+fn usage_timestamp(
+    previous: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<String, ManagedStoreError> {
+    if let Some(previous) = previous {
+        let parsed = DateTime::parse_from_rfc3339(previous)
+            .map_err(|_| ManagedStoreError::SchemaInvalid("invalid usage timestamp".to_owned()))?;
+        if parsed >= now {
+            return Ok(previous.to_owned());
+        }
+    }
+    Ok(now.to_rfc3339())
+}
+
 fn now_string() -> String {
     Utc::now().to_rfc3339()
 }
 
-use sqlite_support::sha256_hex;
-
-fn sql_unavailable(error: rusqlite::Error) -> ManagedStoreError {
-    ManagedStoreError::Unavailable(error.to_string())
+fn sql_unavailable(error: DriverError) -> ManagedStoreError {
+    error.into()
 }
-
-fn restrict_sqlite_files(path: &Path) -> Result<(), ManagedStoreError> {
-    Ok(sqlite_support::restrict_sqlite_files(
-        path,
-        MANAGED_STORE_LABEL,
-    )?)
-}
-
-#[cfg(test)]
-use sqlite_support::sqlite_sidecar_paths;
 
 #[cfg(test)]
 fn test_execution_contexts() -> ConfiguredExecutionContexts {
@@ -10996,21 +10669,11 @@ mod tests {
     include!("managed_store/agent_token_issuance_contexts_tests.rs");
     include!("managed_store/stored_credential_golden_tests.rs");
     include!("managed_store/credential_material_fence_tests.rs");
+    include!("managed_store/query_tests.rs");
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::json;
-    use std::sync::{Arc, Barrier};
-    use std::thread;
+    use std::sync::Arc;
     use tempfile::TempDir;
-
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
-
-    #[cfg(unix)]
-    fn mode(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
 
     fn key(value: u8) -> String {
         URL_SAFE_NO_PAD.encode([value; 32])
@@ -11027,48 +10690,6 @@ mod tests {
             verification_hook: None,
             key: Arc::new([value; 32]),
         }
-    }
-
-    fn raw_store_config(path: &Path, auto_migrate: bool) -> ManagedStoreConfig {
-        ManagedStoreConfig {
-            kind: "sqlite".to_string(),
-            path: path.display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate,
-        }
-    }
-
-    fn store_config(path: &Path) -> ManagedStoreConfig {
-        #[cfg(unix)]
-        if let Some(parent) = path.parent()
-            && parent.exists()
-        {
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        raw_store_config(path, true)
-    }
-
-    #[test]
-    fn startup_migration_rejects_existing_untracked_managed_tables() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute(
-            "CREATE TABLE credentials (credential_id TEXT PRIMARY KEY)",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-
-        let error = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, ManagedStoreError::SchemaInvalid(message) if message.contains("preserve the database"))
-        );
     }
 
     fn key_ring(active: &str) -> CredentialKeyRing {
@@ -11095,7 +10716,7 @@ mod tests {
         CredentialKeyRing::load(&config).unwrap()
     }
 
-    fn create_alice(store: &ManagedStore) {
+    async fn create_alice(store: &ManagedStore) {
         store
             .create_or_update_principal(
                 PrincipalWriteRequest {
@@ -11113,6 +10734,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
     }
 
@@ -11123,7 +10745,7 @@ mod tests {
     const TEST_EXTERNAL_GROUP_A: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5";
     const TEST_EXTERNAL_GROUP_B: &str = "ffffffff-ffff-4fff-8fff-fffffffffff6";
 
-    fn reconcile_test_oidc_provider(
+    async fn reconcile_test_oidc_provider(
         store: &ManagedStore,
         enabled: bool,
         ttl_seconds: u64,
@@ -11140,10 +10762,11 @@ mod tests {
                 invalidate_existing_evidence: false,
                 actor: "admin".to_string(),
             })
+            .await
             .unwrap()
     }
 
-    fn create_test_group(store: &ManagedStore, group_id: &str) {
+    async fn create_test_group(store: &ManagedStore, group_id: &str) {
         store
             .create_group(
                 GroupWriteRequest {
@@ -11156,6 +10779,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
     }
 
@@ -11272,17 +10896,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn managed_groups_are_first_class_policy_subjects() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test]
+    async fn managed_groups_are_first_class_policy_subjects() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
 
         let group = store
             .create_group(
@@ -11296,12 +10915,13 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         assert_eq!(group.group_id, "users");
         assert_eq!(group.status, "active");
         assert_eq!(group.member_count, 0);
         assert!(group.created_at.is_some());
-        assert_eq!(store.list_groups().unwrap().len(), 1);
+        assert_eq!(store.list_groups().await.unwrap().len(), 1);
         assert!(matches!(
             store
                 .create_group(
@@ -11315,17 +10935,21 @@ mod tests {
                     },
                     &test_execution_contexts()
                 )
+                .await
                 .unwrap_err(),
             ManagedStoreError::VersionConflict
         ));
 
-        store.add_group("alice", "users", "admin").unwrap();
-        assert_eq!(store.groups("alice").unwrap(), vec!["users".to_string()]);
+        store.add_group("alice", "users", "admin").await.unwrap();
         assert_eq!(
-            store.policy_groups("alice").unwrap(),
+            store.groups("alice").await.unwrap(),
             vec!["users".to_string()]
         );
-        let members = store.group_members("users").unwrap();
+        assert_eq!(
+            store.policy_groups("alice").await.unwrap(),
+            vec!["users".to_string()]
+        );
+        let members = store.group_members("users").await.unwrap();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].principal_id, "alice");
 
@@ -11342,8 +10966,12 @@ mod tests {
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
-        let resolved = store.resolve_broker_token(&hasher, &issued.token).unwrap();
+        let resolved = store
+            .resolve_broker_token(&hasher, &issued.token)
+            .await
+            .unwrap();
         assert_eq!(resolved.principal_kind, Some(crate::PrincipalKind::User));
         assert_eq!(resolved.groups, vec!["users".to_string()]);
         assert_eq!(resolved.policy_groups, vec!["users".to_string()]);
@@ -11361,31 +10989,33 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         assert_eq!(disabled.status, "disabled");
         assert!(disabled.disabled_at.is_some());
         assert_eq!(disabled.display_name, None);
         assert_eq!(disabled.description.as_deref(), Some("Disabled users"));
-        assert_eq!(store.groups("alice").unwrap(), vec!["users".to_string()]);
-        assert!(store.policy_groups("alice").unwrap().is_empty());
-        let resolved = store.resolve_broker_token(&hasher, &issued.token).unwrap();
+        assert_eq!(
+            store.groups("alice").await.unwrap(),
+            vec!["users".to_string()]
+        );
+        assert!(store.policy_groups("alice").await.unwrap().is_empty());
+        let resolved = store
+            .resolve_broker_token(&hasher, &issued.token)
+            .await
+            .unwrap();
         assert_eq!(resolved.groups, vec!["users".to_string()]);
         assert!(resolved.policy_groups.is_empty());
 
-        store.remove_group("alice", "users").unwrap();
-        assert!(store.group_members("users").unwrap().is_empty());
+        store.remove_group("alice", "users").await.unwrap();
+        assert!(store.group_members("users").await.unwrap().is_empty());
     }
 
-    #[test]
-    fn managed_principals_reject_reserved_anonymous_id() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn managed_principals_reject_reserved_anonymous_id() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
 
         let error = store
             .create_principal(
@@ -11404,6 +11034,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap_err();
         assert!(matches!(
             error,
@@ -11411,17 +11042,12 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn managed_group_membership_requires_existing_principal_and_group() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test]
+    async fn managed_group_membership_requires_existing_principal_and_group() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         store
             .create_group(
                 GroupWriteRequest {
@@ -11434,10 +11060,11 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
 
         assert!(matches!(
-            store.principal("missing").unwrap_err(),
+            store.principal("missing").await.unwrap_err(),
             ManagedStoreError::PrincipalNotFound
         ));
         assert!(matches!(
@@ -11448,23 +11075,30 @@ mod tests {
                     email: None,
                     status: Some("disabled".to_string()),
                 })
+                .await
                 .unwrap_err(),
             ManagedStoreError::PrincipalNotFound
         ));
         assert!(matches!(
-            store.add_group("missing", "users", "admin").unwrap_err(),
+            store
+                .add_group("missing", "users", "admin")
+                .await
+                .unwrap_err(),
             ManagedStoreError::PrincipalNotFound
         ));
         assert!(matches!(
-            store.add_group("alice", "missing", "admin").unwrap_err(),
+            store
+                .add_group("alice", "missing", "admin")
+                .await
+                .unwrap_err(),
             ManagedStoreError::GroupNotFound
         ));
         assert!(matches!(
-            store.remove_group("missing", "users").unwrap_err(),
+            store.remove_group("missing", "users").await.unwrap_err(),
             ManagedStoreError::PrincipalNotFound
         ));
         assert!(matches!(
-            store.remove_group("alice", "missing").unwrap_err(),
+            store.remove_group("alice", "missing").await.unwrap_err(),
             ManagedStoreError::GroupNotFound
         ));
         assert!(matches!(
@@ -11480,6 +11114,7 @@ mod tests {
                     },
                     &test_execution_contexts()
                 )
+                .await
                 .unwrap_err(),
             ManagedStoreError::InputInvalid(_)
         ));
@@ -11491,16 +11126,20 @@ mod tests {
                 email: None,
                 status: Some("disabled".to_string()),
             })
+            .await
             .unwrap();
-        store.add_group("alice", "users", "admin").unwrap();
-        assert_eq!(store.groups("alice").unwrap(), vec!["users".to_string()]);
+        store.add_group("alice", "users", "admin").await.unwrap();
+        assert_eq!(
+            store.groups("alice").await.unwrap(),
+            vec!["users".to_string()]
+        );
         assert!(matches!(
-            store.active_principal("alice").unwrap_err(),
+            store.active_principal("alice").await.unwrap_err(),
             ManagedStoreError::PrincipalDisabled
         ));
     }
 
-    fn put_alice_jira_credential(
+    async fn put_alice_jira_credential(
         store: &ManagedStore,
         ring: &CredentialKeyRing,
         token: &str,
@@ -11520,471 +11159,65 @@ mod tests {
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap()
     }
 
-    fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
-        let mut statement = conn
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .unwrap();
-        statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    }
-
-    fn migration_rows(path: &Path) -> Vec<(String, String, String)> {
-        let conn = Connection::open(path).unwrap();
-        let mut statement = conn
-            .prepare("SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version")
-            .unwrap();
-        statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    }
-
-    fn create_latest_with_ledger(path: &Path) -> Connection {
-        ManagedStore::open(
-            &store_config(path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        Connection::open(path).unwrap()
-    }
-
-    #[test]
-    fn fresh_baseline_checksum_is_stable() {
-        assert_eq!(
-            sha256_hex(MANAGED_STORE_BASELINE_SQL.as_bytes()),
-            MANAGED_STORE_BASELINE_CHECKSUM
-        );
-        assert_eq!(
-            ManagedStore::schema_checksum(),
-            production_migration_catalog().current_schema_checksum()
-        );
+    #[tokio::test]
+    async fn fresh_store_initializes_complete_resource_policy_baseline() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        store.check_ready(None).await.unwrap();
+        let status = store.status().await.unwrap();
+        assert_eq!(status.schema_version, schema::VERSION);
+        assert_eq!(status.principals, 0);
+        assert_eq!(store.policy_revision().await.unwrap().generation, 0);
         assert_eq!(
             CREDENTIAL_AAD_SCHEMA_VERSION,
             "002_credential_secret_material"
         );
-    }
-
-    #[test]
-    fn cloudbees_namespace_migration_preserves_resource_members() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        conn.execute_batch(MANAGED_STORE_BASELINE_SQL).unwrap();
-        conn.execute_batch(IDENTITY_TOKENS_SQL).unwrap();
-        conn.execute_batch(
-            "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES
-             ('repo', 'git_repository', 'namespace', 'team', NULL, '[\"default\"]', 1, 1,
-              '2026-01-01', 'admin', '2026-01-01', 'admin');
-             INSERT INTO resource_groups VALUES
-             ('group', 'Example', 1, '2026-01-01', 'admin', '2026-01-01', 'admin');
-             INSERT INTO resource_group_members VALUES ('group', 'repo', 'include');",
-        )
-        .unwrap();
-        conn.execute_batch(CLOUDBEES_CI_JOB_NAMESPACE_SQL).unwrap();
-        conn.execute_batch(
-            "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES
-             ('ci', 'cloudbees_ci_job', 'namespace', 'team-ci/payments', NULL, '[\"default\"]',
-              1, 1, '2026-01-01', 'admin', '2026-01-01', 'admin');",
-        )
-        .unwrap();
-        let members: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM resource_group_members WHERE resource_id = 'repo'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(members, 1);
-        validate_cloudbees_ci_structure(&conn).unwrap();
-    }
-
-    #[test]
-    fn upgrades_identity_token_store_to_cloudbees_namespace_schema() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let config = store_config(&path);
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        conn.execute_batch(MANAGED_STORE_BASELINE_SQL).unwrap();
-        conn.execute_batch(IDENTITY_TOKENS_SQL).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations(version, checksum, applied_at) VALUES (?1, ?2, ?3)",
-            params![
-                MANAGED_STORE_BASELINE_SCHEMA_VERSION,
-                MANAGED_STORE_BASELINE_CHECKSUM,
-                now_string()
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations(version, checksum, applied_at) VALUES (?1, ?2, ?3)",
-            params![
-                MANAGED_STORE_IDENTITY_TOKENS_VERSION,
-                MANAGED_STORE_MIGRATIONS[1].checksum,
-                now_string()
-            ],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "INSERT INTO principals
-             (principal_id, kind, display_name, email, external_subject, status, created_at,
-              updated_at, disabled_at, created_by)
-             VALUES ('agent', 'service_account', NULL, NULL, NULL, 'active',
-                     '2026-01-01', '2026-01-01', NULL, 'admin');
-             INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES
-             ('repo', 'git_repository', 'exact', 'team/repo', NULL, '[\"default\"]', 1, 1,
-              '2026-01-01', 'admin', '2026-01-01', 'admin'),
-             ('excluded', 'git_repository', 'exact', 'team/secret', NULL, '[\"default\"]', 1, 1,
-              '2026-01-01', 'admin', '2026-01-01', 'admin');
-             INSERT INTO resource_groups VALUES
-             ('group', 'Team repositories', 1, '2026-01-01', 'admin', '2026-01-01', 'admin');
-             INSERT INTO resource_group_members VALUES
-             ('group', 'repo', 'include'), ('group', 'excluded', 'exclude');",
-        )
-        .unwrap();
-        let selection = json!({"resourceIds": ["repo"], "resourceGroupIds": ["group"]});
-        // This schema-015 row predates the required token ceiling in migration 033.
-        let token_scopes = json!({
-            "allowedServices": ["gitlab"],
-            "allowedExecutionContexts": ["default"],
-            "serviceRestrictions": {
-                "gitlab": {"actions": ["project.view"], "resources": selection}
-            }
-        });
-        conn.execute(
-            "INSERT INTO policy_grants
-             (grant_id, grant_order, service, actions_json, resources_json, credential_mode,
-              priority, status, description, version, created_at, created_by, updated_at,
-              updated_by, disabled_at, deleted_at)
-             VALUES ('grant-repo', 0, 'gitlab', '[\"project.view\"]', ?1, 'service', NULL,
-                     'active', NULL, 1, '2026-01-01', 'admin', '2026-01-01', 'admin', NULL, NULL)",
-            params![selection.to_string()],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "INSERT INTO policy_grant_subjects VALUES ('grant-repo', 'service:agent', 0);
-             INSERT INTO policy_grant_contexts VALUES ('grant-repo', 'default', 0);",
-        )
-        .unwrap();
-        let token_id = Uuid::new_v4().to_string();
-        conn.execute(
-            "INSERT INTO broker_tokens
-             (token_id, token_hash, principal_id, name, token_class, scopes_json,
-              created_at, expires_at, revoked_at, revoked_by, last_used_at, created_by)
-             VALUES (?1, 'stored-token-hash', 'agent', 'repo token', 'agent_invoke', ?2,
-                     '2026-01-01', NULL, NULL, NULL, NULL, 'admin')",
-            params![token_id, token_scopes.to_string()],
-        )
-        .unwrap();
-        drop(conn);
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert_eq!(
-            store.status().unwrap().schema_version,
-            MANAGED_STORE_SCHEMA_VERSION
-        );
-        assert!(store.migration_applied_this_open(MANAGED_STORE_SCHEMA_VERSION));
-        let group = store.resource_group("group").unwrap();
-        assert_eq!(group.definition.included_resource_ids, vec!["repo"]);
-        assert_eq!(group.definition.excluded_resource_ids, vec!["excluded"]);
-        assert_eq!(store.resource("repo").unwrap().definition.id, "repo");
-        assert_eq!(
-            store.resource("excluded").unwrap().definition.id,
-            "excluded"
-        );
-        let grant = store.policy_grant("grant-repo").unwrap();
-        assert_eq!(grant.resources.resource_ids, vec!["repo"]);
-        assert_eq!(grant.resources.resource_group_ids, vec!["group"]);
-        let token = store.broker_token(&token_id).unwrap();
-        let mut expected_token_scopes = token_scopes;
-        expected_token_scopes["readOnly"] = json!(false);
-        assert_eq!(token.scopes, expected_token_scopes);
-        AgentInvokeTokenCaveats::parse_stored(&token.scopes).unwrap();
-        validate_token_resource_references(&store.connection.lock().unwrap(), &token.scopes, None)
-            .unwrap();
-        store.load_policy_export().unwrap();
-    }
-
-    #[test]
-    fn fresh_store_initializes_complete_resource_policy_baseline() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert_eq!(
-            store.status().unwrap().schema_version,
-            MANAGED_STORE_SCHEMA_VERSION
-        );
-        assert!(store.migration_applied_this_open(MANAGED_STORE_SCHEMA_VERSION));
-        let rows = migration_rows(&path);
-        assert_eq!(rows.len(), MANAGED_STORE_MIGRATIONS.len());
-        assert_eq!(rows[0].0, MANAGED_STORE_BASELINE_SCHEMA_VERSION);
-        assert_eq!(rows[0].1, MANAGED_STORE_BASELINE_CHECKSUM);
-        assert_eq!(rows[1].0, MANAGED_STORE_IDENTITY_TOKENS_VERSION);
-        assert_eq!(rows[2].0, MANAGED_STORE_CLOUDBEES_CI_VERSION);
-        assert_eq!(rows[3].0, MANAGED_STORE_REMOVE_SHELL_APPROVAL_VERSION);
-        assert_eq!(rows[4].0, MANAGED_STORE_OAUTH_VERSION);
-        assert_eq!(rows[5].0, MANAGED_STORE_REGISTERED_RESOURCE_TYPES_VERSION);
-        assert_eq!(rows[6].0, MANAGED_STORE_RESOURCE_ATTRIBUTES_VERSION);
-        assert_eq!(rows[7].0, MANAGED_STORE_LOCAL_PASSWORD_FAILURES_VERSION);
-        assert_eq!(rows[8].0, MANAGED_STORE_PRINCIPAL_SERVICE_LIMITS_VERSION);
-        assert_eq!(rows[9].0, MANAGED_STORE_IMPORTED_SERVICES_VERSION);
-        assert_eq!(rows[10].0, MANAGED_STORE_OAUTH_DISCOVERY_REVISION_VERSION);
-        assert_eq!(rows[11].0, MANAGED_STORE_PRINCIPAL_ACCESS_VERSION);
-        assert_eq!(rows[12].0, MANAGED_STORE_TRUSTED_USER_IDENTITY_VERSION);
-        assert_eq!(rows[13].0, MANAGED_STORE_COMMAND_IMPORTS_VERSION);
-        assert_eq!(rows[14].0, MANAGED_STORE_OAUTH_REVOCATIONS_VERSION);
-        assert_eq!(
-            rows[15].0,
-            MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION
-        );
-        assert_eq!(rows[16].0, MANAGED_STORE_GROUP_AUTO_ENROLLMENT_VERSION);
-        assert_eq!(rows[17].0, MANAGED_STORE_OIDC_MEMBERSHIP_RENEWAL_VERSION);
-        assert_eq!(rows.last().unwrap().0, MANAGED_STORE_SCHEMA_VERSION);
-        assert_eq!(store.policy_revision().unwrap().generation, 0);
-        let conn = Connection::open(&path).unwrap();
+        let conn = store.pg_client().await;
         for table in ["resources", "resource_groups", "resource_group_members"] {
-            assert!(sqlite_object_exists(&conn, "table", table).unwrap());
-        }
-        let columns = table_columns(&conn, "policy_grants");
-        assert!(columns.contains(&"resources_json".to_string()));
-        assert!(!columns.contains(&"resource_scopes_json".to_string()));
-        assert!(!table_columns(&conn, "broker_tokens").contains(&"device_name".to_string()));
-    }
-
-    #[test]
-    fn existing_store_removes_shell_approval_tables_without_losing_policy() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(MANAGED_STORE_BASELINE_SQL).unwrap();
-        conn.execute_batch(IDENTITY_TOKENS_SQL).unwrap();
-        conn.execute_batch(CLOUDBEES_CI_JOB_NAMESPACE_SQL).unwrap();
-        conn.execute_batch("UPDATE policy_revisions SET generation = 7 WHERE id = 1;")
-            .unwrap();
-        for migration in &MANAGED_STORE_MIGRATIONS[..3] {
-            conn.execute(
-                "INSERT INTO schema_migrations(version, checksum, applied_at) VALUES (?1, ?2, ?3)",
-                params![migration.version, migration.checksum, now_string()],
-            )
-            .unwrap();
-        }
-        drop(conn);
-
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert!(store.migration_applied_this_open(MANAGED_STORE_REMOVE_SHELL_APPROVAL_VERSION));
-        assert!(store.migration_applied_this_open(MANAGED_STORE_SCHEMA_VERSION));
-        assert_eq!(store.policy_revision().unwrap().generation, 7);
-        let conn = Connection::open(&path).unwrap();
-        assert!(!sqlite_object_exists(&conn, "table", "shell_approval_policy").unwrap());
-        assert!(!sqlite_object_exists(&conn, "table", "shell_approval_revisions").unwrap());
-        assert!(sqlite_object_exists(&conn, "table", "credentials").unwrap());
-    }
-
-    #[test]
-    fn main_schema_17_upgrades_to_oauth_without_changing_existing_migration_ledger() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let config = store_config(&path);
-        let previous_catalog = ManagedStoreMigrationCatalog {
-            migrations: &MANAGED_STORE_MIGRATIONS[..4],
-        };
-        let previous = ManagedStore::open_with_catalog(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-            previous_catalog,
-        )
-        .unwrap();
-        previous
-            .connection
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE policy_revisions SET generation = 7 WHERE id = 1",
-                [],
-            )
-            .unwrap();
-        drop(previous);
-        let before = migration_rows(&path);
-        assert_eq!(before.len(), 4);
-        assert_eq!(before[3].0, "017_remove_shell_approval");
-        assert_eq!(
-            before[3].1,
-            "2d945372e95a4d7545f88ee4463f3b742b903a533a08611eead4845d2fc102c7"
-        );
-        assert!(matches!(
-            ManagedStore::open(
-                &config,
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::MigrationRequired
-        ));
-        assert_eq!(migration_rows(&path), before);
-
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert_eq!(
-            store.status().unwrap().schema_version,
-            MANAGED_STORE_SCHEMA_VERSION
-        );
-        assert!(store.migration_applied_this_open(MANAGED_STORE_OAUTH_VERSION));
-        assert!(store.migration_applied_this_open(MANAGED_STORE_SCHEMA_VERSION));
-        assert!(!store.migration_applied_this_open(MANAGED_STORE_REMOVE_SHELL_APPROVAL_VERSION));
-        let after = migration_rows(&path);
-        assert_eq!(after.len(), MANAGED_STORE_MIGRATIONS.len());
-        assert_eq!(after[..4], before);
-        assert_eq!(after[4].0, "018_oauth_foundation");
-        assert_eq!(after[5].0, "019_registered_resource_types");
-        assert_eq!(store.policy_revision().unwrap().generation, 7);
-        {
-            let conn = store.connection.lock().unwrap();
-            assert!(sqlite_object_exists(&conn, "table", "oauth_registrations").unwrap());
-            assert!(sqlite_object_exists(&conn, "table", "oauth_slots").unwrap());
-            assert!(!sqlite_object_exists(&conn, "table", "shell_approval_policy").unwrap());
-            assert!(!sqlite_object_exists(&conn, "table", "shell_approval_revisions").unwrap());
-        }
-        drop(store);
-        let reopened = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
-        assert!(!reopened.migration_applied_this_open(MANAGED_STORE_SCHEMA_VERSION));
-        assert_eq!(migration_rows(&path), after);
-    }
-
-    #[test]
-    fn schema_18_upgrade_preserves_resources_and_moves_type_rules_to_the_registry() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let config = store_config(&path);
-        let previous_catalog = ManagedStoreMigrationCatalog {
-            migrations: &MANAGED_STORE_MIGRATIONS[..5],
-        };
-        let previous = ManagedStore::open_with_catalog(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-            previous_catalog,
-        )
-        .unwrap();
-        {
-            let conn = previous.connection.lock().unwrap();
-            conn.execute_batch(
-                "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ('jobs', 'cloudbees_ci_job', 'namespace', 'team-ci/payments', NULL, '[\"default\"]', 1, 1, 't', 'admin', 't', 'admin');
-                 INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ('eng', 'jira_project', 'exact', 'ENG', NULL, '[\"default\"]', 1, 1, 't', 'admin', 't', 'admin');
-                 INSERT INTO resource_groups VALUES ('group', 'Group', 1, 't', 'admin', 't', 'admin');
-                 INSERT INTO resource_group_members VALUES ('group', 'jobs', 'include');
-                 INSERT INTO resource_group_members VALUES ('group', 'eng', 'exclude');",
-            )
-            .unwrap();
-            // Schema 18 still hard-codes which types may use namespace selectors.
             assert!(
-                conn.execute(
-                    "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ('spaces', 'confluence_space', 'namespace', 'ENG', NULL, '[\"default\"]', 1, 1, 't', 'admin', 't', 'admin')",
-                    [],
-                )
-                .is_err()
+                conn.query_one("SELECT to_regclass('main.'||$1) IS NOT NULL", &[&table])
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
             );
         }
-        drop(previous);
-
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert!(store.migration_applied_this_open(MANAGED_STORE_SCHEMA_VERSION));
-        let catalog = store.load_policy_snapshot().unwrap().catalog;
-        assert_eq!(
-            catalog
-                .resources
-                .iter()
-                .map(|resource| (resource.id.as_str(), resource.resource_type.as_str()))
-                .collect::<Vec<_>>(),
-            [("eng", "jira_project"), ("jobs", "cloudbees_ci_job")]
-        );
-        assert_eq!(catalog.resource_groups[0].included_resource_ids, ["jobs"]);
-        assert_eq!(catalog.resource_groups[0].excluded_resource_ids, ["eng"]);
-        let conn = store.connection.lock().unwrap();
-        // Selector support is a registry rule now; storage only checks shape.
-        conn.execute(
-            "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ('future', 'future_type', 'namespace', 'a', NULL, '[\"default\"]', 1, 1, 't', 'admin', 't', 'admin')",
-            [],
-        )
-        .unwrap();
-        assert!(
-            conn.execute(
-                "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ('bad', 'Bad-Type', 'exact', 'a', NULL, '[\"default\"]', 1, 1, 't', 'admin', 't', 'admin')",
-                [],
-            )
-            .is_err()
-        );
+        let columns=conn.query("SELECT attname::text FROM pg_attribute WHERE attrelid='main.policy_grants'::regclass AND attnum > 0",&[]).await.unwrap().into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
+        assert!(columns.iter().any(|c| c == "resources_json"));
+        assert!(!columns.iter().any(|c| c == "resource_scopes_json"));
     }
 
-    #[test]
-    fn policy_grants_load_from_managed_store() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn policy_grants_load_from_managed_store() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let now = now_string();
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let conn = store.pg_client().await;
+
         conn.execute(
             "UPDATE policy_revisions
-             SET generation = 3, updated_at = ?1, updated_by = 'admin'
+             SET generation = 3, updated_at = $1, updated_by = 'admin'
              WHERE id = 1",
-            params![now],
+            &[&now],
         )
+        .await
         .unwrap();
-        conn.execute(
-            "INSERT INTO policy_grants
+        conn.execute("INSERT INTO policy_grants
              (grant_id, grant_order, service, actions_json, resources_json,
               credential_mode, priority, status, description, version, created_at, created_by,
               updated_at, updated_by, disabled_at, deleted_at)
              VALUES
              ('grant-active', 0, 'fake', '[\"echo\"]',
               '{\"resourceIds\":[],\"resourceGroupIds\":[]}', 'service', 10, 'active', 'active grant', 2,
-              ?1, 'admin', ?1, 'admin', NULL, NULL),
+              $1, 'admin', $1, 'admin', NULL, NULL),
              ('grant-disabled', 1, 'fake', '[\"echo\"]',
               '{\"resourceIds\":[],\"resourceGroupIds\":[]}', 'service', NULL, 'disabled', NULL, 1,
-              ?1, 'admin', ?1, 'admin', ?1, NULL)",
-            params![now],
-        )
+              $1, 'admin', $1, 'admin', $1, NULL)",&[&now]).await
         .unwrap();
         conn.execute(
             "INSERT INTO policy_grant_subjects (grant_id, subject, subject_order)
@@ -11992,8 +11225,9 @@ mod tests {
              ('grant-active', 'group:agents', 0),
              ('grant-active', 'user:agent-one', 1),
              ('grant-disabled', 'group:agents', 0)",
-            [],
+            &[],
         )
+        .await
         .unwrap();
         conn.execute(
             "INSERT INTO policy_grant_contexts
@@ -12002,15 +11236,16 @@ mod tests {
              ('grant-active', 'internal', 0),
              ('grant-active', 'workstation', 1),
              ('grant-disabled', 'default', 0)",
-            [],
+            &[],
         )
+        .await
         .unwrap();
 
-        let revision = store.policy_revision().unwrap();
+        let revision = store.policy_revision().await.unwrap();
         assert_eq!(revision.generation, 3);
         assert_eq!(revision.updated_by, "admin");
-        assert_eq!(store.policy_grants().unwrap().len(), 2);
-        let active = store.active_policy_grants().unwrap();
+        assert_eq!(store.policy_grants().await.unwrap().len(), 2);
+        let active = store.active_policy_grants().await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].grant_id, "grant-active");
         assert_eq!(
@@ -12026,16 +11261,11 @@ mod tests {
         assert_eq!(active[0].resources, ResourceSelection::default());
     }
 
-    #[test]
-    fn policy_grant_mutations_increment_revision_and_enforce_versions() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn policy_grant_mutations_increment_revision_and_enforce_versions() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let grant_id = "jira-eng-search".to_string();
 
         let created = store
@@ -12049,11 +11279,12 @@ mod tests {
                     Ok(())
                 },
             )
+            .await
             .unwrap();
         assert_eq!(created.previous_revision.generation, 0);
         assert_eq!(created.revision.generation, 1);
         assert_eq!(created.grant.version, 1);
-        assert_eq!(store.policy_revision().unwrap().generation, 1);
+        assert_eq!(store.policy_revision().await.unwrap().generation, 1);
 
         let patched = store
             .patch_policy_grant(
@@ -12085,6 +11316,7 @@ mod tests {
                     Ok(())
                 },
             )
+            .await
             .unwrap();
         assert_eq!(patched.grant.version, 2);
         assert_eq!(
@@ -12102,6 +11334,7 @@ mod tests {
                 },
                 |_, _, _, _| Ok(()),
             )
+            .await
             .unwrap_err();
         assert!(matches!(stale, ManagedStoreError::VersionConflict));
         assert_eq!(stale.reason_code(), ReasonCode::VersionConflict);
@@ -12115,6 +11348,7 @@ mod tests {
                 },
                 |_, _, _, _| Ok(()),
             )
+            .await
             .unwrap_err();
         assert!(matches!(missing, ManagedStoreError::PolicyGrantNotFound));
         assert_eq!(missing.reason_code(), ReasonCode::PolicyGrantNotFound);
@@ -12132,10 +11366,11 @@ mod tests {
                     Ok(())
                 },
             )
+            .await
             .unwrap();
         assert_eq!(disabled.grant.status, "disabled");
         assert!(disabled.grant.disabled_at.is_some());
-        assert!(store.active_policy_grants().unwrap().is_empty());
+        assert!(store.active_policy_grants().await.unwrap().is_empty());
 
         let enabled = store
             .enable_policy_grant(
@@ -12150,6 +11385,7 @@ mod tests {
                     Ok(())
                 },
             )
+            .await
             .unwrap();
         assert_eq!(enabled.grant.status, "active");
         assert!(enabled.grant.disabled_at.is_none());
@@ -12168,6 +11404,7 @@ mod tests {
                     Ok(())
                 },
             )
+            .await
             .unwrap();
         let disabled_at = disabled_again.grant.disabled_at.clone();
         assert!(disabled_at.is_some());
@@ -12204,6 +11441,7 @@ mod tests {
                     Ok(())
                 },
             )
+            .await
             .unwrap();
         assert_eq!(disabled_auth_patch_validation_calls, 2);
         assert_eq!(disabled_auth_patch.grant.version, 6);
@@ -12234,6 +11472,7 @@ mod tests {
                     Ok(())
                 },
             )
+            .await
             .unwrap();
         assert_eq!(disabled_metadata_patch_validation_calls, 1);
         assert_eq!(disabled_patch.grant.version, 7);
@@ -12257,26 +11496,23 @@ mod tests {
                     Ok(())
                 },
             )
+            .await
             .unwrap();
         assert_eq!(deleted.grant.status, "deleted");
         assert_eq!(deleted.grant.disabled_at, disabled_at);
         assert!(deleted.grant.deleted_at.is_some());
     }
 
-    #[test]
-    fn scoped_policy_mutations_authorize_stored_service_before_version_checks() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn scoped_policy_mutations_authorize_stored_service_before_version_checks() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let mut request = policy_grant_create_request("grant-scoped".to_string());
         request.service = "jira".to_string();
         let grant = store
             .create_policy_grant(request, |_, _, _, _| Ok(()))
+            .await
             .unwrap()
             .grant;
         let grant = store
@@ -12297,6 +11533,7 @@ mod tests {
                 },
                 |_, _, _, _| Ok(()),
             )
+            .await
             .unwrap()
             .grant;
         let scope = PolicyWriteScope::Services {
@@ -12314,6 +11551,7 @@ mod tests {
                     &scope,
                     |_, _, _, _| Ok(()),
                 )
+                .await
                 .unwrap_err();
             assert!(
                 matches!(error, ManagedStoreError::PolicyGrantNotFound),
@@ -12321,26 +11559,22 @@ mod tests {
             );
         }
         assert_eq!(
-            store.policy_grant(&grant.grant_id).unwrap().status,
+            store.policy_grant(&grant.grant_id).await.unwrap().status,
             "active"
         );
-        assert_eq!(store.policy_revision().unwrap().generation, 2);
+        assert_eq!(store.policy_revision().await.unwrap().generation, 2);
     }
 
-    #[test]
-    fn scoped_policy_patch_allows_unchanged_service_and_rejects_moves() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn scoped_policy_patch_allows_unchanged_service_and_rejects_moves() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let mut create = policy_grant_create_request("grant-service-lock".to_string());
         create.service = "jira".to_string();
         let grant = store
             .create_policy_grant(create, |_, _, _, _| Ok(()))
+            .await
             .unwrap()
             .grant;
         let scope = PolicyWriteScope::Services {
@@ -12367,6 +11601,7 @@ mod tests {
                 &scope.as_read_scope(),
                 |_, _, _, _| Ok(()),
             )
+            .await
             .unwrap();
         let unchanged = store
             .patch_policy_grant_authorized(
@@ -12374,6 +11609,7 @@ mod tests {
                 &scope,
                 |_, _, _, _| Ok(()),
             )
+            .await
             .unwrap()
             .grant;
         assert_eq!(unchanged.service, "jira");
@@ -12387,10 +11623,12 @@ mod tests {
                         &scope.as_read_scope(),
                         |_, _, _, _| Ok(()),
                     )
+                    .await
                     .unwrap_err()
             } else {
                 store
                     .patch_policy_grant_authorized(request, &scope, |_, _, _, _| Ok(()))
+                    .await
                     .unwrap_err()
             };
             assert!(matches!(
@@ -12398,28 +11636,29 @@ mod tests {
                 ManagedStoreError::PolicyManagementServiceMoveDenied
             ));
         }
-        assert_eq!(store.policy_grant(&grant.grant_id).unwrap().service, "jira");
+        assert_eq!(
+            store.policy_grant(&grant.grant_id).await.unwrap().service,
+            "jira"
+        );
     }
 
-    #[test]
-    fn service_policy_management_assignments_require_direct_manager_and_are_idempotent() {
-        let temp = TempDir::new().unwrap();
-        let store = ManagedStore::open(
-            &store_config(&temp.path().join("store.sqlite")),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
-        create_test_group(&store, "owners");
-        store.add_group("alice", "owners", "admin").unwrap();
+    #[tokio::test]
+    async fn service_policy_management_assignments_require_direct_manager_and_are_idempotent() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
+        create_test_group(&store, "owners").await;
+        store.add_group("alice", "owners", "admin").await.unwrap();
         let request = ServicePolicyManagementAssignmentPutRequest {
             service: "jira".into(),
             principal_id: "alice".into(),
             created_by: "admin".into(),
         };
         assert!(matches!(
-            store.put_service_policy_management_assignment(request.clone()),
+            store
+                .put_service_policy_management_assignment(request.clone())
+                .await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
         store
@@ -12433,25 +11672,30 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let direct = store
             .put_service_policy_management_assignment(request.clone())
+            .await
             .unwrap();
         assert_eq!(
             store
                 .put_service_policy_management_assignment(request)
+                .await
                 .unwrap(),
             direct
         );
         assert_eq!(
             store
                 .effective_service_policy_management_services("alice")
+                .await
                 .unwrap(),
             vec!["jira"]
         );
         assert_eq!(
             store
                 .effective_service_policy_management_authorities("alice")
+                .await
                 .unwrap(),
             vec![EffectiveServicePolicyManagementAuthority {
                 service: "jira".into(),
@@ -12462,31 +11706,29 @@ mod tests {
         assert!(
             store
                 .delete_service_policy_management_assignment("jira", "alice")
+                .await
                 .unwrap()
         );
         assert!(
             !store
                 .delete_service_policy_management_assignment("jira", "alice")
+                .await
                 .unwrap()
         );
         assert!(
             store
                 .effective_service_policy_management_services("alice")
+                .await
                 .unwrap()
                 .is_empty()
         );
     }
 
-    #[test]
-    fn policy_grant_candidate_validation_runs_before_commit() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn policy_grant_candidate_validation_runs_before_commit() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
 
         let error = store
             .create_policy_grant(
@@ -12499,28 +11741,24 @@ mod tests {
                     ))
                 },
             )
+            .await
             .unwrap_err();
 
         assert!(
             matches!(error, ManagedStoreError::InputInvalid(message) if message == "candidate rejected")
         );
-        assert_eq!(store.policy_revision().unwrap().generation, 0);
-        assert!(store.policy_grants().unwrap().is_empty());
+        assert_eq!(store.policy_revision().await.unwrap().generation, 0);
+        assert!(store.policy_grants().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn malformed_policy_grant_json_is_schema_invalid() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn malformed_policy_grant_json_is_schema_invalid() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let now = now_string();
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let conn = store.pg_client().await;
+
         conn.execute(
             "INSERT INTO policy_grants
              (grant_id, grant_order, service, actions_json, resources_json,
@@ -12529,26 +11767,29 @@ mod tests {
              VALUES
              ('grant-malformed', 0, 'fake', '{malformed}',
               '{\"resourceIds\":[],\"resourceGroupIds\":[]}', 'service', NULL, 'active', NULL, 1,
-              ?1, 'admin', ?1, 'admin', NULL, NULL)",
-            params![now],
+              $1, 'admin', $1, 'admin', NULL, NULL)",
+            &[&now],
         )
+        .await
         .unwrap();
         conn.execute(
             "INSERT INTO policy_grant_subjects (grant_id, subject, subject_order)
              VALUES ('grant-malformed', 'group:agents', 0)",
-            [],
+            &[],
         )
+        .await
         .unwrap();
         conn.execute(
             "INSERT INTO policy_grant_contexts
              (grant_id, execution_context, context_order)
              VALUES ('grant-malformed', 'default', 0)",
-            [],
+            &[],
         )
+        .await
         .unwrap();
 
         assert!(matches!(
-            store.active_policy_grants().unwrap_err(),
+            store.active_policy_grants().await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(message)
                 if message == "policy grant actions are malformed"
         ));
@@ -12558,54 +11799,53 @@ mod tests {
              SET actions_json = '[\"echo\"]',
                  resources_json = '{malformed}'
              WHERE grant_id = 'grant-malformed'",
-            [],
+            &[],
         )
+        .await
         .unwrap();
 
         assert!(matches!(
-            store.active_policy_grants().unwrap_err(),
+            store.active_policy_grants().await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(message)
                 if message == "policy grant resource scopes are malformed"
         ));
     }
 
-    #[test]
-    fn malformed_policy_grant_context_rows_are_schema_invalid() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn malformed_policy_grant_context_rows_are_schema_invalid() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let grant_id = "grant-context-corruption".to_string();
         store
             .create_policy_grant(
                 policy_grant_create_request(grant_id.clone()),
                 |_, _, _, _| Ok(()),
             )
+            .await
             .unwrap();
-        let conn = Connection::open(&path).unwrap();
+        let conn = store.pg_client().await;
         conn.execute(
-            "DELETE FROM policy_grant_contexts WHERE grant_id = ?1",
-            params![grant_id],
+            "DELETE FROM policy_grant_contexts WHERE grant_id = $1",
+            &[&grant_id],
         )
+        .await
         .unwrap();
         assert!(matches!(
-            store.active_policy_grants().unwrap_err(),
+            store.active_policy_grants().await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(message)
                 if message.contains("has no execution contexts")
         ));
 
         conn.execute(
             "INSERT INTO policy_grant_contexts
-             (grant_id, execution_context, context_order) VALUES (?1, 'internal', 1)",
-            params![grant_id],
+             (grant_id, execution_context, context_order) VALUES ($1, 'internal', 1)",
+            &[&grant_id],
         )
+        .await
         .unwrap();
         assert!(matches!(
-            store.active_policy_grants().unwrap_err(),
+            store.active_policy_grants().await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(message)
                 if message.contains("execution contexts are malformed")
         ));
@@ -12613,635 +11853,80 @@ mod tests {
         conn.execute(
             "UPDATE policy_grant_contexts
              SET execution_context = 'Internal', context_order = 0
-             WHERE grant_id = ?1",
-            params![grant_id],
+             WHERE grant_id = $1",
+            &[&grant_id],
         )
+        .await
         .unwrap();
         assert!(matches!(
-            store.active_policy_grants().unwrap_err(),
+            store.active_policy_grants().await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(message)
                 if message.contains("execution contexts are malformed")
         ));
 
         conn.execute(
-            "DELETE FROM policy_grant_contexts WHERE grant_id = ?1",
-            params![grant_id],
+            "DELETE FROM policy_grant_contexts WHERE grant_id = $1",
+            &[&grant_id],
         )
+        .await
         .unwrap();
         for index in 0..=EXECUTION_CONTEXT_MAX_VALUES {
             conn.execute(
                 "INSERT INTO policy_grant_contexts
-                 (grant_id, execution_context, context_order) VALUES (?1, ?2, ?3)",
-                params![
-                    grant_id,
-                    format!("context-{index}"),
-                    i64::try_from(index).unwrap()
+                 (grant_id, execution_context, context_order) VALUES ($1, $2, $3)",
+                &[
+                    &grant_id,
+                    &format!("context-{index}"),
+                    &i64::try_from(index).unwrap(),
                 ],
             )
+            .await
             .unwrap();
         }
         assert!(matches!(
-            store.active_policy_grants().unwrap_err(),
+            store.active_policy_grants().await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(message)
                 if message.contains("has too many execution contexts")
         ));
     }
 
-    #[test]
-    fn current_store_admits_without_rewriting_ledger() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let before = migration_rows(&path);
-
-        let mut config = store_config(&path);
-        config.auto_migrate = false;
-        ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
-
-        assert_eq!(migration_rows(&path), before);
-    }
-
-    #[test]
-    fn auto_migrate_false_rejects_empty_store() {
-        let temp = TempDir::new().unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = temp.path().join("store.sqlite");
-        Connection::open(&path).unwrap();
-
-        let error = ManagedStore::open(
-            &raw_store_config(&path, false),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap_err();
-
-        assert!(matches!(error, ManagedStoreError::MigrationRequired));
-    }
-
-    #[test]
-    fn incompatible_stores_are_rejected_without_modification() {
-        for legacy_version in [
-            "001_managed_store_v1",
-            "013_drop_broker_token_device_name",
-            "999_future",
-        ] {
-            let temp = TempDir::new().unwrap();
-            let path = temp.path().join("store.sqlite");
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL);
-                 CREATE TABLE sentinel (value TEXT NOT NULL);
-                 INSERT INTO sentinel VALUES ('preserve me');"
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO schema_migrations VALUES (?1, 'old', '2026-01-01T00:00:00Z')",
-                [legacy_version],
-            )
+    #[tokio::test]
+    async fn check_schema_ready_is_cheap_and_does_not_run_structural_validation() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        store
+            .pg_client()
+            .await
+            .batch_execute("DROP INDEX idx_credentials_owner")
+            .await
             .unwrap();
-            drop(conn);
-            let before = fs::read(&path).unwrap();
-            for mode in [ManagedStoreOpenMode::Startup, ManagedStoreOpenMode::Reload] {
-                let error =
-                    ManagedStore::open(&store_config(&path), &test_execution_contexts(), mode)
-                        .unwrap_err();
-                let ManagedStoreError::SchemaInvalid(message) = error else {
-                    panic!("expected an incompatible-schema error");
-                };
-                assert!(message.contains("preserve the database"));
-                assert!(message.contains("compatible broker binary"));
-                assert!(message.contains("matching backup"));
-                assert!(message.contains("For unsupported older schemas"));
-                assert!(message.contains("docs/operator-guide.md#upgrade-and-rollback"));
-                assert!(message.contains("fresh store at a new path"));
-                assert!(!message.contains("reset"));
-                assert!(!message.contains("recreate"));
-                assert_eq!(fs::read(&path).unwrap(), before);
-            }
-        }
-    }
-
-    #[test]
-    fn newer_store_ledger_requires_compatible_binary_or_backup_without_modification() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("newer.sqlite");
-        let conn = create_latest_with_ledger(&path);
-        conn.execute(
-            "INSERT INTO schema_migrations VALUES ('999_future', 'future-checksum', '2026-01-01T00:00:00Z')",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-        let before = fs::read(&path).unwrap();
-        let before_ledger = migration_rows(&path);
-        for mode in [ManagedStoreOpenMode::Startup, ManagedStoreOpenMode::Reload] {
-            let error = ManagedStore::open(&store_config(&path), &test_execution_contexts(), mode)
-                .unwrap_err();
-            let ManagedStoreError::SchemaInvalid(message) = error else {
-                panic!("expected a newer-schema error");
-            };
-            assert!(message.contains("newer than this broker supports"));
-            assert!(message.contains("preserve the database"));
-            assert!(message.contains("compatible broker binary"));
-            assert!(message.contains("matching pre-upgrade backup"));
-            assert!(!message.contains("fresh store"));
-            assert!(!message.contains("reset"));
-            assert!(!message.contains("recreate"));
-            assert_eq!(migration_rows(&path), before_ledger);
-            assert_eq!(fs::read(&path).unwrap(), before);
-        }
-    }
-
-    #[test]
-    fn malformed_or_untracked_baseline_ledgers_are_rejected() {
-        for (name, sql) in [
-            (
-                "malformed",
-                "DROP TABLE schema_migrations; CREATE TABLE schema_migrations (version TEXT PRIMARY KEY);",
-            ),
-            ("empty", "DELETE FROM schema_migrations;"),
-            (
-                "checksum",
-                "UPDATE schema_migrations SET checksum = 'wrong';",
-            ),
-            (
-                "extra",
-                "INSERT INTO schema_migrations VALUES ('999_future', 'wrong', '2026-01-01T00:00:00Z');",
-            ),
-        ] {
-            let temp = TempDir::new().unwrap();
-            let path = temp.path().join(format!("{name}.sqlite"));
-            create_latest_with_ledger(&path).execute_batch(sql).unwrap();
-            assert!(matches!(
-                ManagedStore::open(
-                    &store_config(&path),
-                    &test_execution_contexts(),
-                    ManagedStoreOpenMode::Startup
-                )
-                .unwrap_err(),
-                ManagedStoreError::SchemaInvalid(_)
-            ));
-        }
-    }
-
-    #[test]
-    fn structural_validation_rejects_resource_catalog_tampering() {
-        for sql in [
-            "DROP TABLE resources",
-            "DROP TABLE resource_groups",
-            "DROP TABLE resource_group_members",
-            "DROP INDEX idx_resource_group_members_resource",
-            "ALTER TABLE resources DROP COLUMN enabled",
-        ] {
-            let temp = TempDir::new().unwrap();
-            let path = temp.path().join("store.sqlite");
-            let conn = create_latest_with_ledger(&path);
-            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-            conn.execute_batch(sql).unwrap();
-            drop(conn);
-            assert!(matches!(
-                ManagedStore::open(
-                    &store_config(&path),
-                    &test_execution_contexts(),
-                    ManagedStoreOpenMode::Reload
-                )
-                .unwrap_err(),
-                ManagedStoreError::SchemaInvalid(_)
-            ));
-        }
-    }
-
-    #[test]
-    fn structural_validation_rejects_tampering() {
-        let temp = TempDir::new().unwrap();
-
-        let path = temp.path().join("missing-table.sqlite");
-        create_latest_with_ledger(&path)
-            .execute("DROP TABLE rights", [])
-            .unwrap();
+        store.check_schema_ready().await.unwrap();
         assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-
-        let path = temp
-            .path()
-            .join("missing-policy-grant-contexts-table.sqlite");
-        create_latest_with_ledger(&path)
-            .execute("DROP TABLE policy_grant_contexts", [])
-            .unwrap();
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-
-        let path = temp.path().join("missing-index.sqlite");
-        create_latest_with_ledger(&path)
-            .execute("DROP INDEX idx_credentials_owner", [])
-            .unwrap();
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-
-        let path = temp
-            .path()
-            .join("missing-policy-grant-contexts-index.sqlite");
-        create_latest_with_ledger(&path)
-            .execute("DROP INDEX idx_policy_grant_contexts_context", [])
-            .unwrap();
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-
-        let path = temp.path().join("missing-column.sqlite");
-        create_latest_with_ledger(&path)
-            .execute(
-                "ALTER TABLE credentials DROP COLUMN verification_status",
-                [],
-            )
-            .unwrap();
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-
-        let path = temp.path().join("unexpected-column.sqlite");
-        create_latest_with_ledger(&path)
-            .execute(
-                "ALTER TABLE credentials ADD COLUMN secret_ciphertext BLOB",
-                [],
-            )
-            .unwrap();
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
+            store.check_ready(None).await,
+            Err(ManagedStoreError::SchemaInvalid(_))
         ));
     }
 
-    #[test]
-    fn structural_validation_rejects_invalid_policy_revision_singleton() {
-        let temp = TempDir::new().unwrap();
-
-        let path = temp.path().join("missing-policy-revision.sqlite");
-        create_latest_with_ledger(&path)
-            .execute("DELETE FROM policy_revisions", [])
-            .unwrap();
-        assert!(matches!(
-            ManagedStore::open(&store_config(&path), &test_execution_contexts(), ManagedStoreOpenMode::Reload).unwrap_err(),
-            ManagedStoreError::SchemaInvalid(message)
-                if message.contains("policy revision singleton row is missing")
-        ));
-
-        let path = temp.path().join("missing-policy-revision-table.sqlite");
-        create_latest_with_ledger(&path)
-            .execute("DROP TABLE policy_revisions", [])
-            .unwrap();
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-    }
-
-    #[test]
-    fn structural_validation_rejects_unknown_table_view_trigger_and_index() {
-        for (name, sql) in [
-            (
-                "unknown-table.sqlite",
-                "CREATE TABLE local_notes (note_id TEXT PRIMARY KEY)",
-            ),
-            (
-                "unknown-view.sqlite",
-                "CREATE VIEW credential_names AS SELECT name FROM credentials",
-            ),
-            (
-                "unknown-trigger.sqlite",
-                "CREATE TRIGGER credential_blocker BEFORE INSERT ON credentials BEGIN SELECT RAISE(ABORT, 'blocked'); END",
-            ),
-            (
-                "unknown-index.sqlite",
-                "CREATE INDEX extra_credentials_name ON credentials(name)",
-            ),
-        ] {
-            let temp = TempDir::new().unwrap();
-            let path = temp.path().join(name);
-            create_latest_with_ledger(&path).execute(sql, []).unwrap();
-            assert!(matches!(
-                ManagedStore::open(
-                    &store_config(&path),
-                    &test_execution_contexts(),
-                    ManagedStoreOpenMode::Reload
-                )
-                .unwrap_err(),
-                ManagedStoreError::SchemaInvalid(_)
-            ));
-        }
-    }
-
-    #[test]
-    fn structural_validation_rejects_missing_unique_constraint_and_foreign_key() {
-        let temp = TempDir::new().unwrap();
-
-        let path = temp.path().join("missing-unique.sqlite");
-        let conn = create_latest_with_ledger(&path);
-        conn.execute_batch(
-            r#"
-PRAGMA foreign_keys = OFF;
-DROP TABLE credential_secret_material;
-DROP TABLE credentials;
-CREATE TABLE credentials (
-  credential_id TEXT PRIMARY KEY,
-  owner_principal_id TEXT NOT NULL REFERENCES principals(principal_id) ON DELETE CASCADE,
-  owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'service_account', 'system')),
-  service TEXT NOT NULL,
-  name TEXT NOT NULL,
-  profile TEXT NOT NULL,
-  credential_kind TEXT NOT NULL CHECK (credential_kind IN ('basic_api_token', 'bearer_token')),
-  metadata_json TEXT NOT NULL,
-  secret_backend TEXT NOT NULL CHECK (secret_backend = 'sqlite_encrypted'),
-  secret_ref TEXT NOT NULL,
-  material_version TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'disabled')),
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  created_by TEXT NOT NULL,
-  updated_by TEXT NOT NULL,
-  last_used_at TEXT,
-  last_verified_at TEXT,
-  verification_status TEXT
-);
-CREATE TABLE credential_secret_material (
-  secret_ref TEXT PRIMARY KEY,
-  credential_id TEXT NOT NULL UNIQUE REFERENCES credentials(credential_id) ON DELETE CASCADE,
-  backend TEXT NOT NULL CHECK (backend = 'sqlite_encrypted'),
-  secret_ciphertext BLOB NOT NULL,
-  secret_nonce BLOB NOT NULL,
-  key_id TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE INDEX idx_credentials_owner ON credentials(owner_kind, owner_principal_id, service, name);
-CREATE INDEX idx_credential_secret_material_credential ON credential_secret_material(credential_id);
-PRAGMA foreign_keys = ON;
-"#,
-        )
-        .unwrap();
-        drop(conn);
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-
-        let path = temp.path().join("missing-fk.sqlite");
-        let conn = create_latest_with_ledger(&path);
-        conn.execute_batch(
-            r#"
-PRAGMA foreign_keys = OFF;
-DROP TABLE rights;
-CREATE TABLE rights (
-  right_id TEXT PRIMARY KEY,
-  principal_id TEXT NOT NULL,
-  right_name TEXT NOT NULL,
-  service TEXT,
-  credential_name TEXT,
-  resource_scope_json TEXT,
-  created_by TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  expires_at TEXT,
-  revoked_at TEXT,
-  revoked_by TEXT,
-  reason TEXT
-);
-CREATE INDEX idx_rights_principal ON rights(principal_id, right_name, service, credential_name);
-PRAGMA foreign_keys = ON;
-"#,
-        )
-        .unwrap();
-        drop(conn);
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-    }
-
-    #[test]
-    fn structural_validation_rejects_malformed_secret_material_without_decrypting() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn ready_rejects_malformed_secret_relationships() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
-        create_alice(&store);
-        let metadata = put_alice_jira_credential(&store, &ring, "pat");
-        {
-            let conn = store.connection.lock().unwrap();
-            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-            conn.execute(
-                "UPDATE credential_secret_material SET credential_id = ?2 WHERE secret_ref = ?1",
-                params![metadata.secret_ref, Uuid::new_v4().to_string()],
+        create_alice(&store).await;
+        let credential = put_alice_jira_credential(&store, &ring, "pat").await;
+        store.check_ready(Some(&ring)).await.unwrap();
+        store
+            .pg_client()
+            .await
+            .execute(
+                "DELETE FROM credential_secret_material WHERE secret_ref=$1",
+                &[&credential.secret_ref],
             )
+            .await
             .unwrap();
-            conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
-        }
-        drop(store);
-
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-    }
-
-    #[test]
-    fn check_schema_ready_is_cheap_and_does_not_run_structural_validation() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        {
-            let conn = store.connection.lock().unwrap();
-            conn.execute("DROP INDEX idx_credentials_owner", [])
-                .unwrap();
-        }
-
-        store.check_schema_ready().unwrap();
-        assert!(matches!(
-            ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            )
-            .unwrap_err(),
-            ManagedStoreError::SchemaInvalid(_)
-        ));
-    }
-
-    #[test]
-    fn ledger_classification_preserves_its_snapshot_during_other_initialization() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let reader = Connection::open(&path).unwrap();
-        reader.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
-        let writer = Connection::open(&path).unwrap();
-        let catalog = production_migration_catalog();
-
-        // Pin the empty snapshot at the first query performed by classification.
-        let tx = reader.unchecked_transaction().unwrap();
-        assert!(!migrations_table_exists(&tx).unwrap());
-        assert_eq!(
-            admit_schema(&writer, catalog, true, &test_execution_contexts())
-                .unwrap()
-                .len(),
-            catalog.migrations.len()
-        );
-        // The later query must not see the newly committed tables and misclassify
-        // this snapshot as an untracked legacy store.
-        assert!(matches!(
-            read_validated_ledger(&tx, catalog).unwrap(),
-            ValidatedLedger::EmptyDatabase
-        ));
-        assert!(!reader.is_autocommit());
-        tx.commit().unwrap();
-
-        assert!(matches!(
-            read_validated_ledger(&reader, catalog).unwrap(),
-            ValidatedLedger::Prefix(count) if count == catalog.migrations.len()
-        ));
-        assert!(reader.is_autocommit());
-        assert!(
-            admit_schema(&reader, catalog, true, &test_execution_contexts())
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn ledger_classification_releases_read_transaction_before_initialization() {
-        let conn = Connection::open_in_memory().unwrap();
-        let catalog = production_migration_catalog();
-        assert!(matches!(
-            read_validated_ledger(&conn, catalog).unwrap(),
-            ValidatedLedger::EmptyDatabase
-        ));
-        assert!(conn.is_autocommit());
-        assert_eq!(
-            admit_schema(&conn, catalog, true, &test_execution_contexts())
-                .unwrap()
-                .len(),
-            catalog.migrations.len()
-        );
-        assert!(conn.is_autocommit());
-    }
-
-    #[test]
-    fn concurrent_managed_store_initializers_do_not_double_apply() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let config = store_config(&path);
-        Connection::open(&path).unwrap();
-        let barrier = Arc::new(Barrier::new(2));
-        let handles = (0..2)
-            .map(|_| {
-                let barrier = barrier.clone();
-                let config = config.clone();
-                thread::spawn(move || {
-                    barrier.wait();
-                    ManagedStore::open(
-                        &config,
-                        &test_execution_contexts(),
-                        ManagedStoreOpenMode::Startup,
-                    )
-                    .unwrap();
-                })
-            })
-            .collect::<Vec<_>>();
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        assert_eq!(migration_rows(&path).len(), MANAGED_STORE_MIGRATIONS.len());
-    }
-
-    #[test]
-    fn migrates_and_reports_status() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let status = store.status().unwrap();
-        assert_eq!(status.schema_version, MANAGED_STORE_SCHEMA_VERSION);
-        assert_eq!(status.principals, 0);
+        assert!(store.check_ready(Some(&ring)).await.is_err());
     }
 
     fn local_write(password: &str) -> LocalPasswordWriteRequest {
@@ -13283,20 +11968,17 @@ PRAGMA foreign_keys = ON;
         (entered_rx, release_tx)
     }
 
-    #[test]
-    fn local_password_hash_work_is_bounded_and_does_not_block_token_resolution() {
-        let temp = TempDir::new().unwrap();
-        let store = ManagedStore::open(
-            &store_config(&temp.path().join("store.sqlite")),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_password_hash_work_is_bounded_and_does_not_block_token_resolution() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         let mut hasher = local_password_hasher_for_test(21);
         let tokens = broker_token_hasher_for_test(22);
         store
             .enable_local_password(&hasher, local_write("first-password"))
+            .await
             .unwrap();
         let issued = store
             .issue_broker_token(
@@ -13310,15 +11992,16 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".into(),
                 },
             )
+            .await
             .unwrap();
         let (entered, release) = block_password_verification(&mut hasher);
         let handles = ["alice", "unknown-principal"].map(|principal| {
             let store = store.clone();
             let hasher = hasher.clone();
-            std::thread::spawn(move || {
+            tokio::spawn(async move {
                 let mut request = local_change("first-password", false).verification;
                 request.principal_id = principal.into();
-                store.verify_local_password(&hasher, request)
+                store.verify_local_password(&hasher, request).await
             })
         });
         for _ in 0..2 {
@@ -13330,15 +12013,19 @@ PRAGMA foreign_keys = ON;
             let mut request = local_change("bad-password", false).verification;
             request.principal_id = format!("unknown-{index}");
             assert!(matches!(
-                store.verify_local_password(&hasher, request),
+                store.verify_local_password(&hasher, request).await,
                 Err(ManagedStoreError::LocalPasswordBusy)
             ));
         }
         let (resolved_tx, resolved_rx) = std::sync::mpsc::channel();
         let token_store = store.clone();
-        let resolver = std::thread::spawn(move || {
+        let resolver = tokio::spawn(async move {
             resolved_tx
-                .send(token_store.resolve_broker_token(&tokens, &issued.token))
+                .send(
+                    token_store
+                        .resolve_broker_token(&tokens, &issued.token)
+                        .await,
+                )
                 .unwrap();
         });
         let resolved = resolved_rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -13347,24 +12034,21 @@ PRAGMA foreign_keys = ON;
         for _ in 0..2 {
             release.send(()).unwrap();
         }
-        let [known, unknown] = handles.map(|handle| handle.join().unwrap());
-        resolver.join().unwrap();
+        let [known, unknown] = handles;
+        let (known, unknown) = tokio::try_join!(known, unknown).unwrap();
+        resolver.await.unwrap();
         assert_eq!(resolved.unwrap().unwrap().principal_id, "alice");
         assert!(known.is_ok());
         assert!(matches!(unknown, Err(ManagedStoreError::LocalLoginFailed)));
-        assert_eq!(store.local_password_work.hashes.available_permits(), 2);
+        assert_eq!(store.scope.password_work.hashes.available_permits(), 2);
     }
 
-    #[test]
-    fn local_password_admin_recovery_survives_saturated_login_hash_work() {
-        let temp = TempDir::new().unwrap();
-        let store = ManagedStore::open(
-            &store_config(&temp.path().join("store.sqlite")),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_password_admin_recovery_survives_saturated_login_hash_work() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         store
             .create_or_update_principal(
                 PrincipalWriteRequest {
@@ -13382,19 +12066,21 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let mut hasher = local_password_hasher_for_test(21);
         store
             .enable_local_password(&hasher, local_write("first-password"))
+            .await
             .unwrap();
         let (entered, release) = block_password_verification(&mut hasher);
         let handles = ["alice", "unknown-principal"].map(|principal| {
             let store = store.clone();
             let hasher = hasher.clone();
-            std::thread::spawn(move || {
+            tokio::spawn(async move {
                 let mut request = local_change("first-password", false).verification;
                 request.principal_id = principal.into();
-                store.verify_local_password(&hasher, request)
+                store.verify_local_password(&hasher, request).await
             })
         });
         for _ in 0..2 {
@@ -13402,16 +12088,19 @@ PRAGMA foreign_keys = ON;
                 .recv_timeout(std::time::Duration::from_secs(30))
                 .unwrap();
         }
-        assert_eq!(store.local_password_work.hashes.available_permits(), 0);
+        assert_eq!(store.scope.password_work.hashes.available_permits(), 0);
         let admin_store = store.clone();
         let admin_hasher = hasher.clone();
         let (admin_tx, admin_rx) = std::sync::mpsc::channel();
-        let admin = std::thread::spawn(move || {
+        let admin = tokio::spawn(async move {
             let reset = admin_store
-                .reset_local_password(&admin_hasher, local_write("replacement-password"));
+                .reset_local_password(&admin_hasher, local_write("replacement-password"))
+                .await;
             let mut request = local_write("enrolled-password");
             request.principal_id = "bob".into();
-            let enrollment = admin_store.enable_local_password(&admin_hasher, request);
+            let enrollment = admin_store
+                .enable_local_password(&admin_hasher, request)
+                .await;
             admin_tx.send((reset, enrollment)).unwrap();
         });
         let completed = admin_rx.recv_timeout(std::time::Duration::from_secs(30));
@@ -13420,17 +12109,18 @@ PRAGMA foreign_keys = ON;
         for _ in 0..2 {
             release.send(()).unwrap();
         }
-        let outcomes = handles.map(|handle| handle.join().unwrap());
-        admin.join().unwrap();
+        let [known, unknown] = handles;
+        let outcomes = [known.await.unwrap(), unknown.await.unwrap()];
+        admin.await.unwrap();
         let (reset, enrollment) = completed.unwrap();
         assert!(reset.is_ok(), "{reset:?}");
         assert!(enrollment.is_ok(), "{enrollment:?}");
         for outcome in outcomes {
             assert!(matches!(outcome, Err(ManagedStoreError::LocalLoginFailed)));
         }
-        assert_eq!(store.local_password_work.hashes.available_permits(), 2);
+        assert_eq!(store.scope.password_work.hashes.available_permits(), 2);
         assert_eq!(
-            store.local_password_work.admin_hashes.available_permits(),
+            store.scope.password_work.admin_hashes.available_permits(),
             1
         );
         hasher.verification_hook = None;
@@ -13440,32 +12130,22 @@ PRAGMA foreign_keys = ON;
         ] {
             let mut request = local_change(password, false).verification;
             request.principal_id = principal.into();
-            assert!(store.verify_local_password(&hasher, request).is_ok());
+            assert!(store.verify_local_password(&hasher, request).await.is_ok());
         }
     }
 
-    #[test]
-    fn local_password_request_admission_is_shared_across_reload_without_queuing() {
-        let temp = TempDir::new().unwrap();
-        let config = store_config(&temp.path().join("store.sqlite"));
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn local_password_request_admission_is_shared_across_reload_without_queuing() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let first = store.try_admit_local_password_request().unwrap();
         let second = store.clone().try_admit_local_password_request().unwrap();
         let hash_first = store.try_acquire_work().unwrap();
         let hash_second = store.try_acquire_work().unwrap();
         let admin_hash = store.try_acquire_admin_password_work().unwrap();
         // Reopen as hot reload does while old-snapshot jobs retain permits.
-        let reloaded = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
+        let reloaded = store.for_reload();
         assert!(matches!(
             reloaded.try_admit_local_password_request(),
             Err(ManagedStoreError::LocalPasswordBusy)
@@ -13480,11 +12160,15 @@ PRAGMA foreign_keys = ON;
         ));
         let hasher = local_password_hasher_for_test(21);
         assert!(matches!(
-            reloaded.reset_local_password(&hasher, local_write("replacement-password")),
+            reloaded
+                .reset_local_password(&hasher, local_write("replacement-password"))
+                .await,
             Err(ManagedStoreError::LocalPasswordBusy)
         ));
         assert!(matches!(
-            reloaded.enable_local_password(&hasher, local_write("enrolled-password")),
+            reloaded
+                .enable_local_password(&hasher, local_write("enrolled-password"))
+                .await,
             Err(ManagedStoreError::LocalPasswordBusy)
         ));
         drop(first);
@@ -13497,33 +12181,32 @@ PRAGMA foreign_keys = ON;
         drop(hash_second);
     }
 
-    #[test]
-    fn local_password_session_rechecks_reset_and_disable_after_hashing() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_password_session_rechecks_reset_and_disable_after_hashing() {
         for mutation in ["reset", "disable_method", "disable_principal"] {
-            let temp = TempDir::new().unwrap();
-            let store = ManagedStore::open(
-                &store_config(&temp.path().join("store.sqlite")),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Startup,
-            )
-            .unwrap();
-            create_alice(&store);
+            let store = crate::postgresql::test_support::ManagedFixture::new()
+                .await
+                .store();
+            create_alice(&store).await;
             let mut hasher = local_password_hasher_for_test(21);
             let tokens = broker_token_hasher_for_test(22);
             store
                 .enable_local_password(&hasher, local_write("first-password"))
+                .await
                 .unwrap();
             let (entered, release) = block_password_verification(&mut hasher);
             let task_store = store.clone();
             let task_hasher = hasher.clone();
-            let handle = std::thread::spawn(move || {
-                task_store.authenticate_local_password_session(
-                    &task_hasher,
-                    &tokens,
-                    local_change("first-password", false).verification,
-                    3600,
-                    None,
-                )
+            let handle = tokio::spawn(async move {
+                task_store
+                    .authenticate_local_password_session(
+                        &task_hasher,
+                        &tokens,
+                        local_change("first-password", false).verification,
+                        3600,
+                        None,
+                    )
+                    .await
             });
             entered
                 .recv_timeout(std::time::Duration::from_secs(30))
@@ -13532,71 +12215,76 @@ PRAGMA foreign_keys = ON;
                 "reset" => {
                     store
                         .reset_local_password(&hasher, local_write("replacement-password"))
+                        .await
                         .unwrap();
                 }
                 "disable_method" => {
-                    store.disable_local_password("alice", "admin").unwrap();
+                    store
+                        .disable_local_password("alice", "admin")
+                        .await
+                        .unwrap();
                 }
                 "disable_principal" => {
-                    store.set_principal_enabled("alice", false).unwrap();
+                    store.set_principal_enabled("alice", false).await.unwrap();
                 }
                 _ => unreachable!(),
             }
             release.send(()).unwrap();
             assert!(
                 matches!(
-                    handle.join().unwrap(),
+                    handle.await.unwrap(),
                     Err(ManagedStoreError::LocalLoginFailed)
                 ),
                 "{mutation}"
             );
-            let count: i64 = store
-                .connection
-                .lock()
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM browser_sessions", [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
+            let count: i64 = {
+                let row = store
+                    .pg_client()
+                    .await
+                    .query_one("SELECT COUNT(*) FROM browser_sessions", &[])
+                    .await
+                    .unwrap();
+                row.get(0)
+            };
             assert_eq!(count, 0, "{mutation}");
         }
     }
 
-    #[test]
-    fn local_password_change_cannot_overwrite_concurrent_reset() {
-        let temp = TempDir::new().unwrap();
-        let store = ManagedStore::open(
-            &store_config(&temp.path().join("store.sqlite")),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_password_change_cannot_overwrite_concurrent_reset() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         let mut hasher = local_password_hasher_for_test(21);
         let tokens = broker_token_hasher_for_test(22);
         store
             .enable_local_password(&hasher, local_write("first-password"))
+            .await
             .unwrap();
         let (entered, release) = block_password_verification(&mut hasher);
         let task_store = store.clone();
         let task_hasher = hasher.clone();
-        let handle = std::thread::spawn(move || {
-            task_store.change_local_password(
-                &task_hasher,
-                &tokens,
-                local_change("first-password", true),
-                None,
-            )
+        let handle = tokio::spawn(async move {
+            task_store
+                .change_local_password(
+                    &task_hasher,
+                    &tokens,
+                    local_change("first-password", true),
+                    None,
+                )
+                .await
         });
         entered
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         store
             .reset_local_password(&hasher, local_write("replacement-password"))
+            .await
             .unwrap();
         release.send(()).unwrap();
         assert!(matches!(
-            handle.join().unwrap(),
+            handle.await.unwrap(),
             Err(ManagedStoreError::LocalLoginFailed)
         ));
         hasher.verification_hook = None;
@@ -13606,76 +12294,93 @@ PRAGMA foreign_keys = ON;
                     &hasher,
                     local_change("replacement-password", false).verification
                 )
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn local_password_enrollment_is_explicit_and_summaries_describe_methods() {
-        let temp = TempDir::new().unwrap();
-        let store = ManagedStore::open(
-            &store_config(&temp.path().join("store.sqlite")),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test]
+    async fn local_password_enrollment_is_explicit_and_summaries_describe_methods() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         let hasher = local_password_hasher_for_test(21);
         let tokens = broker_token_hasher_for_test(22);
         assert_eq!(
-            store.principal("alice").unwrap().sign_in_methods,
+            store.principal("alice").await.unwrap().sign_in_methods,
             SignInMethods::default()
         );
         assert!(matches!(
-            store.reset_local_password(&hasher, local_write("first-password")),
+            store
+                .reset_local_password(&hasher, local_write("first-password"))
+                .await,
             Err(ManagedStoreError::LocalPasswordNotEnabled)
         ));
-        assert!(store.list_login_methods("alice").unwrap().is_empty());
-        reconcile_test_oidc_provider(&store, true, 3600, "dual-config");
+        assert!(store.list_login_methods("alice").await.unwrap().is_empty());
+        reconcile_test_oidc_provider(&store, true, 3600, "dual-config").await;
         store
             .link_oidc_login_method(OidcLoginMethodLinkRequest {
                 principal_id: "alice".into(),
                 user_object_id: TEST_OIDC_USER.into(),
                 actor: "admin".into(),
             })
+            .await
             .unwrap();
         let enabled = store
             .enable_local_password(&hasher, local_write("first-password"))
+            .await
             .unwrap();
         assert_eq!(enabled.previous_status, SignInMethodStatus::Absent);
         assert!(matches!(
-            store.enable_local_password(&hasher, local_write("other-password")),
+            store
+                .enable_local_password(&hasher, local_write("other-password"))
+                .await,
             Err(ManagedStoreError::LocalPasswordAlreadyEnabled)
         ));
         let summary = SignInMethods {
             local_password: SignInMethodStatus::Active,
             microsoft: SignInMethodStatus::Active,
         };
-        assert_eq!(store.principal("alice").unwrap().sign_in_methods, summary);
-        assert_eq!(store.list_principals().unwrap()[0].sign_in_methods, summary);
-        let serialized = serde_json::to_string(&store.list_principals().unwrap()).unwrap();
+        assert_eq!(
+            store.principal("alice").await.unwrap().sign_in_methods,
+            summary
+        );
+        assert_eq!(
+            store.list_principals().await.unwrap()[0].sign_in_methods,
+            summary
+        );
+        let serialized = serde_json::to_string(&store.list_principals().await.unwrap()).unwrap();
         assert!(
             !serialized.contains("first-password")
                 && !serialized.contains("passwordHash")
                 && !serialized.contains(TEST_OIDC_USER)
         );
-        store.disable_local_password("alice", "admin").unwrap();
+        store
+            .disable_local_password("alice", "admin")
+            .await
+            .unwrap();
         assert!(matches!(
-            store.reset_local_password(&hasher, local_write("new-password")),
+            store
+                .reset_local_password(&hasher, local_write("new-password"))
+                .await,
             Err(ManagedStoreError::LocalPasswordNotEnabled)
         ));
         assert!(matches!(
-            store.change_local_password(
-                &hasher,
-                &tokens,
-                local_change("first-password", false),
-                None
-            ),
+            store
+                .change_local_password(
+                    &hasher,
+                    &tokens,
+                    local_change("first-password", false),
+                    None
+                )
+                .await,
             Err(ManagedStoreError::LocalLoginFailed)
         ));
         assert_eq!(
             store
                 .principal("alice")
+                .await
                 .unwrap()
                 .sign_in_methods
                 .local_password,
@@ -13683,12 +12388,14 @@ PRAGMA foreign_keys = ON;
         );
         let enabled = store
             .enable_local_password(&hasher, local_write("replacement-password"))
+            .await
             .unwrap();
         assert_eq!(enabled.previous_status, SignInMethodStatus::Disabled);
         assert_eq!(enabled.method.status, "active");
         assert!(
             store
                 .verify_local_password(&hasher, local_change("first-password", false).verification)
+                .await
                 .is_err()
         );
         assert!(
@@ -13697,24 +12404,22 @@ PRAGMA foreign_keys = ON;
                     &hasher,
                     local_change("replacement-password", false).verification
                 )
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn local_password_change_commits_replacement_session_and_revokes_old_sessions() {
-        let temp = TempDir::new().unwrap();
-        let store = ManagedStore::open(
-            &store_config(&temp.path().join("store.sqlite")),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test]
+    async fn local_password_change_commits_replacement_session_and_revokes_old_sessions() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         let hasher = local_password_hasher_for_test(23);
         let tokens = broker_token_hasher_for_test(24);
         let method = store
             .enable_local_password(&hasher, local_write("first-password"))
+            .await
             .unwrap()
             .method;
         let old = store
@@ -13729,17 +12434,30 @@ PRAGMA foreign_keys = ON;
                     created_by: "alice".into(),
                 },
             )
+            .await
             .unwrap();
         let changed = store
             .change_local_password(&hasher, &tokens, local_change("first-password", true), None)
+            .await
             .unwrap();
         let new = changed.replacement_session.unwrap();
         assert!(!changed.verified.password_change_required);
-        assert!(store.resolve_browser_session(&tokens, &old.token).is_err());
-        assert!(store.resolve_browser_session(&tokens, &new.token).is_ok());
+        assert!(
+            store
+                .resolve_browser_session(&tokens, &old.token)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .resolve_browser_session(&tokens, &new.token)
+                .await
+                .is_ok()
+        );
         assert!(
             store
                 .verify_local_password(&hasher, local_change("first-password", false).verification)
+                .await
                 .is_err()
         );
         assert!(
@@ -13748,6 +12466,7 @@ PRAGMA foreign_keys = ON;
                     &hasher,
                     local_change("changed-password", false).verification
                 )
+                .await
                 .is_ok()
         );
         // A replacement-session failure rolls back the password and revocations.
@@ -13755,27 +12474,31 @@ PRAGMA foreign_keys = ON;
             let mut invalid = local_change("changed-password", true);
             invalid.session_ttl_seconds = ttl;
             assert!(matches!(
-                store.change_local_password(&hasher, &tokens, invalid, None),
+                store
+                    .change_local_password(&hasher, &tokens, invalid, None)
+                    .await,
                 Err(ManagedStoreError::InputInvalid(_))
             ));
-            assert!(store.resolve_browser_session(&tokens, &new.token).is_ok());
+            assert!(
+                store
+                    .resolve_browser_session(&tokens, &new.token)
+                    .await
+                    .is_ok()
+            );
         }
     }
 
-    #[test]
-    fn local_password_policy_failure_preserves_credentials_sessions_and_counters() {
-        let temp = TempDir::new().unwrap();
-        let store = ManagedStore::open(
-            &store_config(&temp.path().join("store.sqlite")),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test]
+    async fn local_password_policy_failure_preserves_credentials_sessions_and_counters() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         let hasher = local_password_hasher_for_test(23);
         let tokens = broker_token_hasher_for_test(24);
         store
             .enable_local_password(&hasher, local_write("first-password"))
+            .await
             .unwrap();
         store
             .create_group(
@@ -13789,8 +12512,9 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
-        store.add_group("alice", "issuers", "admin").unwrap();
+        store.add_group("alice", "issuers", "admin").await.unwrap();
         let authenticated = store
             .authenticate_local_password_session(
                 &hasher,
@@ -13801,6 +12525,7 @@ PRAGMA foreign_keys = ON;
                     AgentTokenIssuanceAuthority::Managed,
                 )),
             )
+            .await
             .unwrap();
         let captured_policy = AgentTokenIssuancePolicy {
             source: AgentTokenIssuanceSource::Groups,
@@ -13814,19 +12539,17 @@ PRAGMA foreign_keys = ON;
             authenticated.agent_token_issuance_policy,
             Some(captured_policy.clone())
         );
-        let before_method = store.list_login_methods("alice").unwrap();
+        let before_method = store.list_login_methods("alice").await.unwrap();
         assert!(matches!(
             store
-                .verify_local_password(&hasher, local_change("wrong-password", false).verification),
+                .verify_local_password(&hasher, local_change("wrong-password", false).verification)
+                .await,
             Err(ManagedStoreError::LocalLoginFailed)
         ));
         {
-            let conn = store.connection.lock().unwrap();
-            conn.execute_batch(
-                "PRAGMA ignore_check_constraints = ON;
-                 UPDATE groups SET agent_token_issuance = 'invalid-policy' WHERE group_id = 'issuers';
-                 PRAGMA ignore_check_constraints = OFF;",
-            )
+            let conn = store.pg_client().await;
+            conn.batch_execute("ALTER TABLE groups DROP CONSTRAINT groups_agent_token_issuance_check;
+                 UPDATE groups SET agent_token_issuance = 'invalid-policy' WHERE group_id = 'issuers';").await
             .unwrap();
         }
         for operation in ["login", "local_change", "oidc_change"] {
@@ -13841,6 +12564,7 @@ PRAGMA foreign_keys = ON;
                             AgentTokenIssuanceAuthority::Managed,
                         )),
                     )
+                    .await
                     .map(|_| ())
             } else {
                 store
@@ -13852,6 +12576,7 @@ PRAGMA foreign_keys = ON;
                             AgentTokenIssuanceAuthority::Managed,
                         )),
                     )
+                    .await
                     .map(|_| ())
             };
             assert!(
@@ -13861,6 +12586,7 @@ PRAGMA foreign_keys = ON;
             assert_eq!(
                 store
                     .list_broker_tokens_for_principal("alice")
+                    .await
                     .unwrap()
                     .len(),
                 1,
@@ -13869,16 +12595,18 @@ PRAGMA foreign_keys = ON;
             assert!(
                 store
                     .resolve_browser_session(&tokens, &authenticated.session.token)
+                    .await
                     .is_ok(),
                 "{operation}"
             );
-            let conn = store.connection.lock().unwrap();
-            let attempts: i64 = conn.query_row(
-                "SELECT failed_attempts FROM local_password_failures WHERE principal_id = 'alice' AND source = '203.0.113.10'",
-                [], |row| row.get(0),
-            ).unwrap();
+            let conn = store.pg_client().await;
+            let attempts: i64 = {
+                let row=conn.query_one("SELECT failed_attempts FROM local_password_failures WHERE principal_id = 'alice' AND source = '203.0.113.10'",&[]).await.unwrap();
+                row.get(0)
+            };
             assert_eq!(attempts, 1, "{operation}");
-            let method = local_password_login_method(&conn, "alice")
+            let method = local_password_login_method(&store.test_writer().await, "alice")
+                .await
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -13889,7 +12617,9 @@ PRAGMA foreign_keys = ON;
                 hasher
                     .verify_password(
                         "first-password",
-                        &local_password_hash(&conn, &method.login_method_id).unwrap()
+                        &local_password_hash(&store.test_writer().await, &method.login_method_id)
+                            .await
+                            .unwrap()
                     )
                     .unwrap(),
                 "{operation}"
@@ -13902,15 +12632,17 @@ PRAGMA foreign_keys = ON;
                 let mut request = local_change("wrong-password", false).verification;
                 request.principal_id = principal.into();
                 request.source = "203.0.113.11".into();
-                let result = store.authenticate_local_password_session(
-                    &hasher,
-                    &tokens,
-                    request,
-                    3600,
-                    Some(&test_issuance_environment(
-                        AgentTokenIssuanceAuthority::Managed,
-                    )),
-                );
+                let result = store
+                    .authenticate_local_password_session(
+                        &hasher,
+                        &tokens,
+                        request,
+                        3600,
+                        Some(&test_issuance_environment(
+                            AgentTokenIssuanceAuthority::Managed,
+                        )),
+                    )
+                    .await;
                 assert!(
                     match result {
                         Err(ManagedStoreError::LocalLoginFailed) => attempt < 3,
@@ -13922,13 +12654,13 @@ PRAGMA foreign_keys = ON;
             }
         }
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
                 "UPDATE groups SET agent_token_issuance = 'read_only' WHERE group_id = 'issuers'",
-                [],
+                &[],
             )
+            .await
             .unwrap();
         let changed = store
             .change_local_password(
@@ -13939,108 +12671,72 @@ PRAGMA foreign_keys = ON;
                     AgentTokenIssuanceAuthority::Managed,
                 )),
             )
+            .await
             .unwrap();
         assert_eq!(changed.agent_token_issuance_policy, Some(captured_policy));
         assert!(
             store
                 .resolve_browser_session(&tokens, &changed.replacement_session.unwrap().token)
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn local_password_change_cannot_undo_a_disable_from_another_connection() {
-        assert_local_password_operation_observes_concurrent_write(false, false);
+    #[tokio::test]
+    async fn local_password_change_cannot_undo_a_disable_from_another_connection() {
+        assert_local_password_operation_observes_concurrent_write(false, false).await;
     }
 
-    #[test]
-    fn local_password_change_cannot_undo_a_reset_from_another_connection() {
-        assert_local_password_operation_observes_concurrent_write(true, false);
+    #[tokio::test]
+    async fn local_password_change_cannot_undo_a_reset_from_another_connection() {
+        assert_local_password_operation_observes_concurrent_write(true, false).await;
     }
 
-    #[test]
-    fn local_password_login_cannot_issue_after_a_disable_from_another_connection() {
-        assert_local_password_operation_observes_concurrent_write(false, true);
+    #[tokio::test]
+    async fn local_password_login_cannot_issue_after_a_disable_from_another_connection() {
+        assert_local_password_operation_observes_concurrent_write(false, true).await;
     }
 
-    #[test]
-    fn local_password_login_cannot_issue_after_a_same_timestamp_reset() {
-        assert_local_password_operation_observes_concurrent_write(true, true);
+    #[tokio::test]
+    async fn local_password_login_cannot_issue_after_a_same_timestamp_reset() {
+        assert_local_password_operation_observes_concurrent_write(true, true).await;
     }
 
-    fn assert_local_password_operation_observes_concurrent_write(reset: bool, login: bool) {
-        use std::cell::RefCell;
-        use std::sync::mpsc::{Receiver, Sender, channel};
-        thread_local! {
-            // SQLite's busy callback cannot capture state. Thread-local channels
-            // make this handshake independent of parallel tests.
-            static WRITE_LOCK_WAIT: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
-        }
-
-        let temp = TempDir::new().unwrap();
-        let config = store_config(&temp.path().join("store.sqlite"));
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    async fn assert_local_password_operation_observes_concurrent_write(reset: bool, login: bool) {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         let hasher = local_password_hasher_for_test(25);
         store
             .enable_local_password(&hasher, local_write("first-password"))
+            .await
             .unwrap();
-        let other = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
+        let other = store.for_reload();
         let admin_hash = hasher.hash_password("admin-password").unwrap();
-        let mut conn = store.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
+        let tx = store.test_writer().await;
         if reset {
-            let existing = local_password_login_method(&tx, "alice").unwrap().unwrap();
+            let existing = local_password_login_method(&tx, "alice")
+                .await
+                .unwrap()
+                .unwrap();
             write_local_password_tx(
                 &tx,
                 &local_write("admin-password"),
                 &admin_hash,
                 Some(&existing),
             )
+            .await
             .unwrap();
             // A rapid reset may share its predecessor's timestamp. Authorization
             // must observe the current hash even when that timestamp is identical.
-            tx.execute(
-                "UPDATE principal_login_methods SET password_set_at = ?1 WHERE login_method_id = ?2",
-                params![existing.password_set_at, existing.login_method_id],
-            )
+            tx.execute("UPDATE principal_login_methods SET password_set_at = $1 WHERE login_method_id = $2",bind![existing.password_set_at, existing.login_method_id]).await
             .unwrap();
         } else {
-            tx.execute(
-                "UPDATE principal_login_methods SET status = 'disabled' WHERE principal_id = 'alice'",
-                [],
-            ).unwrap();
+            tx.execute("UPDATE principal_login_methods SET status = 'disabled' WHERE principal_id = 'alice'",&[]).await.unwrap();
         }
-        let (blocked, ready) = channel();
-        let (resume, released) = channel();
         let worker_hasher = hasher.clone();
-        let task = std::thread::spawn(move || {
-            WRITE_LOCK_WAIT.with(|slot| *slot.borrow_mut() = Some((blocked, released)));
-            other
-                .connection
-                .lock()
-                .unwrap()
-                .busy_handler(Some(|_| {
-                    WRITE_LOCK_WAIT.with(|slot| {
-                        let Some((blocked, released)) = slot.borrow_mut().take() else {
-                            return false;
-                        };
-                        blocked.send(()).is_ok() && released.recv().is_ok()
-                    })
-                }))
-                .unwrap();
+        let task = async {
             if login {
                 other
                     .authenticate_local_password_session(
@@ -14050,6 +12746,7 @@ PRAGMA foreign_keys = ON;
                         3600,
                         None,
                     )
+                    .await
                     .map(|_| ())
             } else {
                 other
@@ -14059,30 +12756,23 @@ PRAGMA foreign_keys = ON;
                         local_change("first-password", true),
                         None,
                     )
+                    .await
                     .map(|_| ())
             }
-        });
-        // This notification comes from SQLite while BEGIN IMMEDIATE is blocked,
-        // so authentication is provably interleaved with the pending admin write.
-        ready
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-        tx.commit().unwrap();
-        drop(conn);
-        resume.send(()).unwrap();
-        assert!(matches!(
-            task.join().unwrap(),
-            Err(ManagedStoreError::LocalLoginFailed)
-        ));
+        };
+        let (result, ()) = tokio::join!(task, commit_after_contender(tx));
+        assert!(matches!(result, Err(ManagedStoreError::LocalLoginFailed)));
         assert!(
             store
                 .list_broker_tokens_for_principal("alice")
+                .await
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
             store
                 .principal("alice")
+                .await
                 .unwrap()
                 .sign_in_methods
                 .local_password,
@@ -14099,29 +12789,27 @@ PRAGMA foreign_keys = ON;
                         &hasher,
                         local_change("admin-password", false).verification,
                     )
+                    .await
                     .is_ok()
             );
             assert!(matches!(
-                store.verify_local_password(
-                    &hasher,
-                    local_change("changed-password", false).verification,
-                ),
+                store
+                    .verify_local_password(
+                        &hasher,
+                        local_change("changed-password", false).verification,
+                    )
+                    .await,
                 Err(ManagedStoreError::LocalLoginFailed)
             ));
         }
     }
 
-    #[test]
-    fn local_password_reset_revokes_existing_browser_sessions() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test]
+    async fn local_password_reset_revokes_existing_browser_sessions() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         let password_hasher = local_password_hasher_for_test(11);
         let token_hasher = broker_token_hasher_for_test(12);
 
@@ -14136,12 +12824,14 @@ PRAGMA foreign_keys = ON;
                     actor: "admin".to_string(),
                 },
             )
+            .await
             .unwrap()
             .method;
         assert!(method.must_change_password);
         let password_hash_phc = {
-            let conn = store.connection.lock().unwrap();
-            local_password_hash(&conn, &method.login_method_id).unwrap()
+            local_password_hash(&store.test_writer().await, &method.login_method_id)
+                .await
+                .unwrap()
         };
         assert!(password_hash_phc.contains("m=65536,t=3,p=1"));
         let verified = store
@@ -14155,6 +12845,7 @@ PRAGMA foreign_keys = ON;
                     lockout_ttl_seconds: 60,
                 },
             )
+            .await
             .unwrap();
         assert!(verified.password_change_required);
         let session = store
@@ -14169,11 +12860,13 @@ PRAGMA foreign_keys = ON;
                     created_by: "alice".to_string(),
                 },
             )
+            .await
             .unwrap();
 
         assert_eq!(
             store
                 .resolve_browser_session(&token_hasher, &session.token)
+                .await
                 .unwrap()
                 .principal_id,
             "alice"
@@ -14190,11 +12883,13 @@ PRAGMA foreign_keys = ON;
                     actor: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
 
         assert!(matches!(
             store
                 .resolve_browser_session(&token_hasher, &session.token)
+                .await
                 .unwrap_err(),
             ManagedStoreError::BrokerTokenRevoked
         ));
@@ -14210,6 +12905,7 @@ PRAGMA foreign_keys = ON;
                         lockout_ttl_seconds: 60,
                     },
                 )
+                .await
                 .unwrap_err(),
             ManagedStoreError::LocalLoginFailed
         ));
@@ -14225,24 +12921,20 @@ PRAGMA foreign_keys = ON;
                         lockout_ttl_seconds: 60,
                     },
                 )
+                .await
                 .is_ok()
         );
         let serialized = serde_json::to_value(method).unwrap();
         assert!(serialized.get("passwordHashPhc").is_none());
     }
 
-    #[test]
-    fn local_password_admin_methods_work_for_disabled_principals() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
-        store.set_principal_enabled("alice", false).unwrap();
+    #[tokio::test]
+    async fn local_password_admin_methods_work_for_disabled_principals() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
+        store.set_principal_enabled("alice", false).await.unwrap();
         let password_hasher = local_password_hasher_for_test(17);
 
         let method = store
@@ -14256,14 +12948,18 @@ PRAGMA foreign_keys = ON;
                     actor: "admin".to_string(),
                 },
             )
+            .await
             .unwrap()
             .method;
         assert!(!method.must_change_password);
-        assert_eq!(store.list_login_methods("alice").unwrap().len(), 1);
+        assert_eq!(store.list_login_methods("alice").await.unwrap().len(), 1);
 
-        let disabled = store.disable_local_password("alice", "admin").unwrap();
+        let disabled = store
+            .disable_local_password("alice", "admin")
+            .await
+            .unwrap();
         assert_eq!(disabled.status, "disabled");
-        let unlocked = store.unlock_local_password("alice", "admin").unwrap();
+        let unlocked = store.unlock_local_password("alice", "admin").await.unwrap();
         assert_eq!(unlocked.status, "disabled");
         assert!(matches!(
             store
@@ -14277,21 +12973,17 @@ PRAGMA foreign_keys = ON;
                         lockout_ttl_seconds: 60,
                     },
                 )
+                .await
                 .unwrap_err(),
             ManagedStoreError::LocalLoginFailed
         ));
     }
 
-    #[test]
-    fn service_accounts_are_noninteractive_and_only_receive_agent_tokens() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn service_accounts_are_noninteractive_and_only_receive_agent_tokens() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let password_hasher = local_password_hasher_for_test(71);
         let token_hasher = broker_token_hasher_for_test(72);
         let service_account = store
@@ -14311,6 +13003,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         assert_eq!(service_account.kind, "service_account");
 
@@ -14324,42 +13017,48 @@ PRAGMA foreign_keys = ON;
                     password_change_required: false,
                     actor: "admin".to_string(),
                 },
-            ),
+            ).await,
             Err(ManagedStoreError::InputInvalid(message))
                 if message == "operation is only available to interactive user principals"
         ));
         assert!(matches!(
-            store.link_oidc_login_method(OidcLoginMethodLinkRequest {
-                principal_id: "svc-reporter".to_string(),
-                user_object_id: TEST_OIDC_USER.to_string(),
-                actor: "admin".to_string(),
-            }),
+            store
+                .link_oidc_login_method(OidcLoginMethodLinkRequest {
+                    principal_id: "svc-reporter".to_string(),
+                    user_object_id: TEST_OIDC_USER.to_string(),
+                    actor: "admin".to_string(),
+                })
+                .await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
         assert!(matches!(
-            store.patch_principal_access(
-                crate::PrincipalAccessPatchRequest {
-                    agent_token_issuance: None,
-                    principal_id: ("svc-reporter").into(),
-                    role: Some(crate::PrincipalRole::Admin),
-                    self_service_enabled: None,
-                    actor: ("admin").into()
-                },
-                &test_execution_contexts()
-            ),
+            store
+                .patch_principal_access(
+                    crate::PrincipalAccessPatchRequest {
+                        agent_token_issuance: None,
+                        principal_id: ("svc-reporter").into(),
+                        role: Some(crate::PrincipalRole::Admin),
+                        self_service_enabled: None,
+                        actor: ("admin").into()
+                    },
+                    &test_execution_contexts()
+                )
+                .await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
-        create_test_group(&store, "configured-admins");
+        create_test_group(&store, "configured-admins").await;
         store
             .add_group("svc-reporter", "configured-admins", "admin")
+            .await
             .unwrap();
         assert!(
             !store
                 .principal("svc-reporter")
+                .await
                 .map(|principal| principal.role == crate::PrincipalRole::Admin)
                 .unwrap()
         );
-        assert_eq!(store.active_admin_principal_count().unwrap(), 0);
+        assert_eq!(store.active_admin_principal_count().await.unwrap(), 0);
 
         for token_class in [BrokerTokenClass::UserManage, BrokerTokenClass::Admin] {
             assert!(matches!(
@@ -14373,7 +13072,7 @@ PRAGMA foreign_keys = ON;
                         expires_at: None,
                         created_by: "admin".to_string(),
                     },
-                ),
+                ).await,
                 Err(ManagedStoreError::InputInvalid(message))
                     if message == "service accounts may only receive agent_invoke tokens"
             ));
@@ -14400,21 +13099,30 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         let resolved = store
             .resolve_broker_token(&token_hasher, &agent.token)
+            .await
             .unwrap();
         assert_eq!(resolved.principal_id, "svc-reporter");
         assert_eq!(
             resolved.principal_kind,
             Some(crate::PrincipalKind::ServiceAccount)
         );
-        let conn = store.connection.lock().unwrap();
+        let conn = store.pg_client().await;
         assert_eq!(
-            principal_kind_at_conn(&conn, "svc-reporter").unwrap(),
+            principal_kind_at_conn(&store.test_writer().await, "svc-reporter")
+                .await
+                .unwrap(),
             Some(crate::PrincipalKind::ServiceAccount)
         );
-        assert_eq!(principal_kind_at_conn(&conn, "not-stored").unwrap(), None);
+        assert_eq!(
+            principal_kind_at_conn(&store.test_writer().await, "not-stored")
+                .await
+                .unwrap(),
+            None
+        );
         drop(conn);
 
         store
@@ -14434,6 +13142,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let method = store
             .enable_local_password(
@@ -14446,6 +13155,7 @@ PRAGMA foreign_keys = ON;
                     actor: "admin".to_string(),
                 },
             )
+            .await
             .unwrap()
             .method;
         store
@@ -14459,8 +13169,9 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
-        assert_eq!(store.active_admin_principal_count().unwrap(), 1);
+        assert_eq!(store.active_admin_principal_count().await.unwrap(), 1);
         let session = store
             .issue_browser_session(
                 &token_hasher,
@@ -14473,6 +13184,7 @@ PRAGMA foreign_keys = ON;
                     created_by: "legacy-service".to_string(),
                 },
             )
+            .await
             .unwrap();
         let management = store
             .issue_broker_token(
@@ -14486,80 +13198,91 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         let oidc_provider =
-            reconcile_test_oidc_provider(&store, true, 3_600, "service-account-login-test");
+            reconcile_test_oidc_provider(&store, true, 3_600, "service-account-login-test").await;
         store
             .link_oidc_login_method(OidcLoginMethodLinkRequest {
                 principal_id: "legacy-service".to_string(),
                 user_object_id: TEST_OIDC_USER.to_string(),
                 actor: "admin".to_string(),
             })
+            .await
             .unwrap();
         assert!(matches!(
-            store.create_or_update_principal(
-                PrincipalWriteRequest {
-                    agent_token_issuance: test_principal_issuance(
-                        PrincipalAgentTokenIssuance::Inherit
-                    ),
-                    role: crate::PrincipalRole::User,
-                    self_service_enabled: None,
-                    principal_id: "legacy-service".to_string(),
-                    kind: "service_account".to_string(),
-                    display_name: None,
-                    email: None,
-                    external_subject: None,
-                    created_by: "admin".to_string(),
-                },
-                &test_execution_contexts()
-            ),
+            store
+                .create_or_update_principal(
+                    PrincipalWriteRequest {
+                        agent_token_issuance: test_principal_issuance(
+                            PrincipalAgentTokenIssuance::Inherit
+                        ),
+                        role: crate::PrincipalRole::User,
+                        self_service_enabled: None,
+                        principal_id: "legacy-service".to_string(),
+                        kind: "service_account".to_string(),
+                        display_name: None,
+                        email: None,
+                        external_subject: None,
+                        created_by: "admin".to_string(),
+                    },
+                    &test_execution_contexts()
+                )
+                .await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
         // Simulate legacy corruption predating the human-kind guard. Normal writes
         // cannot create this state; the old token/login rejection still matters.
-        store.connection.lock().unwrap().execute_batch("DROP TRIGGER principal_identity_access_preserve_human_kind;
+        store.pg_client().await.batch_execute("DROP TRIGGER principal_identity_access_preserve_human_kind ON principals;
             DELETE FROM principal_identity_access WHERE principal_id='legacy-service';
-            UPDATE principals SET role='user',self_service_enabled=0,kind='service_account' WHERE principal_id='legacy-service';").unwrap();
+            UPDATE principals SET role='user',self_service_enabled=0,kind='service_account' WHERE principal_id='legacy-service';").await.unwrap();
         assert_eq!(
-            store.active_admin_principal_count().unwrap(),
+            store.active_admin_principal_count().await.unwrap(),
             0,
             "a legacy admin-role row cannot make a noninteractive principal count as an admin"
         );
         assert!(matches!(
-            store.unlock_local_password("legacy-service", "admin"),
+            store.unlock_local_password("legacy-service", "admin").await,
             Err(ManagedStoreError::InputInvalid(message))
                 if message == "operation is only available to interactive user principals"
         ));
         assert!(matches!(
-            store.disable_local_password("legacy-service", "admin"),
+            store.disable_local_password("legacy-service", "admin").await,
             Err(ManagedStoreError::InputInvalid(message))
                 if message == "operation is only available to interactive user principals"
         ));
 
         assert!(matches!(
-            store.verify_local_password(
-                &password_hasher,
-                LocalPasswordVerifyRequest {
-                    principal_id: "legacy-service".to_string(),
-                    password: "legacy-service-password".to_string(),
-                    source: "203.0.113.10".to_string(),
-                    max_failed_attempts: 3,
-                    lockout_ttl_seconds: 60,
-                },
-            ),
+            store
+                .verify_local_password(
+                    &password_hasher,
+                    LocalPasswordVerifyRequest {
+                        principal_id: "legacy-service".to_string(),
+                        password: "legacy-service-password".to_string(),
+                        source: "203.0.113.10".to_string(),
+                        max_failed_attempts: 3,
+                        lockout_ttl_seconds: 60,
+                    },
+                )
+                .await,
             Err(ManagedStoreError::LocalLoginFailed)
         ));
         assert!(matches!(
-            store.resolve_browser_session(&token_hasher, &session.token),
+            store
+                .resolve_browser_session(&token_hasher, &session.token)
+                .await,
             Err(ManagedStoreError::BrokerTokenClassDenied)
         ));
         assert!(matches!(
-            store.resolve_broker_token(&token_hasher, &management.token),
+            store
+                .resolve_broker_token(&token_hasher, &management.token)
+                .await,
             Err(ManagedStoreError::BrokerTokenClassDenied)
         ));
         assert!(
             store
                 .broker_token(&management.record.token_id)
+                .await
                 .unwrap()
                 .last_used_at
                 .is_none(),
@@ -14578,37 +13301,34 @@ PRAGMA foreign_keys = ON;
                         &[],
                         &callback_now,
                     ),
-                )
+                ).await
                 .unwrap(),
             OidcCompletionOutcome::Denied { reason }
                 if reason == "principal_not_interactive"
         ));
         assert!(matches!(
-            store.issue_browser_session(
-                &token_hasher,
-                BrowserSessionIssueRequest {
-                    principal_id: "legacy-service".to_string(),
-                    login_method: "local_password".to_string(),
-                    login_method_id: Some(method.login_method_id),
-                    ttl_seconds: 3_600,
-                    password_change_required: false,
-                    created_by: "admin".to_string(),
-                },
-            ),
+            store
+                .issue_browser_session(
+                    &token_hasher,
+                    BrowserSessionIssueRequest {
+                        principal_id: "legacy-service".to_string(),
+                        login_method: "local_password".to_string(),
+                        login_method_id: Some(method.login_method_id),
+                        ttl_seconds: 3_600,
+                        password_change_required: false,
+                        created_by: "admin".to_string(),
+                    },
+                )
+                .await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
     }
 
-    #[test]
-    fn initial_admin_bootstrap_creates_forced_reset_admin_login() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn initial_admin_bootstrap_creates_forced_reset_admin_login() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let password_hasher = local_password_hasher_for_test(21);
         let token_hasher = broker_token_hasher_for_test(22);
 
@@ -14621,16 +13341,17 @@ PRAGMA foreign_keys = ON;
                     min_password_length: 8,
                 },
             )
+            .await
             .unwrap();
 
         assert_eq!(principal.principal_id, "admin");
         assert_eq!(principal.role, PrincipalRole::Admin);
-        let identity_access = store.identity_access("admin").unwrap();
+        let identity_access = store.identity_access("admin").await.unwrap();
         assert!(!identity_access.paused);
         assert_eq!(identity_access.version, 1);
         assert_eq!(identity_access.updated_by, "system:initial_admin");
-        assert_eq!(store.principal_count().unwrap(), 1);
-        assert_eq!(store.active_admin_principal_count().unwrap(), 1);
+        assert_eq!(store.principal_count().await.unwrap(), 1);
+        assert_eq!(store.active_admin_principal_count().await.unwrap(), 1);
 
         let verified = store
             .verify_local_password(
@@ -14643,6 +13364,7 @@ PRAGMA foreign_keys = ON;
                     lockout_ttl_seconds: 60,
                 },
             )
+            .await
             .unwrap();
         assert!(verified.password_change_required);
         assert_eq!(verified.role, PrincipalRole::Admin);
@@ -14658,25 +13380,22 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         let session = store
             .resolve_browser_session(&token_hasher, &issued.token)
+            .await
             .unwrap();
         assert_eq!(session.role, PrincipalRole::Admin);
         assert!(session.password_change_required);
     }
 
-    #[test]
-    fn last_active_admin_guards_disable_role_and_local_password() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
+    #[tokio::test]
+    async fn last_active_admin_guards_disable_role_and_local_password() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
         store
             .patch_principal_access(
                 crate::PrincipalAccessPatchRequest {
@@ -14688,6 +13407,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let password_hasher = local_password_hasher_for_test(23);
         store
@@ -14701,10 +13421,14 @@ PRAGMA foreign_keys = ON;
                     actor: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
 
         assert!(matches!(
-            store.set_principal_enabled("alice", false).unwrap_err(),
+            store
+                .set_principal_enabled("alice", false)
+                .await
+                .unwrap_err(),
             ManagedStoreError::InputInvalid(_)
         ));
         assert!(matches!(
@@ -14719,11 +13443,15 @@ PRAGMA foreign_keys = ON;
                     },
                     &test_execution_contexts()
                 )
+                .await
                 .unwrap_err(),
             ManagedStoreError::InputInvalid(_)
         ));
         assert!(matches!(
-            store.disable_local_password("alice", "admin").unwrap_err(),
+            store
+                .disable_local_password("alice", "admin")
+                .await
+                .unwrap_err(),
             ManagedStoreError::InputInvalid(_)
         ));
 
@@ -14744,6 +13472,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         store
             .patch_principal_access(
@@ -14756,272 +13485,12 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
 
-        store.set_principal_enabled("alice", false).unwrap();
-        assert_eq!(store.principal("alice").unwrap().status, "disabled");
-        assert_eq!(store.active_admin_principal_count().unwrap(), 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_store_creates_database_owner_only() {
-        let temp = TempDir::new().unwrap();
-        let dir = temp.path().join("store");
-        let path = dir.join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
-
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&path), 0o600);
-        for sidecar in sqlite_sidecar_paths(&path) {
-            if sidecar.exists() {
-                assert_eq!(mode(&sidecar), 0o600);
-            }
-        }
-    }
-
-    // Permission enforcement never opens an existing store file: closing any
-    // descriptor for the database or a sidecar would release the POSIX locks
-    // the live connections of this process hold. `lock_probe` reads those
-    // locks from a separate process.
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_store_startup_open_keeps_its_sqlite_locks() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let config = store_config(&path);
-        let created = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&created);
-        crate::sqlite_support::lock_probe::assert_sqlite_locks_held(&path, "creating the store");
-        drop(created);
-
-        // A restart opens the existing WAL-mode store.
-        let restarted = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        crate::sqlite_support::lock_probe::assert_sqlite_locks_held(
-            &path,
-            "reopening the store at startup",
-        );
-        assert_eq!(restarted.principal("alice").unwrap().principal_id, "alice");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_store_reload_open_keeps_the_sqlite_locks_of_the_live_store() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let config = store_config(&path);
-        let live = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&live);
-        crate::sqlite_support::lock_probe::assert_sqlite_locks_held(&path, "opening the store");
-        let files = std::iter::once(path.clone())
-            .chain(sqlite_sidecar_paths(&path))
-            .collect::<Vec<_>>();
-        for file in &files {
-            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-
-        let reloaded = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
-
-        for file in &files {
-            assert_eq!(mode(file), 0o600, "{}", file.display());
-        }
-        crate::sqlite_support::lock_probe::assert_sqlite_locks_held(
-            &path,
-            "a reload-mode open while the first store is live",
-        );
-        reloaded
-            .create_principal(
-                PrincipalWriteRequest {
-                    agent_token_issuance: test_principal_issuance(
-                        PrincipalAgentTokenIssuance::Inherit,
-                    ),
-                    role: crate::PrincipalRole::User,
-                    self_service_enabled: None,
-                    principal_id: "bob".to_string(),
-                    kind: "user".to_string(),
-                    display_name: None,
-                    email: None,
-                    external_subject: None,
-                    created_by: "admin".to_string(),
-                },
-                &test_execution_contexts(),
-            )
-            .unwrap();
-        assert_eq!(live.principal("bob").unwrap().principal_id, "bob");
-        assert_eq!(reloaded.principal("alice").unwrap().principal_id, "alice");
-        crate::sqlite_support::lock_probe::assert_sqlite_locks_held(
-            &path,
-            "writes and reads on both stores",
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_store_reload_rejects_symlink_database_before_sqlite_open() {
-        let temp = TempDir::new().unwrap();
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let target = temp.path().join("target.sqlite");
-        let link = temp.path().join("store.sqlite");
-        fs::write(&target, b"not a sqlite database").unwrap();
-        symlink(&target, &link).unwrap();
-
-        let error = ManagedStore::open(
-            &store_config(&link),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap_err();
-
-        assert!(matches!(
-            error,
-            ManagedStoreError::Unavailable(message)
-                if message.contains("failed to restrict managed store file")
-        ));
-        assert!(!temp.path().join("target.sqlite-wal").exists());
-        assert!(!temp.path().join("store.sqlite-wal").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_store_reload_rejects_hard_linked_database_before_sqlite_open() {
-        let temp = TempDir::new().unwrap();
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let target = temp.path().join("target.sqlite");
-        let link = temp.path().join("store.sqlite");
-        fs::write(&target, b"not a sqlite database").unwrap();
-        fs::hard_link(&target, &link).unwrap();
-
-        let error = ManagedStore::open(
-            &store_config(&link),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap_err();
-
-        assert!(matches!(
-            error,
-            ManagedStoreError::Unavailable(message)
-                if message.contains("sensitive file must not have multiple hard links")
-        ));
-        assert!(!temp.path().join("target.sqlite-wal").exists());
-        assert!(!temp.path().join("store.sqlite-wal").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_store_reload_rejects_symlink_sidecar_before_sqlite_open() {
-        let temp = TempDir::new().unwrap();
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = temp.path().join("store.sqlite");
-        let sidecar_target = temp.path().join("target.wal");
-        fs::write(&path, b"not a sqlite database").unwrap();
-        fs::write(&sidecar_target, b"sidecar target").unwrap();
-        symlink(&sidecar_target, temp.path().join("store.sqlite-wal")).unwrap();
-
-        let error = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap_err();
-
-        assert!(matches!(
-            error,
-            ManagedStoreError::Unavailable(message)
-                if message.contains("failed to restrict managed store sidecar")
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_store_reload_rejects_hard_linked_sidecar_before_sqlite_open() {
-        let temp = TempDir::new().unwrap();
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = temp.path().join("store.sqlite");
-        let sidecar_target = temp.path().join("target.wal");
-        fs::write(&path, b"not a sqlite database").unwrap();
-        fs::write(&sidecar_target, b"sidecar target").unwrap();
-        fs::hard_link(&sidecar_target, temp.path().join("store.sqlite-wal")).unwrap();
-
-        let error = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap_err();
-
-        assert!(matches!(
-            error,
-            ManagedStoreError::Unavailable(message)
-                if message.contains("sensitive file must not have multiple hard links")
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_store_without_auto_migrate_rejects_non_private_parent_before_open() {
-        let temp = TempDir::new().unwrap();
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        let path = temp.path().join("store.sqlite");
-        fs::write(&path, b"not a sqlite database").unwrap();
-
-        let error = ManagedStore::open(
-            &raw_store_config(&path, false),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap_err();
-
-        assert!(matches!(
-            error,
-            ManagedStoreError::Unavailable(message)
-                if message.contains("failed to validate managed store directory")
-                    && message.contains("owner-only")
-        ));
-        assert!(!temp.path().join("store.sqlite-wal").exists());
-    }
-
-    #[test]
-    fn reload_rejects_unmigrated_database() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        Connection::open(&path).unwrap();
-        let mut config = store_config(&path);
-        config.auto_migrate = false;
-        let error = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap_err();
-        assert!(matches!(error, ManagedStoreError::MigrationRequired));
+        store.set_principal_enabled("alice", false).await.unwrap();
+        assert_eq!(store.principal("alice").await.unwrap().status, "disabled");
+        assert_eq!(store.active_admin_principal_count().await.unwrap(), 1);
     }
 
     #[test]
@@ -15130,16 +13599,13 @@ PRAGMA foreign_keys = ON;
         assert_eq!(hash, hasher.hash(&token).unwrap());
     }
 
-    #[test]
-    fn broker_token_issue_can_require_active_principal_role() {
+    #[tokio::test]
+    async fn broker_token_issue_can_require_active_principal_role() {
         let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let key_path = temp.path().join("hash-key");
         fs::write(&key_path, key(9)).unwrap();
         let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
@@ -15168,6 +13634,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let request = BrokerTokenIssueRequest {
             principal_id: "alice".to_string(),
@@ -15180,6 +13647,7 @@ PRAGMA foreign_keys = ON;
         assert!(matches!(
             store
                 .issue_broker_token(&hasher, request.clone())
+                .await
                 .unwrap_err(),
             ManagedStoreError::InputInvalid(_)
         ));
@@ -15194,8 +13662,9 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
-        let issued = store.issue_broker_token(&hasher, request).unwrap();
+        let issued = store.issue_broker_token(&hasher, request).await.unwrap();
         assert_eq!(issued.record.token_class, BrokerTokenClass::Admin);
 
         store
@@ -15215,6 +13684,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         store
             .patch_principal(PrincipalPatchRequest {
@@ -15223,6 +13693,7 @@ PRAGMA foreign_keys = ON;
                 email: None,
                 status: Some("disabled".to_string()),
             })
+            .await
             .unwrap();
         assert!(matches!(
             store
@@ -15237,28 +13708,25 @@ PRAGMA foreign_keys = ON;
                         created_by: "admin".to_string(),
                     }
                 )
+                .await
                 .unwrap_err(),
             ManagedStoreError::PrincipalDisabled
         ));
     }
 
-    #[test]
-    fn agent_token_issuance_validates_class_specific_caveats_before_insert() {
+    #[tokio::test]
+    async fn agent_token_issuance_validates_class_specific_caveats_before_insert() {
         let registry = context_registry(&["workstation", "external"]);
         let environment = AgentTokenIssuanceEnvironment::new(
             AgentTokenIssuanceAuthority::Managed,
             registry.clone(),
         );
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &registry,
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let hasher = broker_token_hasher_for_test(41);
-        create_alice(&store);
+        create_alice(&store).await;
         store
             .patch_principal_access(
                 PrincipalAccessPatchRequest {
@@ -15273,6 +13741,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &registry,
             )
+            .await
             .unwrap();
 
         for scopes in [
@@ -15296,6 +13765,7 @@ PRAGMA foreign_keys = ON;
                         created_by: "admin".to_string(),
                     },
                 )
+                .await
                 .unwrap_err();
             assert!(matches!(error, ManagedStoreError::InputInvalid(_)));
         }
@@ -15315,6 +13785,7 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         assert_eq!(
             administrative.record.scopes,
@@ -15340,6 +13811,7 @@ PRAGMA foreign_keys = ON;
                     },
                     &environment,
                 )
+                .await
                 .unwrap_err();
             assert!(matches!(error, ManagedStoreError::InputInvalid(_)));
         }
@@ -15357,6 +13829,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &environment,
             )
+            .await
             .unwrap();
         assert_eq!(
             self_issued.record.scopes,
@@ -15375,6 +13848,7 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         assert_eq!(
             management.record.scopes,
@@ -15382,18 +13856,13 @@ PRAGMA foreign_keys = ON;
         );
     }
 
-    #[test]
-    fn agent_token_pause_resume_is_idempotent_and_preserves_the_token() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn agent_token_pause_resume_is_idempotent_and_preserves_the_token() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let hasher = broker_token_hasher_for_test(43);
-        create_alice(&store);
+        create_alice(&store).await;
         store
             .patch_principal_access(
                 PrincipalAccessPatchRequest {
@@ -15407,6 +13876,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let issued = store
             .issue_self_agent_token(
@@ -15420,6 +13890,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_issuance_environment(AgentTokenIssuanceAuthority::Managed),
             )
+            .await
             .unwrap();
 
         let paused = store
@@ -15429,17 +13900,19 @@ PRAGMA foreign_keys = ON;
                 "alice",
                 AgentTokenManagementPurpose::Personal,
             )
+            .await
             .unwrap();
         assert!(paused.paused_at.is_some());
         assert_eq!(paused.paused_by.as_deref(), Some("alice"));
         assert_eq!(paused.last_used_at, None);
         assert!(matches!(
-            store.resolve_broker_token(&hasher, &issued.token),
+            store.resolve_broker_token(&hasher, &issued.token).await,
             Err(ManagedStoreError::BrokerTokenPaused)
         ));
         assert_eq!(
             store
                 .broker_token(&issued.record.token_id)
+                .await
                 .unwrap()
                 .last_used_at,
             None
@@ -15447,6 +13920,7 @@ PRAGMA foreign_keys = ON;
 
         let paused_again = store
             .pause_broker_token(&issued.record.token_id, "admin")
+            .await
             .unwrap();
         assert_eq!(paused_again.paused_at, paused.paused_at);
         assert_eq!(paused_again.paused_by, paused.paused_by);
@@ -15458,28 +13932,30 @@ PRAGMA foreign_keys = ON;
                 "alice",
                 AgentTokenManagementPurpose::Personal,
             )
+            .await
             .unwrap();
         assert_eq!(resumed.paused_at, None);
         assert_eq!(resumed.paused_by, None);
         let resumed_again = store
             .resume_broker_token(&issued.record.token_id, "admin")
+            .await
             .unwrap();
         assert_eq!(resumed_again.paused_at, None);
-        assert!(store.resolve_broker_token(&hasher, &issued.token).is_ok());
+        assert!(
+            store
+                .resolve_broker_token(&hasher, &issued.token)
+                .await
+                .is_ok()
+        );
     }
 
-    #[test]
-    fn agent_token_pause_conceals_scope_and_rejects_terminal_or_other_classes() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn agent_token_pause_conceals_scope_and_rejects_terminal_or_other_classes() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let hasher = broker_token_hasher_for_test(44);
-        create_alice(&store);
+        create_alice(&store).await;
         store
             .create_or_update_principal(
                 PrincipalWriteRequest {
@@ -15497,6 +13973,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let issued = store
             .issue_broker_token(
@@ -15510,35 +13987,43 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         assert!(matches!(
-            store.pause_principal_agent_token(
-                "bob",
-                &issued.record.token_id,
-                "bob",
-                AgentTokenManagementPurpose::Personal
-            ),
+            store
+                .pause_principal_agent_token(
+                    "bob",
+                    &issued.record.token_id,
+                    "bob",
+                    AgentTokenManagementPurpose::Personal
+                )
+                .await,
             Err(ManagedStoreError::BrokerTokenNotFound)
         ));
         store
             .revoke_broker_token(&issued.record.token_id, "admin")
+            .await
             .unwrap();
         assert!(matches!(
-            store.pause_principal_agent_token(
-                "bob",
-                &issued.record.token_id,
-                "bob",
-                AgentTokenManagementPurpose::Personal
-            ),
+            store
+                .pause_principal_agent_token(
+                    "bob",
+                    &issued.record.token_id,
+                    "bob",
+                    AgentTokenManagementPurpose::Personal
+                )
+                .await,
             Err(ManagedStoreError::BrokerTokenNotFound)
         ));
         assert!(matches!(
-            store.pause_principal_agent_token(
-                "alice",
-                &issued.record.token_id,
-                "alice",
-                AgentTokenManagementPurpose::Personal
-            ),
+            store
+                .pause_principal_agent_token(
+                    "alice",
+                    &issued.record.token_id,
+                    "alice",
+                    AgentTokenManagementPurpose::Personal
+                )
+                .await,
             Err(ManagedStoreError::BrokerTokenStateConflict)
         ));
 
@@ -15554,9 +14039,12 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         assert!(matches!(
-            store.pause_broker_token(&management.record.token_id, "admin"),
+            store
+                .pause_broker_token(&management.record.token_id, "admin")
+                .await,
             Err(ManagedStoreError::BrokerTokenNotFound)
         ));
 
@@ -15572,25 +14060,23 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         assert!(matches!(
-            store.resume_broker_token(&expired.record.token_id, "admin"),
+            store
+                .resume_broker_token(&expired.record.token_id, "admin")
+                .await,
             Err(ManagedStoreError::BrokerTokenStateConflict)
         ));
     }
 
-    #[test]
-    fn concurrent_resume_and_revoke_leave_the_token_revoked() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let issuing_store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn concurrent_resume_and_revoke_leave_the_token_revoked() {
+        let issuing_store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let hasher = broker_token_hasher_for_test(45);
-        create_alice(&issuing_store);
+        create_alice(&issuing_store).await;
         let issued = issuing_store
             .issue_broker_token(
                 &hasher,
@@ -15603,49 +14089,44 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         issuing_store
             .pause_broker_token(&issued.record.token_id, "admin")
+            .await
             .unwrap();
-        drop(issuing_store);
 
-        let resume_store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let revoke_store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let barrier = Arc::new(Barrier::new(2));
+        let resume_store = issuing_store.for_reload();
+        let revoke_store = issuing_store.for_reload();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let resume_barrier = barrier.clone();
         let resume_token_id = issued.record.token_id.clone();
-        let resume = thread::spawn(move || {
-            resume_barrier.wait();
-            resume_store.resume_broker_token(&resume_token_id, "admin")
+        let resume = tokio::spawn(async move {
+            resume_barrier.wait().await;
+            resume_store
+                .resume_broker_token(&resume_token_id, "admin")
+                .await
         });
         let revoke_token_id = issued.record.token_id.clone();
-        let revoke = thread::spawn(move || {
-            barrier.wait();
-            revoke_store.revoke_broker_token(&revoke_token_id, "admin")
+        let revoke = tokio::spawn(async move {
+            barrier.wait().await;
+            revoke_store
+                .revoke_broker_token(&revoke_token_id, "admin")
+                .await
         });
-        let resume_result = resume.join().unwrap();
-        revoke.join().unwrap().unwrap();
+        let resume_result = resume.await.unwrap();
+        revoke.await.unwrap().unwrap();
 
-        let final_store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let record = final_store.broker_token(&issued.record.token_id).unwrap();
+        let final_store = issuing_store.for_reload();
+        let record = final_store
+            .broker_token(&issued.record.token_id)
+            .await
+            .unwrap();
         assert!(record.revoked_at.is_some());
         assert!(matches!(
-            final_store.resolve_broker_token(&hasher, &issued.token),
+            final_store
+                .resolve_broker_token(&hasher, &issued.token)
+                .await,
             Err(ManagedStoreError::BrokerTokenRevoked)
         ));
         if let Err(error) = resume_result {
@@ -15653,18 +14134,13 @@ PRAGMA foreign_keys = ON;
         }
     }
 
-    #[test]
-    fn malformed_broker_token_pause_metadata_fails_closed() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn malformed_broker_token_pause_metadata_fails_closed() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let hasher = broker_token_hasher_for_test(46);
-        create_alice(&store);
+        create_alice(&store).await;
         let issued = store
             .issue_broker_token(
                 &hasher,
@@ -15677,34 +14153,31 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
                 "UPDATE broker_tokens SET paused_at = 'not-a-timestamp', paused_by = 'admin'
-                 WHERE token_id = ?1",
-                params![issued.record.token_id],
+                 WHERE token_id = $1",
+                &[&issued.record.token_id],
             )
+            .await
             .unwrap();
         }
         assert!(matches!(
-            store.resolve_broker_token(&hasher, &issued.token),
-            Err(ManagedStoreError::Unavailable(_))
+            store.resolve_broker_token(&hasher, &issued.token).await,
+            Err(ManagedStoreError::StorageFailure)
         ));
     }
 
-    #[test]
-    fn stored_agent_token_rows_reject_obsolete_and_corrupt_caveats() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn stored_agent_token_rows_reject_obsolete_and_corrupt_caveats() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let hasher = broker_token_hasher_for_test(42);
-        create_alice(&store);
+        create_alice(&store).await;
         let issued = store
             .issue_broker_token(
                 &hasher,
@@ -15717,44 +14190,50 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
 
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
-                "UPDATE broker_tokens SET scopes_json = ?2 WHERE token_id = ?1",
-                params![issued.record.token_id, r#"{"allowedServices":["jira"]}"#],
+                "UPDATE broker_tokens SET scopes_json = $2 WHERE token_id = $1",
+                &[&issued.record.token_id, &r#"{"allowedServices":["jira"]}"#],
             )
+            .await
             .unwrap();
         }
-        let legacy = store.resolve_broker_token(&hasher, &issued.token).unwrap();
+        let legacy = store
+            .resolve_broker_token(&hasher, &issued.token)
+            .await
+            .unwrap();
         assert!(AgentInvokeTokenCaveats::parse_stored(&legacy.scopes).is_err());
 
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
-                "UPDATE broker_tokens SET scopes_json = ?2 WHERE token_id = ?1",
-                params![
-                    issued.record.token_id,
-                    r#"{"readOnly": false, "allowedExecutionContexts":[]}"#
+                "UPDATE broker_tokens SET scopes_json = $2 WHERE token_id = $1",
+                &[
+                    &issued.record.token_id,
+                    &r#"{"readOnly": false, "allowedExecutionContexts":[]}"#,
                 ],
             )
+            .await
             .unwrap();
         }
-        let corrupt = store.resolve_broker_token(&hasher, &issued.token).unwrap();
+        let corrupt = store
+            .resolve_broker_token(&hasher, &issued.token)
+            .await
+            .unwrap();
         assert!(AgentInvokeTokenCaveats::parse_stored(&corrupt.scopes).is_err());
     }
 
-    #[test]
-    fn broker_token_resolution_rejects_corrupt_class_and_scopes_rows() {
+    #[tokio::test]
+    async fn broker_token_resolution_rejects_corrupt_class_and_scopes_rows() {
         let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let key_path = temp.path().join("hash-key");
         fs::write(&key_path, key(9)).unwrap();
         let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
@@ -15783,6 +14262,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let issued = store
             .issue_broker_token(
@@ -15799,20 +14279,23 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
-                "UPDATE broker_tokens SET scopes_json = ?2 WHERE token_id = ?1",
-                params![issued.record.token_id, "{not json"],
+                "UPDATE broker_tokens SET scopes_json = $2 WHERE token_id = $1",
+                &[&issued.record.token_id, &"{not json"],
             )
+            .await
             .unwrap();
         }
         assert!(matches!(
             store
                 .resolve_broker_token(&hasher, &issued.token)
+                .await
                 .unwrap_err(),
-            ManagedStoreError::Unavailable(_)
+            ManagedStoreError::StorageFailure
         ));
 
         let issued = store
@@ -15827,37 +14310,36 @@ PRAGMA foreign_keys = ON;
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap();
         {
-            let conn = store.connection.lock().unwrap();
-            conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
-                .unwrap();
-            conn.execute(
-                "UPDATE broker_tokens SET token_class = 'god_mode' WHERE token_id = ?1",
-                params![issued.record.token_id],
+            let conn = store.pg_client().await;
+            conn.batch_execute(
+                "ALTER TABLE broker_tokens DROP CONSTRAINT broker_tokens_token_class_check;",
             )
+            .await
             .unwrap();
-            conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")
-                .unwrap();
+            conn.execute(
+                "UPDATE broker_tokens SET token_class = 'god_mode' WHERE token_id = $1",
+                &[&issued.record.token_id],
+            )
+            .await
+            .unwrap();
         }
         assert!(matches!(
             store
                 .resolve_broker_token(&hasher, &issued.token)
+                .await
                 .unwrap_err(),
-            ManagedStoreError::Unavailable(_)
+            ManagedStoreError::StorageFailure
         ));
     }
 
-    #[test]
-    fn rejects_malformed_expiry_and_nested_secret_metadata() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn rejects_malformed_expiry_and_nested_secret_metadata() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
         store
             .create_or_update_principal(
@@ -15876,53 +14358,53 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
 
-        let bad_right = store.grant_right(RightGrantRequest {
-            principal_id: "alice".to_string(),
-            right: "credentials:self:write".to_string(),
-            service: Some("jira".to_string()),
-            credential_name: Some("default".to_string()),
-            resource_scope_json: None,
-            created_by: "admin".to_string(),
-            expires_at: Some("not-a-time".to_string()),
-            reason: None,
-        });
+        let bad_right = store
+            .grant_right(RightGrantRequest {
+                principal_id: "alice".to_string(),
+                right: "credentials:self:write".to_string(),
+                service: Some("jira".to_string()),
+                credential_name: Some("default".to_string()),
+                resource_scope_json: None,
+                created_by: "admin".to_string(),
+                expires_at: Some("not-a-time".to_string()),
+                reason: None,
+            })
+            .await;
         assert!(matches!(
             bad_right.unwrap_err(),
             ManagedStoreError::InputInvalid(_)
         ));
 
-        let bad_metadata = store.upsert_user_credential(
-            &ring,
-            CredentialWriteRequest {
-                owner_principal_id: "alice".to_string(),
-                service: "jira".to_string(),
-                name: "default".to_string(),
-                profile: "jira-cloud-api-token".to_string(),
-                credential_kind: "basic_api_token".to_string(),
-                secret: json!({"username":"alice@example.com","token":"pat"}),
-                metadata: json!({"source":{"token":"must-not-appear"}}),
-                actor: "alice".to_string(),
-            },
-            crate::CredentialManagementPurpose::Administrative,
-        );
+        let bad_metadata = store
+            .upsert_user_credential(
+                &ring,
+                CredentialWriteRequest {
+                    owner_principal_id: "alice".to_string(),
+                    service: "jira".to_string(),
+                    name: "default".to_string(),
+                    profile: "jira-cloud-api-token".to_string(),
+                    credential_kind: "basic_api_token".to_string(),
+                    secret: json!({"username":"alice@example.com","token":"pat"}),
+                    metadata: json!({"source":{"token":"must-not-appear"}}),
+                    actor: "alice".to_string(),
+                },
+                crate::CredentialManagementPurpose::Administrative,
+            )
+            .await;
         assert!(matches!(
             bad_metadata.unwrap_err(),
             ManagedStoreError::InputInvalid(_)
         ));
     }
 
-    #[test]
-    fn stores_and_resolves_user_credential() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn stores_and_resolves_user_credential() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
         store
             .create_or_update_principal(
@@ -15941,6 +14423,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let metadata = store
             .upsert_user_credential(
@@ -15957,6 +14440,7 @@ PRAGMA foreign_keys = ON;
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             metadata.verification_status.as_deref(),
@@ -15973,6 +14457,7 @@ PRAGMA foreign_keys = ON;
                 "default",
                 &["jira-cloud-api-token".to_string()],
             )
+            .await
             .unwrap();
         assert_eq!(credential.kind().as_str(), "basic_api_token");
         assert_eq!(credential, jira_cloud_credential("pat"));
@@ -15985,6 +14470,7 @@ PRAGMA foreign_keys = ON;
                 &["jira-cloud-api-token".to_string()],
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             verified.verification_status.as_deref(),
@@ -16002,6 +14488,7 @@ PRAGMA foreign_keys = ON;
                 &["jira-cloud-api-token".to_string()],
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let upstream_verified = store
             .mark_user_credential_verified_if_current(
@@ -16009,6 +14496,7 @@ PRAGMA foreign_keys = ON;
                 "upstream_verified",
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             upstream_verified.verification_status.as_deref(),
@@ -16019,19 +14507,14 @@ PRAGMA foreign_keys = ON;
         assert!(upstream_verified.last_verification_error_code.is_none());
     }
 
-    #[test]
-    fn failed_credential_verification_records_attempt_without_success_time() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn failed_credential_verification_records_attempt_without_success_time() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
-        create_alice(&store);
-        put_alice_jira_credential(&store, &ring, "pat");
+        create_alice(&store).await;
+        put_alice_jira_credential(&store, &ring, "pat").await;
 
         let candidate = store
             .resolve_user_credential_for_verification(
@@ -16042,6 +14525,7 @@ PRAGMA foreign_keys = ON;
                 &["jira-cloud-api-token".to_string()],
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let failed = store
             .mark_user_credential_verification_failed_if_current(
@@ -16049,6 +14533,7 @@ PRAGMA foreign_keys = ON;
                 ReasonCode::UpstreamUnauthorized.as_str(),
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
 
         assert_eq!(
@@ -16068,6 +14553,7 @@ PRAGMA foreign_keys = ON;
                 "upstream_verified",
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             verified.verification_status.as_deref(),
@@ -16078,19 +14564,14 @@ PRAGMA foreign_keys = ON;
         assert!(verified.last_verification_error_code.is_none());
     }
 
-    #[test]
-    fn credential_secret_material_is_split_and_deleted_with_metadata() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn credential_secret_material_is_split_and_deleted_with_metadata() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
-        create_alice(&store);
-        let metadata = put_alice_jira_credential(&store, &ring, "pat");
+        create_alice(&store).await;
+        let metadata = put_alice_jira_credential(&store, &ring, "pat").await;
 
         let serialized = serde_json::to_value(&metadata).unwrap();
         assert!(serialized.get("secretBackend").is_none());
@@ -16099,20 +14580,23 @@ PRAGMA foreign_keys = ON;
         assert!(serialized.get("keyId").is_none());
 
         {
-            let conn = store.connection.lock().unwrap();
-            let credential_columns = table_columns(&conn, "credentials");
+            let conn = store.pg_client().await;
+            let credential_columns: Vec<String> = conn.query("SELECT attname::text FROM pg_attribute WHERE attrelid='main.credentials'::regclass AND attnum>0 AND NOT attisdropped", &[]).await.unwrap().into_iter().map(|row|row.get(0)).collect();
             assert!(!credential_columns.contains(&"secret_ciphertext".to_string()));
             assert!(!credential_columns.contains(&"secret_nonce".to_string()));
             assert!(!credential_columns.contains(&"key_id".to_string()));
-            let material_count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(1)
+            let material_count: i64 = {
+                let row = conn
+                    .query_one(
+                        "SELECT COUNT(1)
                      FROM credential_secret_material
-                     WHERE credential_id = ?1 AND secret_ref = ?2",
-                    params![metadata.credential_id, metadata.secret_ref],
-                    |row| row.get(0),
-                )
-                .unwrap();
+                     WHERE credential_id = $1 AND secret_ref = $2",
+                        &[&metadata.credential_id, &metadata.secret_ref],
+                    )
+                    .await
+                    .unwrap();
+                row.get(0)
+            };
             assert_eq!(material_count, 1);
         }
 
@@ -16123,32 +14607,31 @@ PRAGMA foreign_keys = ON;
                 "default",
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(deleted.credential_id, metadata.credential_id);
-        let conn = store.connection.lock().unwrap();
-        let material_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM credential_secret_material WHERE credential_id = ?1",
-                params![metadata.credential_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let conn = store.pg_client().await;
+        let material_count: i64 = {
+            let row = conn
+                .query_one(
+                    "SELECT COUNT(1) FROM credential_secret_material WHERE credential_id = $1",
+                    &[&metadata.credential_id],
+                )
+                .await
+                .unwrap();
+            row.get(0)
+        };
         assert_eq!(material_count, 0);
     }
 
-    #[test]
-    fn updating_secret_changes_material_version_and_preserves_secret_ref() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn updating_secret_changes_material_version_and_preserves_secret_ref() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
-        create_alice(&store);
-        let first = put_alice_jira_credential(&store, &ring, "old-pat");
+        create_alice(&store).await;
+        let first = put_alice_jira_credential(&store, &ring, "old-pat").await;
         let verified = store
             .verify_user_credential(
                 &ring,
@@ -16158,13 +14641,14 @@ PRAGMA foreign_keys = ON;
                 &["jira-cloud-api-token".to_string()],
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             verified.verification_status.as_deref(),
             Some("local_verified")
         );
 
-        let second = put_alice_jira_credential(&store, &ring, "new-pat");
+        let second = put_alice_jira_credential(&store, &ring, "new-pat").await;
         assert_eq!(second.credential_id, first.credential_id);
         assert_eq!(second.secret_ref, first.secret_ref);
         assert_ne!(second.material_version, first.material_version);
@@ -16181,23 +14665,19 @@ PRAGMA foreign_keys = ON;
                 "default",
                 &["jira-cloud-api-token".to_string()],
             )
+            .await
             .unwrap();
         assert_eq!(credential, jira_cloud_credential("new-pat"));
     }
 
-    #[test]
-    fn upsert_rejects_material_ref_owned_by_another_credential() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn upsert_rejects_material_ref_owned_by_another_credential() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
-        create_alice(&store);
-        let alice = put_alice_jira_credential(&store, &ring, "alice-pat");
+        create_alice(&store).await;
+        let alice = put_alice_jira_credential(&store, &ring, "alice-pat").await;
         store
             .create_or_update_principal(
                 PrincipalWriteRequest {
@@ -16215,27 +14695,29 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
 
         let bob_credential_id = Uuid::new_v4().to_string();
         let now = now_string();
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
                 "INSERT INTO credentials
                  (credential_id, owner_principal_id, owner_kind, service, name, profile,
                   credential_kind, metadata_json, secret_backend, secret_ref, material_version,
                   status, created_at, updated_at, created_by, updated_by)
-                 VALUES (?1, 'bob', 'user', 'jira', 'default', 'jira-cloud-api-token',
-                         'basic_api_token', '{}', ?2, ?3, ?4, 'active', ?5, ?5, 'admin', 'admin')",
-                params![
-                    bob_credential_id,
-                    SQLITE_ENCRYPTED_BACKEND,
-                    alice.secret_ref,
-                    Uuid::new_v4().to_string(),
-                    now
+                 VALUES ($1, 'bob', 'user', 'jira', 'default', 'jira-cloud-api-token',
+                         'basic_api_token', '{}', $2, $3, $4, 'active', $5, $5, 'admin', 'admin')",
+                &[
+                    &bob_credential_id,
+                    &SQLITE_ENCRYPTED_BACKEND,
+                    &alice.secret_ref,
+                    &Uuid::new_v4().to_string(),
+                    &now,
                 ],
             )
+            .await
             .unwrap();
         }
 
@@ -16254,33 +14736,32 @@ PRAGMA foreign_keys = ON;
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap_err();
         assert!(matches!(error, ManagedStoreError::SchemaInvalid(_)));
 
-        let conn = store.connection.lock().unwrap();
-        let material_owner: String = conn
-            .query_row(
-                "SELECT credential_id FROM credential_secret_material WHERE secret_ref = ?1",
-                params![alice.secret_ref],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let conn = store.pg_client().await;
+        let material_owner: String = {
+            let row = conn
+                .query_one(
+                    "SELECT credential_id FROM credential_secret_material WHERE secret_ref = $1",
+                    &[&alice.secret_ref],
+                )
+                .await
+                .unwrap();
+            row.get(0)
+        };
         assert_eq!(material_owner, alice.credential_id);
     }
 
-    #[test]
-    fn rewrap_preserves_material_version_and_metadata_timestamp() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn rewrap_preserves_material_version_and_metadata_timestamp() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring_with_keys("k1", &[("k1", 7), ("k2", 8)]);
-        create_alice(&store);
-        let before = put_alice_jira_credential(&store, &ring, "pat");
+        create_alice(&store).await;
+        let before = put_alice_jira_credential(&store, &ring, "pat").await;
         let verification_candidate = store
             .resolve_user_credential_for_verification(
                 &ring,
@@ -16290,17 +14771,20 @@ PRAGMA foreign_keys = ON;
                 &["jira-cloud-api-token".to_string()],
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
 
         let summary = store
             .rewrap_credentials(&ring, "k1", "k2", "admin")
+            .await
             .unwrap();
         assert_eq!(summary.rewrapped, 1);
         assert_eq!(summary.conflicts, 0);
-        assert_eq!(store.active_credential_key_ids().unwrap(), vec!["k2"]);
+        assert_eq!(store.active_credential_key_ids().await.unwrap(), vec!["k2"]);
 
         let after = store
             .credential_by_tuple("alice", "jira", "default")
+            .await
             .unwrap();
         assert_eq!(after.material_version, before.material_version);
         assert_eq!(after.updated_at, before.updated_at);
@@ -16313,6 +14797,7 @@ PRAGMA foreign_keys = ON;
                 "default",
                 &["jira-cloud-api-token".to_string()],
             )
+            .await
             .unwrap();
         assert_eq!(credential, jira_cloud_credential("pat"));
         let verified = store
@@ -16321,6 +14806,7 @@ PRAGMA foreign_keys = ON;
                 "upstream_verified",
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             verified.verification_status.as_deref(),
@@ -16328,64 +14814,60 @@ PRAGMA foreign_keys = ON;
         );
     }
 
-    #[test]
-    fn rewrap_counts_conflict_when_material_no_longer_matches_metadata_ref() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn rewrap_counts_conflict_when_material_no_longer_matches_metadata_ref() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring_with_keys("k1", &[("k1", 7), ("k2", 8)]);
-        create_alice(&store);
-        let metadata = put_alice_jira_credential(&store, &ring, "pat");
+        create_alice(&store).await;
+        let metadata = put_alice_jira_credential(&store, &ring, "pat").await;
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
-                "UPDATE credentials SET secret_ref = ?2 WHERE credential_id = ?1",
-                params![metadata.credential_id, new_sqlite_secret_ref()],
+                "UPDATE credentials SET secret_ref = $2 WHERE credential_id = $1",
+                &[&metadata.credential_id, &new_sqlite_secret_ref()],
             )
+            .await
             .unwrap();
         }
 
         let summary = store
             .rewrap_credentials(&ring, "k1", "k2", "admin")
+            .await
             .unwrap();
         assert_eq!(summary.rewrapped, 0);
         assert_eq!(summary.conflicts, 1);
-        let conn = store.connection.lock().unwrap();
-        let key_id: String = conn
-            .query_row(
-                "SELECT key_id FROM credential_secret_material WHERE secret_ref = ?1",
-                params![metadata.secret_ref],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let conn = store.pg_client().await;
+        let key_id: String = {
+            let row = conn
+                .query_one(
+                    "SELECT key_id FROM credential_secret_material WHERE secret_ref = $1",
+                    &[&metadata.secret_ref],
+                )
+                .await
+                .unwrap();
+            row.get(0)
+        };
         assert_eq!(key_id, "k1");
     }
 
-    #[test]
-    fn persisted_secret_material_aad_rejects_metadata_tampering() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn persisted_secret_material_aad_rejects_metadata_tampering() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
-        create_alice(&store);
-        let metadata = put_alice_jira_credential(&store, &ring, "pat");
+        create_alice(&store).await;
+        let metadata = put_alice_jira_credential(&store, &ring, "pat").await;
 
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
-                "UPDATE credentials SET material_version = ?2 WHERE credential_id = ?1",
-                params![metadata.credential_id, Uuid::new_v4().to_string()],
+                "UPDATE credentials SET material_version = $2 WHERE credential_id = $1",
+                &[&metadata.credential_id, &Uuid::new_v4().to_string()],
             )
+            .await
             .unwrap();
         }
         let error = store
@@ -16396,31 +14878,29 @@ PRAGMA foreign_keys = ON;
                 "default",
                 &["jira-cloud-api-token".to_string()],
             )
+            .await
             .unwrap_err();
         assert!(matches!(error, ManagedStoreError::CredentialDecryptFailed));
 
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        create_alice(&store);
-        let metadata = put_alice_jira_credential(&store, &ring, "pat");
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        create_alice(&store).await;
+        let metadata = put_alice_jira_credential(&store, &ring, "pat").await;
         let replacement_ref = new_sqlite_secret_ref();
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
-                "UPDATE credential_secret_material SET secret_ref = ?2 WHERE secret_ref = ?1",
-                params![metadata.secret_ref, replacement_ref],
+                "UPDATE credential_secret_material SET secret_ref = $2 WHERE secret_ref = $1",
+                &[&metadata.secret_ref, &replacement_ref],
             )
+            .await
             .unwrap();
             conn.execute(
-                "UPDATE credentials SET secret_ref = ?2 WHERE credential_id = ?1",
-                params![metadata.credential_id, replacement_ref],
+                "UPDATE credentials SET secret_ref = $2 WHERE credential_id = $1",
+                &[&metadata.credential_id, &replacement_ref],
             )
+            .await
             .unwrap();
         }
         let error = store
@@ -16431,193 +14911,199 @@ PRAGMA foreign_keys = ON;
                 "default",
                 &["jira-cloud-api-token".to_string()],
             )
+            .await
             .unwrap_err();
         assert!(matches!(error, ManagedStoreError::CredentialDecryptFailed));
     }
 
-    #[test]
-    fn readiness_detects_secret_material_integrity_failures() {
-        fn populated_store() -> (TempDir, ManagedStore, CredentialKeyRing, CredentialMetadata) {
+    #[tokio::test]
+    async fn readiness_detects_secret_material_integrity_failures() {
+        async fn populated_store() -> (TempDir, ManagedStore, CredentialKeyRing, CredentialMetadata)
+        {
             let temp = TempDir::new().unwrap();
-            let path = temp.path().join("store.sqlite");
-            let store = ManagedStore::open(
-                &store_config(&path),
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Startup,
-            )
-            .unwrap();
+
+            let store = crate::postgresql::test_support::ManagedFixture::new()
+                .await
+                .store();
             let ring = key_ring("k1");
-            create_alice(&store);
-            let metadata = put_alice_jira_credential(&store, &ring, "pat");
+            create_alice(&store).await;
+            let metadata = put_alice_jira_credential(&store, &ring, "pat").await;
             (temp, store, ring, metadata)
         }
 
-        let (_temp, store, ring, metadata) = populated_store();
+        let (_temp, store, ring, metadata) = populated_store().await;
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
-                "DELETE FROM credential_secret_material WHERE secret_ref = ?1",
-                params![metadata.secret_ref],
+                "DELETE FROM credential_secret_material WHERE secret_ref = $1",
+                &[&metadata.secret_ref],
             )
+            .await
             .unwrap();
         }
         assert!(matches!(
-            store.check_ready(Some(&ring)).unwrap_err(),
+            store.check_ready(Some(&ring)).await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(_)
         ));
 
-        let (_temp, store, ring, metadata) = populated_store();
+        let (_temp, store, ring, metadata) = populated_store().await;
         {
-            let conn = store.connection.lock().unwrap();
-            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            let conn = store.pg_client().await;
+            conn.batch_execute("ALTER TABLE credential_secret_material DROP CONSTRAINT credential_secret_material_credential_id_fkey;").await.unwrap();
             conn.execute(
-                "UPDATE credential_secret_material SET credential_id = ?2 WHERE secret_ref = ?1",
-                params![metadata.secret_ref, Uuid::new_v4().to_string()],
+                "UPDATE credential_secret_material SET credential_id = $2 WHERE secret_ref = $1",
+                &[&metadata.secret_ref, &Uuid::new_v4().to_string()],
             )
+            .await
             .unwrap();
-            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         }
         assert!(matches!(
-            store.check_ready(Some(&ring)).unwrap_err(),
+            store.check_ready(Some(&ring)).await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(_)
         ));
 
-        let (_temp, store, _ring, _metadata) = populated_store();
+        let (_temp, store, _ring, _metadata) = populated_store().await;
         let wrong_ring = key_ring("k2");
         assert!(matches!(
-            store.check_ready(Some(&wrong_ring)).unwrap_err(),
+            store.check_ready(Some(&wrong_ring)).await.unwrap_err(),
             ManagedStoreError::EncryptionKeyMissing(_)
         ));
 
-        let (_temp, store, ring, _metadata) = populated_store();
-        store.check_ready(Some(&ring)).unwrap();
+        let (_temp, store, ring, _metadata) = populated_store().await;
+        store.check_ready(Some(&ring)).await.unwrap();
         let wrong_ring = key_ring_with_keys("k1", &[("k1", 8)]);
         assert!(matches!(
-            store.check_ready(Some(&wrong_ring)).unwrap_err(),
+            store.check_ready(Some(&wrong_ring)).await.unwrap_err(),
             ManagedStoreError::CredentialDecryptFailed
         ));
         // Schema admission has no key material and remains independent of the
         // cryptographic readiness check, even with the wrong key configured.
-        check_secret_material_ready(&store.connection.lock().unwrap(), None).unwrap();
+        check_secret_material_ready(&store.test_writer().await, None)
+            .await
+            .unwrap();
 
         for column in ["secret_nonce", "secret_ciphertext"] {
-            let (_temp, store, ring, metadata) = populated_store();
-            store
-                .connection
-                .lock()
-                .unwrap()
-                .execute(
-                    &format!(
-                        "UPDATE credential_secret_material SET {column} = X'00' WHERE secret_ref = ?1"
-                    ),
-                    params![metadata.secret_ref],
-                )
+            let (_temp, store, ring, metadata) = populated_store().await;
+            store.pg_client().await.execute(&format!(
+                        "UPDATE credential_secret_material SET {column} = decode('00','hex') WHERE secret_ref = $1"
+                    ),&[&metadata.secret_ref]).await
                 .unwrap();
             assert!(matches!(
-                check_secret_material_ready(&store.connection.lock().unwrap(), None),
+                check_secret_material_ready(&store.test_writer().await, None).await,
                 Err(ManagedStoreError::SchemaInvalid(_))
             ));
             assert!(matches!(
-                store.check_ready(Some(&ring)),
+                store.check_ready(Some(&ring)).await,
                 Err(ManagedStoreError::SchemaInvalid(_))
             ));
         }
 
-        let (_temp, store, ring, metadata) = populated_store();
+        let (_temp, store, ring, metadata) = populated_store().await;
         {
-            let conn = store.connection.lock().unwrap();
-            let mut row = encrypted_credential_by_tuple(&conn, "alice", "jira", "default").unwrap();
-            row.secret_ciphertext[0] ^= 1;
-            conn.execute(
-                "UPDATE credential_secret_material SET secret_ciphertext = ?2 WHERE secret_ref = ?1",
-                params![metadata.secret_ref, row.secret_ciphertext],
+            let conn = store.pg_client().await;
+            let mut row = encrypted_credential_by_tuple(
+                &store.test_writer().await,
+                "alice",
+                "jira",
+                "default",
             )
+            .await
             .unwrap();
-            check_secret_material_ready(&conn, None).unwrap();
+            row.secret_ciphertext[0] ^= 1;
+            conn.execute("UPDATE credential_secret_material SET secret_ciphertext = $2 WHERE secret_ref = $1",&[&metadata.secret_ref, &row.secret_ciphertext]).await
+            .unwrap();
+            check_secret_material_ready(&store.test_writer().await, None)
+                .await
+                .unwrap();
         }
         assert!(matches!(
-            store.check_ready(Some(&ring)),
+            store.check_ready(Some(&ring)).await,
             Err(ManagedStoreError::CredentialDecryptFailed)
         ));
 
         // Even authenticated JSON must satisfy the stored credential kind.
-        let (_temp, store, ring, metadata) = populated_store();
+        let (_temp, store, ring, metadata) = populated_store().await;
         {
-            let conn = store.connection.lock().unwrap();
-            let row = encrypted_credential_by_tuple(&conn, "alice", "jira", "default").unwrap();
+            let conn = store.pg_client().await;
+            let row = encrypted_credential_by_tuple(
+                &store.test_writer().await,
+                "alice",
+                "jira",
+                "default",
+            )
+            .await
+            .unwrap();
             let malformed = ring
                 .encrypt(
                     &json!({"username":"alice@example.com","token":""}),
                     &credential_aad(&row),
                 )
                 .unwrap();
-            conn.execute(
-                "UPDATE credential_secret_material SET secret_nonce = ?2, secret_ciphertext = ?3 WHERE secret_ref = ?1",
-                params![metadata.secret_ref, malformed.nonce, malformed.ciphertext],
-            )
+            conn.execute("UPDATE credential_secret_material SET secret_nonce = $2, secret_ciphertext = $3 WHERE secret_ref = $1",&[&metadata.secret_ref, &malformed.nonce, &malformed.ciphertext]).await
             .unwrap();
-            check_secret_material_ready(&conn, None).unwrap();
+            check_secret_material_ready(&store.test_writer().await, None)
+                .await
+                .unwrap();
         }
         assert!(matches!(
-            store.check_ready(Some(&ring)),
+            store.check_ready(Some(&ring)).await,
             Err(ManagedStoreError::CredentialInvalid(_))
         ));
 
         // Expiry belongs to invocation authorization, not stored integrity.
-        let (_temp, store, ring, metadata) = populated_store();
+        let (_temp, store, ring, metadata) = populated_store().await;
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
-                "UPDATE credentials SET metadata_json = ?2 WHERE credential_id = ?1",
-                params![
-                    metadata.credential_id,
-                    json!({"expiresAt":"2000-01-01T00:00:00Z"}).to_string()
+                "UPDATE credentials SET metadata_json = $2 WHERE credential_id = $1",
+                &[
+                    &metadata.credential_id,
+                    &json!({"expiresAt":"2000-01-01T00:00:00Z"}).to_string(),
                 ],
             )
+            .await
             .unwrap();
-        store.check_ready(Some(&ring)).unwrap();
+        store.check_ready(Some(&ring)).await.unwrap();
         assert!(matches!(
-            store.resolve_user_credential(
-                &ring,
-                "alice",
-                "jira",
-                "default",
-                &["jira-cloud-api-token".to_string()]
-            ),
+            store
+                .resolve_user_credential(
+                    &ring,
+                    "alice",
+                    "jira",
+                    "default",
+                    &["jira-cloud-api-token".to_string()]
+                )
+                .await,
             Err(ManagedStoreError::CredentialExpired)
         ));
 
-        let (_temp, store, ring, metadata) = populated_store();
+        let (_temp, store, ring, metadata) = populated_store().await;
         {
-            let conn = store.connection.lock().unwrap();
-            conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
-                .unwrap();
-            conn.execute(
-                "UPDATE credentials SET secret_backend = 'vault_kv_v2' WHERE credential_id = ?1",
-                params![metadata.credential_id],
+            let conn = store.pg_client().await;
+            conn.batch_execute(
+                "ALTER TABLE credentials DROP CONSTRAINT credentials_secret_backend_check;",
             )
+            .await
             .unwrap();
-            conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")
-                .unwrap();
+            conn.execute(
+                "UPDATE credentials SET secret_backend = 'vault_kv_v2' WHERE credential_id = $1",
+                &[&metadata.credential_id],
+            )
+            .await
+            .unwrap();
         }
         assert!(matches!(
-            store.check_ready(Some(&ring)).unwrap_err(),
+            store.check_ready(Some(&ring)).await.unwrap_err(),
             ManagedStoreError::SchemaInvalid(_)
         ));
     }
 
-    #[test]
-    fn credential_verification_target_must_match_current_secret_version() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn credential_verification_target_must_match_current_secret_version() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         let ring = key_ring("k1");
         store
             .create_or_update_principal(
@@ -16636,6 +15122,7 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         store
             .upsert_user_credential(
@@ -16652,6 +15139,7 @@ PRAGMA foreign_keys = ON;
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let old_candidate = store
             .resolve_user_credential_for_verification(
@@ -16662,6 +15150,7 @@ PRAGMA foreign_keys = ON;
                 &["jira-cloud-api-token".to_string()],
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(old_candidate.credential, jira_cloud_credential("old-pat"));
         let verified = store
@@ -16670,6 +15159,7 @@ PRAGMA foreign_keys = ON;
                 "upstream_verified",
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             verified.verification_status.as_deref(),
@@ -16691,32 +15181,38 @@ PRAGMA foreign_keys = ON;
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert!(rotated.last_verified_at.is_none());
         assert_eq!(rotated.verification_status.as_deref(), Some("not_verified"));
         assert!(rotated.last_verification_attempt_at.is_none());
         assert!(rotated.last_verification_error_code.is_none());
 
-        let stale_mark = store.mark_user_credential_verified_if_current(
-            &old_candidate.target,
-            "upstream_verified",
-            crate::CredentialManagementPurpose::Administrative,
-        );
+        let stale_mark = store
+            .mark_user_credential_verified_if_current(
+                &old_candidate.target,
+                "upstream_verified",
+                crate::CredentialManagementPurpose::Administrative,
+            )
+            .await;
         assert!(matches!(
             stale_mark.unwrap_err(),
             ManagedStoreError::VersionConflict
         ));
-        let stale_failure = store.mark_user_credential_verification_failed_if_current(
-            &old_candidate.target,
-            ReasonCode::UpstreamUnauthorized.as_str(),
-            crate::CredentialManagementPurpose::Administrative,
-        );
+        let stale_failure = store
+            .mark_user_credential_verification_failed_if_current(
+                &old_candidate.target,
+                ReasonCode::UpstreamUnauthorized.as_str(),
+                crate::CredentialManagementPurpose::Administrative,
+            )
+            .await;
         assert!(matches!(
             stale_failure.unwrap_err(),
             ManagedStoreError::VersionConflict
         ));
         let after_stale_mark = store
             .credential_by_tuple("alice", "jira", "default")
+            .await
             .unwrap();
         assert!(after_stale_mark.last_verified_at.is_none());
         assert_eq!(
@@ -16735,6 +15231,7 @@ PRAGMA foreign_keys = ON;
                 &["jira-cloud-api-token".to_string()],
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             current_candidate.credential,
@@ -16746,6 +15243,7 @@ PRAGMA foreign_keys = ON;
                 "upstream_verified",
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         assert_eq!(
             current_verified.verification_status.as_deref(),
@@ -16753,17 +15251,12 @@ PRAGMA foreign_keys = ON;
         );
     }
 
-    #[test]
-    fn oidc_flow_capacity_claim_and_replay_are_durable() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let provider = reconcile_test_oidc_provider(&store, true, 3_600, "flow-config");
+    #[tokio::test]
+    async fn oidc_flow_capacity_claim_and_replay_are_durable() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        let provider = reconcile_test_oidc_provider(&store, true, 3_600, "flow-config").await;
         let expires_at = normalized_timestamp(Utc::now() + Duration::minutes(5));
         let flow_request = |state_byte| OidcFlowCreateRequest {
             state_hash: vec![state_byte; 32],
@@ -16776,10 +15269,10 @@ PRAGMA foreign_keys = ON;
             max_pending_flows: 1,
         };
 
-        let created = store.create_oidc_flow(flow_request(1)).unwrap();
+        let created = store.create_oidc_flow(flow_request(1)).await.unwrap();
         assert_eq!(created.flow_sequence, 1);
         assert!(matches!(
-            store.create_oidc_flow(flow_request(2)),
+            store.create_oidc_flow(flow_request(2)).await,
             Err(ManagedStoreError::OidcFlowCapacity)
         ));
         let claim = OidcFlowClaimRequest {
@@ -16788,72 +15281,71 @@ PRAGMA foreign_keys = ON;
             provider_generation: provider.config_generation,
             outcome_code: "callback_claimed".to_string(),
         };
-        let claimed = store.claim_oidc_flow(claim.clone()).unwrap();
+        let claimed = store.claim_oidc_flow(claim.clone()).await.unwrap();
         assert!(claimed.consumed_at.is_some());
         assert_eq!(claimed.outcome_code.as_deref(), Some("callback_claimed"));
         assert!(matches!(
-            store.claim_oidc_flow(claim),
+            store.claim_oidc_flow(claim).await,
             Err(ManagedStoreError::OidcFlowInvalid)
         ));
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
                 "UPDATE oidc_authorization_flows
                  SET created_at = '1969-12-31T23:59:00Z', expires_at = '1970-01-01T00:00:00Z'
-                 WHERE flow_sequence = ?1",
-                params![claimed.flow_sequence as i64],
+                 WHERE flow_sequence = $1",
+                &[&(claimed.flow_sequence as i64)],
             )
+            .await
             .unwrap();
-        let second = store.create_oidc_flow(flow_request(2)).unwrap();
+        let second = store.create_oidc_flow(flow_request(2)).await.unwrap();
         assert_eq!(second.flow_sequence, 2);
-        let expired_consumed_rows: i64 = store
-            .connection
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(1) FROM oidc_authorization_flows WHERE flow_sequence = ?1",
-                params![claimed.flow_sequence as i64],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let expired_consumed_rows: i64 = {
+            let row = store
+                .pg_client()
+                .await
+                .query_one(
+                    "SELECT COUNT(1) FROM oidc_authorization_flows WHERE flow_sequence = $1",
+                    &[&(claimed.flow_sequence as i64)],
+                )
+                .await
+                .unwrap();
+            row.get(0)
+        };
         assert_eq!(expired_consumed_rows, 0);
 
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
                 "UPDATE oidc_authorization_flows
                  SET created_at = '1969-12-31T23:59:00Z',
                      expires_at = '1970-01-01T00:00:00Z'
-                 WHERE flow_sequence = ?1",
-                params![second.flow_sequence as i64],
+                 WHERE flow_sequence = $1",
+                &[&(second.flow_sequence as i64)],
             )
+            .await
             .unwrap();
         assert!(matches!(
-            store.claim_oidc_flow(OidcFlowClaimRequest {
-                state_hash: vec![2; 32],
-                browser_binding_hash: vec![7; 32],
-                provider_generation: provider.config_generation,
-                outcome_code: "callback_claimed".to_string(),
-            }),
+            store
+                .claim_oidc_flow(OidcFlowClaimRequest {
+                    state_hash: vec![2; 32],
+                    browser_binding_hash: vec![7; 32],
+                    provider_generation: provider.config_generation,
+                    outcome_code: "callback_claimed".to_string(),
+                })
+                .await,
             Err(ManagedStoreError::OidcFlowExpired)
         ));
     }
 
-    #[test]
-    fn oidc_completion_normalizes_fractional_timestamps_before_expiry_checks() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let provider = reconcile_test_oidc_provider(&store, true, 3_600, "time-config");
+    #[tokio::test]
+    async fn oidc_completion_normalizes_fractional_timestamps_before_expiry_checks() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        let provider = reconcile_test_oidc_provider(&store, true, 3_600, "time-config").await;
         let callback = DateTime::<Utc>::from_timestamp(1_800_000_000, 500_000_000).unwrap();
         let evidence = callback - Duration::seconds(3_600);
         let mut request = test_oidc_completion_request(
@@ -16868,16 +15360,17 @@ PRAGMA foreign_keys = ON;
 
         let outcome = store
             .complete_oidc_login(&broker_token_hasher_for_test(43), request)
+            .await
             .unwrap();
         assert!(matches!(
             outcome,
             OidcCompletionOutcome::Denied { ref reason } if reason == "evidence_expired"
         ));
-        assert!(store.list_principals().unwrap().is_empty());
+        assert!(store.list_principals().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn oidc_insert_error_mappers_preserve_operational_store_failures() {
+    #[tokio::test]
+    async fn oidc_insert_error_mappers_preserve_operational_store_failures() {
         assert_eq!(
             ManagedStoreError::OidcProviderUnavailable.reason_code(),
             ReasonCode::OidcUnavailable
@@ -16898,12 +15391,7 @@ PRAGMA foreign_keys = ON;
             ManagedStoreError::OidcAdmissionDenied.reason_code(),
             ReasonCode::OidcAdmissionDenied
         );
-        let busy = || {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                None,
-            )
-        };
+        let busy = DriverError::unavailable;
         assert!(matches!(
             map_oidc_flow_insert_error(busy()),
             ManagedStoreError::Unavailable(_)
@@ -16917,12 +15405,23 @@ PRAGMA foreign_keys = ON;
             ManagedStoreError::Unavailable(_)
         ));
 
-        let constraint = || {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
-                None,
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        let error = store
+            .test_writer()
+            .await
+            .execute(
+                "INSERT INTO policy_revisions SELECT * FROM policy_revisions",
+                bind![],
             )
-        };
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+        );
+        let constraint = || error.clone();
         assert!(matches!(
             map_oidc_flow_insert_error(constraint()),
             ManagedStoreError::OidcFlowInvalid
@@ -16937,17 +15436,12 @@ PRAGMA foreign_keys = ON;
         ));
     }
 
-    #[test]
-    fn oidc_denials_commit_subject_watermarks_in_strict_flow_order() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let provider = reconcile_test_oidc_provider(&store, true, 3_600, "watermark-config");
+    #[tokio::test]
+    async fn oidc_denials_commit_subject_watermarks_in_strict_flow_order() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        let provider = reconcile_test_oidc_provider(&store, true, 3_600, "watermark-config").await;
         let now = normalized_now_string();
         let hasher = broker_token_hasher_for_test(41);
         let denied = store
@@ -16962,6 +15456,7 @@ PRAGMA foreign_keys = ON;
                     &now,
                 ),
             )
+            .await
             .unwrap();
         assert!(matches!(
             denied,
@@ -16980,6 +15475,7 @@ PRAGMA foreign_keys = ON;
                         &now,
                     ),
                 )
+                .await
                 .unwrap(),
             OidcCompletionOutcome::Superseded
         );
@@ -16992,6 +15488,7 @@ PRAGMA foreign_keys = ON;
                     &now,
                     0,
                 )
+                .await
                 .unwrap()
         );
         assert!(
@@ -17003,25 +15500,22 @@ PRAGMA foreign_keys = ON;
                     &now,
                     0,
                 )
+                .await
                 .unwrap()
         );
         assert!(matches!(
-            store.principal("denied-user"),
+            store.principal("denied-user").await,
             Err(ManagedStoreError::PrincipalNotFound)
         ));
     }
 
-    #[test]
-    fn directory_jit_refuses_the_person_reported_disabled_without_writing() {
-        let temp = TempDir::new().unwrap();
-        let store = ManagedStore::open(
-            &store_config(&temp.path().join("store.sqlite")),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap()
-        .with_microsoft_directory(true);
-        let provider = reconcile_test_oidc_provider(&store, true, 7200, "directory");
+    #[tokio::test]
+    async fn directory_jit_refuses_the_person_reported_disabled_without_writing() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store()
+            .with_microsoft_directory(true);
+        let provider = reconcile_test_oidc_provider(&store, true, 7200, "directory").await;
         let mut request = test_oidc_completion_request(
             1,
             provider.config_generation,
@@ -17040,32 +15534,29 @@ PRAGMA foreign_keys = ON;
         });
         let outcome = store
             .complete_oidc_login(&broker_token_hasher_for_test(42), request)
+            .await
             .unwrap();
         assert!(
             matches!(outcome, OidcCompletionOutcome::Denied { reason } if reason=="microsoft_account_disabled")
         );
-        assert!(store.list_principals().unwrap().is_empty());
+        assert!(store.list_principals().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn oidc_jit_completion_is_atomic_and_effective_membership_dedupes_and_expires() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let provider = reconcile_test_oidc_provider(&store, true, 7_200, "jit-config");
-        create_test_group(&store, "team-a");
-        create_test_group(&store, "team-b");
+    #[tokio::test]
+    async fn oidc_jit_completion_is_atomic_and_effective_membership_dedupes_and_expires() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        let provider = reconcile_test_oidc_provider(&store, true, 7_200, "jit-config").await;
+        create_test_group(&store, "team-a").await;
+        create_test_group(&store, "team-b").await;
         let team_a_binding = store
             .create_external_group_binding(ExternalGroupBindingCreateRequest {
                 external_group_id: TEST_EXTERNAL_GROUP_A.to_string(),
                 group_id: "team-a".to_string(),
                 actor: "admin".to_string(),
             })
+            .await
             .unwrap();
         let team_b_binding = store
             .create_external_group_binding(ExternalGroupBindingCreateRequest {
@@ -17073,6 +15564,7 @@ PRAGMA foreign_keys = ON;
                 group_id: "team-b".to_string(),
                 actor: "admin".to_string(),
             })
+            .await
             .unwrap();
         let now = normalized_now_string();
         let hasher = broker_token_hasher_for_test(42);
@@ -17086,24 +15578,18 @@ PRAGMA foreign_keys = ON;
         );
         rollback_request.session_ttl_seconds = 0;
         assert!(matches!(
-            store.complete_oidc_login(&hasher, rollback_request),
+            store.complete_oidc_login(&hasher, rollback_request).await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
         assert!(matches!(
-            store.principal("oidc-user"),
+            store.principal("oidc-user").await,
             Err(ManagedStoreError::PrincipalNotFound)
         ));
         assert_eq!(
-            store
-                .connection
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT COUNT(*) FROM principal_identity_access WHERE principal_id='oidc-user'",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap(),
+            {
+                let row=store.pg_client().await.query_one("SELECT COUNT(*) FROM principal_identity_access WHERE principal_id='oidc-user'",&[]).await.unwrap();
+                row.get::<_, i64>(0)
+            },
             0,
             "failed OIDC creation rolls back its identity gate"
         );
@@ -17120,6 +15606,7 @@ PRAGMA foreign_keys = ON;
                     &now,
                 ),
             )
+            .await
             .unwrap();
         let OidcCompletionOutcome::Succeeded {
             result,
@@ -17129,7 +15616,7 @@ PRAGMA foreign_keys = ON;
             panic!("expected successful JIT completion");
         };
         assert!(jit_created);
-        assert_eq!(store.identity_access("oidc-user").unwrap().version, 1);
+        assert_eq!(store.identity_access("oidc-user").await.unwrap().version, 1);
         assert_eq!(result.principal.display_name.as_deref(), Some("OIDC User"));
         assert_eq!(result.principal.email.as_deref(), Some("oidc@example.com"));
         assert_eq!(result.membership.groups, vec!["team-a", "team-b"]);
@@ -17137,6 +15624,7 @@ PRAGMA foreign_keys = ON;
         assert!(
             store
                 .effective_service_policy_management_authorities("oidc-user")
+                .await
                 .unwrap()
                 .is_empty(),
             "OIDC group membership never assigns a management role or scope"
@@ -17145,13 +15633,20 @@ PRAGMA foreign_keys = ON;
         assert_eq!(
             store
                 .resolve_browser_session(&hasher, &result.session.token)
+                .await
                 .unwrap()
                 .groups,
             vec!["team-a", "team-b"]
         );
 
-        store.add_group("oidc-user", "team-a", "admin").unwrap();
-        let mixed = store.effective_membership_at("oidc-user", &now).unwrap();
+        store
+            .add_group("oidc-user", "team-a", "admin")
+            .await
+            .unwrap();
+        let mixed = store
+            .effective_membership_at("oidc-user", &now)
+            .await
+            .unwrap();
         assert_eq!(mixed.groups, vec!["team-a", "team-b"]);
         let team_a = mixed
             .details
@@ -17166,64 +15661,77 @@ PRAGMA foreign_keys = ON;
         assert_eq!(
             store
                 .effective_service_policy_management_authorities("oidc-user")
+                .await
                 .unwrap()
                 .len(),
             0,
             "mixed local and Microsoft membership never supplies management authority",
         );
-        assert_eq!(store.group("team-a").unwrap().member_count, 1);
-        let member = store.group_members("team-a").unwrap().remove(0);
+        assert_eq!(store.group("team-a").await.unwrap().member_count, 1);
+        let member = store.group_members("team-a").await.unwrap().remove(0);
         assert_eq!(member.principal_id, "oidc-user");
         assert_eq!(member.membership.unwrap().source, "local_and_microsoft");
 
         let removal = store
             .remove_local_group_with_effect("oidc-user", "team-a")
+            .await
             .unwrap();
         assert!(removal.removed);
         assert!(removal.still_effective);
-        let team_a_valid_until: String = store
-            .connection
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT valid_until FROM external_principal_groups epg
+        let team_a_valid_until: String = {
+            let row = store
+                .pg_client()
+                .await
+                .query_one(
+                    "SELECT valid_until FROM external_principal_groups epg
                  JOIN external_group_bindings b ON b.binding_id = epg.binding_id
                  WHERE b.group_id = 'team-a'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+                    &[],
+                )
+                .await
+                .unwrap();
+            row.get(0)
+        };
         assert_eq!(
             store
                 .effective_membership_at("oidc-user", &team_a_valid_until)
+                .await
                 .unwrap()
                 .policy_groups,
             Vec::<String>::new(),
             "Microsoft-only authority expires at the existing strict boundary",
         );
-        let after_local_removal = store.principal("oidc-user").unwrap();
+        let after_local_removal = store.principal("oidc-user").await.unwrap();
         assert_eq!(after_local_removal.groups, vec!["team-a", "team-b"]);
         assert_eq!(
             store
                 .effective_membership_at("oidc-user", &now)
+                .await
                 .unwrap()
                 .details[0]
                 .source,
             "microsoft"
         );
-        store.add_group("oidc-user", "team-a", "admin").unwrap();
+        store
+            .add_group("oidc-user", "team-a", "admin")
+            .await
+            .unwrap();
 
         assert!(matches!(
-            store.delete_external_group_binding(&team_b_binding.binding_id),
+            store
+                .delete_external_group_binding(&team_b_binding.binding_id)
+                .await,
             Err(ManagedStoreError::ExternalGroupBindingConflict)
         ));
         let disabled = store
             .set_external_group_binding_enabled(&team_b_binding.binding_id, false, "admin")
+            .await
             .unwrap();
         assert_eq!(disabled.status, "disabled");
         assert_eq!(
             store
                 .effective_service_policy_management_services("oidc-user")
+                .await
                 .unwrap(),
             Vec::<String>::new(),
             "external membership remains independent of management authority",
@@ -17231,83 +15739,74 @@ PRAGMA foreign_keys = ON;
         assert_eq!(
             store
                 .effective_membership_at("oidc-user", &now)
+                .await
                 .unwrap()
                 .groups,
             vec!["team-a"]
         );
         store
             .delete_external_group_binding(&team_b_binding.binding_id)
+            .await
             .unwrap();
         assert!(matches!(
-            store.external_group_binding(&team_b_binding.binding_id),
+            store
+                .external_group_binding(&team_b_binding.binding_id)
+                .await,
             Err(ManagedStoreError::ExternalGroupBindingNotFound)
         ));
 
-        let valid_until: String = store
-            .connection
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = ?1",
-                params![result.login_method.login_method_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let valid_until: String = {
+            let row=store.pg_client().await.query_one("SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = $1",&[&result.login_method.login_method_id]).await.unwrap();
+            row.get(0)
+        };
         let expired = store
             .effective_membership_at("oidc-user", &valid_until)
+            .await
             .unwrap();
         assert_eq!(expired.groups, vec!["team-a"]);
         assert!(expired.details[0].microsoft.is_empty());
         let fractional_same_second = valid_until.replace('Z', ".500Z");
         let fractionally_expired = store
             .effective_membership_at("oidc-user", &fractional_same_second)
+            .await
             .unwrap();
         assert_eq!(fractionally_expired.groups, vec!["team-a"]);
         assert!(fractionally_expired.details[0].microsoft.is_empty());
 
-        let clamped = reconcile_test_oidc_provider(&store, true, 900, "jit-config-clamped");
+        let clamped = reconcile_test_oidc_provider(&store, true, 900, "jit-config-clamped").await;
         assert!(clamped.config_generation > provider.config_generation);
-        let clamped_until: String = store
-            .connection
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = ?1",
-                params![result.login_method.login_method_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let clamped_until: String = {
+            let row=store.pg_client().await.query_one("SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = $1",&[&result.login_method.login_method_id]).await.unwrap();
+            row.get(0)
+        };
         assert!(clamped_until < valid_until);
 
-        reconcile_test_oidc_provider(&store, false, 900, "jit-config-disabled");
-        let conn = store.connection.lock().unwrap();
-        let evidence_rows: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM oidc_membership_refresh_state",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        reconcile_test_oidc_provider(&store, false, 900, "jit-config-disabled").await;
+        let conn = store.pg_client().await;
+        let evidence_rows: i64 = {
+            let row = conn
+                .query_one("SELECT COUNT(1) FROM oidc_membership_refresh_state", &[])
+                .await
+                .unwrap();
+            row.get(0)
+        };
         assert_eq!(evidence_rows, 0);
         drop(conn);
         assert!(matches!(
-            store.resolve_broker_token(&hasher, &result.session.token),
+            store
+                .resolve_broker_token(&hasher, &result.session.token)
+                .await,
             Err(ManagedStoreError::BrokerTokenRevoked)
         ));
     }
 
-    #[test]
-    fn bound_oidc_empty_groups_login_succeeds_and_link_conflicts_unlink_session() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let store = ManagedStore::open(
-            &store_config(&path),
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let provider = reconcile_test_oidc_provider(&store, true, 3_600, "link-config");
-        create_alice(&store);
+    #[tokio::test]
+    async fn bound_oidc_empty_groups_login_succeeds_and_link_conflicts_unlink_session() {
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        let provider = reconcile_test_oidc_provider(&store, true, 3_600, "link-config").await;
+        create_alice(&store).await;
         store
             .create_principal(
                 PrincipalWriteRequest {
@@ -17325,44 +15824,54 @@ PRAGMA foreign_keys = ON;
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         assert!(matches!(
-            store.link_oidc_login_method(OidcLoginMethodLinkRequest {
-                principal_id: "alice".to_string(),
-                user_object_id: TEST_OIDC_USER.to_uppercase(),
-                actor: "admin".to_string(),
-            }),
+            store
+                .link_oidc_login_method(OidcLoginMethodLinkRequest {
+                    principal_id: "alice".to_string(),
+                    user_object_id: TEST_OIDC_USER.to_uppercase(),
+                    actor: "admin".to_string(),
+                })
+                .await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
-        struct MethodClock<'a>(&'a ManagedStore);
-        impl crate::microsoft_oidc::MicrosoftOidcClock for MethodClock<'_> {
+        struct MethodClock(std::sync::atomic::AtomicBool);
+        impl crate::microsoft_oidc::MicrosoftOidcClock for MethodClock {
             fn now(&self) -> DateTime<Utc> {
-                assert!(
-                    self.0.connection.try_lock().is_err(),
-                    "method timestamp sampled before acquiring the store connection"
-                );
+                self.0.store(true, Ordering::SeqCst);
                 Utc::now()
             }
         }
-        let method = store
-            .link_oidc_login_method_with_clock(
-                OidcLoginMethodLinkRequest {
-                    principal_id: "alice".to_string(),
-                    user_object_id: TEST_OIDC_USER.to_string(),
-                    actor: "admin".to_string(),
-                },
-                &MethodClock(&store),
-            )
-            .unwrap();
+        let clock = MethodClock(std::sync::atomic::AtomicBool::new(false));
+        let tx = store.test_writer().await;
+        let method = store.link_oidc_login_method_with_clock(
+            OidcLoginMethodLinkRequest {
+                principal_id: "alice".to_string(),
+                user_object_id: TEST_OIDC_USER.to_string(),
+                actor: "admin".to_string(),
+            },
+            &clock,
+        );
+        let (method, ()) = tokio::join!(method, async {
+            wait_for_contender(&tx).await;
+            assert!(
+                !clock.0.load(Ordering::SeqCst),
+                "method timestamp sampled before acquiring the writer"
+            );
+            tx.commit().await.unwrap();
+        });
+        let method = method.unwrap();
+        assert!(clock.0.load(Ordering::SeqCst));
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
                 "UPDATE principal_login_methods SET status = 'disabled'
-                 WHERE login_method_id = ?1",
-                params![method.login_method_id],
+                 WHERE login_method_id = $1",
+                &[&method.login_method_id],
             )
+            .await
             .unwrap();
         let reactivated = store
             .link_oidc_login_method(OidcLoginMethodLinkRequest {
@@ -17370,23 +15879,28 @@ PRAGMA foreign_keys = ON;
                 user_object_id: TEST_OIDC_USER.to_string(),
                 actor: "admin".to_string(),
             })
+            .await
             .unwrap();
         assert_eq!(reactivated.login_method_id, method.login_method_id);
         assert_eq!(reactivated.status, "active");
         assert!(matches!(
-            store.link_oidc_login_method(OidcLoginMethodLinkRequest {
-                principal_id: "bob".to_string(),
-                user_object_id: TEST_OIDC_USER.to_string(),
-                actor: "admin".to_string(),
-            }),
+            store
+                .link_oidc_login_method(OidcLoginMethodLinkRequest {
+                    principal_id: "bob".to_string(),
+                    user_object_id: TEST_OIDC_USER.to_string(),
+                    actor: "admin".to_string(),
+                })
+                .await,
             Err(ManagedStoreError::OidcLoginMethodConflict)
         ));
         assert!(matches!(
-            store.link_oidc_login_method(OidcLoginMethodLinkRequest {
-                principal_id: "alice".to_string(),
-                user_object_id: TEST_OIDC_USER_TWO.to_string(),
-                actor: "admin".to_string(),
-            }),
+            store
+                .link_oidc_login_method(OidcLoginMethodLinkRequest {
+                    principal_id: "alice".to_string(),
+                    user_object_id: TEST_OIDC_USER_TWO.to_string(),
+                    actor: "admin".to_string(),
+                })
+                .await,
             Err(ManagedStoreError::OidcLoginMethodConflict)
         ));
 
@@ -17404,6 +15918,7 @@ PRAGMA foreign_keys = ON;
                     &now,
                 ),
             )
+            .await
             .unwrap();
         let OidcCompletionOutcome::Succeeded {
             result,
@@ -17415,10 +15930,15 @@ PRAGMA foreign_keys = ON;
         assert!(!jit_created);
         assert_eq!(result.login_method.login_method_id, method.login_method_id);
         assert!(result.membership.groups.is_empty());
-        store.unlink_oidc_login_method("alice", "admin").unwrap();
-        assert!(store.list_login_methods("alice").unwrap().is_empty());
+        store
+            .unlink_oidc_login_method("alice", "admin")
+            .await
+            .unwrap();
+        assert!(store.list_login_methods("alice").await.unwrap().is_empty());
         assert!(matches!(
-            store.resolve_broker_token(&hasher, &result.session.token),
+            store
+                .resolve_broker_token(&hasher, &result.session.token)
+                .await,
             Err(ManagedStoreError::BrokerTokenRevoked)
         ));
     }

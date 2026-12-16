@@ -23,7 +23,6 @@ const WINDOWS_LOCK_RANGE_LOW: u32 = 1;
 #[cfg(windows)]
 const WINDOWS_LOCK_RANGE_HIGH: u32 = 0;
 
-const MANAGED_STORE_LOCK_SUFFIX: &str = ".agent-access.lock";
 const AUDIT_LOCK_SUFFIX: &str = ".agent-access.lock";
 const UPLOAD_SPOOL_LOCK_FILE: &str = ".agent-access-broker.spool.lock";
 
@@ -50,7 +49,6 @@ impl<'a> StateLockHolder<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StateLockDomain {
-    ManagedStore,
     Audit,
     UploadSpool,
 }
@@ -58,7 +56,6 @@ pub enum StateLockDomain {
 impl StateLockDomain {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ManagedStore => "managed_store",
             Self::Audit => "audit",
             Self::UploadSpool => "upload_spool",
         }
@@ -464,60 +461,7 @@ impl StateLockMetadata {
 pub fn resolve_state_lock_targets(config: &BrokerConfig) -> StateLockResult<Vec<StateLockInfo>> {
     let mut targets = BTreeMap::<PathBuf, StateLockTargetBuilder>::new();
 
-    if let Some(managed_store) = &config.managed_store {
-        let path = Path::new(&managed_store.path);
-        if !path.is_absolute() {
-            return Err(target_path_error(
-                StateLockDomain::ManagedStore,
-                path,
-                managed_store_lock_file_for_path(path),
-                "managed_store.path must be absolute".to_string(),
-            ));
-        }
-        if managed_store.auto_migrate {
-            if let Some(parent) = path.parent() {
-                fs_permissions::ensure_private_dir(parent).map_err(|error| {
-                    target_path_error(
-                        StateLockDomain::ManagedStore,
-                        path,
-                        managed_store_lock_file_for_path(path),
-                        format!("failed to create managed store directory: {error}"),
-                    )
-                })?;
-            }
-        } else {
-            fs_permissions::validate_private_parent(path).map_err(|error| {
-                target_path_error(
-                    StateLockDomain::ManagedStore,
-                    path,
-                    managed_store_lock_file_for_path(path),
-                    format!("failed to validate managed store directory: {error}"),
-                )
-            })?;
-        }
-        let target_path = file_identity(path).map_err(|message| {
-            target_path_error(
-                StateLockDomain::ManagedStore,
-                path,
-                managed_store_lock_file_for_path(path),
-                message,
-            )
-        })?;
-        let lock_file = target_path.with_file_name(format!(
-            "{}{MANAGED_STORE_LOCK_SUFFIX}",
-            target_path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("managed.sqlite3")
-        ));
-        insert_target(
-            &mut targets,
-            StateLockDomain::ManagedStore,
-            target_path,
-            lock_file,
-        )?;
-    }
-
+    // Ownership of shared PostgreSQL data is independent of local audit and spool locks.
     if let Some(audit) = &config.audit {
         insert_audit_target(&mut targets, audit)?;
     }
@@ -622,15 +566,6 @@ impl StateLockTargetBuilder {
             identity: self.identity,
         }
     }
-}
-
-fn managed_store_lock_file_for_path(path: &Path) -> PathBuf {
-    path.with_file_name(format!(
-        "{}{MANAGED_STORE_LOCK_SUFFIX}",
-        path.file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("managed.sqlite3")
-    ))
 }
 
 fn audit_lock_file_for_path(path: &Path) -> PathBuf {
@@ -1086,11 +1021,7 @@ mod tests {
     const TEST_HOLDER: StateLockHolder<'static> =
         StateLockHolder::new("example-broker", "1.2.3", TEST_NODE_ID);
 
-    fn config_with_paths(
-        managed_store_path: Option<&Path>,
-        audit_path: Option<&Path>,
-        spool_dir: &Path,
-    ) -> BrokerConfig {
+    fn config_with_paths(audit_path: Option<&Path>, spool_dir: &Path) -> BrokerConfig {
         BrokerConfig {
             imports: Default::default(),
             command_imports: Default::default(),
@@ -1114,12 +1045,8 @@ mod tests {
                 groups: Vec::new(),
             },
             credentials: CredentialsConfig::default(),
-            managed_store: managed_store_path.map(|path| ManagedStoreConfig {
-                kind: "sqlite".to_string(),
-                path: path.display().to_string(),
-                require_registered_principal_for_invocation: false,
-                auto_migrate: true,
-            }),
+            postgresql: None,
+            managed_store: None,
             credential_encryption: None,
             management: ManagementConfig::default(),
             broker_tokens: None,
@@ -1148,26 +1075,26 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let store_dir = temp.path().join("state");
-        fs_permissions::ensure_private_dir(&store_dir).unwrap();
-        let canonical = store_dir.join("managed.sqlite3");
-        let equivalent = store_dir.join("..").join("state").join("managed.sqlite3");
+        let audit_dir = temp.path().join("state");
+        fs_permissions::ensure_private_dir(&audit_dir).unwrap();
+        let canonical = audit_dir.join("audit.sqlite3");
+        let equivalent = audit_dir.join("..").join("state").join("audit.sqlite3");
         let spool_dir = temp.path().join("spool");
 
-        let first = config_with_paths(Some(&canonical), None, &spool_dir);
-        let second = config_with_paths(Some(&equivalent), None, &spool_dir);
+        let first = config_with_paths(Some(&canonical), &spool_dir);
+        let second = config_with_paths(Some(&equivalent), &spool_dir);
         let first_targets = resolve_state_lock_targets(&first).unwrap();
         let second_targets = resolve_state_lock_targets(&second).unwrap();
 
-        let first_store = first_targets
+        let first_audit = first_targets
             .iter()
-            .find(|target| target.domains == vec![StateLockDomain::ManagedStore])
+            .find(|target| target.domains == vec![StateLockDomain::Audit])
             .unwrap();
-        let second_store = second_targets
+        let second_audit = second_targets
             .iter()
-            .find(|target| target.domains == vec![StateLockDomain::ManagedStore])
+            .find(|target| target.domains == vec![StateLockDomain::Audit])
             .unwrap();
-        assert_eq!(first_store.identity, second_store.identity);
+        assert_eq!(first_audit.identity, second_audit.identity);
     }
 
     #[test]
@@ -1176,7 +1103,7 @@ mod tests {
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let _cwd = CurrentDirGuard::enter(temp.path());
-        let config = config_with_paths(None, None, Path::new("relative-spool"));
+        let config = config_with_paths(None, Path::new("relative-spool"));
 
         let targets = resolve_state_lock_targets(&config).unwrap();
 
@@ -1189,22 +1116,27 @@ mod tests {
     }
 
     #[test]
-    fn relative_managed_store_path_is_rejected_by_lock_admission_without_creation() {
+    fn postgresql_adds_no_local_lock_or_endpoint_dependency() {
         let temp = TempDir::new().unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let _cwd = CurrentDirGuard::enter(temp.path());
-        let config = config_with_paths(
-            Some(Path::new("relative-managed/managed.sqlite3")),
-            None,
-            Path::new("spool"),
+        let mut config = config_with_paths(None, &temp.path().join("spool"));
+        config.managed_store = Some(ManagedStoreConfig {
+            kind: "postgresql".into(),
+            deployment_id: Some(uuid::Uuid::new_v4()),
+            configuration_revision: 1,
+            key_set_revision: 1,
+            require_registered_principal_for_invocation: true,
+        });
+        config.postgresql = Some(
+            toml::from_str(
+                "host = 'db.example.test'
+database = 'test'
+user = 'test'",
+            )
+            .unwrap(),
         );
-
-        let error = resolve_state_lock_targets(&config).unwrap_err();
-
-        assert_eq!(error.kind(), StateLockFailureKind::PathInvalid);
-        assert!(error.operator_message().contains("must be absolute"));
-        assert!(!temp.path().join("relative-managed").exists());
+        let targets = resolve_state_lock_targets(&config).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].domains, vec![StateLockDomain::UploadSpool]);
     }
 
     #[test]
@@ -1216,7 +1148,7 @@ mod tests {
         fs_permissions::ensure_private_dir(&audit_dir).unwrap();
         let audit_path = audit_dir.join("..").join("audit").join("audit.jsonl");
         let spool_dir = temp.path().join("spool");
-        let config = config_with_paths(None, Some(&audit_path), &spool_dir);
+        let config = config_with_paths(Some(&audit_path), &spool_dir);
 
         let targets = resolve_state_lock_targets(&config).unwrap();
         let audit = targets
@@ -1232,21 +1164,22 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let state_path = temp.path().join("shared.sqlite3");
-        let spool_dir = temp.path().join("spool");
-        let config = config_with_paths(Some(&state_path), Some(&state_path), &spool_dir);
-
-        let targets = resolve_state_lock_targets(&config).unwrap();
-
-        assert_eq!(targets.len(), 2);
-        let shared = targets
-            .iter()
-            .find(|target| target.domains.contains(&StateLockDomain::ManagedStore))
+        let target = temp.path().join("audit.jsonl");
+        let lock = audit_lock_file_for_path(&target);
+        let mut targets = BTreeMap::new();
+        for _ in 0..2 {
+            insert_target(
+                &mut targets,
+                StateLockDomain::Audit,
+                target.clone(),
+                lock.clone(),
+            )
             .unwrap();
-        assert_eq!(
-            shared.domains,
-            vec![StateLockDomain::ManagedStore, StateLockDomain::Audit]
-        );
+        }
+        assert_eq!(targets.len(), 1);
+        let shared = targets.into_values().next().unwrap().into_info();
+        assert_eq!(shared.domains, vec![StateLockDomain::Audit]);
+        assert_eq!(shared.target_paths, vec![target]);
     }
 
     #[test]
@@ -1254,10 +1187,9 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let store = temp.path().join("store.sqlite3");
         let audit = temp.path().join("audit.jsonl");
         let spool_dir = temp.path().join("spool");
-        let config = config_with_paths(Some(&store), Some(&audit), &spool_dir);
+        let config = config_with_paths(Some(&audit), &spool_dir);
 
         let targets = resolve_state_lock_targets(&config).unwrap();
         let lock_files = targets
@@ -1265,10 +1197,9 @@ mod tests {
             .map(|target| target.lock_file.file_name().unwrap().to_owned())
             .collect::<BTreeSet<_>>();
 
-        assert!(lock_files.contains(std::ffi::OsStr::new("store.sqlite3.agent-access.lock")));
         assert!(lock_files.contains(std::ffi::OsStr::new("audit.jsonl.agent-access.lock")));
         assert!(lock_files.contains(std::ffi::OsStr::new(UPLOAD_SPOOL_LOCK_FILE)));
-        assert_eq!(lock_files.len(), 3);
+        assert_eq!(lock_files.len(), 2);
     }
 
     #[test]
@@ -1276,7 +1207,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let config = config_with_paths(None, None, &temp.path().join("spool"));
+        let config = config_with_paths(None, &temp.path().join("spool"));
         for kind in [
             StateLockFailureKind::Held,
             StateLockFailureKind::Unsupported,
@@ -1301,7 +1232,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let config = config_with_paths(None, None, &temp.path().join("spool"));
+        let config = config_with_paths(None, &temp.path().join("spool"));
         let first = StateLockSet::acquire_for_config(
             &config,
             Path::new("/tmp/config.toml"),
@@ -1323,70 +1254,41 @@ mod tests {
     }
 
     #[test]
-    fn reused_lock_handle_keeps_generation_local_domain_info() {
+    fn reused_audit_handle_keeps_generation_local_spool_targets() {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let shared_path = temp.path().join("shared.sqlite3");
-        let spool_dir = temp.path().join("spool");
-        let store_only = config_with_paths(Some(&shared_path), None, &spool_dir);
-        let store_and_audit = config_with_paths(Some(&shared_path), Some(&shared_path), &spool_dir);
-
-        let first = StateLockSet::acquire_for_config(
-            &store_only,
-            Path::new("/tmp/config.toml"),
-            &TEST_HOLDER,
-            None,
-        )
-        .unwrap();
-        let shared_identity = first
-            .infos()
-            .into_iter()
-            .find(|info| info.domains == vec![StateLockDomain::ManagedStore])
-            .unwrap()
-            .identity;
-
+        let shared_path = temp.path().join("audit.jsonl");
+        let first_config = config_with_paths(Some(&shared_path), &temp.path().join("first-spool"));
+        let second_config =
+            config_with_paths(Some(&shared_path), &temp.path().join("second-spool"));
+        let config_path = temp.path().join("broker.toml");
+        let first =
+            StateLockSet::acquire_for_config(&first_config, &config_path, &TEST_HOLDER, None)
+                .unwrap();
         let second = StateLockSet::acquire_for_config(
-            &store_and_audit,
-            Path::new("/tmp/config.toml"),
+            &second_config,
+            &config_path,
             &TEST_HOLDER,
-            Some(first.as_ref()),
+            Some(&first),
         )
         .unwrap();
-        assert!(second.shares_identity_handle_with(first.as_ref(), &shared_identity));
-        assert_eq!(
-            domains_for_identity(first.as_ref(), &shared_identity),
-            vec![StateLockDomain::ManagedStore]
-        );
-        assert_eq!(
-            domains_for_identity(second.as_ref(), &shared_identity),
-            vec![StateLockDomain::ManagedStore, StateLockDomain::Audit]
-        );
-
-        let third = StateLockSet::acquire_for_config(
-            &store_only,
-            Path::new("/tmp/config.toml"),
+        for info in first.infos() {
+            assert_eq!(
+                second.shares_identity_handle_with(&first, &info.identity),
+                info.domains == vec![StateLockDomain::Audit]
+            );
+        }
+        let third = StateLockSet::acquire_for_config_reusing(
+            &first_config,
+            &config_path,
             &TEST_HOLDER,
-            Some(second.as_ref()),
+            &[first.clone(), second.clone()],
         )
         .unwrap();
-        assert!(third.shares_identity_handle_with(second.as_ref(), &shared_identity));
-        assert_eq!(
-            domains_for_identity(second.as_ref(), &shared_identity),
-            vec![StateLockDomain::ManagedStore, StateLockDomain::Audit]
-        );
-        assert_eq!(
-            domains_for_identity(third.as_ref(), &shared_identity),
-            vec![StateLockDomain::ManagedStore]
-        );
-    }
-
-    fn domains_for_identity(set: &StateLockSet, identity: &Path) -> Vec<StateLockDomain> {
-        set.infos()
-            .into_iter()
-            .find(|info| info.identity == identity)
-            .unwrap()
-            .domains
+        for info in first.infos() {
+            assert!(third.shares_identity_handle_with(&first, &info.identity));
+        }
     }
 
     #[test]
@@ -1493,7 +1395,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let config = config_with_paths(None, None, &temp.path().join("spool"));
+        let config = config_with_paths(None, &temp.path().join("spool"));
         let target = resolve_state_lock_targets(&config).unwrap().remove(0);
         fs::write(&target.lock_file, b"stale").unwrap();
         #[cfg(unix)]
@@ -1521,7 +1423,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let spool = temp.path().join("spool");
-        let config = config_with_paths(None, None, &spool);
+        let config = config_with_paths(None, &spool);
         let target = resolve_state_lock_targets(&config).unwrap().remove(0);
 
         fs::write(&target.lock_file, b"bad").unwrap();
@@ -1569,8 +1471,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let active = config_with_paths(None, None, &temp.path().join("active-spool"));
-        let candidate = config_with_paths(None, None, &temp.path().join("candidate-spool"));
+        let active = config_with_paths(None, &temp.path().join("active-spool"));
+        let candidate = config_with_paths(None, &temp.path().join("candidate-spool"));
         let active_locks = StateLockSet::acquire_for_config(
             &active,
             Path::new("/tmp/config.toml"),
@@ -1602,7 +1504,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let old = config_with_paths(None, None, &temp.path().join("old-spool"));
+        let old = config_with_paths(None, &temp.path().join("old-spool"));
         let old_locks = StateLockSet::acquire_for_config(
             &old,
             Path::new("/tmp/config.toml"),
@@ -1635,9 +1537,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let store = temp.path().join("store.sqlite3");
         let audit = temp.path().join("audit.jsonl");
-        let config = config_with_paths(Some(&store), Some(&audit), &temp.path().join("spool"));
+        let config = config_with_paths(Some(&audit), &temp.path().join("spool"));
         let held = StateLockSet::acquire_for_config(
             &config,
             Path::new("/tmp/config.toml"),
@@ -1711,7 +1612,7 @@ mod tests {
     fn unix_flock_survives_closing_unrelated_descriptor_for_second_process() {
         let temp = TempDir::new().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let config = config_with_paths(None, None, &temp.path().join("spool"));
+        let config = config_with_paths(None, &temp.path().join("spool"));
         let locks = StateLockSet::acquire_for_config(
             &config,
             Path::new("/tmp/config.toml"),
@@ -1739,7 +1640,7 @@ mod tests {
             return;
         };
         let expectation = std::env::var("AGENT_ACCESS_CORE_LOCK_CHILD_EXPECT").unwrap_or_default();
-        let config = config_with_paths(None, None, Path::new(&spool_dir));
+        let config = config_with_paths(None, Path::new(&spool_dir));
         let result = StateLockSet::acquire_for_config(
             &config,
             Path::new("/tmp/config.toml"),

@@ -1,26 +1,33 @@
 //! Installed grants that have crossed their refresh idle deadline.
 use super::*;
 
-pub(super) fn age_grant(apps: &Apps, grant_id: &str) {
+pub(super) async fn age_grant(apps: &Apps, grant_id: &str) {
     assert_eq!(
         store_connection(apps)
+            .await
             .execute(
-                "UPDATE application_grants SET created_at = ?2, last_used_at = ?3
-                 WHERE grant_id = ?1",
-                params![grant_id, utc_seconds(3), utc_seconds(2)],
+                "UPDATE application_grants SET created_at = $2, last_used_at = $3
+                 WHERE grant_id = $1",
+                &[&grant_id, &utc_seconds(3), &utc_seconds(2)]
             )
+            .await
             .unwrap(),
         1
     );
 }
 
-pub(super) fn expire_broker_token(apps: &Apps, minted: &Value, days_ago: i64) {
+pub(super) async fn expire_broker_token(apps: &Apps, minted: &Value, days_ago: i64) {
     assert_eq!(
         store_connection(apps)
+            .await
             .execute(
-                "UPDATE broker_tokens SET expires_at = ?2 WHERE token_hash = ?1",
-                params![token_hash(apps, credential(minted)), utc_seconds(days_ago)],
+                "UPDATE broker_tokens SET expires_at = $2 WHERE token_hash = $1",
+                &[
+                    &token_hash(apps, credential(minted)),
+                    &utc_seconds(days_ago)
+                ]
             )
+            .await
             .unwrap(),
         1
     );
@@ -31,9 +38,9 @@ async fn a_lapsed_grant_counts_until_its_token_ends_and_keeps_pending_codes() {
     for restricted in [false, true] {
         let apps = installed_apps().await;
         let first = sign_in(&apps, EDITOR, None).await;
-        let grant = issued_grant(&apps, &first);
+        let grant = issued_grant(&apps, &first).await;
         let code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
-        age_grant(&apps, &grant.id);
+        age_grant(&apps, &grant.id).await;
         assert_eq!(apps.admin_access().await[0]["connected"], true);
         let mut new_config = apps.config.clone();
         new_config
@@ -53,7 +60,7 @@ async fn a_lapsed_grant_counts_until_its_token_ends_and_keeps_pending_codes() {
         assert_eq!(apps.invoke(credential(&first)).await, StatusCode::OK);
         assert_eq!(apps.admin_access().await[0]["connected"], true);
         assert_eq!(
-            issued_grant(&apps, &first).refresh_token_hash,
+            issued_grant(&apps, &first).await.refresh_token_hash,
             grant.refresh_token_hash
         );
 
@@ -72,7 +79,7 @@ async fn a_lapsed_grant_counts_until_its_token_ends_and_keeps_pending_codes() {
                 .await;
             assert_eq!(status, StatusCode::OK, "{body}");
         } else {
-            expire_broker_token(&apps, &first, 1);
+            expire_broker_token(&apps, &first, 1).await;
         }
 
         let access = apps.admin_access().await[0].clone();
@@ -89,17 +96,17 @@ async fn a_lapsed_grant_counts_until_its_token_ends_and_keeps_pending_codes() {
         assert_eq!(status, StatusCode::OK, "{personal}");
         assert_eq!(personal["result"]["access"], json!([]));
         assert_eq!(
-            application_grant_ids(&apps, EDITOR),
+            application_grant_ids(&apps, EDITOR).await,
             BTreeSet::from([grant.id.clone()])
         );
 
         let (status, second) = exchange(&apps, EDITOR, &code, VERIFIER, &[]).await;
         assert_eq!(status, StatusCode::OK, "{second}");
         assert_eq!(second["read_only"], restricted);
-        let replacement = issued_grant(&apps, &second);
+        let replacement = issued_grant(&apps, &second).await;
         assert_eq!(replacement.access_id, grant.access_id);
         assert_eq!(
-            application_grant_ids(&apps, EDITOR),
+            application_grant_ids(&apps, EDITOR).await,
             BTreeSet::from([replacement.id])
         );
         let after = apps.admin_access().await[0].clone();
@@ -107,12 +114,14 @@ async fn a_lapsed_grant_counts_until_its_token_ends_and_keeps_pending_codes() {
         assert_eq!(after["version"], access["version"]);
         assert_eq!(after["readOnly"], access["readOnly"]);
         let old_token_retained: bool = store_connection(&apps)
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM broker_tokens WHERE token_hash = ?1)",
-                [token_hash(&apps, credential(&first))],
-                |row| row.get(0),
+            .await
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM broker_tokens WHERE token_hash = $1)",
+                &[&token_hash(&apps, credential(&first))],
             )
-            .unwrap();
+            .await
+            .unwrap()
+            .get(0);
         assert!(old_token_retained);
         assert!(application_audit(&apps, "applications.token.revoked").is_empty());
     }
@@ -129,21 +138,21 @@ async fn installed_exchange_purges_a_lapsed_grant_before_counting_capacity() {
     })
     .await;
     let expiring = sign_in(&apps, EDITOR, None).await;
-    let old = issued_grant(&apps, &expiring);
+    let old = issued_grant(&apps, &expiring).await;
     let survivor = sign_in(&apps, EDITOR, None).await;
     let code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
-    seed_recent_grants(&apps, &old.access_id, 62);
-    let mut expected = application_grant_ids(&apps, EDITOR);
+    seed_recent_grants(&apps, &old.access_id, 62).await;
+    let mut expected = application_grant_ids(&apps, EDITOR).await;
     assert_eq!(expected.len(), 64);
-    age_grant(&apps, &old.id);
-    expire_broker_token(&apps, &expiring, 1);
+    age_grant(&apps, &old.id).await;
+    expire_broker_token(&apps, &expiring, 1).await;
     assert!(expected.remove(&old.id));
 
     let (status, newest) = exchange(&apps, EDITOR, &code, VERIFIER, &[]).await;
     assert_eq!(status, StatusCode::OK, "{newest}");
-    assert!(expected.insert(issued_grant(&apps, &newest).id));
+    assert!(expected.insert(issued_grant(&apps, &newest).await.id));
     assert_eq!(expected.len(), 64);
-    assert_eq!(application_grant_ids(&apps, EDITOR), expected);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await, expected);
     assert_eq!(apps.invoke(credential(&survivor)).await, StatusCode::OK);
     assert!(application_audit(&apps, "applications.token.revoked").is_empty());
 }
@@ -160,11 +169,11 @@ async fn revoking_a_lapsed_grant_stays_effective_after_the_idle_limit_increases(
     .await;
     let ended = sign_in(&apps, EDITOR, None).await;
     let survivor = sign_in(&apps, EDITOR, None).await;
-    let ended_grant = issued_grant(&apps, &ended);
-    let surviving_grant = issued_grant(&apps, &survivor);
+    let ended_grant = issued_grant(&apps, &ended).await;
+    let surviving_grant = issued_grant(&apps, &survivor).await;
     for (minted, grant) in [(&ended, &ended_grant), (&survivor, &surviving_grant)] {
-        age_grant(&apps, &grant.id);
-        expire_broker_token(&apps, minted, 1);
+        age_grant(&apps, &grant.id).await;
+        expire_broker_token(&apps, minted, 1).await;
     }
 
     let token = ended["refresh_token"].as_str().unwrap();
@@ -175,7 +184,11 @@ async fn revoking_a_lapsed_grant_stays_effective_after_the_idle_limit_increases(
     ]);
     let (status, _, body) = apps.form(TOKEN_PATH, None, &refresh).await;
     assert_eq!((status, body), invalid_grant());
-    assert!(application_grant_ids(&apps, EDITOR).contains(&ended_grant.id));
+    assert!(
+        application_grant_ids(&apps, EDITOR)
+            .await
+            .contains(&ended_grant.id)
+    );
 
     let (status, _, body) = apps
         .form(
@@ -196,13 +209,13 @@ async fn revoking_a_lapsed_grant_stays_effective_after_the_idle_limit_increases(
     let (status, _, body) = apps.form(TOKEN_PATH, None, &refresh).await;
     assert_eq!((status, body), invalid_grant());
     assert_eq!(
-        application_grant_ids(&apps, EDITOR),
+        application_grant_ids(&apps, EDITOR).await,
         BTreeSet::from([surviving_grant.id.clone()])
     );
     let renewed =
         installed_lifecycle::renew(&apps, EDITOR, survivor["refresh_token"].as_str().unwrap())
             .await;
-    assert_eq!(issued_grant(&apps, &renewed).id, surviving_grant.id);
+    assert_eq!(issued_grant(&apps, &renewed).await.id, surviving_grant.id);
 }
 
 #[tokio::test]
@@ -216,20 +229,22 @@ async fn successful_renewal_purges_other_lapsed_grants_and_ended_credentials() {
     })
     .await;
     let ended = sign_in(&apps, CLIENT_ADDRESS, None).await;
-    let lapsed = issued_grant(&apps, &ended);
+    let lapsed = issued_grant(&apps, &ended).await;
     let current = sign_in(&apps, EDITOR, None).await;
-    let active = issued_grant(&apps, &current);
-    age_grant(&apps, &lapsed.id);
-    expire_broker_token(&apps, &ended, 8);
+    let active = issued_grant(&apps, &current).await;
+    age_grant(&apps, &lapsed.id).await;
+    expire_broker_token(&apps, &ended, 8).await;
 
-    let stale_token_exists = || -> bool {
+    let stale_token_exists = async || -> bool {
         store_connection(&apps)
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM broker_tokens WHERE token_hash = ?1)",
-                [token_hash(&apps, credential(&ended))],
-                |row| row.get(0),
+            .await
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM broker_tokens WHERE token_hash = $1)",
+                &[&token_hash(&apps, credential(&ended))],
             )
+            .await
             .unwrap()
+            .get(0)
     };
     let (status, _, body) = apps
         .form(
@@ -243,13 +258,17 @@ async fn successful_renewal_purges_other_lapsed_grants_and_ended_credentials() {
         )
         .await;
     assert_eq!((status, body), invalid_grant());
-    assert!(application_grant_ids(&apps, ASSISTANT).contains(&lapsed.id));
-    assert!(stale_token_exists());
+    assert!(
+        application_grant_ids(&apps, ASSISTANT)
+            .await
+            .contains(&lapsed.id)
+    );
+    assert!(stale_token_exists().await);
 
     let refreshed =
         installed_lifecycle::renew(&apps, EDITOR, current["refresh_token"].as_str().unwrap()).await;
-    assert_eq!(issued_grant(&apps, &refreshed).id, active.id);
-    assert!(application_grant_ids(&apps, ASSISTANT).is_empty());
-    assert!(!stale_token_exists());
+    assert_eq!(issued_grant(&apps, &refreshed).await.id, active.id);
+    assert!(application_grant_ids(&apps, ASSISTANT).await.is_empty());
+    assert!(!stale_token_exists().await);
     assert!(application_audit(&apps, "applications.token.revoked").is_empty());
 }

@@ -147,7 +147,7 @@ export function ServicesPage() {
     builtin: index.services.filter((service) => service.origin === "builtin").length,
     imported: index.services.filter((service) => service.origin === "imported").length
   };
-  const blocker = importBlocker(index.imports);
+  const blocker = index.imports ? importBlocker(index.imports) : null;
   const actionCount = shown.reduce((sum, service) => sum + service.actionCount, 0);
   const filtered = Boolean(state.q || state.origin !== "all");
 

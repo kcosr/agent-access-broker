@@ -21,7 +21,7 @@ pub use outbound_tls::{
     parse_strict_certificate_pem_bundle,
 };
 
-use crate::{DeploymentConfig, HostConfigError};
+use crate::{DeploymentConfig, HostConfigError, runtime::dispatch::RequestDispatch};
 use agent_access_provider::host::{
     ClientTransportSpec, TransportClient, UpstreamClientFactory, UpstreamClientFactoryError,
     configure_client_profile,
@@ -48,7 +48,9 @@ pub(crate) enum ClientCaller {
         development: bool,
     },
     /// A shipped import adapter: always the ordinary routing category.
-    ImportAdapter { kind: &'static str },
+    ImportAdapter { kind: &'static str, service: String },
+    /// Administrative discovery cannot use an execution scope.
+    ImportControl,
 }
 
 impl ClientCaller {
@@ -85,9 +87,11 @@ pub(crate) fn development_fixtures_enabled(deployment: &DeploymentConfig) -> boo
 /// captured at startup.
 #[derive(Clone)]
 pub(crate) struct HostNetwork {
+    generation: Arc<()>,
     limits: ProviderLimits,
     outbound_tls: PreparedOutboundTls,
     egress: EgressProxyResolver,
+    store: Option<crate::ManagedStore>,
 }
 
 impl HostNetwork {
@@ -98,10 +102,21 @@ impl HostNetwork {
         global_proxy: Option<EgressProxyConfig>,
     ) -> Self {
         Self {
+            generation: Arc::new(()),
             limits,
             outbound_tls,
             egress: EgressProxyResolver::new(environment, global_proxy),
+            store: None,
         }
+    }
+
+    pub(crate) fn with_managed_store(mut self, store: Option<crate::ManagedStore>) -> Self {
+        self.store = store;
+        self
+    }
+
+    pub(crate) fn generation(&self) -> Arc<()> {
+        self.generation.clone()
     }
 
     pub(crate) fn limits(&self) -> &ProviderLimits {
@@ -169,11 +184,26 @@ impl HostNetwork {
                 )));
             }
         };
-        let client = self
-            .client(&selection, spec.profile())?
+        let builder = self.client(&selection, spec.profile())?;
+        let builder = if self.store.is_some() {
+            // Each retry needs fresh authority, including an HTTP/2 retry.
+            builder.retry(reqwest::retry::never())
+        } else {
+            builder
+        };
+        let client = builder
             .build()
             .map_err(|error| HostConfigError::invalid(format!("{label} HTTP client: {error}")))?;
-        Ok(TransportClient::new(client, selection.route()))
+        let transport = TransportClient::new(client, selection.route());
+        Ok(match &self.store {
+            Some(store) => transport.with_authority(Arc::new(ManagedDispatch {
+                store: store.clone(),
+                caller: caller.clone(),
+                generation: self.generation(),
+                bounded_oauth: matches!(caller, ClientCaller::HostOAuth),
+            })),
+            None => transport,
+        })
     }
 
     /// A gateway's client: the gateway's ordinary route, a connect
@@ -208,6 +238,91 @@ impl HostNetwork {
             profile,
             &self.limits,
         ))
+    }
+}
+
+struct ManagedDispatch {
+    caller: ClientCaller,
+    generation: Arc<()>,
+    store: crate::ManagedStore,
+    bounded_oauth: bool,
+}
+
+struct ManagedTransfer {
+    attempt: crate::DispatchTransfer,
+    bounded_oauth: bool,
+}
+
+fn dispatch_refused(
+    error: agent_access_provider::ProviderError,
+) -> agent_access_provider::ProviderError {
+    use agent_access_provider::host::{HostPort, port_failure};
+    port_failure(HostPort::ManagedTransfer, error)
+}
+
+fn unavailable() -> agent_access_provider::ProviderError {
+    use agent_access_provider::{
+        ProviderError, ReasonCode,
+        host::{HostPort, port_failure},
+    };
+    port_failure(
+        HostPort::ManagedTransfer,
+        ProviderError::error(
+            ReasonCode::ManagedStoreUnavailable,
+            "outbound request owner unavailable",
+        ),
+    )
+}
+
+#[async_trait::async_trait]
+impl agent_access_provider::host::TransferAuthority for ManagedDispatch {
+    async fn start(
+        &self,
+        delegated_version: Option<&str>,
+    ) -> Result<
+        Arc<dyn agent_access_provider::host::OutboundTransfer>,
+        agent_access_provider::ProviderError,
+    > {
+        let proof = RequestDispatch::for_client(&self.caller, &self.generation);
+        let attempt = match proof {
+            Some(proof) => proof
+                .start(delegated_version)
+                .await
+                .map_err(dispatch_refused)?,
+            None => crate::DispatchTransfer::live(
+                self.store
+                    .start_transfer()
+                    .await
+                    .map_err(|_| unavailable())?,
+            ),
+        };
+        Ok(Arc::new(ManagedTransfer {
+            attempt,
+            bounded_oauth: self.bounded_oauth,
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_access_provider::host::OutboundTransfer for ManagedTransfer {
+    fn check_dispatch(&self) -> Result<(), agent_access_provider::ProviderError> {
+        self.attempt.check_dispatch().map_err(dispatch_refused)
+    }
+
+    fn can_continue(&self) -> bool {
+        self.bounded_oauth || self.attempt.transfer.can_continue()
+    }
+
+    async fn interrupted(&self) {
+        if self.bounded_oauth {
+            // The OAuth client has an independent total timeout and response
+            // limit. A consuming refresh can return a successor that needs
+            // cleanup even after this term is lost. Any follow-up request
+            // must independently pass start() again.
+            std::future::pending().await
+        } else {
+            self.attempt.transfer.cancelled().await
+        }
     }
 }
 
@@ -247,7 +362,12 @@ mod tests {
         kind: "oauth_stub",
         development: true,
     };
-    const IMPORT: ClientCaller = ClientCaller::ImportAdapter { kind: "mcp_http" };
+    fn imported() -> ClientCaller {
+        ClientCaller::ImportAdapter {
+            kind: "mcp_http",
+            service: "test".into(),
+        }
+    }
 
     fn network(
         environment: &[(&str, String)],
@@ -354,7 +474,7 @@ mod tests {
                 kind: "oauth_stub",
                 development: false,
             };
-            for caller in [PRODUCTION, disabled, IMPORT] {
+            for caller in [PRODUCTION, disabled, imported()] {
                 let refused = build(
                     &network,
                     caller.clone(),
@@ -389,7 +509,7 @@ mod tests {
             "http://[::ffff:127.0.0.1]:8787/",
             "http://10.0.0.1/",
         ] {
-            for caller in [ClientCaller::HostOAuth, DEVELOPMENT, PRODUCTION, IMPORT] {
+            for caller in [ClientCaller::HostOAuth, DEVELOPMENT, PRODUCTION, imported()] {
                 let refused = build(
                     &network,
                     caller.clone(),
@@ -430,7 +550,7 @@ mod tests {
                     serde_json::json!({"mode":"direct"}),
                     "{label} {provider}"
                 );
-                for caller in [PRODUCTION, IMPORT] {
+                for caller in [PRODUCTION, imported()] {
                     denied(build(&network, caller, label, provider, base, loopback));
                 }
             }
@@ -527,7 +647,7 @@ mod tests {
         assert_eq!(
             route(build(
                 &environment,
-                IMPORT,
+                imported(),
                 "imports.mcp_http",
                 "mcp_http",
                 "http://127.0.0.1:9/mcp",
@@ -573,12 +693,12 @@ mod tests {
             &self,
             spec: &ClientTransportSpec<'_>,
         ) -> Result<TransportClient, UpstreamClientFactoryError> {
-            let (client, route) = self.inner.build_client(spec)?.into_parts();
+            let client = self.inner.build_client(spec)?;
             self.routes.lock().unwrap().push((
                 spec.base().origin().ascii_serialization(),
-                route.audit_value(),
+                client.route().audit_value(),
             ));
-            Ok(TransportClient::new(client, route))
+            Ok(client)
         }
     }
 

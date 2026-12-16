@@ -7,6 +7,10 @@ entries, and runtime status. The auditor role permits administrative reads;
 it does not permit administrative changes, secret reveals, credential
 verification, or import discovery. See the [role reference](../roles.md).
 
+Audit queries cover the serving host's local history. After a
+[handoff](../availability.md), ask the operator for records from the
+previous host when you need to review both sides of an event.
+
 The illustrated reviewer account has self-service disabled. It still signs in
 and opens **Admin**, but has no **My access** space. Account and password settings
 remain available. The ordinary read-only user in a demo is a different persona:

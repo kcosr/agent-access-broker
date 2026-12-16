@@ -627,7 +627,8 @@ async fn exercise_basic_import(swagger: bool) {
     let hash = directory
         .secret_file("hash", URL_SAFE_NO_PAD.encode([63u8; 32]))
         .unwrap();
-    let (admin, agent, personal, missing) = seed_import_identities(&directory, &hash);
+    let pg = ManagedFixture::new().await;
+    let (admin, agent, personal, missing) = seed_import_identities(&pg, &hash).await;
     let admin_config = config_file(directory.path(), "admin", &base, &admin);
     let agent_config = config_file(directory.path(), "agent", &base, &agent);
     let personal_config = config_file(directory.path(), "personal", &base, &personal);
@@ -637,11 +638,10 @@ async fn exercise_basic_import(swagger: bool) {
         allowed_endpoints: vec![endpoint.clone(), definition_url.clone()],
     };
     let broker = application
-        .config_document(import_document(
-            &directory,
-            &permissions,
-            &format!("{base}/mcp"),
-        ))
+        .managed_document(
+            &pg,
+            import_document(&directory, &permissions, &format!("{base}/mcp")),
+        )
         .start()
         .await
         .unwrap();
@@ -1225,11 +1225,10 @@ async fn exercise_basic_import(swagger: bool) {
     let restarted = isolated_broker().in_directory(directory.clone());
     let restarted_base = restarted.public_url();
     let broker = restarted
-        .config_document(import_document(
-            &directory,
-            &permissions,
-            &format!("{restarted_base}/mcp"),
-        ))
+        .managed_document(
+            &pg,
+            import_document(&directory, &permissions, &format!("{restarted_base}/mcp")),
+        )
         .start()
         .await
         .unwrap();
@@ -1261,9 +1260,9 @@ async fn exercise_basic_import(swagger: bool) {
     assert_eq!(definition_requests.lock().unwrap().len(), 2);
     // Add caps after both retained service IDs exist. Reload must preserve the
     // accepted OpenAPI plans while starting new shared histories for each ID.
-    broker.rewrite_config(import_document(
+    broker.rewrite_config(crate::managed_fixture::document_for(&pg, import_document(
         &directory, &permissions, &format!("{restarted_base}/mcp"),
-    ) + "\n[limits.invocations.aggregate.readers]\nrequests = 1\nwindow = '1m'\n[limits.invocations.aggregate.writers]\nrequests = 1\nwindow = '1m'\n").unwrap();
+    )) + "\n[limits.invocations.aggregate.readers]\nrequests = 1\nwindow = '1m'\n[limits.invocations.aggregate.writers]\nrequests = 1\nwindow = '1m'\n").unwrap();
     assert!(broker.reload().await.unwrap().is_success());
     let first_config = config_file(directory.path(), "shared-agent", &restarted_base, &agent);
     let peer_config = config_file(

@@ -96,9 +96,14 @@ async fn openapi_gateway_token_outage_blocks_admission_and_final_dispatch_withou
         write("before-send").bearer_auth(&fixture.agent),
     )
     .await;
-    let conn = rusqlite::Connection::open(fixture.broker.runtime().managed_store().unwrap().path())
-        .unwrap();
-    fail_token_lookup(&conn);
+    let conn = fixture
+        .broker
+        .runtime()
+        .managed_store()
+        .unwrap()
+        .pg_client()
+        .await;
+    fail_token_lookup(&conn).await;
     let audit = assert_identity_unavailable(&fixture, "before-send", waiting.release().await).await;
     assert_eq!(audit["principal"], "alice");
     assert_eq!(audit["providerAudit"]["gateway"]["phase"], "failed");
@@ -116,7 +121,7 @@ async fn openapi_gateway_token_outage_blocks_admission_and_final_dispatch_withou
     assert!(upstream.api_requests().is_empty());
     assert_eq!(upstream.writes(), 0);
 
-    restore_token_lookup(&conn);
+    restore_token_lookup(&conn).await;
     let response = write("recovered")
         .bearer_auth(&fixture.agent)
         .send()
@@ -155,8 +160,8 @@ async fn openapi_gateway_token_outage_after_rate_wait_keeps_admission_audit() {
 
     let runtime = fixture.broker.runtime();
     let store = runtime.managed_store().unwrap();
-    let conn = rusqlite::Connection::open(store.path()).unwrap();
-    fail_token_lookup(&conn);
+    let conn = store.pg_client().await;
+    fail_token_lookup(&conn).await;
     // Wake the queued request through the same live update fence as management.
     let update = fixture
         .broker
@@ -170,6 +175,7 @@ async fn openapi_gateway_token_outage_after_rate_wait_keeps_admission_audit() {
             limit: agent_access_core::InvocationLimit::new(3, 10).unwrap(),
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     update.finish(true);
     let audit = assert_identity_unavailable(&fixture, "waiter", waiting.await.unwrap()).await;
@@ -178,7 +184,7 @@ async fn openapi_gateway_token_outage_after_rate_wait_keeps_admission_audit() {
     assert_eq!(audit["providerAudit"]["admission"]["outcome"], "admitted");
     assert_eq!(upstream.api_requests().len(), 1);
 
-    restore_token_lookup(&conn);
+    restore_token_lookup(&conn).await;
     let response = read("recovered").send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     response.bytes().await.unwrap();
@@ -198,12 +204,18 @@ async fn openapi_gateway_revoked_broker_identity_is_rechecked_after_started_audi
         let waiting = PausedRequest::start(&fixture, phase, "token-revoked-before-send").await;
         let runtime = fixture.broker.runtime();
         let store = runtime.managed_store().unwrap();
-        let tokens = store.list_broker_tokens_for_principal("alice").unwrap();
+        let tokens = store
+            .list_broker_tokens_for_principal("alice")
+            .await
+            .unwrap();
         let token = tokens
             .iter()
             .find(|token| token.name == "gateway acceptance")
             .unwrap();
-        store.revoke_broker_token(&token.token_id, "admin").unwrap();
+        store
+            .revoke_broker_token(&token.token_id, "admin")
+            .await
+            .unwrap();
         let response = waiting.release().await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
@@ -216,7 +228,7 @@ async fn openapi_gateway_revoked_broker_identity_is_rechecked_after_started_audi
             fixture.terminal("token-revoked-before-send").await["reasonCode"],
             "gateway_auth_invalid"
         );
-        let fresh = fixture.issue_agent(false);
+        let fresh = fixture.issue_agent(false).await;
         let response = fixture
             .gateway_as(
                 &fresh,
@@ -236,7 +248,7 @@ async fn openapi_gateway_revoked_broker_identity_is_rechecked_after_started_audi
 }
 
 #[tokio::test]
-async fn openapi_gateway_database_switch_rejects_original_token_and_personal_material() {
+async fn openapi_gateway_refuses_a_different_deployment_and_rechecks_current_authority() {
     for revoke_token in [true, false] {
         let upstream = Upstream::start().await;
         let fixture = Fixture::start(&upstream, |_| {}).await;
@@ -276,75 +288,69 @@ async fn openapi_gateway_database_switch_rejects_original_token_and_personal_mat
         .await;
         assert!(upstream.api_requests().is_empty());
 
-        // Copy the live database through SQLite, including its committed WAL
-        // state. Only the replacement loses authority; the retained old store
-        // and its identical catalog remain usable to expose stale-store checks.
+        // Reload cannot redirect an admitted request to a different deployment.
         let original_runtime = fixture.broker.runtime();
         let original_store = original_runtime.managed_store().unwrap();
-        let replacement_path = original_store.path().with_file_name("replacement.sqlite");
-        rusqlite::Connection::open(original_store.path())
-            .unwrap()
-            .execute("VACUUM INTO ?1", [replacement_path.to_str().unwrap()])
+        let original = fixture.broker.state().current();
+        let config = fixture.seed.config.clone();
+        let mut replacement = config.clone();
+        let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+        database.configure(&mut replacement, true);
+        assert_ne!(
+            replacement.managed_store.as_ref().unwrap().deployment_id,
+            config.managed_store.as_ref().unwrap().deployment_id
+        );
+        let running = fixture.broker.running();
+        running
+            .rewrite_config(crate::tests::ConfigDoc::from_config(&replacement).render())
             .unwrap();
-        let mut config = fixture.seed.config.clone();
-        config.managed_store.as_mut().unwrap().path = replacement_path.display().to_string();
-        let replacement_runtime = BrokerRuntime::new(config.clone()).unwrap();
-        let replacement_store = replacement_runtime.managed_store().unwrap();
+        let refused = running.reload().await.unwrap();
+        assert!(!refused.is_success(), "{refused:?}");
+        assert!(Arc::ptr_eq(&fixture.broker.state().current(), &original));
+
+        // The original deployment still serves. Remove the authorization the
+        // paused request used, then publish a valid generation of the same store.
         if revoke_token {
             let token = original_store
                 .list_broker_tokens_for_principal("alice")
+                .await
                 .unwrap()
                 .into_iter()
                 .find(|token| token.name == "gateway acceptance")
                 .unwrap();
             assert!(token.revoked_at.is_none());
-            replacement_store
+            original_store
                 .revoke_broker_token(&token.token_id, "admin")
+                .await
                 .unwrap();
-            assert!(
-                original_store
-                    .list_broker_tokens_for_principal("alice")
-                    .unwrap()
-                    .iter()
-                    .find(|current| current.token_id == token.token_id)
-                    .unwrap()
-                    .revoked_at
-                    .is_none()
-            );
         } else {
-            replacement_store
+            original_store
                 .delete_user_credential(
                     "alice",
                     SERVICE,
                     agent_access_core::CONNECTION_CREDENTIAL_NAME,
                     agent_access_core::CredentialManagementPurpose::Administrative,
                 )
+                .await
                 .unwrap();
             assert!(
                 original_store
                     .list_credentials(Some("alice"))
-                    .unwrap()
-                    .iter()
-                    .any(|credential| credential.service == SERVICE)
-            );
-            assert!(
-                replacement_store
-                    .list_credentials(Some("alice"))
+                    .await
                     .unwrap()
                     .is_empty()
             );
         }
         fixture.broker.reload_config(&config).await;
         assert_eq!(fixture.detail().await["catalogRevision"], before_catalog);
-        assert_eq!(
-            fixture.broker.runtime().managed_store().unwrap().path(),
-            replacement_path
-        );
+        drop(original);
         let response = waiting.release().await;
         let expected_reason = if revoke_token {
             "gateway_auth_invalid"
         } else {
-            "service_action_denied"
+            // The catalog and deployment are unchanged. The selected
+            // personal credential failed its own material fence.
+            "credential_invalid"
         };
         assert_eq!(
             response.status(),
@@ -358,7 +364,7 @@ async fn openapi_gateway_database_switch_rejects_original_token_and_personal_mat
         response.bytes().await.unwrap();
         assert!(
             upstream.api_requests().is_empty(),
-            "prepared request used the retained old database"
+            "prepared request used revoked authorization"
         );
         let terminal = fixture.terminal("database-switch-before-send").await;
         assert_eq!(terminal["reasonCode"], expected_reason);
@@ -388,9 +394,8 @@ async fn openapi_gateway_database_switch_rejects_original_token_and_personal_mat
         response.bytes().await.unwrap();
         assert!(
             upstream.api_requests().is_empty(),
-            "missing personal material must not fall back to the copied shared slot"
+            "missing personal material must not fall back to the shared slot"
         );
-        drop(replacement_runtime);
         drop(original_runtime);
         fixture.stop().await;
     }
@@ -415,8 +420,8 @@ async fn openapi_gateway_same_store_reload_is_allowed_before_identity_recheck_bu
         let current = fixture.broker.state().current();
         assert!(!Arc::ptr_eq(&original, &current));
         assert_eq!(
-            original.runtime.managed_store().unwrap().path(),
-            current.runtime.managed_store().unwrap().path()
+            original.runtime.managed_store().unwrap().term().id(),
+            current.runtime.managed_store().unwrap().term().id()
         );
         assert_eq!(
             current.runtime.config().mcp.session_idle_timeout_ms,

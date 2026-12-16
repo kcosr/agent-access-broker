@@ -45,6 +45,7 @@ async fn identity_resolver(limits: LimitsConfig) -> Resolver {
             IDENTITY_TOKEN,
             runtime.credential_key_ring().unwrap(),
         )
+        .await
         .unwrap();
     resolver
 }
@@ -169,6 +170,7 @@ async fn shared_identity_token_fixtures_match_the_route() {
         resolver
             .store
             .principal_account_username("alice")
+            .await
             .unwrap()
             .name
             .unwrap()
@@ -264,10 +266,16 @@ async fn stored_identity_tokens_ignore_the_unknown_rate_including_every_inactive
             true
         );
     }
-    let version = resolver.store.identity_access("alice").unwrap().version;
+    let version = resolver
+        .store
+        .identity_access("alice")
+        .await
+        .unwrap()
+        .version;
     resolver
         .store
         .set_identity_access_paused("alice", true, version, "admin")
+        .await
         .unwrap();
     for n in 0..3 {
         let (status, bytes) = resolver
@@ -282,6 +290,7 @@ async fn stored_identity_tokens_ignore_the_unknown_rate_including_every_inactive
     resolver
         .store
         .set_principal_enabled("alice", false)
+        .await
         .unwrap();
     let (status, bytes) = resolver
         .resolve_raw("identity-stored-disabled", request_body())
@@ -291,11 +300,21 @@ async fn stored_identity_tokens_ignore_the_unknown_rate_including_every_inactive
         serde_json::from_slice::<Value>(&bytes).unwrap(),
         fixture_json("answer.identity-token.inactive.principal-disabled.json")
     );
-    resolver.store.set_principal_enabled("alice", true).unwrap();
-    let version = resolver.store.identity_access("alice").unwrap().version;
+    resolver
+        .store
+        .set_principal_enabled("alice", true)
+        .await
+        .unwrap();
+    let version = resolver
+        .store
+        .identity_access("alice")
+        .await
+        .unwrap()
+        .version;
     resolver
         .store
         .set_identity_access_paused("alice", false, version, "admin")
+        .await
         .unwrap();
     resolver
         .store
@@ -304,12 +323,14 @@ async fn stored_identity_tokens_ignore_the_unknown_rate_including_every_inactive
             &agent_access_core::AccountUsernameSetting::ManualNone,
             "admin",
         )
+        .await
         .unwrap()
         .unwrap();
     assert_stored_inactive(&resolver, "no_account_username").await;
     resolver
         .store
         .set_account_username("alice", "alice", "admin")
+        .await
         .unwrap()
         .unwrap();
 
@@ -347,11 +368,20 @@ async fn stored_identity_tokens_ignore_the_unknown_rate_including_every_inactive
                 },
                 &contexts,
             )
+            .await
             .unwrap();
-        resolver.store.add_group("alice", &group, "admin").unwrap();
+        resolver
+            .store
+            .add_group("alice", &group, "admin")
+            .await
+            .unwrap();
     }
     assert_stored_inactive(&resolver, "group_limit_exceeded").await;
-    resolver.store.remove_group("alice", "platform").unwrap();
+    resolver
+        .store
+        .remove_group("alice", "platform")
+        .await
+        .unwrap();
     let (status, bytes) = resolver
         .resolve_raw("identity-256-groups", request_body())
         .await;
@@ -359,19 +389,31 @@ async fn stored_identity_tokens_ignore_the_unknown_rate_including_every_inactive
     assert!(bytes.len() > 16 * 1024);
     let active = serde_json::from_slice::<Value>(&bytes).unwrap();
     assert_eq!(active["groups"].as_array().unwrap().len(), 256);
-    let gate = resolver.store.identity_access("alice").unwrap();
-    let db = rusqlite::Connection::open(&resolver.fixture.store_path).unwrap();
+    let gate = resolver.store.identity_access("alice").await.unwrap();
+    let db = resolver.fixture.database.store().pg_client().await;
     db.execute(
-        "DELETE FROM principal_identity_access WHERE principal_id = ?1",
-        ["alice"],
+        "DELETE FROM principal_identity_access WHERE principal_id = $1",
+        &[&"alice"],
     )
+    .await
     .unwrap();
     assert_stored_inactive(&resolver, "identity_access_missing").await;
     db.execute(
-        "INSERT INTO principal_identity_access (principal_id, incarnation, paused, version, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![gate.principal_id, gate.incarnation, gate.paused, gate.version, gate.updated_at, gate.updated_by],
-    ).unwrap();
-    resolver.store.remove_identity_token("alice").unwrap();
+        "INSERT INTO principal_identity_access
+         (principal_id, incarnation, paused, version, updated_at, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        &[
+            &gate.principal_id,
+            &gate.incarnation,
+            &i64::from(gate.paused),
+            &gate.version,
+            &gate.updated_at,
+            &gate.updated_by,
+        ],
+    )
+    .await
+    .unwrap();
+    resolver.store.remove_identity_token("alice").await.unwrap();
     assert_eq!(
         resolver
             .resolve_raw("identity-removed-rate", request_body())
@@ -392,7 +434,11 @@ async fn broker_tools_settings_do_not_control_identity_lookup() {
     let resolver = identity_resolver(test_limits()).await;
     for enabled in [false, true] {
         for read_only in [false, true] {
-            let metadata = resolver.store.identity_token_metadata("alice").unwrap();
+            let metadata = resolver
+                .store
+                .identity_token_metadata("alice")
+                .await
+                .unwrap();
             resolver
                 .store
                 .update_identity_token_settings(
@@ -403,6 +449,7 @@ async fn broker_tools_settings_do_not_control_identity_lookup() {
                     },
                     metadata.revision,
                 )
+                .await
                 .unwrap();
             let id = format!("identity-settings-{enabled}-{read_only}");
             let (status, bytes) = resolver.resolve_raw(&id, request_body()).await;

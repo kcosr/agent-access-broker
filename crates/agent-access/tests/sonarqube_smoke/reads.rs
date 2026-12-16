@@ -589,7 +589,7 @@ async fn issue_cursor_is_bound_to_authorized_inputs_and_reauthorized_on_every_pa
 #[tokio::test]
 async fn issue_cursor_continuation_enforces_current_broker_token_resources() {
     let (fixture, [original, equivalent, narrowed]) =
-        SonarFixture::start_configured(&["issue.search"], |directory, document| {
+        SonarFixture::start_configured(&["issue.search"], async |directory, document| {
             document["policy"]["resource_groups"]
                 .as_array_mut()
                 .unwrap()
@@ -625,6 +625,7 @@ async fn issue_cursor_continuation_enforces_current_broker_token_resources() {
                     ("Narrower cursor token", scopes("projects-except-payments")),
                 ],
             )
+            .await
         })
         .await;
 

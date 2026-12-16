@@ -65,58 +65,58 @@ struct RetiredToken {
     retry_ciphertext: Option<Vec<u8>>,
 }
 
-fn retired_tokens(apps: &Apps, grant_id: &str) -> Vec<RetiredToken> {
-    let conn = store_connection(apps);
-    let mut statement = conn
-        .prepare(
-            "SELECT refresh_token_hash, retired_at, retry_secret_nonce, retry_secret_ciphertext
-             FROM application_grant_retired_tokens
-             WHERE grant_id = ?1 ORDER BY refresh_token_hash",
-        )
-        .unwrap();
-    statement
-        .query_map([grant_id], |row| {
-            Ok(RetiredToken {
-                hash: row.get(0)?,
-                retired_at: row.get(1)?,
-                retry_nonce: row.get(2)?,
-                retry_ciphertext: row.get(3)?,
-            })
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+async fn retired_tokens(apps: &Apps, grant_id: &str) -> Vec<RetiredToken> {
+    let conn = store_connection(apps).await;
+    conn.query(
+        "SELECT refresh_token_hash, retired_at, retry_secret_nonce, retry_secret_ciphertext
+        FROM application_grant_retired_tokens WHERE grant_id = $1 ORDER BY refresh_token_hash",
+        &[&grant_id],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| RetiredToken {
+        hash: row.get(0),
+        retired_at: row.get(1),
+        retry_nonce: row.get(2),
+        retry_ciphertext: row.get(3),
+    })
+    .collect()
 }
 
-pub(super) fn age_retired_token(apps: &Apps, grant_id: &str, token: &str, age_seconds: i64) {
+pub(super) async fn age_retired_token(apps: &Apps, grant_id: &str, token: &str, age_seconds: i64) {
     let retired_at = chrono::Utc::now() - chrono::Duration::seconds(age_seconds);
     assert_eq!(
         store_connection(apps)
+            .await
             .execute(
-                "UPDATE application_grant_retired_tokens SET retired_at = ?3
-                 WHERE grant_id = ?1 AND refresh_token_hash = ?2",
-                params![
-                    grant_id,
-                    token_hash(apps, token),
-                    retired_at.to_rfc3339_opts(SecondsFormat::Secs, true)
-                ],
+                "UPDATE application_grant_retired_tokens SET retired_at = $3
+                 WHERE grant_id = $1 AND refresh_token_hash = $2",
+                &[
+                    &grant_id,
+                    &token_hash(apps, token),
+                    &retired_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+                ]
             )
+            .await
             .unwrap(),
         1
     );
 }
 
-fn live_tokens(apps: &Apps, grant_id: &str) -> i64 {
+async fn live_tokens(apps: &Apps, grant_id: &str) -> i64 {
     let now = chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     store_connection(apps)
-        .query_row(
+        .await
+        .query_one(
             "SELECT COUNT(*) FROM broker_tokens
-             WHERE application_grant_id = ?1 AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > ?2)",
-            params![grant_id, now],
-            |row| row.get(0),
+             WHERE application_grant_id = $1 AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > $2)",
+            &[&grant_id, &now],
         )
+        .await
         .unwrap()
+        .get(0)
 }
 
 fn reuse_records(apps: &Apps) -> Vec<Value> {
@@ -131,8 +131,8 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
     let apps = installed_apps().await;
     let first = sign_in(&apps, CLIENT_ADDRESS, Some(MCP_RESOURCE)).await;
     let sibling = sign_in(&apps, CLIENT_ADDRESS, None).await;
-    let original_grant = issued_grant(&apps, &first);
-    let sibling_grant = issued_grant(&apps, &sibling);
+    let original_grant = issued_grant(&apps, &first).await;
+    let sibling_grant = issued_grant(&apps, &sibling).await;
     let grant_id = &original_grant.id;
     let original = refresh_token(&first);
 
@@ -148,14 +148,14 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
             invalid_grant()
         );
     }
-    assert_eq!(issued_grant(&apps, &first), original_grant);
-    assert!(retired_tokens(&apps, grant_id).is_empty());
-    assert_eq!(live_tokens(&apps, grant_id), 1);
+    assert_eq!(issued_grant(&apps, &first).await, original_grant);
+    assert!(retired_tokens(&apps, grant_id).await.is_empty());
+    assert_eq!(live_tokens(&apps, grant_id).await, 1);
 
     let rotated = renew(&apps, CLIENT_ADDRESS, original).await;
     let current = refresh_token(&rotated);
     assert_rotated(original, current);
-    let after_rotation = issued_grant(&apps, &rotated);
+    let after_rotation = issued_grant(&apps, &rotated).await;
     assert_eq!(&after_rotation.id, grant_id);
     assert_eq!(
         after_rotation.refresh_handle_hash,
@@ -165,7 +165,7 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
         after_rotation.refresh_token_hash,
         token_hash(&apps, current)
     );
-    let retired = retired_tokens(&apps, grant_id);
+    let retired = retired_tokens(&apps, grant_id).await;
     assert_eq!(retired.len(), 1);
     assert_eq!(retired[0].hash, token_hash(&apps, original));
     assert!(retired[0].retry_nonce.is_some());
@@ -175,10 +175,10 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
             .windows(32)
             .any(|bytes| bytes == &refresh_bytes(current)[16..])
     );
-    assert_eq!(live_tokens(&apps, grant_id), 2);
+    assert_eq!(live_tokens(&apps, grant_id).await, 2);
 
-    age_retired_token(&apps, grant_id, original, 10);
-    let before_retry = retired_tokens(&apps, grant_id);
+    age_retired_token(&apps, grant_id, original, 10).await;
+    let before_retry = retired_tokens(&apps, grant_id).await;
     let retry = renew(&apps, CLIENT_ADDRESS, original).await;
     assert!(
         refresh_token(&retry) == current,
@@ -188,17 +188,17 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
         credential(&retry) != credential(&rotated),
         "the retry did not mint a Broker token"
     );
-    assert_eq!(retired_tokens(&apps, grant_id), before_retry);
+    assert_eq!(retired_tokens(&apps, grant_id).await, before_retry);
     assert_eq!(
-        issued_grant(&apps, &retry).refresh_token_hash,
+        issued_grant(&apps, &retry).await.refresh_token_hash,
         token_hash(&apps, current)
     );
-    assert_eq!(live_tokens(&apps, grant_id), 3);
+    assert_eq!(live_tokens(&apps, grant_id).await, 3);
 
     let second_rotation = renew(&apps, CLIENT_ADDRESS, current).await;
     assert_rotated(current, refresh_token(&second_rotation));
-    let before_superseded = issued_grant(&apps, &second_rotation);
-    let retired = retired_tokens(&apps, grant_id);
+    let before_superseded = issued_grant(&apps, &second_rotation).await;
+    let retired = retired_tokens(&apps, grant_id).await;
     assert_eq!(retired.len(), 2);
     let original_hash = token_hash(&apps, original);
     let previous_hash = token_hash(&apps, current);
@@ -212,16 +212,20 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
         refresh(&apps, CLIENT_ADDRESS, original, &[]).await,
         invalid_grant()
     );
-    assert_eq!(issued_grant(&apps, &second_rotation), before_superseded);
-    assert_eq!(retired_tokens(&apps, grant_id), retired);
-    assert_eq!(live_tokens(&apps, grant_id), 4);
+    assert_eq!(
+        issued_grant(&apps, &second_rotation).await,
+        before_superseded
+    );
+    assert_eq!(retired_tokens(&apps, grant_id).await, retired);
+    assert_eq!(live_tokens(&apps, grant_id).await, 4);
     assert!(reuse_records(&apps).is_empty());
 
-    age_retired_token(&apps, grant_id, original, 61);
+    age_retired_token(&apps, grant_id, original, 61).await;
     let third_rotation = renew(&apps, CLIENT_ADDRESS, refresh_token(&second_rotation)).await;
-    assert_eq!(live_tokens(&apps, grant_id), 5);
+    assert_eq!(live_tokens(&apps, grant_id).await, 5);
     assert!(
         retired_tokens(&apps, grant_id)
+            .await
             .iter()
             .all(|row| row.hash != original_hash),
         "the expired hash must leave retirement storage"
@@ -248,11 +252,11 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
         invalid_grant()
     );
     assert_eq!(
-        application_grant_ids(&apps, ASSISTANT),
+        application_grant_ids(&apps, ASSISTANT).await,
         BTreeSet::from([sibling_grant.id])
     );
-    assert!(retired_tokens(&apps, grant_id).is_empty());
-    assert_eq!(live_tokens(&apps, grant_id), 0);
+    assert!(retired_tokens(&apps, grant_id).await.is_empty());
+    assert_eq!(live_tokens(&apps, grant_id).await, 0);
     let reuse = reuse_records(&apps);
     assert_eq!(reuse.len(), 1);
     assert_eq!(reuse[0]["grantId"], grant_id.as_str());
@@ -270,7 +274,7 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
 async fn concurrent_installed_refreshes_return_one_current_refresh_token() {
     let apps = installed_apps().await;
     let first = sign_in(&apps, EDITOR, None).await;
-    let grant = issued_grant(&apps, &first);
+    let grant = issued_grant(&apps, &first).await;
     let original = refresh_token(&first);
     let (left, right) = tokio::join!(
         renew(&apps, EDITOR, original),
@@ -286,21 +290,24 @@ async fn concurrent_installed_refreshes_return_one_current_refresh_token() {
         credential(&left) != credential(&right),
         "each reply must mint its own Broker token"
     );
-    assert_eq!(issued_grant(&apps, &left), issued_grant(&apps, &right));
     assert_eq!(
-        issued_grant(&apps, &left).refresh_token_hash,
+        issued_grant(&apps, &left).await,
+        issued_grant(&apps, &right).await
+    );
+    assert_eq!(
+        issued_grant(&apps, &left).await.refresh_token_hash,
         token_hash(&apps, current)
     );
-    assert_eq!(retired_tokens(&apps, &grant.id).len(), 1);
-    assert_eq!(live_tokens(&apps, &grant.id), 3);
+    assert_eq!(retired_tokens(&apps, &grant.id).await.len(), 1);
+    assert_eq!(live_tokens(&apps, &grant.id).await, 3);
     assert_eq!(
-        application_grant_ids(&apps, EDITOR),
+        application_grant_ids(&apps, EDITOR).await,
         BTreeSet::from([grant.id.clone()])
     );
     assert!(reuse_records(&apps).is_empty());
-    age_retired_token(&apps, &grant.id, original, 61);
+    age_retired_token(&apps, &grant.id, original, 61).await;
     assert_eq!(refresh(&apps, EDITOR, original, &[]).await, invalid_grant());
-    assert!(application_grant_ids(&apps, EDITOR).is_empty());
+    assert!(application_grant_ids(&apps, EDITOR).await.is_empty());
     let reuse = reuse_records(&apps);
     assert_eq!(reuse.len(), 1);
     assert_eq!(reuse[0]["grantId"], grant.id);
@@ -313,7 +320,7 @@ async fn installed_refresh_accepts_scope_and_local_mcp_resources_without_retarge
     let original_resource = "https://broker.example.test/mcp/fake";
     let first = sign_in(&apps, CLIENT_ADDRESS, Some(original_resource)).await;
     let original = refresh_token(&first);
-    let grant = issued_grant(&apps, &first);
+    let grant = issued_grant(&apps, &first).await;
     let (status, _, body) = apps
         .form(
             TOKEN_PATH,
@@ -343,9 +350,9 @@ async fn installed_refresh_accepts_scope_and_local_mcp_resources_without_retarge
             (StatusCode::BAD_REQUEST, json!({"error": "invalid_target"}))
         );
     }
-    assert_eq!(issued_grant(&apps, &first), grant);
-    assert!(retired_tokens(&apps, &grant.id).is_empty());
-    assert_eq!(live_tokens(&apps, &grant.id), 1);
+    assert_eq!(issued_grant(&apps, &first).await, grant);
+    assert!(retired_tokens(&apps, &grant.id).await.is_empty());
+    assert_eq!(live_tokens(&apps, &grant.id).await, 1);
 
     let (status, renewed) = refresh(
         &apps,
@@ -366,7 +373,7 @@ async fn installed_refresh_accepts_scope_and_local_mcp_resources_without_retarge
     assert_eq!(renewed["token_type"], "Bearer");
     assert_eq!(renewed["expires_in"], 28800);
     assert_rotated(original, refresh_token(&renewed));
-    let renewed_grant = issued_grant(&apps, &renewed);
+    let renewed_grant = issued_grant(&apps, &renewed).await;
     assert_eq!(renewed_grant.id, grant.id);
     assert_eq!(renewed_grant.client_id.as_deref(), Some(CLIENT_ADDRESS));
     assert_eq!(renewed_grant.resource.as_deref(), Some(original_resource));
@@ -378,7 +385,7 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
     let apps = installed_apps().await;
     let first = sign_in(&apps, CLIENT_ADDRESS, None).await;
     let original = refresh_token(&first);
-    let grant = issued_grant(&apps, &first);
+    let grant = issued_grant(&apps, &first).await;
     let audit = Connection::open(&apps.fixture.audit_path).unwrap();
     let traces = install_trace_capture().start();
 
@@ -399,9 +406,9 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
             json!({"error": "server_error"})
         )
     );
-    assert_eq!(issued_grant(&apps, &first), grant);
-    assert_eq!(live_tokens(&apps, &grant.id), 1);
-    assert!(retired_tokens(&apps, &grant.id).is_empty());
+    assert_eq!(issued_grant(&apps, &first).await, grant);
+    assert_eq!(live_tokens(&apps, &grant.id).await, 1);
+    assert!(retired_tokens(&apps, &grant.id).await.is_empty());
     audit
         .execute_batch("DROP TRIGGER fail_refresh_attempt")
         .unwrap();
@@ -409,7 +416,7 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
     let rotated = traces.run(renew(&apps, CLIENT_ADDRESS, original)).await;
     let current = refresh_token(&rotated);
     assert_rotated(original, current);
-    let before = issued_grant(&apps, &rotated);
+    let before = issued_grant(&apps, &rotated).await;
 
     audit
         .execute_batch(
@@ -428,10 +435,10 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
             json!({"error": "server_error"})
         )
     );
-    let committed = issued_grant(&apps, &rotated);
+    let committed = issued_grant(&apps, &rotated).await;
     assert_ne!(committed.refresh_token_hash, before.refresh_token_hash);
-    assert_eq!(live_tokens(&apps, &grant.id), 3);
-    let retired = retired_tokens(&apps, &grant.id);
+    assert_eq!(live_tokens(&apps, &grant.id).await, 3);
+    let retired = retired_tokens(&apps, &grant.id).await;
     assert!(retired.iter().any(|row| {
         row.hash == before.refresh_token_hash
             && row.retry_nonce.is_some()
@@ -447,8 +454,8 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
         token_hash(&apps, refresh_token(&retried)),
         committed.refresh_token_hash
     );
-    assert_eq!(retired_tokens(&apps, &grant.id), retired);
-    assert_eq!(live_tokens(&apps, &grant.id), 4);
+    assert_eq!(retired_tokens(&apps, &grant.id).await, retired);
+    assert_eq!(live_tokens(&apps, &grant.id).await, 4);
     // Required audit appends can succeed before the writer's health probe
     // clears an earlier failure. Invocation also requires writer health.
     let snapshot = apps.fixture.state.current();
@@ -499,10 +506,10 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
 async fn reuse_commits_grant_revocation_and_logs_an_error_when_its_audit_append_fails() {
     let apps = installed_apps().await;
     let first = sign_in(&apps, EDITOR, None).await;
-    let grant = issued_grant(&apps, &first);
+    let grant = issued_grant(&apps, &first).await;
     let original = refresh_token(&first);
     let renewed = renew(&apps, EDITOR, original).await;
-    age_retired_token(&apps, &grant.id, original, 61);
+    age_retired_token(&apps, &grant.id, original, 61).await;
 
     let audit = Connection::open(&apps.fixture.audit_path).unwrap();
     audit.execute_batch(
@@ -516,8 +523,8 @@ async fn reuse_commits_grant_revocation_and_logs_an_error_when_its_audit_append_
         traces.run(refresh(&apps, EDITOR, original, &[])).await,
         invalid_grant()
     );
-    assert!(application_grant_ids(&apps, EDITOR).is_empty());
-    assert_eq!(live_tokens(&apps, &grant.id), 0);
+    assert!(application_grant_ids(&apps, EDITOR).await.is_empty());
+    assert_eq!(live_tokens(&apps, &grant.id).await, 0);
     assert!(reuse_records(&apps).is_empty());
 
     let captured = traces.take_events();
@@ -547,7 +554,7 @@ async fn refresh_reuse_ends_a_grant_even_when_its_access_principal_or_registrati
     for disabled in ["access", "principal", "registration"] {
         let apps = installed_apps().await;
         let first = sign_in(&apps, EDITOR, None).await;
-        let grant = issued_grant(&apps, &first);
+        let grant = issued_grant(&apps, &first).await;
         let current = refresh_token(&first);
         match disabled {
             "access" => {
@@ -572,6 +579,7 @@ async fn refresh_reuse_ends_a_grant_even_when_its_access_principal_or_registrati
                         email: None,
                         status: Some("disabled".into()),
                     })
+                    .await
                     .unwrap();
             }
             "registration" => {
@@ -587,7 +595,7 @@ async fn refresh_reuse_ends_a_grant_even_when_its_access_principal_or_registrati
             invalid_grant(),
             "{disabled}"
         );
-        assert_eq!(issued_grant(&apps, &first), grant);
+        assert_eq!(issued_grant(&apps, &first).await, grant);
         assert!(reuse_records(&apps).is_empty());
 
         let reused = changed_token(current, 16);
@@ -597,10 +605,10 @@ async fn refresh_reuse_ends_a_grant_even_when_its_access_principal_or_registrati
             "{disabled}"
         );
         assert!(
-            application_grant_ids(&apps, EDITOR).is_empty(),
+            application_grant_ids(&apps, EDITOR).await.is_empty(),
             "{disabled}"
         );
-        assert_eq!(live_tokens(&apps, &grant.id), 0);
+        assert_eq!(live_tokens(&apps, &grant.id).await, 0);
         let reuse = reuse_records(&apps);
         assert_eq!(reuse.len(), 1, "{disabled}");
         assert_eq!(reuse[0]["grantId"], grant.id);
@@ -612,18 +620,22 @@ async fn refresh_reuse_ends_a_grant_even_when_its_access_principal_or_registrati
 async fn the_seventeenth_live_broker_token_ends_only_its_grants_oldest_token() {
     let apps = installed_apps().await;
     let sibling = sign_in(&apps, EDITOR, None).await;
-    let sibling_grant = issued_grant(&apps, &sibling);
+    let sibling_grant = issued_grant(&apps, &sibling).await;
     let oldest = sign_in(&apps, EDITOR, None).await;
-    let grant = issued_grant(&apps, &oldest);
+    let grant = issued_grant(&apps, &oldest).await;
     // Make both ages distinct from any subsequent issue and from each other,
     // even when every real exchange occurs within one clock tick.
-    let conn = store_connection(&apps);
+    let conn = store_connection(&apps).await;
     for (token, days_ago) in [(&oldest, 1), (&sibling, 2)] {
         assert_eq!(
             conn.execute(
-                "UPDATE broker_tokens SET created_at = ?2 WHERE token_hash = ?1",
-                params![token_hash(&apps, credential(token)), utc_seconds(days_ago)],
+                "UPDATE broker_tokens SET created_at = $2 WHERE token_hash = $1",
+                &[
+                    &token_hash(&apps, credential(token)),
+                    &utc_seconds(days_ago)
+                ]
             )
+            .await
             .unwrap(),
             1
         );
@@ -634,12 +646,12 @@ async fn the_seventeenth_live_broker_token_ends_only_its_grants_oldest_token() {
         let minted = renew(&apps, EDITOR, &current).await;
         current = refresh_token(&minted).to_owned();
     }
-    assert_eq!(live_tokens(&apps, &grant.id), 16);
-    assert_eq!(live_tokens(&apps, &sibling_grant.id), 1);
+    assert_eq!(live_tokens(&apps, &grant.id).await, 16);
+    assert_eq!(live_tokens(&apps, &sibling_grant.id).await, 1);
     assert_eq!(apps.invoke(credential(&oldest)).await, StatusCode::OK);
 
     let minted = renew(&apps, EDITOR, &current).await;
-    assert_eq!(live_tokens(&apps, &grant.id), 16);
+    assert_eq!(live_tokens(&apps, &grant.id).await, 16);
     assert_eq!(app_access_live_tokens(&apps, EDITOR).await, 17);
     assert_eq!(
         apps.invoke(credential(&oldest)).await,
@@ -648,7 +660,7 @@ async fn the_seventeenth_live_broker_token_ends_only_its_grants_oldest_token() {
     assert_eq!(apps.invoke(credential(&sibling)).await, StatusCode::OK);
     assert_eq!(apps.invoke(credential(&minted)).await, StatusCode::OK);
     assert_eq!(
-        application_grant_ids(&apps, EDITOR),
+        application_grant_ids(&apps, EDITOR).await,
         BTreeSet::from([grant.id.clone(), sibling_grant.id])
     );
     let issues: Vec<_> = application_audit(&apps, "applications.token.issued")
@@ -693,9 +705,9 @@ async fn revoke(apps: &Apps, client_id: &str, token: &str) {
 async fn changing_the_registered_client_address_or_type_strands_its_refresh_tokens() {
     let apps = installed_apps().await;
     let addressed = sign_in(&apps, CLIENT_ADDRESS, None).await;
-    let addressed_grant = issued_grant(&apps, &addressed);
+    let addressed_grant = issued_grant(&apps, &addressed).await;
     let by_id = sign_in(&apps, EDITOR, None).await;
-    let by_id_grant = issued_grant(&apps, &by_id);
+    let by_id_grant = issued_grant(&apps, &by_id).await;
 
     const NEW_ADDRESS: &str = "https://assistant.example/oauth/replacement.json";
     const EDITOR_SECRET: &str = "example-editor-client-secret-0123456789";
@@ -740,8 +752,8 @@ async fn changing_the_registered_client_address_or_type_strands_its_refresh_toke
         )
         .await;
     assert_eq!((status, body), invalid_grant());
-    assert_eq!(issued_grant(&apps, &addressed), addressed_grant);
-    assert_eq!(issued_grant(&apps, &by_id), by_id_grant);
+    assert_eq!(issued_grant(&apps, &addressed).await, addressed_grant);
+    assert_eq!(issued_grant(&apps, &by_id).await, by_id_grant);
     assert!(reuse_records(&apps).is_empty());
     assert!(application_audit(&apps, "applications.token.revoked").is_empty());
     let replacement = sign_in(&apps, NEW_ADDRESS, None).await;
@@ -753,26 +765,28 @@ async fn changing_the_registered_client_address_or_type_strands_its_refresh_toke
 async fn installed_revocation_ends_only_the_owned_grant_or_broker_token() {
     let apps = installed_apps().await;
     let older = sign_in(&apps, CLIENT_ADDRESS, None).await;
-    let older_grant = issued_grant(&apps, &older);
+    let older_grant = issued_grant(&apps, &older).await;
     let newer = sign_in(&apps, CLIENT_ADDRESS, Some(MCP_RESOURCE)).await;
-    let newer_grant = issued_grant(&apps, &newer);
+    let newer_grant = issued_grant(&apps, &newer).await;
     let refresh_older = refresh_token(&older);
     let refresh_newer = refresh_token(&newer);
     let older_current = renew(&apps, CLIENT_ADDRESS, refresh_older).await;
     let editor = sign_in(&apps, EDITOR, None).await;
     let different_address = sign_in(&apps, CLIENT_ADDRESS, None).await;
-    let different_grant = issued_grant(&apps, &different_address);
+    let different_grant = issued_grant(&apps, &different_address).await;
     // Model a grant issued to another address under the same application ID.
     // Leave its credential live so an erroneous revoke would be observable.
     assert_eq!(
         store_connection(&apps)
+            .await
             .execute(
-                "UPDATE application_grants SET client_id = ?2 WHERE grant_id = ?1",
-                params![
-                    different_grant.id,
-                    "https://former.example/oauth/client.json"
-                ],
+                "UPDATE application_grants SET client_id = $2 WHERE grant_id = $1",
+                &[
+                    &different_grant.id,
+                    &"https://former.example/oauth/client.json"
+                ]
             )
+            .await
             .unwrap(),
         1
     );
@@ -804,19 +818,21 @@ async fn installed_revocation_ends_only_the_owned_grant_or_broker_token() {
         apps.invoke(credential(&older_current)).await,
         StatusCode::OK
     );
-    assert_eq!(live_tokens(&apps, &older_grant.id), 1);
+    assert_eq!(live_tokens(&apps, &older_grant.id).await, 1);
     let renewed = renew(&apps, CLIENT_ADDRESS, refresh_token(&older_current)).await;
-    assert_eq!(live_tokens(&apps, &older_grant.id), 2);
+    assert_eq!(live_tokens(&apps, &older_grant.id).await, 2);
 
     // Even after the old hash has left retention, the refresh token's handle
     // lets the owning client revoke its grant.
     assert_eq!(
         store_connection(&apps)
+            .await
             .execute(
                 "DELETE FROM application_grant_retired_tokens
-                 WHERE grant_id = ?1 AND refresh_token_hash = ?2",
-                params![older_grant.id, token_hash(&apps, refresh_older)],
+                 WHERE grant_id = $1 AND refresh_token_hash = $2",
+                &[&older_grant.id, &token_hash(&apps, refresh_older)]
             )
+            .await
             .unwrap(),
         1
     );
@@ -846,7 +862,7 @@ async fn installed_revocation_ends_only_the_owned_grant_or_broker_token() {
         StatusCode::OK
     );
     assert_eq!(
-        application_grant_ids(&apps, ASSISTANT),
+        application_grant_ids(&apps, ASSISTANT).await,
         BTreeSet::from([different_grant.id])
     );
 

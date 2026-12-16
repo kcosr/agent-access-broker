@@ -12,7 +12,7 @@ mod oauth;
 
 pub use access::{
     AtlassianAccessError, AtlassianCredential, AtlassianDownloadError, AtlassianWriteVerification,
-    PresentedAccess, is_delegated_access_failure,
+    PresentedAccess, first_write_access_failure, is_delegated_access_failure, is_transfer_refusal,
 };
 pub use oauth::{ATLASSIAN_OAUTH_AUDIENCE, ATLASSIAN_OAUTH_DIALECT};
 
@@ -1618,7 +1618,7 @@ mod tests {
             async fn revalidate(&self) -> Result<(), ProviderError> {
                 Ok(())
             }
-            fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+            async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
                 Ok(())
             }
             async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {

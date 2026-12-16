@@ -10,7 +10,13 @@ let server: Server;
 let baseUrl: string;
 const envelope = (result: unknown) => ({ ok: true, result });
 const principal = (id = "target") => ({ principalId: id, kind: "user", role: "user", selfServiceEnabled: true, displayName: id, groups: [], status: "active", createdAt: "2026-09-29T00:00:00Z", updatedAt: "2026-09-29T00:00:00Z", createdBy: "admin", signInMethods: { localPassword: "active", microsoft: "absent" }, agentTokenIssuance: { mode: "inherit", allowedExecutionContexts: [] }, agentTokenIssuancePolicy: { source: "default", contexts: [] }, groupMemberships: [], policyReferenceSections: [], activePolicyGroupSubjects: [] });
-const config = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: "2026-09-29T00:00:00Z", configHash: "fixture" };
+const config = {
+  identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: "2026-09-29T00:00:00Z", configHash: "fixture",
+  ownership: {
+    role: "serving", generation: 19, approvedConfigurationRevision: 8, appliedConfigurationRevision: 8,
+    keySetRevision: 5, admissionRevision: 14, lastRenewalAgeMs: 300, reconciliation: "complete"
+  }
+};
 const catalog = { services: [{ service: "jira", displayName: "Jira", surface: "http", actions: [{ action: "read", description: "Read", readOnly: true, requiredScopeTypes: [], credentialModes: ["service"] }], resourceScopes: {}, configuredCredentialModes: ["service"] }], subjects: { users: [], groups: [], anonymous: false }, resources: [], resourceGroups: [], executionContexts: { allowedValues: ["default"], defaultContext: "default" } };
 const options = { policyGeneration: 1, agentTokenIssuancePolicy: { source: "user", contexts: [{ executionContext: "default", mode: "write_capable", groupIds: [] }] }, executionContexts: ["default"], services: [], resources: [], resourceGroups: [] };
 const grant = { grantRef: "managed-read", grantId: "managed-read", writable: true, version: 1, subjects: ["user:target"], service: "jira", actions: ["read"], credentialMode: "service", executionContexts: ["default"], status: "active", resources: { resourceIds: [], resourceGroupIds: [] } };
@@ -120,6 +126,9 @@ test("Auditor inspects managed grants, principals, tokens and system without adm
   for (const name of ["Issue token", "Issue setup token", "Issue admin token"]) await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/admin/system`);
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toBeVisible();
+  await expect(page.getByText("PostgreSQL ownership", { exact: true })).toBeVisible();
+  await expect(page.getByText("300 ms before refresh", { exact: true })).toBeVisible();
+  await expect(page.getByText("Complete", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Reload config", exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/tokens`);
   await expect(page.getByRole("button", { name: "Issue token", exact: true }).first()).toBeEnabled();
@@ -531,6 +540,24 @@ test("the identity token is the first, undeletable access path and its toggles s
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   expect(await paths.evaluate((table) => table.parentElement!.scrollWidth <= table.parentElement!.clientWidth + 1)).toBe(true);
   expect(errors).toEqual([]);
+});
+
+test("System distinguishes the owner lease from a static runtime", async ({ page }) => {
+  await fixture(page, "admin", false);
+  let managed = true;
+  await page.route("**/v1/admin/config/status", (route) => route.fulfill({
+    json: envelope({
+      ...config,
+      ownership: managed ? { ...config.ownership, reconciliation: "pending" } : null
+    })
+  }));
+  await page.goto(`${baseUrl}/ui/admin/system`);
+  await expect(page.getByText("Pending", { exact: true })).toBeVisible();
+  await expect(page.getByText("19", { exact: true })).toBeVisible();
+  managed = false;
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByText("PostgreSQL ownership", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Runtime", { exact: true })).toBeVisible();
 });
 
 test("authorization denial refreshes the session and closes stale mutation dialogs without replay", async ({ page }) => {

@@ -2132,6 +2132,7 @@ struct Lease {
     version: std::sync::atomic::AtomicUsize,
     recoveries: std::sync::atomic::AtomicUsize,
     rejected: std::sync::Mutex<Vec<String>>,
+    rejection_failure: Option<ProviderError>,
 }
 #[async_trait]
 impl DelegatedLease for Lease {
@@ -2151,8 +2152,12 @@ impl DelegatedLease for Lease {
     async fn revalidate(&self) -> Result<(), ProviderError> {
         Ok(())
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.rejected.lock().unwrap().push(version.to_string());
+        if let Some(failure) = &self.rejection_failure {
+            tokio::task::yield_now().await;
+            return Err(failure.clone());
+        }
         Ok(())
     }
     async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
@@ -2185,6 +2190,7 @@ async fn one_candidate_page_allows_one_401_replay_and_smallest_budget_covers_ren
         version: std::sync::atomic::AtomicUsize::new(1),
         recoveries: std::sync::atomic::AtomicUsize::new(0),
         rejected: std::sync::Mutex::new(Vec::new()),
+        rejection_failure: None,
     });
     Mock::given(path("/api/v4/projects/old%2Frepo"))
         .and(header("authorization", "Bearer oauth-1"))
@@ -2249,6 +2255,7 @@ async fn collection_replay_consumes_one_page_slot_and_repeated_401_cannot_recove
             version: std::sync::atomic::AtomicUsize::new(1),
             recoveries: std::sync::atomic::AtomicUsize::new(0),
             rejected: std::sync::Mutex::new(Vec::new()),
+            rejection_failure: None,
         });
         Mock::given(path("/api/v4/search"))
             .and(header("authorization", "Bearer oauth-1"))
@@ -2299,6 +2306,39 @@ async fn collection_replay_consumes_one_page_slot_and_repeated_401_cannot_recove
 }
 
 #[tokio::test]
+async fn search_rejection_failure_stops_recovery_and_replay() {
+    let server = MockServer::start().await;
+    let failure = agent_access_provider::host::port_failure(
+        agent_access_provider::host::HostPort::DelegatedLease,
+        ProviderError::error(ReasonCode::ConcurrencyLimited, "oauth_refresh_busy"),
+    );
+    let lease = Arc::new(Lease {
+        target: server.uri(),
+        version: std::sync::atomic::AtomicUsize::new(1),
+        recoveries: std::sync::atomic::AtomicUsize::new(0),
+        rejected: std::sync::Mutex::new(Vec::new()),
+        rejection_failure: Some(failure.clone()),
+    });
+    Mock::given(path("/api/v4/search"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = provider(config(&server))
+        .invoke_strict(delegated_request(
+            "search.issues",
+            json!({"search":"needle"}),
+            &lease,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error, failure);
+    assert_eq!(lease.recoveries.load(Ordering::Acquire), 0);
+    assert_eq!(*lease.rejected.lock().unwrap(), ["v1"]);
+}
+
+#[tokio::test]
 async fn consumed_error_body_exhaustion_prevents_authentication_replay() {
     let server = MockServer::start().await;
     let mut cfg = config(&server);
@@ -2309,6 +2349,7 @@ async fn consumed_error_body_exhaustion_prevents_authentication_replay() {
         version: std::sync::atomic::AtomicUsize::new(1),
         recoveries: std::sync::atomic::AtomicUsize::new(0),
         rejected: std::sync::Mutex::new(Vec::new()),
+        rejection_failure: None,
     });
     Mock::given(path("/api/v4/search"))
         .respond_with(ResponseTemplate::new(401).set_body_string("too much error body"))

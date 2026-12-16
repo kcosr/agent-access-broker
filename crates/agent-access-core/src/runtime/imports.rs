@@ -909,8 +909,8 @@ impl BrokerRuntime {
                     let prior = previous
                         .filter(|old| {
                             old.imported_catalog.service(name) == Some(record)
-                                && old.managed_store.as_ref().map(ManagedStore::path)
-                                    == self.managed_store.as_ref().map(ManagedStore::path)
+                                && old.managed_store.as_ref().map(|store| store.term().id())
+                                    == self.managed_store.as_ref().map(|store| store.term().id())
                                 && old
                                     .config
                                     .identity
@@ -1278,7 +1278,7 @@ pub(super) struct BuiltImportedProviders {
 
 /// Build a host-controlled adapter without contacting upstream. Call outside a
 /// managed transaction; token material resolution must not reenter its DB lock.
-pub(super) fn build_providers(
+pub(super) async fn build_providers(
     config: &BrokerConfig,
     catalog: &ImportedCatalog,
     contracts: &ImportedCredentialContracts,
@@ -1376,6 +1376,7 @@ pub(super) fn build_providers(
                                     message: "import transport contract unavailable".into(),
                                 })?,
                         )
+                        .await
                         .map_err(runtime_managed_store_error)?,
                 ),
                 None => continue,
@@ -1393,6 +1394,7 @@ pub(super) fn build_providers(
             .collect::<Vec<_>>();
         let clients = network.client_factory(ClientCaller::ImportAdapter {
             kind: adapter.kind(),
+            service: record.definition.service.clone(),
         });
         let host = agent_access_provider::host::build_context(
             network.limits(),
@@ -1555,7 +1557,7 @@ impl BrokerRuntime {
     /// A replacement is the token plaintext the store will write; its digest
     /// binds the store's write proof, and the adapter receives it only as an
     /// opaque credential.
-    pub fn prepare_imported_service_change(
+    pub async fn prepare_imported_service_change(
         &self,
         record: &ImportedServiceRecord,
         transport_override: Option<Option<String>>,
@@ -1693,7 +1695,8 @@ impl BrokerRuntime {
                                 contract
                                     .requirement(ImportedCredentialPurpose::Transport)
                                     .ok_or(ManagedStoreError::CredentialNotFound)?,
-                            )?,
+                            )
+                            .await?,
                     ),
                     None => None,
                 },
@@ -1753,6 +1756,7 @@ impl BrokerRuntime {
         }
         let clients = self.network.client_factory(ClientCaller::ImportAdapter {
             kind: adapter.kind(),
+            service: record.definition.service.clone(),
         });
         let host = agent_access_provider::host::build_context(
             self.network.limits(),
@@ -1796,44 +1800,41 @@ impl BrokerRuntime {
             .imported_catalog
             .service(service)
             .ok_or_else(import_credential_unavailable)?;
-        if !self.imported_mode_available(service, mode) {
+        if mode != "service" || !self.imported_mode_available(service, mode) {
             return Err(import_credential_unavailable());
         }
-        if mode == "per_user" {
-            return self.resolve_connection_token(service, identity).await;
-        }
-        let store = self
-            .managed_store
-            .clone()
-            .ok_or_else(import_credential_unavailable)?;
-        let ring = self
-            .credential_key_ring
-            .clone()
-            .ok_or_else(import_credential_unavailable)?;
-        let version = record
+        self.imported_service_credential(record, identity)
+            .await
+            .ok_or_else(import_credential_unavailable)?
+            .map_err(provider_error_from_managed_store)
+    }
+
+    /// Discovery and invocation use the same declared service slot. The
+    /// transport credential belongs to the compiled provider and cannot
+    /// substitute for an absent execution credential.
+    pub(super) async fn imported_service_credential(
+        &self,
+        record: &ImportedServiceRecord,
+        identity: &IdentityContext,
+    ) -> Option<Result<ExecutionCredential, ManagedStoreError>> {
+        let service = &record.definition.service;
+        let store = self.managed_store.as_ref()?;
+        let ring = self.credential_key_ring.as_ref()?;
+        record
             .slot_versions
-            .get(&ImportedCredentialPurpose::Execution)
-            .cloned()
-            .ok_or_else(import_credential_unavailable)?;
+            .get(&ImportedCredentialPurpose::Execution)?;
         let requirement = self
             .imported_credential_contracts
-            .get(service)
-            .ok_or_else(import_credential_unavailable)?
-            .requirement(ImportedCredentialPurpose::Execution)
-            .cloned()
-            .ok_or_else(import_credential_unavailable)?;
-        let service = service.to_string();
-        managed_store_blocking(move || {
-            store.resolve_imported_secret(
-                &service,
-                ImportedCredentialPurpose::Execution,
-                &version,
-                &ring,
-                &requirement,
+            .get(service)?
+            .requirement(ImportedCredentialPurpose::Execution)?;
+        Some(
+            self.select_request_credential(
+                service,
+                identity,
+                store.resolve_imported_agent_slot(&identity.principal, record, ring, requirement),
             )
-        })
-        .await
-        .map_err(provider_error_from_managed_store)
+            .await,
+        )
     }
 }
 fn import_credential_unavailable() -> ProviderError {

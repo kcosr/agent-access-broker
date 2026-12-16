@@ -556,11 +556,12 @@ async fn watcher_http_mcp_wire_cap_with_and_without_text_copy() {
         .expect(3)
         .mount(&server)
         .await;
-    let (broker, ()) = gateway::start_with(&server, &[LIST], None, |_, doc| {
+    let (broker, ()) = gateway::start_with(&server, &[LIST], None, async |_, doc| {
         doc["mcp"]
             .as_table_mut()
             .unwrap()
             .insert("max_response_bytes".into(), (64_i64 * 1024).into());
+        (None, ())
     })
     .await;
 

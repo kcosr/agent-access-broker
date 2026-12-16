@@ -60,6 +60,7 @@ async fn openapi_gateway_future_route_envelope_stays_unavailable_and_reserved_of
             .managed_store()
             .unwrap()
             .policy_grants()
+            .await
             .unwrap(),
     )
     .unwrap();
@@ -83,15 +84,20 @@ async fn openapi_gateway_future_route_envelope_stays_unavailable_and_reserved_of
     // Neither startup nor reload may fetch a source or contact this origin.
     drop(upstream);
 
-    let database = &seed.config.managed_store.as_ref().unwrap().path;
-    let connection = rusqlite::Connection::open(database).unwrap();
-    let (json, generation): (String, i64) = connection
-        .query_row(
-            "SELECT manifest_json,generation FROM imported_gateway_routes WHERE service=?1",
-            [SERVICE],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
+    let connection = agent_access_core::postgresql::test_support::test_client(
+        seed.config.postgresql.as_ref().unwrap(),
+    )
+    .await;
+    let (json, generation): (String, i64) = {
+        let row = connection
+            .query_one(
+                "SELECT manifest_json,generation FROM imported_gateway_routes WHERE service=$1",
+                &[&SERVICE],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
     let mut candidate: ImportedGatewayRouteCandidate = serde_json::from_str(&json).unwrap();
     assert_eq!(candidate.version, 1);
     assert!(generation > 0);
@@ -99,10 +105,7 @@ async fn openapi_gateway_future_route_envelope_stays_unavailable_and_reserved_of
     candidate.version = 2;
     let encoded = String::from_utf8(candidate.encoded().unwrap()).unwrap();
     let content_hash = candidate.content_hash().unwrap();
-    assert_eq!(connection.execute(
-        "UPDATE imported_gateway_routes SET manifest_json=?1,content_hash=?2 WHERE service=?3",
-        rusqlite::params![encoded, content_hash, SERVICE],
-    ).unwrap(), 1);
+    assert_eq!(connection.execute("UPDATE imported_gateway_routes SET manifest_json=$1,content_hash=$2 WHERE service=$3", &[&encoded, &content_hash, &SERVICE]).await.unwrap(), 1);
     drop(connection);
 
     let broker = TestBroker::start_with(
@@ -139,8 +142,15 @@ async fn openapi_gateway_future_route_envelope_stays_unavailable_and_reserved_of
         assert_eq!(after["service"]["actions"], before["service"]["actions"]);
         let runtime = broker.runtime();
         assert_eq!(
-            serde_json::to_value(runtime.managed_store().unwrap().policy_grants().unwrap())
-                .unwrap(),
+            serde_json::to_value(
+                runtime
+                    .managed_store()
+                    .unwrap()
+                    .policy_grants()
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
             original_grants
         );
         let routes = runtime
@@ -494,6 +504,7 @@ async fn openapi_gateway_configured_identity_headers_cannot_become_upstream_para
                     .managed_store()
                     .unwrap()
                     .policy_grants()
+                    .await
                     .unwrap(),
             )
             .unwrap();
@@ -528,6 +539,7 @@ async fn openapi_gateway_configured_identity_headers_cannot_become_upstream_para
                         .managed_store()
                         .unwrap()
                         .policy_grants()
+                        .await
                         .unwrap()
                 )
                 .unwrap(),

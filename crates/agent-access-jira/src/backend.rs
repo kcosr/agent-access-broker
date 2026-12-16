@@ -926,6 +926,8 @@ pub enum JiraBackendError {
     /// reconnect required, or an operation that already recovered), access
     /// for another site, or access Jira rejected again. Nothing was sent, or
     /// Jira's 401 applied nothing. Reported unchanged.
+    /// Also carries the host's refusal before a send on either route.
+    /// The failure origin distinguishes that refusal from a lease error.
     #[error("Jira credential could not be presented")]
     Credential(ProviderError),
     /// The selected static credential or delegated access has no route on
@@ -1044,7 +1046,10 @@ pub(crate) fn jira_backend_reason_code(error: &JiraBackendError) -> ReasonCode {
         | JiraBackendError::Protocol(_) => ReasonCode::UpstreamProtocolFailed,
         // Never the outcome of reading a response; only presenting a
         // credential reports them.
-        JiraBackendError::Credential(_) => ReasonCode::CredentialInvalid,
+        JiraBackendError::Credential(failure) => failure
+            .reason_code()
+            .standard()
+            .unwrap_or(ReasonCode::CredentialInvalid),
         JiraBackendError::Unroutable(_) => ReasonCode::CredentialNotProvisioned,
     }
 }
@@ -2927,7 +2932,9 @@ async fn send_jira_request_until(
         .map_err(jira_upstream_error)?;
         if response.status().as_u16() == 401 && presented.is_delegated() {
             complete_upstream_trace(&mut response, Some(ReasonCode::CredentialInvalid.into()));
-            credential.mark_rejected(&presented, "Jira")?;
+            before_deadline(deadline, credential.mark_rejected(&presented, "Jira"))
+                .await
+                .ok_or_else(rejected)??;
             request = before_deadline(deadline, credential.recover_rejected(replay, "Jira"))
                 .await
                 .ok_or_else(rejected)??;
@@ -2957,8 +2964,9 @@ pub(crate) async fn before_deadline<T>(
 
 pub(crate) fn jira_upstream_error(error: UpstreamError) -> JiraBackendError {
     match error {
-        // Only the SDK's own not-sent classification proves Jira never
-        // received the request; every other failure may have reached it.
+        // Keep the host's reason and origin. The current hop was refused
+        // before any bytes could reach Jira.
+        UpstreamError::Authorization(failure) => JiraBackendError::Credential(*failure),
         UpstreamError::NotSent { timed_out, .. } => JiraBackendError::NotSent { timed_out },
         UpstreamError::Timeout => JiraBackendError::NoResponse { timed_out: true },
         UpstreamError::Transport(_) => JiraBackendError::NoResponse { timed_out: false },

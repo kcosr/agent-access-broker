@@ -24,38 +24,39 @@ impl ManagedStore {
     /// Read the token of the human with exactly this OS login name. Matching,
     /// account standing and decryption share one transaction. The caller must
     /// identify the OS peer independently; headers and body input cannot do so.
-    pub fn local_identity_token(
+    pub async fn local_identity_token(
         &self,
         account_name: &str,
         ring: &CredentialKeyRing,
     ) -> Result<LocalIdentityToken, ManagedStoreError> {
         let policy = self.account_username_policy();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let principal: Option<String> = tx
-            .query_row(
-                "SELECT n.principal_id FROM account_usernames n
-             JOIN principals p ON p.principal_id = n.principal_id
-             WHERE n.account_username = ?1 COLLATE BINARY AND p.kind = 'user'",
-                [account_name],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_unavailable)?;
-        let Some(principal_id) = principal else {
-            return Ok(LocalIdentityToken::Refused {
-                principal_id: None,
-                reason: "no_matching_account",
-            });
-        };
-        let known_principal = principal_id.clone();
-        let result: Result<LocalIdentityToken, ManagedStoreError> = (|| {
+        let tx = self.begin(Class::Snapshot).await?;
+        let mut known_principal = None;
+        let result = async {
+            let principal: Option<String> = tx
+                .fetch_optional(
+                    "SELECT n.principal_id FROM account_usernames n
+                     JOIN principals p ON p.principal_id = n.principal_id
+                     WHERE n.account_username = $1 COLLATE \"C\" AND p.kind = 'user'",
+                    bind![account_name],
+                    |row| row.get(0),
+                )
+                .await?;
+            let Some(principal_id) = principal else {
+                return Ok(LocalIdentityToken::Refused {
+                    principal_id: None,
+                    reason: "no_matching_account",
+                });
+            };
+            known_principal = Some(principal_id.clone());
             match identity_resolution::identity_token_standing(
                 self.microsoft_directory,
                 &tx,
                 &policy,
                 &principal_id,
-            )? {
+            )
+            .await?
+            {
                 IdentityTokenResolution::Active(_) => {}
                 IdentityTokenResolution::Inactive { reason, .. } => {
                     return Ok(LocalIdentityToken::Refused {
@@ -68,13 +69,13 @@ impl ManagedStore {
                 }
             }
             let encrypted: Option<(String, Vec<u8>, Vec<u8>)> = tx
-                .query_row(
+                .fetch_optional(
                     "SELECT key_id, nonce, ciphertext FROM principal_identity_tokens
-             WHERE principal_id = ?1 AND fingerprint IS NOT NULL",
-                    [&principal_id],
+             WHERE principal_id = $1 AND fingerprint IS NOT NULL",
+                    bind![&principal_id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
-                .optional()
+                .await
                 .map_err(sql_unavailable)?;
             let Some((key, nonce, ciphertext)) = encrypted else {
                 return Ok(LocalIdentityToken::Refused {
@@ -89,18 +90,21 @@ impl ManagedStore {
                 &nonce,
                 &ciphertext,
             )?);
-            tx.commit().map_err(sql_unavailable)?;
             Ok(LocalIdentityToken::Found {
                 principal_id,
                 token,
             })
-        })();
-        Ok(
-            result.unwrap_or_else(|error| LocalIdentityToken::Unavailable {
-                principal_id: known_principal,
+        }
+        .await;
+        // Complete every lookup, including ordinary refusals. Preserve the
+        // person for audit if decryption or snapshot completion failed.
+        match (tx.finish(result).await, known_principal) {
+            (Err(error), Some(principal_id)) => Ok(LocalIdentityToken::Unavailable {
+                principal_id,
                 error,
             }),
-        )
+            (outcome, _) => outcome,
+        }
     }
 }
 

@@ -25,7 +25,7 @@ use agent_access_provider::{Decision, ReasonCode, ResourceScopes, is_service_nam
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, RawQuery, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE,
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -97,15 +97,17 @@ pub(crate) async fn protocol_error_contract(request: Request, next: Next) -> Res
     if !protocol || response.extensions().get::<ProtocolResponse>().is_some() {
         return response;
     }
-    let retry_after = response.headers().get(RETRY_AFTER).cloned();
     let (status, error) = match response.status().as_u16() {
         429 | 503 => (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
         500..=599 => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
         _ => (StatusCode::BAD_REQUEST, "invalid_request"),
     };
     let mut replaced = protocol_error(status, error);
-    if let Some(retry_after) = retry_after {
-        replaced.headers_mut().insert(RETRY_AFTER, retry_after);
+    *replaced.version_mut() = response.version();
+    for name in [RETRY_AFTER, CONNECTION] {
+        if let Some(value) = response.headers().get(&name) {
+            replaced.headers_mut().insert(name, value.clone());
+        }
     }
     replaced
 }
@@ -480,8 +482,10 @@ async fn authorization_response(
         resource,
     };
     match snapshot
-        .managed_store_call(move |store| {
-            store.create_application_authorization_request(&hasher, &registration, &parameters)
+        .managed_store_call(move |store| async move {
+            store
+                .create_application_authorization_request(&hasher, &registration, &parameters)
+                .await
         })
         .await
     {
@@ -1026,7 +1030,7 @@ pub(crate) async fn token(
         state,
         request,
         grant_type,
-        move |store, registration, access_key_types| {
+        move |store, registration, access_key_types| async move {
             let grant = match &presented {
                 Presented::Code {
                     code,
@@ -1049,13 +1053,15 @@ pub(crate) async fn token(
                     resource_valid: *resource_valid,
                 },
             };
-            store.mint_application_token(
-                &hasher,
-                &application_id,
-                registration,
-                access_key_types,
-                grant,
-            )
+            store
+                .mint_application_token(
+                    &hasher,
+                    &application_id,
+                    registration.as_ref(),
+                    &access_key_types,
+                    grant,
+                )
+                .await
         },
     )
     .await
@@ -1097,23 +1103,21 @@ async fn audit_mint_attempt(
 /// Owns a mint from its insertion to its completion audit, with the
 /// request's admitted capacity, independently of the response waiter. The
 /// reload fence keeps the registration `mint` receives the current one.
-pub(crate) async fn committed_application_mint<F>(
+pub(crate) async fn committed_application_mint<F, Fut>(
     state: AppState,
     request: ProtocolRequest,
     grant_type: &'static str,
     mint: F,
 ) -> Response
 where
-    F: FnOnce(
-            &ManagedStore,
-            Option<&ApplicationRegistration>,
-            &AccessKeyTypes,
-        )
-            -> Result<Result<ApplicationMint, ApplicationGrantRefused>, ManagedStoreError>
+    F: FnOnce(ManagedStore, Option<ApplicationRegistration>, AccessKeyTypes) -> Fut
+        + Send
+        + 'static,
+    Fut: Future<Output = Result<Result<ApplicationMint, ApplicationGrantRefused>, ManagedStoreError>>
         + Send
         + 'static,
 {
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let application_id = request.registration.application_id.clone();
             let public = request.registration.client_type == ApplicationClientType::Public;
@@ -1135,7 +1139,7 @@ where
             let client_id = request.registration.client_id().to_owned();
             let outcome = state
                 .reloadable
-                .token_store_call_from_snapshot(request.snapshot.clone(), move |runtime| {
+                .token_store_call_from_snapshot(request.snapshot.clone(), move |runtime| async move {
                     let store = runtime.managed_store().ok_or_else(|| {
                         ManagedStoreError::Unavailable("managed store is unavailable".into())
                     })?;
@@ -1143,7 +1147,7 @@ where
                         .applications()
                         .resolve_client_id(&client_id)
                         .map(|application| application.registration_for_client(&client_id));
-                    mint(store, registration.as_ref(), runtime.access_key_types())
+                    mint(store.clone(), registration, runtime.access_key_types().clone()).await
                 })
                 .await;
             match outcome {
@@ -1389,7 +1393,7 @@ pub(crate) async fn revoke(
         return run_application_revocation(request, async move {
             state
                 .reloadable
-                .token_store_call_from_snapshot(snapshot, move |runtime| {
+                .token_store_call_from_snapshot(snapshot, move |runtime| async move {
                     let Some(application) = runtime
                         .applications()
                         .resolve_client_id(&client_id)
@@ -1403,18 +1407,22 @@ pub(crate) async fn revoke(
                     let store = runtime.managed_store().ok_or_else(|| {
                         ManagedStoreError::Unavailable("managed store is unavailable".into())
                     })?;
-                    store.revoke_installed_application_token(
-                        &hasher,
-                        &application.registration_for_client(&client_id),
-                        &token,
-                    )
+                    store
+                        .revoke_installed_application_token(
+                            &hasher,
+                            &application.registration_for_client(&client_id),
+                            &token,
+                        )
+                        .await
                 })
                 .await
         })
         .await;
     }
-    committed_application_revocation(request, move |store| {
-        store.revoke_application_token(&hasher, &application_id, &token)
+    committed_application_revocation(request, move |store| async move {
+        store
+            .revoke_application_token(&hasher, &application_id, &token)
+            .await
     })
     .await
 }
@@ -1457,26 +1465,31 @@ pub(crate) async fn introspect(
             )
             .await;
     };
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let application_id = request.registration.application_id.clone();
             let outcome = state
                 .reloadable
-                .token_store_call_from_snapshot(request.snapshot.clone(), move |runtime| {
-                    let store = runtime.managed_store().ok_or_else(|| {
-                        ManagedStoreError::Unavailable("managed store is unavailable".into())
-                    })?;
-                    store.introspect_application_token(
-                        &hasher,
-                        &application_id,
-                        runtime
-                            .applications()
-                            .registration(&application_id)
-                            .as_ref(),
-                        runtime.access_key_types(),
-                        &token,
-                    )
-                })
+                .token_store_call_from_snapshot(
+                    request.snapshot.clone(),
+                    move |runtime| async move {
+                        let store = runtime.managed_store().ok_or_else(|| {
+                            ManagedStoreError::Unavailable("managed store is unavailable".into())
+                        })?;
+                        store
+                            .introspect_application_token(
+                                &hasher,
+                                &application_id,
+                                runtime
+                                    .applications()
+                                    .registration(&application_id)
+                                    .as_ref(),
+                                runtime.access_key_types(),
+                                &token,
+                            )
+                            .await
+                    },
+                )
                 .await;
             match outcome {
                 Ok(status) => protocol_json(StatusCode::OK, json!(status)),
@@ -1502,12 +1515,13 @@ pub(crate) async fn introspect(
 
 /// Owns a revocation from its commit to its audit, with the request's
 /// admitted capacity, independently of the response waiter.
-pub(crate) async fn committed_application_revocation<F>(
+pub(crate) async fn committed_application_revocation<F, Fut>(
     request: ProtocolRequest,
     revoke: F,
 ) -> Response
 where
-    F: FnOnce(ManagedStore) -> Result<ApplicationRevocation, ManagedStoreError> + Send + 'static,
+    F: FnOnce(ManagedStore) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<ApplicationRevocation, ManagedStoreError>> + Send + 'static,
 {
     let snapshot = request.snapshot.clone();
     run_application_revocation(
@@ -1521,7 +1535,7 @@ async fn run_application_revocation(
     request: ProtocolRequest,
     revoke: impl Future<Output = Result<ApplicationRevocation, ManagedStoreError>> + Send + 'static,
 ) -> Response {
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let application_id = request.registration.application_id.clone();
             let outcome = revoke.await;

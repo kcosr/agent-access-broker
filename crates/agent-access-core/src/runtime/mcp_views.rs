@@ -75,18 +75,20 @@ impl BrokerRuntime {
 mod tests {
     use super::*;
 
-    #[test]
-    fn builtin_only_runtime_computes_readiness_with_http_disabled() {
+    #[tokio::test]
+    async fn builtin_only_runtime_computes_readiness_with_http_disabled() {
         let config = crate::runtime::tests::base_fake_config();
         assert!(!config.mcp.enabled);
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         assert!(runtime.scoped_mcp_diagnostics("fake").ready);
         assert!(!runtime.scoped_mcp_diagnostics("unknown").ready);
         assert!(runtime.api_services_all()[0].scoped_mcp_ready);
-        let visible = runtime.api_services_for_identity(
-            &IdentityContext::anonymous(),
-            &ExecutionContext::new(DEFAULT_EXECUTION_CONTEXT).unwrap(),
-        );
+        let visible = runtime
+            .api_services_for_identity(
+                &IdentityContext::anonymous(),
+                &ExecutionContext::new(DEFAULT_EXECUTION_CONTEXT).unwrap(),
+            )
+            .await;
         assert!(visible[0].scoped_mcp_ready);
         assert!(
             visible[0]
@@ -96,12 +98,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scoped_budget_failure_does_not_reject_builtin_startup_or_aggregate_catalog() {
+    #[tokio::test]
+    async fn scoped_budget_failure_does_not_reject_builtin_startup_or_aggregate_catalog() {
         let mut config = crate::runtime::tests::base_fake_config();
         // Disabled HTTP still computes readiness with the configured bound.
         config.mcp.max_catalog_bytes = 1;
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let state = runtime.scoped_mcp_diagnostics("fake");
         assert!(!state.ready);
         assert_eq!(

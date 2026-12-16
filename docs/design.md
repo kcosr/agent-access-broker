@@ -1563,10 +1563,8 @@ After operations drain, shutdown waits within the remaining budget (at least
 100 ms) for submitted writes and their audit records before the audit store
 closes, and logs `oidc_membership_renewal_unfinished` with the login method and
 phase of each renewal still running, since one that commits afterwards has no
-audit record. Like every blocking managed-store write, each outcome write
-holds its snapshot's state locks until it returns, even when runtime shutdown
-drops the task waiting for it (see
-[Single-node deployment contract](#single-node-deployment-contract)).
+audit record. An unfinished renewal prevents the process from declaring a
+clean handoff. See [managed ownership and local state](#managed-ownership-and-local-state).
 
 ## Local identity-token operation
 
@@ -1739,9 +1737,7 @@ the raw key is never a Broker credential. See [application access](applications.
 Each runtime generation loads TOML registrations, confidential client
 secrets and the shared `[unlisted_applications]` configuration beside the
 trusted callers (`applications_config.rs`). The managed store owns sign-in state
-(`managed_store/application_access.rs`, migrations `037_application_access`,
-`041_application_access_keys`, `042_application_grants` and
-`043_application_client_ids`).
+(`managed_store/application_access.rs` and `managed_store/application_refresh.rs`).
 
 - **Pending requests.** Authorization resolves the client by registered
   address or ID, or by an unclaimed typed ID or address when unlisted
@@ -1892,7 +1888,7 @@ when it is loaded.
 
 **A separate kind of credential.** A key is `aab_ak_` followed by 43
 base64url characters. Keys live in `access_keys`
-(`managed_store/access_keys.rs`, migration `040_access_keys`), apart from
+(`managed_store/access_keys.rs`), apart from
 `broker_tokens`, with a keyed hash of the value. Only Broker-tools application
 keys additionally store a fingerprint and may be looked up through trusted
 fingerprint identity. Application mint, revocation and status share the key
@@ -2569,17 +2565,20 @@ logical versions, and an already dispatched request cannot be recalled. See
 
 ## Persistent storage model
 
-The managed store is an optional SQLite database configured by
-`managed_store.type = "sqlite"` and an absolute `managed_store.path`. It is
-opened with foreign keys enabled, a five-second busy timeout, and WAL journaling.
-`auto_migrate` defaults to `false`, requiring the current schema at startup.
-When explicitly enabled, startup may initialize an empty database or apply pending
-forward migrations to a recognized, supported migration-ledger prefix. Admission
-verifies migration identifiers, immutable checksums, and SQLite structure. Stores
-predating the supported baseline, unknown migrations, and schema drift are rejected
-without modification. Reload never creates or migrates a database. See the
-[schema model](database.md#schema-model) for supported versions and the
-[upgrade runbook](operator-guide.md#upgrade-and-rollback) for backup and rollback.
+Managed deployments use PostgreSQL. The `[managed_store]` configuration
+identifies the deployment, the approved configuration revision and key
+set. `[postgresql]` selects one writable endpoint, TLS settings and service
+credentials. A static deployment can omit managed storage entirely.
+See the [configuration reference](configuration.md#managed_store).
+
+The [offline commands](postgresql-commands.md) initialize a new deployment
+or import a stopped, consistent SQLite backup through schema 046. Both
+produce the [PostgreSQL baseline](database.md#schema-model). Startup
+checks the catalog, completed ledger, deployment ID and approved settings
+and build. Only an eligible process can claim ownership. Neither startup
+nor reload performs DDL. Restore the matching backup, binary, configuration
+and keys together when rolling back. The [upgrade procedure](operator-guide.md#upgrade-and-rollback)
+explains when a rollback would lose changes.
 
 This section summarizes the conceptual model. The table-level schema, token
 hashing, credential encryption, key readiness, rewrap, and backup model are
@@ -2745,9 +2744,9 @@ states, independently of principal disablement or source lockouts.
 Local password reset or disable revokes existing browser sessions for that
 principal and login method. The password pepper is loaded from
 `browser_auth.local_password.pepper_ref`, and the CSRF key used to derive
-per-session CSRF tokens is loaded from `browser_auth.csrf_key_ref`; neither key
-is stored in SQLite. Microsoft client and flow-encryption secrets are likewise
-loaded through secret references rather than stored in the managed database.
+per-session CSRF tokens is loaded from `browser_auth.csrf_key_ref`; both keys
+remain outside the managed database. Microsoft client and flow-encryption
+secrets also come from secret references.
 
 Lifecycle is stateful rather than append-only. Principals are disabled and
 re-enabled in place. Owners and administrators may manually pause and resume
@@ -2775,8 +2774,7 @@ resource, context, or expiry ceiling must change.
 The managed store is not the audit log. Invocation, management, and reload audit
 records are written through the audit store configured by `[audit]` (`type` and
 `path`): a standalone SQLite audit database or size-rotated JSONL files. The
-managed store has no audit or event table, and `audit.path` must not name the
-managed-store database. Audit retention applies only to the audit store, while
+managed store has no audit log. Each host owns its `audit.path`. Audit retention applies only to the audit store, while
 the managed store keeps only operational state needed for identity, token
 admission, management rights, and managed credentials.
 
@@ -3330,8 +3328,7 @@ ends, never past that deadline; graceful shutdown waits for it and forced
 shutdown cancels it. A remainder beyond those bounds,
 or a body that already failed, still closes the connection unread. Refusals
 before admission never read the body. HTTP MCP retains its independent intake admission.
-Local-password hashes run outside the managed
-SQLite mutex with two login/change jobs and one reserved administrative job per
+Local-password hashes run outside PostgreSQL transactions with two login/change jobs and one reserved administrative job per
 store, plus a fresh account/password-state check before commit.
 
 **Raw downloads.** `max_download_bytes` bounds every raw download the Broker
@@ -3399,46 +3396,70 @@ Numeric audit limits must be non-zero, and an explicit terminal queue capacity
 must be at least `limits.max_concurrent_requests` when audit is enabled. The full limits and
 audit config tables are in [docs/configuration.md](configuration.md).
 
-### Single-node deployment contract
+### Managed ownership and local state
 
-Local-state broker deployments are single-node. Rate and concurrency buckets,
-audit writes (JSONL append/rotation or the SQLite audit database's single
-writer connection), upload-spool byte accounting, and the SQLite managed store
-are local to one broker process.
+One process can serve a managed deployment. Additional processes may
+wait as warm standbys. They need the same authoritative writable PostgreSQL
+database and approved deployment settings. Each process generates a random
+holder ID at startup. Every successful claim advances the generation,
+including a claim by the previous holder after expiry. The node label is
+diagnostic. Neither site names nor a quorum of Brokers participate in this
+decision. See [availability and routing](availability.md) for the protocol,
+client impact and limitations during a partition.
 
-Before `serve` binds the public listener, the broker creates or validates
-broker-owned local state directories, derives canonical lock
-identities, and acquires non-blocking exclusive advisory locks for every
-configured managed store, the configured audit path (JSONL file or SQLite audit
-database), and the upload spool directory. Lock identity is based on canonical
-local paths, not config string spelling, and stale unlocked lock files left by
-dead processes are reused. Lock holder metadata includes the holding
-executable's assembly name and version and the node ID; lock file names never
-depend on the executable, so differently named executables still exclude each
-other on one state set. The
-offline `agent-access-broker audit verify` command takes the same audit lock,
-so it runs only while no broker owns that database.
+The supervisor renews a 30-second lease against database time. A local
+deadline closes admission conservatively. Both listeners enforce the local
+gate on existing connections too. The public listener serves liveness while
+waiting, and only a ready owner accepts routed business requests. A displaced
+process retires its runtime and can wait again on the same public listener.
+A clean stop drains tracked work before surrender. Expiry also allows a
+standby to take over when the old site cannot be reached.
 
-Two broker processes may run on the same host only when their managed-store,
-audit, and upload-spool lock sets are disjoint. Sharing any one of those
-paths fails closed at startup or reload admission. The lock files are local
-guardrails for this deployment contract, not a distributed consensus mechanism
-or an active-active clustering design.
+Managed reads and writes use bounded asynchronous transactions. Ordinary
+usage updates share a transaction-scoped advisory lock with renewal. A
+claim, release or change of authority takes the exclusive lock. After
+acquiring the lock, the transaction checks the holder, generation, lease
+and approval. No provider call holds a transaction open. Independent
+snapshot readers use repeatable read where multiple queries must agree.
+Broker records a receipt with an authority mutation so that after a lost
+commit reply it can check the outcome under the same lock. If the outcome
+of a policy or catalog publication cannot be established, the current
+runtime stops admitting work. A replacement loads the committed state
+before serving.
 
-Dynamic reload preserves the same ownership model. Candidate state locks are
-acquired before candidate runtime state is opened or probed. Unchanged lock
-targets reuse the active generation's handles; old snapshots retain their lock
-handles until in-flight requests that cloned those snapshots complete.
+The [request snapshot](availability.md#request-snapshots) is a separate
+in-memory view for agent requests. Each eligible process loads the
+revision, identities, local and Microsoft group evidence, limits and
+encrypted records in one repeatable read. Membership deadlines are checked
+when evaluating the identity and again before dispatch. An operation pins
+its caller, service, provider client, network generation and selected
+credentials. Imported operations also pin the catalog publication, including
+when MCP sends from library tasks. Each physical send checks the delegated
+access version it actually presents. The owner validates a standby view after reconciliation. Publication
+registers credential versions under the same lock as material retirement.
+A change marks its affected entries unavailable before the transaction
+commits. A canceled or uncertain commit keeps them unavailable until an
+ordered receipt read and a new publication. Other requests can still use
+clean entries. Polls and full replacements never grant or extend ownership.
 
-The host runs its blocking managed-store calls with the state locks of the
-snapshot whose store they use, held until the call returns. This covers
-token-store, policy and import mutations, management calls, local password
-sign-in and change, browser-session revocation, Microsoft sign-in flow records,
-and identity resolution, which records a broker token's last use. The blocking
-worker owns its own reference to those locks, so a request that a reload has
-left on an older snapshot keeps that snapshot's locks, and Tokio shutdown cannot
-release them by dropping the request or the task waiting for the call. No other
-process can take the state while such a write may still run.
+Before each outbound operation the host checks its authority and tracks
+the transfer through completion or cancellation. Suspension interrupts
+transfers. A request paused after its final check can still reach an
+upstream later. Transferring ownership cannot recall a dispatched request,
+terminate work inside another system or safely replay a mutation. A former
+owner with an outstanding OAuth refresh permit has only a narrow path to
+[return a rotated credential for cleanup](oauth.md). It cannot install
+that credential into a live connection.
+
+The audit store, upload spool, rate and concurrency counters, and HTTP
+MCP sessions are local to the process. Each process needs its own audit
+and spool locations. Canonical paths identify nonblocking exclusive file
+locks, even across different executable names. Lock metadata includes
+the assembly name and version and the node ID. A stale unlocked file can
+be reused. Offline `audit verify` takes the same audit lock. Reload
+acquires changed locks before opening candidate state and reuses unchanged
+ones. Operations retain their snapshot's local locks until completion,
+including when a requesting client disconnects.
 
 ## Egress proxy model
 
