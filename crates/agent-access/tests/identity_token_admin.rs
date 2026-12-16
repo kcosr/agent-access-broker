@@ -16,12 +16,17 @@ fn command(url: &str) -> Command {
     identity_command(url, "identity-token")
 }
 
-fn identity_command(url: &str, section: &str) -> Command {
+fn cli_command() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-access"));
     for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("AGENT_ACCESS_")) {
         cmd.env_remove(key);
     }
     cmd.env("AGENT_ACCESS_CONFIG", "/dev/null");
+    cmd
+}
+
+fn identity_command(url: &str, section: &str) -> Command {
+    let mut cmd = cli_command();
     cmd.args(["--url", url, "--no-token", "admin", "principals", section]);
     cmd
 }
@@ -78,6 +83,55 @@ async fn admin_identity_token_import_preserves_exact_file_and_stdin_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_token_env_preserves_bytes_and_is_separate_from_admin_login() {
+    let server = MockServer::start().await;
+    let admin = "synthetic-login-credential";
+    // A real server rejects the newline. The CLI must preserve it for validation.
+    let token = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n";
+    Mock::given(method("PUT"))
+        .and(path("/v1/admin/principals/alice/identity-token"))
+        .and(wiremock::matchers::header(
+            "Authorization",
+            format!("Bearer {admin}"),
+        ))
+        .and(body_json(json!({"token": token})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"ok":true,"result":{"configured":true}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = cli_command()
+        .env("ADMIN_TOKEN", admin)
+        .env("IMPORT_TOKEN", token)
+        .args([
+            "--url",
+            &server.uri(),
+            "--identity-header",
+            "Authorization",
+            "--identity-scheme",
+            "Bearer",
+            "--token-env",
+            "ADMIN_TOKEN",
+            "admin",
+            "principals",
+            "identity-token",
+            "set",
+            "alice",
+            "--identity-token-env",
+            "IMPORT_TOKEN",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    for value in [admin, token.trim()] {
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(value));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_identity_token_lifecycle_uses_explicit_admin_routes() {
     let server = MockServer::start().await;
     for (action, verb, suffix) in [
@@ -120,11 +174,62 @@ fn identity_token_import_requires_exactly_one_non_argv_secret_source() {
             "file",
             "--identity-token-stdin",
         ],
+        vec![
+            "set",
+            "alice",
+            "--identity-token-file",
+            "file",
+            "--identity-token-env",
+            "IMPORT_TOKEN",
+        ],
+        vec![
+            "set",
+            "alice",
+            "--identity-token-env",
+            "IMPORT_TOKEN",
+            "--identity-token-stdin",
+        ],
         vec!["set", "alice", "--token-value", "secret"],
     ] {
         let output = command("http://127.0.0.1:1").args(args).output().unwrap();
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(2));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_identity_token_env_stops_before_the_request() {
+    let server = MockServer::start().await;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    for (name, value, status) in [
+        ("IMPORT_TOKEN", None, 3),
+        ("IMPORT_TOKEN", Some(std::ffi::OsString::new()), 3),
+        ("bad-name", Some("synthetic-value".into()), 2),
+        #[cfg(unix)]
+        (
+            "IMPORT_TOKEN",
+            Some(std::ffi::OsString::from_vec(
+                b"synthetic-value\xff".to_vec(),
+            )),
+            3,
+        ),
+    ] {
+        let mut cmd = command(&server.uri());
+        cmd.args(["set", "alice", "--identity-token-env", name])
+            .env_remove(name);
+        if let Some(value) = value {
+            cmd.env(name, value);
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(status));
+        assert!(output.stderr.ends_with(b"\n"));
+        for stream in [&output.stdout, &output.stderr] {
+            let message = String::from_utf8_lossy(stream);
+            assert!(!message.contains("synthetic-value"));
+            assert!(!message.contains(name));
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

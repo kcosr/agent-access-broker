@@ -248,6 +248,7 @@ removed inventory. A configured managed store requires credential encryption.
 ```sh
 agent-access admin principals identity-token inspect alice
 agent-access admin principals identity-token set alice --identity-token-file /secure/identity-token
+agent-access admin principals identity-token set alice --identity-token-env ALICE_IDENTITY_TOKEN
 agent-access admin principals identity-token set alice --identity-token-stdin < /secure/identity-token
 agent-access admin principals identity-token reveal alice
 agent-access admin principals identity-token generate alice
@@ -256,8 +257,9 @@ agent-access admin principals identity-token update alice --read-only true --exp
 agent-access admin principals identity-token update alice --enabled false --expected-revision 4
 ```
 
-There is no literal secret argument for import. Global `--token-file` separately
-authenticates the administrator. Inventory revision advances on every set,
+Choose one import source. Set `ALICE_IDENTITY_TOKEN` to the exact token when
+using the environment option. The global `--token-file` or `--token-env`
+option authenticates the administrator separately. Inventory revision advances on every set,
 generation, removal or settings change. `update` takes at least one of
 `--enabled BOOL` and `--read-only BOOL` and the revision from the last read; a
 stale revision is a version conflict. Setting, generating, replacing and removing

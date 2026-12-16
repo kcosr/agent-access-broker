@@ -351,6 +351,11 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- `agent-access admin principals identity-token set` accepts an exact token
+  from `--identity-token-env NAME`. Both HTTPS listeners can read certificate
+  and private key file paths from [named variables](docs/configuration.md#listener-transport).
+  ([#171](https://github.com/kcosr/agent-access-broker/pull/171))
+
 - **Jira worklogs.** Grant `worklog.list` for time entries and `worklog.view`
   for individual entries and notes. With both grants, request the first page
   alongside an issue using `includeWorklogs` or `--include-worklogs`.

@@ -89,7 +89,10 @@ impl BrokerApplication {
             Command::Audit {
                 command: AuditCommand::Verify,
             } => self.verify_audit(&config_path),
-            Command::Serve(args) => self.serve(args.into_options(config_path)),
+            Command::Serve(args) => match args.into_options(config_path) {
+                Ok(options) => self.serve(options),
+                Err(error) => BrokerExit::failed(error),
+            },
         }
     }
 
@@ -376,18 +379,8 @@ struct ServeArgs {
     /// Local peer-credential socket path; overrides [local_socket].path.
     #[arg(long)]
     local_socket: Option<PathBuf>,
-    /// PEM server certificate chain for the public listener, leaf first.
-    #[arg(long, requires = "tls_private_key")]
-    tls_cert_chain: Option<PathBuf>,
-    /// PEM private key for the public listener. Requires --tls-cert-chain.
-    #[arg(long, requires = "tls_cert_chain")]
-    tls_private_key: Option<PathBuf>,
-    /// PEM server certificate chain for the gateway listener, leaf first.
-    #[arg(long, requires_all = ["gateway_listen", "gateway_tls_private_key"])]
-    gateway_tls_cert_chain: Option<PathBuf>,
-    /// PEM private key for the gateway listener.
-    #[arg(long, requires_all = ["gateway_listen", "gateway_tls_cert_chain"])]
-    gateway_tls_private_key: Option<PathBuf>,
+    #[command(flatten)]
+    tls: ListenerTlsArgs,
     #[arg(long)]
     max_http_body_hard_cap_bytes: Option<u64>,
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
@@ -402,10 +395,7 @@ impl Default for ServeArgs {
             listen: DEFAULT_LISTEN.parse().expect("default listen address"),
             gateway_listen: None,
             local_socket: None,
-            tls_cert_chain: None,
-            tls_private_key: None,
-            gateway_tls_cert_chain: None,
-            gateway_tls_private_key: None,
+            tls: ListenerTlsArgs::default(),
             max_http_body_hard_cap_bytes: None,
             reload_timeout_ms: DEFAULT_TIMEOUT_MS,
             shutdown_timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -413,32 +403,94 @@ impl Default for ServeArgs {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+struct ListenerTlsArgs {
+    /// PEM server certificate chain for the public listener, leaf first.
+    #[arg(long, group = "public_chain", requires = "public_key")]
+    tls_cert_chain: Option<PathBuf>,
+    /// Variable containing the public listener's certificate chain file path.
+    #[arg(long, group = "public_chain", requires = "public_key", value_name = "NAME", value_parser = tls_path_env_name)]
+    tls_cert_chain_path_env: Option<String>,
+    /// PEM private key file for the public listener.
+    #[arg(long, group = "public_key", requires = "public_chain")]
+    tls_private_key: Option<PathBuf>,
+    /// Variable containing the public listener's private key file path.
+    #[arg(long, group = "public_key", requires = "public_chain", value_name = "NAME", value_parser = tls_path_env_name)]
+    tls_private_key_path_env: Option<String>,
+    /// PEM server certificate chain for the gateway listener, leaf first.
+    #[arg(long, group = "gateway_chain", requires_all = ["gateway_listen", "gateway_key"])]
+    gateway_tls_cert_chain: Option<PathBuf>,
+    /// Variable containing the gateway listener's certificate chain file path.
+    #[arg(long, group = "gateway_chain", requires_all = ["gateway_listen", "gateway_key"], value_name = "NAME", value_parser = tls_path_env_name)]
+    gateway_tls_cert_chain_path_env: Option<String>,
+    /// PEM private key file for the gateway listener.
+    #[arg(long, group = "gateway_key", requires_all = ["gateway_listen", "gateway_chain"])]
+    gateway_tls_private_key: Option<PathBuf>,
+    /// Variable containing the gateway listener's private key file path.
+    #[arg(long, group = "gateway_key", requires_all = ["gateway_listen", "gateway_chain"], value_name = "NAME", value_parser = tls_path_env_name)]
+    gateway_tls_private_key_path_env: Option<String>,
+}
+
+fn tls_path_env_name(name: &str) -> Result<String, &'static str> {
+    if agent_access_provider::is_env_name(name) {
+        Ok(name.to_owned())
+    } else {
+        Err("expected a variable name matching [A-Z_][A-Z0-9_]*")
+    }
+}
+
+impl ListenerTlsArgs {
+    // Resolve only on serve. The runtime keeps the paths and reopens the files on reload.
+    fn into_files(self) -> anyhow::Result<ListenerTlsFiles> {
+        fn path(
+            direct: Option<PathBuf>,
+            variable: Option<String>,
+        ) -> anyhow::Result<Option<PathBuf>> {
+            let Some(name) = variable else {
+                return Ok(direct);
+            };
+            let value = std::env::var_os(&name)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("TLS path environment variable {name} is unset or empty")
+                })?;
+            Ok(Some(PathBuf::from(value)))
+        }
+
+        let public_chain = path(self.tls_cert_chain, self.tls_cert_chain_path_env)?;
+        let public_key = path(self.tls_private_key, self.tls_private_key_path_env)?;
+        let gateway_chain = path(
+            self.gateway_tls_cert_chain,
+            self.gateway_tls_cert_chain_path_env,
+        )?;
+        let gateway_key = path(
+            self.gateway_tls_private_key,
+            self.gateway_tls_private_key_path_env,
+        )?;
+        // Clap requires both members of each selected pair, with one source per path.
+        let identity = |(cert_chain, private_key)| TlsIdentityFiles {
+            cert_chain,
+            private_key,
+        };
+        Ok(ListenerTlsFiles {
+            public: public_chain.zip(public_key).map(identity),
+            gateway: gateway_chain.zip(gateway_key).map(identity),
+        })
+    }
+}
+
 impl ServeArgs {
-    fn into_options(self, config_path: PathBuf) -> ServeOptions {
-        ServeOptions {
+    fn into_options(self, config_path: PathBuf) -> anyhow::Result<ServeOptions> {
+        Ok(ServeOptions {
             config_path,
             listen: self.listen,
             gateway_listen: self.gateway_listen,
             local_socket: self.local_socket,
-            listener_tls_files: ListenerTlsFiles {
-                public: self.tls_cert_chain.zip(self.tls_private_key).map(
-                    |(cert_chain, private_key)| TlsIdentityFiles {
-                        cert_chain,
-                        private_key,
-                    },
-                ),
-                gateway: self
-                    .gateway_tls_cert_chain
-                    .zip(self.gateway_tls_private_key)
-                    .map(|(cert_chain, private_key)| TlsIdentityFiles {
-                        cert_chain,
-                        private_key,
-                    }),
-            },
+            listener_tls_files: self.tls.into_files()?,
             body_hard_cap: self.max_http_body_hard_cap_bytes,
             reload_timeout: Duration::from_millis(self.reload_timeout_ms),
             shutdown_timeout: Duration::from_millis(self.shutdown_timeout_ms),
-        }
+        })
     }
 }
 
@@ -555,6 +607,49 @@ default_decision = "deny"
     }
 
     #[test]
+    fn tls_path_sources_are_exclusive_and_require_their_peer() {
+        for (prefix, address) in [
+            ("--", vec![]),
+            ("--gateway-", vec!["--gateway-listen", "127.0.0.1:8788"]),
+        ] {
+            for (field, peer) in [("cert-chain", "private-key"), ("private-key", "cert-chain")] {
+                let direct = format!("{prefix}tls-{field}");
+                let from_env = format!("{direct}-path-env");
+                let other = format!("{prefix}tls-{peer}");
+                let parse = |args: &[&str]| {
+                    application().parse(
+                        ["example-broker", "serve"]
+                            .into_iter()
+                            .chain(address.iter().copied())
+                            .chain(args.iter().copied()),
+                    )
+                };
+                assert!(parse(&[&from_env, "TLS_FILE", &other, "file.pem"]).is_ok());
+                assert!(parse(&[&from_env, "TLS_FILE"]).is_err());
+                assert!(parse(&[&from_env, "invalid-name", &other, "file.pem"]).is_err());
+                assert!(
+                    parse(&[
+                        &from_env, "TLS_FILE", &direct, "same.pem", &other, "file.pem"
+                    ])
+                    .is_err()
+                );
+            }
+        }
+        assert!(
+            application()
+                .parse([
+                    "example-broker",
+                    "serve",
+                    "--gateway-tls-cert-chain-path-env",
+                    "CHAIN",
+                    "--gateway-tls-private-key-path-env",
+                    "KEY",
+                ])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn listener_tls_is_selected_independently_for_each_existing_address() {
         for public_tls in [false, true] {
             for gateway_tls in [false, true] {
@@ -585,7 +680,7 @@ default_decision = "deny"
                 let Some(Command::Serve(args)) = application().parse(args).unwrap().command else {
                     panic!("expected serve command");
                 };
-                let options = args.into_options(PathBuf::from("broker.toml"));
+                let options = args.into_options(PathBuf::from("broker.toml")).unwrap();
                 assert_eq!(options.listen, "127.0.0.1:8787".parse().unwrap());
                 assert_eq!(
                     options.gateway_listen,

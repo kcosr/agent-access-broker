@@ -430,6 +430,13 @@ path = ${JSON.stringify(join(directory, "audit.jsonl"))}
     publicTls, gatewayTls, gateway, browser, ca: material.ca };
 }
 
+function usePathVariable(value, flag, name) {
+  const index = value.args.indexOf(flag);
+  check(index >= 0, `Expected ${flag} in the TLS fixture`);
+  value.environment[name] = value.args[index + 1];
+  value.args.splice(index, 2, `${flag}-path-env`, name);
+}
+
 function launch(fixture, extraArgs = []) {
   const child = spawn(options.broker, [...fixture.args, ...extraArgs], { cwd: REPO, env: fixture.environment, stdio: ["ignore", "pipe", "pipe"] });
   const processState = { child, fixture, exited: false, result: undefined, log: "", events: [], output: "" };
@@ -627,7 +634,10 @@ async function listenerModes(material) {
   for (const [publicTls, gatewayTls] of [[false, false], [true, false], [false, true], [true, true]]) {
     const name = `public ${publicTls ? "HTTPS" : "HTTP"}, gateway ${gatewayTls ? "HTTPS" : "HTTP"}`;
     await test(name, async () => {
-      const running = await start(await fixture(material, { publicTls, gatewayTls }));
+      const value = await fixture(material, { publicTls, gatewayTls });
+      if (publicTls && !gatewayTls) usePathVariable(value, "--tls-private-key", "PUBLIC_KEY_FILE");
+      if (gatewayTls && !publicTls) usePathVariable(value, "--gateway-tls-cert-chain", "GATEWAY_CERT_FILE");
+      const running = await start(value);
       try {
         const health = await request(running.public, "/v1/healthz");
         check(health.status === 200 && health.version === "1.1", "Public listener must serve HTTP/1.1 health");
@@ -695,7 +705,12 @@ async function expectHandshakeFailure(endpoint, options, label, acceptedCodes) {
 }
 
 async function transportAndRotation(material) {
-  const running = await start(await fixture(material, { publicTls: true, gatewayTls: true }));
+  const value = await fixture(material, { publicTls: true, gatewayTls: true });
+  usePathVariable(value, "--tls-cert-chain", "PUBLIC_CERT_FILE");
+  usePathVariable(value, "--tls-private-key", "PUBLIC_KEY_FILE");
+  usePathVariable(value, "--gateway-tls-cert-chain", "GATEWAY_CERT_FILE");
+  usePathVariable(value, "--gateway-tls-private-key", "GATEWAY_KEY_FILE");
+  const running = await start(value);
   const keepalive = new https.Agent({ keepAlive: true, maxCachedSessions: 0, maxSockets: 1 });
   let retainedH2;
   try {
@@ -857,6 +872,14 @@ async function transportAndRotation(material) {
 
 async function invalidStartups(material) {
   const scenarios = [
+    ["unset TLS path variable", async (value) => {
+      usePathVariable(value, "--tls-private-key", "PUBLIC_KEY_FILE");
+      delete value.environment.PUBLIC_KEY_FILE;
+    }, "PUBLIC_KEY_FILE"],
+    ["empty TLS path variable", async (value) => {
+      usePathVariable(value, "--gateway-tls-cert-chain", "GATEWAY_CERT_FILE");
+      value.environment.GATEWAY_CERT_FILE = "";
+    }, "GATEWAY_CERT_FILE"],
     ["missing certificate", async (value) => fs.rm(value.publicFiles.cert)],
     ["missing key", async (value) => fs.rm(value.publicFiles.key)],
     ["malformed certificate", async (value) => writePrivate(value.publicFiles.cert, "not a certificate\n")],
@@ -866,12 +889,17 @@ async function invalidStartups(material) {
     ["incomplete gateway TLS flags", async (value) => { const index = value.args.indexOf("--gateway-tls-cert-chain"); value.args.splice(index, 2); }],
     ["gateway TLS without a gateway listener", async (value) => { const index = value.args.indexOf("--gateway-listen"); value.args.splice(index, 2); }],
   ];
-  for (const [name, prepare] of scenarios) {
+  for (const [name, prepare, invalidVariable] of scenarios) {
     await test(`startup rejects ${name}`, async () => {
       const value = await fixture(material, { publicTls: true, gatewayTls: true });
       await prepare(value);
       const running = launch(value);
       const result = await bounded(running.closed, START_TIMEOUT, "Invalid TLS startup");
+      if (invalidVariable) {
+        check(result.code === 1, "An unavailable TLS path must be a startup failure");
+        check(running.log.includes(`TLS path environment variable ${invalidVariable} is unset or empty`),
+          "The error must identify the unset or empty TLS path variable");
+      }
       check(result.code !== null && result.code !== 0, "Invalid TLS configuration must fail startup");
       check(!running.events.some((event) => event.event === "broker_listening"), "Invalid TLS configuration must not activate any listener");
       check(!running.log.includes("-----BEGIN PRIVATE KEY-----"), "Startup error must not expose private-key material");
