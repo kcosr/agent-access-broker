@@ -875,11 +875,11 @@ async function invalidStartups(material) {
     ["unset TLS path variable", async (value) => {
       usePathVariable(value, "--tls-private-key", "PUBLIC_KEY_FILE");
       delete value.environment.PUBLIC_KEY_FILE;
-    }],
+    }, "PUBLIC_KEY_FILE"],
     ["empty TLS path variable", async (value) => {
       usePathVariable(value, "--gateway-tls-cert-chain", "GATEWAY_CERT_FILE");
       value.environment.GATEWAY_CERT_FILE = "";
-    }],
+    }, "GATEWAY_CERT_FILE"],
     ["missing certificate", async (value) => fs.rm(value.publicFiles.cert)],
     ["missing key", async (value) => fs.rm(value.publicFiles.key)],
     ["malformed certificate", async (value) => writePrivate(value.publicFiles.cert, "not a certificate\n")],
@@ -889,12 +889,17 @@ async function invalidStartups(material) {
     ["incomplete gateway TLS flags", async (value) => { const index = value.args.indexOf("--gateway-tls-cert-chain"); value.args.splice(index, 2); }],
     ["gateway TLS without a gateway listener", async (value) => { const index = value.args.indexOf("--gateway-listen"); value.args.splice(index, 2); }],
   ];
-  for (const [name, prepare] of scenarios) {
+  for (const [name, prepare, invalidVariable] of scenarios) {
     await test(`startup rejects ${name}`, async () => {
       const value = await fixture(material, { publicTls: true, gatewayTls: true });
       await prepare(value);
       const running = launch(value);
       const result = await bounded(running.closed, START_TIMEOUT, "Invalid TLS startup");
+      if (invalidVariable) {
+        check(result.code === 1, "An unavailable TLS path must be a startup failure");
+        check(running.log.includes(`TLS path environment variable ${invalidVariable} is unset or empty`),
+          "The error must identify the unset or empty TLS path variable");
+      }
       check(result.code !== null && result.code !== 0, "Invalid TLS configuration must fail startup");
       check(!running.events.some((event) => event.event === "broker_listening"), "Invalid TLS configuration must not activate any listener");
       check(!running.log.includes("-----BEGIN PRIVATE KEY-----"), "Startup error must not expose private-key material");

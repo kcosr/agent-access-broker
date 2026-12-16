@@ -91,7 +91,7 @@ impl BrokerApplication {
             } => self.verify_audit(&config_path),
             Command::Serve(args) => match args.into_options(config_path) {
                 Ok(options) => self.serve(options),
-                Err(error) => config_error(&error),
+                Err(error) => BrokerExit::failed(error),
             },
         }
     }
@@ -441,20 +441,18 @@ fn tls_path_env_name(name: &str) -> Result<String, &'static str> {
 
 impl ListenerTlsArgs {
     // Resolve only on serve. The runtime keeps the paths and reopens the files on reload.
-    fn into_files(self) -> Result<ListenerTlsFiles, ConfigError> {
+    fn into_files(self) -> anyhow::Result<ListenerTlsFiles> {
         fn path(
             direct: Option<PathBuf>,
             variable: Option<String>,
-        ) -> Result<Option<PathBuf>, ConfigError> {
+        ) -> anyhow::Result<Option<PathBuf>> {
             let Some(name) = variable else {
                 return Ok(direct);
             };
             let value = std::env::var_os(&name)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| ConfigError::Invalid {
-                    errors: vec![format!(
-                        "TLS path environment variable {name} is unset or empty"
-                    )],
+                .ok_or_else(|| {
+                    anyhow::anyhow!("TLS path environment variable {name} is unset or empty")
                 })?;
             Ok(Some(PathBuf::from(value)))
         }
@@ -482,7 +480,7 @@ impl ListenerTlsArgs {
 }
 
 impl ServeArgs {
-    fn into_options(self, config_path: PathBuf) -> Result<ServeOptions, ConfigError> {
+    fn into_options(self, config_path: PathBuf) -> anyhow::Result<ServeOptions> {
         Ok(ServeOptions {
             config_path,
             listen: self.listen,

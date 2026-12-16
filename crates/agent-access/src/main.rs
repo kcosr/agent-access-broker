@@ -1475,7 +1475,7 @@ enum AdminIdentityTokenCommand {
         #[arg(long)]
         identity_token_file: Option<PathBuf>,
         /// Read the principal's exact token from this variable, separate from administrator login.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = parse_identity_token_env)]
         identity_token_env: Option<String>,
         #[arg(long)]
         identity_token_stdin: bool,
@@ -12627,6 +12627,14 @@ async fn run_admin_command(ctx: &CliContext<'_>, command: &AdminCommand) -> Resu
     }
 }
 
+fn parse_identity_token_env(name: &str) -> Result<String, &'static str> {
+    if agent_access_provider::is_env_name(name) {
+        Ok(name.to_owned())
+    } else {
+        Err("expected a variable name matching [A-Z_][A-Z0-9_]*")
+    }
+}
+
 async fn run_admin_identity_token_command(
     ctx: &CliContext<'_>,
     command: &AdminIdentityTokenCommand,
@@ -12651,22 +12659,17 @@ async fn run_admin_identity_token_command(
             identity_token_stdin,
         } => {
             // Preserve exact bearer bytes: trimming changes the proxy's fingerprint.
-            if let Some(name) = identity_token_env
-                && !agent_access_provider::is_env_name(name)
-            {
-                anyhow::bail!(
-                    "--identity-token-env requires a variable name matching [A-Z_][A-Z0-9_]*"
-                );
-            }
-            let token = read_exact_secret_source(
+            let token = require_cli_input(read_exact_secret_source(
                 "identity token",
                 identity_token_env.as_deref(),
                 identity_token_file.as_deref(),
                 *identity_token_stdin,
-            )?
+            ))
             .context("an identity token source is required")?;
             if identity_token_env.is_some() && token.is_empty() {
-                anyhow::bail!("identity token environment variable is empty");
+                exit_cli_input_error(anyhow::anyhow!(
+                    "identity token environment variable is empty"
+                ));
             }
             (
                 principal,

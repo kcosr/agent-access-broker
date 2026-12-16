@@ -846,11 +846,13 @@ revision before a mutation; a conflict requires refreshing state. Disabling a
 binding reserves its name; renaming or moving it requires delete/create.
 Disabling the identity token keeps its secret. Inventory changes preserve
 bindings, the shared pause and the identity token's settings. Import reads the
-exact UTF-8 token. Avoid trailing newlines. For `--identity-token-env NAME`,
-use a variable name matching `[A-Z_][A-Z0-9_]*` and set it to the token itself.
-An unset or empty variable fails the import. Global `--token-env` authenticates
-the administrator independently. Only `reveal` returns the stored secret. All commands use an administration credential. Inspect/list permit
-auditors; reveal and changes require the administrator role. See
+exact UTF-8 token. The Broker rejects a trailing newline. For
+`--identity-token-env NAME`, use a variable name matching `[A-Z_][A-Z0-9_]*`
+and set it to the token itself. An unset or empty variable fails the import.
+Global `--token-env` authenticates the administrator independently. Only
+`reveal` returns the stored secret. All commands use an administration
+credential. Auditors can inspect and list. Revealing or changing a token
+requires the administrator role. See
 [managed identity](managed-identity.md) for lifecycle and
 [access path controls](managed-identity.md#access-path-controls).
 
