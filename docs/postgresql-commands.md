@@ -128,8 +128,9 @@ agent-access-broker store --gateway-listen 127.0.0.1:8788 verify
 
 Also match public and gateway TLS flags, `--local-socket` and
 `--max-http-body-hard-cap-bytes` when used. Store commands measure the
-listener modes without binding ports or validating listener certificate
-files. Test those files during service startup. The remaining examples
+listener modes without binding ports, resolving listener path variables or
+reading TLS files for the listeners. Either [path option](configuration.md#listener-transport)
+for each file selects the same TLS mode. Test those files during service startup. The remaining examples
 assume default listener settings.
 
 ## Initialize an empty deployment

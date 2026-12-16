@@ -351,6 +351,11 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- `agent-access admin principals identity-token set` accepts an exact token
+  from `--identity-token-env NAME`. Both HTTPS listeners can read certificate
+  and private key file paths from [named variables](docs/configuration.md#listener-transport).
+  ([#171](https://github.com/kcosr/agent-access-broker/pull/171))
+
 - **One or more Brokers can share a managed deployment.** Route only to
   the ready owner. Standbys take over automatically on release or expiry.
   Brokers preload [request snapshots](docs/availability.md#request-snapshots)

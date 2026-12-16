@@ -142,6 +142,52 @@ fn init_emits_a_stable_id_and_every_later_target_operation_requires_it() {
 }
 
 #[test]
+fn store_measures_both_tls_modes_without_resolving_listener_paths() {
+    let db = Database::new_blocking();
+    let files = Files::new();
+    files.write(&db, Some(ID), 1);
+    files.run(
+        &[
+            "--gateway-listen",
+            "127.0.0.1:0",
+            "--tls-cert-chain",
+            "public.pem",
+            "--tls-private-key",
+            "public.key",
+            "--gateway-tls-cert-chain",
+            "gateway.pem",
+            "--gateway-tls-private-key",
+            "gateway.key",
+            "init",
+        ],
+        0,
+    );
+    let public = [
+        "--tls-cert-chain-path-env",
+        "UNSET_PUBLIC_CHAIN",
+        "--tls-private-key-path-env",
+        "UNSET_PUBLIC_KEY",
+    ];
+    let gateway = [
+        "--gateway-tls-cert-chain-path-env",
+        "UNSET_GATEWAY_CHAIN",
+        "--gateway-tls-private-key-path-env",
+        "UNSET_GATEWAY_KEY",
+    ];
+    for (main, additional, code) in [(true, true, 0), (true, false, 1), (false, true, 1)] {
+        let mut args = vec!["--gateway-listen", "127.0.0.1:0"];
+        if main {
+            args.extend(public);
+        }
+        if additional {
+            args.extend(gateway);
+        }
+        args.push("verify");
+        files.run(&args, code);
+    }
+}
+
+#[test]
 fn source_preflight_runs_disconnected_and_import_preserves_the_source() {
     let mut db = Database::new_blocking();
     let files = Files::new();

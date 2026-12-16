@@ -213,11 +213,15 @@ impl BrokerApplication {
                 "invalid HTTP body hard cap for these settings"
             );
         }
+        // Clap has checked both pairs. Measure the modes without reading any listener paths.
+        let tls = args.tls;
         let inputs = RuntimeInputs::from_process(
             config,
-            args.tls_cert_chain.is_some(),
-            args.gateway_listen
-                .map(|_| args.gateway_tls_cert_chain.is_some()),
+            tls.tls_cert_chain.is_some() || tls.tls_cert_chain_path_env.is_some(),
+            args.gateway_listen.map(|_| {
+                tls.gateway_tls_cert_chain.is_some()
+                    || tls.gateway_tls_cert_chain_path_env.is_some()
+            }),
             config.local_socket.path.is_some(),
             args.max_http_body_hard_cap_bytes,
         )

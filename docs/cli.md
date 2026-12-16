@@ -830,7 +830,7 @@ Managed human identity has three command groups:
 | `admin principals identity-bindings update` | `PRINCIPAL BINDING_ID [--enabled BOOL] [--read-only BOOL] --expected-version N` |
 | `admin principals identity-bindings delete` | `PRINCIPAL BINDING_ID --expected-version N` |
 | `admin principals identity-token inspect` / `reveal` / `generate` / `remove` | `PRINCIPAL` |
-| `admin principals identity-token set` | `PRINCIPAL` and exactly one of `--identity-token-file PATH` or `--identity-token-stdin` |
+| `admin principals identity-token set` | `PRINCIPAL` and exactly one of `--identity-token-file PATH`, `--identity-token-env NAME`, or `--identity-token-stdin` |
 | `admin principals identity-token update` | `PRINCIPAL [--enabled BOOL] [--read-only BOOL] --expected-revision N` |
 
 Identity-access pause gates trusted username and fingerprint invocation together;
@@ -845,10 +845,14 @@ path can use only actions classified as reads. Read the current version or
 revision before a mutation; a conflict requires refreshing state. Disabling a
 binding reserves its name; renaming or moving it requires delete/create.
 Disabling the identity token keeps its secret. Inventory changes preserve
-bindings, the shared pause and the identity token's settings. Import bytes are
-exact, so files must not end with a newline; only `reveal` returns the stored
-secret. All commands use an administration credential. Inspect/list permit
-auditors; reveal and changes require the administrator role. See
+bindings, the shared pause and the identity token's settings. Import reads the
+exact UTF-8 token. The Broker rejects a trailing newline. For
+`--identity-token-env NAME`, use a variable name matching `[A-Z_][A-Z0-9_]*`
+and set it to the token itself. An unset or empty variable fails the import.
+Global `--token-env` authenticates the administrator independently. Only
+`reveal` returns the stored secret. All commands use an administration
+credential. Auditors can inspect and list. Revealing a token or making any
+change requires the administrator role. See
 [managed identity](managed-identity.md) for lifecycle and
 [access path controls](managed-identity.md#access-path-controls).
 

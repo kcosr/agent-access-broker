@@ -24,10 +24,18 @@ not TOML fields. The local peer-credential listener uses
 Each independently serves HTTP when its TLS pair is absent or HTTPS when both
 paths are present:
 
-| Listener | PEM certificate chain | PEM private key |
-| --- | --- | --- |
-| Main | `--tls-cert-chain <path>` | `--tls-private-key <path>` |
-| Gateway | `--gateway-tls-cert-chain <path>` | `--gateway-tls-private-key <path>` |
+| Listener | File | Direct path | Variable containing the path |
+| --- | --- | --- | --- |
+| Main | PEM certificate chain | `--tls-cert-chain PATH` | `--tls-cert-chain-path-env NAME` |
+| Main | PEM private key | `--tls-private-key PATH` | `--tls-private-key-path-env NAME` |
+| Gateway | PEM certificate chain | `--gateway-tls-cert-chain PATH` | `--gateway-tls-cert-chain-path-env NAME` |
+| Gateway | PEM private key | `--gateway-tls-private-key PATH` | `--gateway-tls-private-key-path-env NAME` |
+
+Choose one source for each file. A direct chain path can be paired with a
+key path from the environment or vice versa. `NAME` must match
+`[A-Z_][A-Z0-9_]*`. Each variable supplies a file path, never PEM contents.
+An unset or empty variable stops startup. The same file checks apply to both
+forms.
 
 An incomplete pair is invalid; gateway TLS also requires `--gateway-listen`.
 HTTPS replaces HTTP on the selected address. The listener does not accept both
