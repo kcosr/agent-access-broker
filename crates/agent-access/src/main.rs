@@ -1467,15 +1467,17 @@ enum AdminIdentityTokenCommand {
     Remove {
         principal: String,
     },
+    #[command(group(clap::ArgGroup::new("identity_token_input")
+        .required(true)
+        .args(["identity_token_file", "identity_token_env", "identity_token_stdin"])))]
     Set {
         principal: String,
-        #[arg(
-            long,
-            required_unless_present = "identity_token_stdin",
-            conflicts_with = "identity_token_stdin"
-        )]
+        #[arg(long)]
         identity_token_file: Option<PathBuf>,
-        #[arg(long, required_unless_present = "identity_token_file")]
+        /// Read the principal's exact token from this variable, separate from administrator login.
+        #[arg(long, value_name = "NAME")]
+        identity_token_env: Option<String>,
+        #[arg(long)]
         identity_token_stdin: bool,
     },
     /// Change the identity token's Enabled and Read-only settings, keeping its secret.
@@ -9073,13 +9075,13 @@ async fn run_gitlab_command(ctx: &CliContext<'_>, command: &GitlabCommand) -> Re
                 signing_token_stdin,
             } => {
                 ensure_single_webhook_secret_stdin(*secret_token_stdin, *signing_token_stdin)?;
-                let token = read_webhook_secret_source(
+                let token = read_exact_secret_source(
                     "secret token",
                     secret_token_env.as_deref(),
                     secret_token_file.as_deref(),
                     *secret_token_stdin,
                 )?;
-                let signing_token = read_webhook_secret_source(
+                let signing_token = read_exact_secret_source(
                     "signing token",
                     signing_token_env.as_deref(),
                     signing_token_file.as_deref(),
@@ -9154,13 +9156,13 @@ async fn run_gitlab_command(ctx: &CliContext<'_>, command: &GitlabCommand) -> Re
                 confirm_destination_reset,
             } => {
                 ensure_single_webhook_secret_stdin(*secret_token_stdin, *signing_token_stdin)?;
-                let token = read_webhook_secret_source(
+                let token = read_exact_secret_source(
                     "secret token",
                     secret_token_env.as_deref(),
                     secret_token_file.as_deref(),
                     *secret_token_stdin,
                 )?;
-                let signing_token = read_webhook_secret_source(
+                let signing_token = read_exact_secret_source(
                     "signing token",
                     signing_token_env.as_deref(),
                     signing_token_file.as_deref(),
@@ -9308,7 +9310,7 @@ async fn run_gitlab_command(ctx: &CliContext<'_>, command: &GitlabCommand) -> Re
                     value_file,
                     value_stdin,
                 } => {
-                    let value = read_webhook_secret_source(
+                    let value = read_exact_secret_source(
                         "custom header value",
                         value_env.as_deref(),
                         value_file.as_deref(),
@@ -9966,7 +9968,7 @@ fn ensure_webhook_update_has_changes(
     Ok(())
 }
 
-fn read_webhook_secret_source(
+fn read_exact_secret_source(
     label: &str,
     env_name: Option<&str>,
     file: Option<&Path>,
@@ -9977,8 +9979,10 @@ fn read_webhook_secret_source(
         anyhow::bail!("{label} accepts only one env, file, or stdin source");
     }
     if let Some(env_name) = env_name {
-        let value = env::var(env_name)
-            .with_context(|| format!("{label} environment variable is not set or is not UTF-8"))?;
+        // VarError::NotUnicode contains the value. Do not attach it to the error chain.
+        let value = env::var(env_name).map_err(|_| {
+            anyhow::anyhow!("{label} environment variable is not set or is not UTF-8")
+        })?;
         return Ok(Some(value));
     }
     if let Some(path) = file {
@@ -12643,20 +12647,27 @@ async fn run_admin_identity_token_command(
         AdminIdentityTokenCommand::Set {
             principal,
             identity_token_file,
+            identity_token_env,
             identity_token_stdin,
         } => {
             // Preserve exact bearer bytes: trimming changes the proxy's fingerprint.
-            let token = if let Some(path) = identity_token_file {
-                fs::read_to_string(path).context("failed to read identity token file")?
-            } else if *identity_token_stdin {
-                let mut token = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut token)
-                    .context("failed to read identity token from stdin")?;
-                token
-            } else {
-                anyhow::bail!("use --identity-token-file or --identity-token-stdin");
-            };
+            if let Some(name) = identity_token_env
+                && !agent_access_provider::is_env_name(name)
+            {
+                anyhow::bail!(
+                    "--identity-token-env requires a variable name matching [A-Z_][A-Z0-9_]*"
+                );
+            }
+            let token = read_exact_secret_source(
+                "identity token",
+                identity_token_env.as_deref(),
+                identity_token_file.as_deref(),
+                *identity_token_stdin,
+            )?
+            .context("an identity token source is required")?;
+            if identity_token_env.is_some() && token.is_empty() {
+                anyhow::bail!("identity token environment variable is empty");
+            }
             (
                 principal,
                 reqwest::Method::PUT,
@@ -25387,7 +25398,7 @@ upload_spool_dir = "upload-spool"
             Uuid::new_v4()
         ));
         fs::write(&path, "  café\n").unwrap();
-        let value = read_webhook_secret_source("test secret", None, Some(&path), false)
+        let value = read_exact_secret_source("test secret", None, Some(&path), false)
             .unwrap()
             .unwrap();
         assert_eq!(value, "  café\n");

@@ -530,6 +530,21 @@ agent-access-broker --config /etc/agent-access-broker/config.toml serve \
   --gateway-tls-private-key /etc/agent-access-broker/tls/gateway-key.pem
 ```
 
+To supply the file paths through the environment, use the
+[listener path options](configuration.md#listener-transport). For example,
+to serve HTTPS on the default listener, set the two paths before launch.
+
+```bash
+export PUBLIC_CHAIN_FILE=/etc/agent-access-broker/tls/public-chain.pem
+export PUBLIC_KEY_FILE=/etc/agent-access-broker/tls/public-key.pem
+agent-access-broker --config /etc/agent-access-broker/config.toml serve \
+  --tls-cert-chain-path-env PUBLIC_CHAIN_FILE \
+  --tls-private-key-path-env PUBLIC_KEY_FILE
+```
+
+The broker resolves each path at startup. Replace the files at the same
+paths and reload to rotate the identity. Restart to pick up changed paths.
+
 Omit a listener's TLS pair to serve HTTP on its address. Either listener can
 use HTTPS while the other uses HTTP. Gateway TLS requires `--gateway-listen`;
 an incomplete certificate/key pair is rejected. The two listeners may name the
