@@ -358,6 +358,7 @@ All notable changes to this project are documented in this file.
   Confluence searches now accept `currentUser()` with personal credentials
   and record `queryAstVersion` 4 in audit data.
   Provider authors can read the OAuth subject through `DelegatedAccess::subject_id`.
+  ([#172](https://github.com/kcosr/agent-access-broker/pull/172))
 
 - `agent-access admin principals identity-token set` accepts an exact token
   from `--identity-token-env NAME`. Both HTTPS listeners can read certificate
