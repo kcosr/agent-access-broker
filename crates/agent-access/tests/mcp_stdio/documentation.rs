@@ -218,10 +218,16 @@ read_only = true
         descriptor
             .actions
             .iter()
+            .filter(|action| action.resource_scope.is_some())
             .map(|action| action.action.clone())
             .collect::<Vec<_>>(),
     )
     .unwrap();
+    let grants = document["policy"]["grants"].as_array_mut().unwrap();
+    let mut account = grants[0].clone();
+    account.as_table_mut().unwrap().remove("resources");
+    account["actions"] = toml::Value::try_from(["account.view"]).unwrap();
+    grants.push(account);
     for resource in document["policy"]["resources"].as_array_mut().unwrap() {
         resource["resource_type"] =
             toml::Value::from(agent_access_jira::JIRA_PROJECT_RESOURCE.id().as_str());

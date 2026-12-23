@@ -94,7 +94,7 @@ fn descriptor_audits_targets_searches_and_create_titles_only() {
     for action in &descriptor.actions {
         assert_eq!(
             action.audit_inputs.is_empty(),
-            action.action == "space.list",
+            matches!(action.action.as_str(), "account.view" | "space.list"),
             "{}",
             action.action
         );
@@ -191,7 +191,7 @@ fn descriptor_lookup_requirements_follow_scope_resolution_needs() {
     for action in &descriptor.actions {
         let name = action.action.as_str();
         let expected = match name {
-            "search" | "blog.search" | "space.list" => LookupRequirement::None,
+            "account.view" | "search" | "blog.search" | "space.list" => LookupRequirement::None,
             "page.draft.create" | "page.draft.stage" | "blog.draft.stage" => {
                 LookupRequirement::ScopeResolution
             }
@@ -199,9 +199,19 @@ fn descriptor_lookup_requirements_follow_scope_resolution_needs() {
             _ => LookupRequirement::ScopeResolution,
         };
         assert_eq!(action.lookup, expected, "unexpected lookup for {name}");
+        if name == "account.view" {
+            assert!(action.required_scope_types().is_empty());
+            assert_eq!(action.credential_modes, ["per_user"]);
+            assert!(action.read_only);
+            assert_eq!(
+                action.sensitive_output_pointers,
+                ["/result/accountId", "/result/displayName"]
+            );
+            continue;
+        }
         assert_eq!(
             action.required_scope_types(),
-            [confluence_scope_name(name)],
+            [confluence_scope_name(name).unwrap()],
             "{name}"
         );
         assert_eq!(action.credential_modes, ["service", "per_user"], "{name}");
@@ -9376,7 +9386,7 @@ pub(crate) fn assert_conforms(
 
 fn invocation(action: &str, inputs: Value) -> ProviderInvocation {
     let mut resource_scopes = ResourceScopes::new();
-    if confluence_scope_name(action) != "space" && !matches!(action, "search" | "blog.search") {
+    if uses_content_scopes(action) && !matches!(action, "search" | "blog.search") {
         resource_scopes.insert("space".to_string(), vec!["ENG".to_string()]);
     }
     let builder = InvocationBuilder::new("confluence", action)
@@ -11346,8 +11356,12 @@ fn cql_grammar_errors_are_actionable_and_do_not_echo_operands() {
         assert!(!error.message.contains("sensitive-value"));
         assert!(error.message.len() < 600);
     }
-    let error = parse_cql_query_for_kind("parent = 123456", ConfluenceSearchContentKind::BlogPost)
-        .unwrap_err();
+    let error = parse_cql_query_for_kind(
+        "parent = 123456",
+        ConfluenceSearchContentKind::BlogPost,
+        CredentialMode::Service,
+    )
+    .unwrap_err();
     assert!(
         error
             .message

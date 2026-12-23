@@ -5,6 +5,9 @@ fn parse_documented_input(
     inputs: &Value,
     config: &GitlabProviderConfig,
 ) -> Result<(), ProviderError> {
+    if action == account::ACTION {
+        return account::parse_inputs(inputs);
+    }
     project_locator_for_action(action, inputs, config)?;
     let body_limit = config.content.max_body_bytes;
     let page_limit = config.search.max_results;
@@ -178,7 +181,7 @@ fn documentation_examples_pass_real_parsers_with_configured_limits() {
             }
         }
         assert_eq!(
-            parsed, 63,
+            parsed, 64,
             "every non-search example must exercise its parser"
         );
     }
@@ -285,7 +288,7 @@ fn documentation_keys_exactly_cover_all_enabled_actions() {
         .into_iter()
         .map(|action| action.action)
         .collect();
-    assert_eq!(actions.len(), 111);
+    assert_eq!(actions.len(), 112);
     for (action, details) in &documentation {
         let command = details["typedCommand"].as_str().unwrap();
         assert!(
@@ -327,6 +330,11 @@ fn documentation_action_references_resolve_to_canonical_actions() {
     // These fields direct the caller to another action. Result paths, version
     // numbers, file names and unavailable-action statements are not action links.
     let references: &[(&str, &str, &[&str])] = &[
+        (
+            "account.view",
+            "workflow",
+            &["issue.search", "merge_request.search"],
+        ),
         ("file.view", "presentation", &["file.raw.download"]),
         (
             "issue.search",

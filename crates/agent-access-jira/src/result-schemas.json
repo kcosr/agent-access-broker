@@ -432,6 +432,16 @@
     }
   },
   "actions": {
+    "account.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "accountId": {"type": "string"},
+          "displayName": {"type": "string"}
+        },
+        "required": ["accountId"]
+      }
+    },
     "worklog.list": {
       "success": {
         "type": "object",

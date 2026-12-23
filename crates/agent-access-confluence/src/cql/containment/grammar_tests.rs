@@ -8,6 +8,65 @@ fn finite() -> FixtureSpaces {
 }
 
 #[test]
+fn current_user_is_a_personal_scalar_comparison_on_user_fields_only() {
+    for kind in [
+        ConfluenceSearchContentKind::Page,
+        ConfluenceSearchContentKind::BlogPost,
+    ] {
+        let parse = |raw: &str, mode| parse_cql_query_for_kind(raw, kind, mode);
+        let doc = cql_documentation(kind);
+        let function = &doc["cql"]["functions"][0];
+        assert_eq!(function["name"], "currentUser");
+        assert_eq!(function["credentialModes"], json!(["per_user"]));
+        assert_eq!(function["operatorsByField"]["mention"], json!(["="]));
+        assert_eq!(
+            function["fields"],
+            json!(["creator", "contributor", "mention"])
+        );
+        for comparison in [
+            "creator =",
+            "creator !=",
+            "contributor =",
+            "contributor !=",
+            "mention =",
+        ] {
+            let raw = format!("{comparison} CURRENTuser ( )");
+            let ast = parse(&raw, CredentialMode::PerUser).unwrap();
+            assert_eq!(ast.emit(), format!("{comparison} currentUser()"));
+            assert_eq!(
+                ast.query_shape()["filter"]["operand"]["value"],
+                json!({"type":"function","name":"currentUser"})
+            );
+            let denied = parse(&raw, CredentialMode::Service).unwrap_err();
+            assert_eq!(denied.reason_code(), ReasonCode::InputInvalid);
+            assert!(denied.message.contains("per_user"));
+        }
+        for raw in [
+            "mention != currentUser()",
+            "contributor IN (currentUser())",
+            "creator NOT IN ('private-input', currentUser())",
+            "mention IN (currentUser())",
+            "creator = currentUser('private-input')",
+            "creator = currentUser(currentUser())",
+            "creator = currentUser(",
+            "contributor = currentUser() OR",
+            "creator = otherFunction()",
+            "label = currentUser()",
+            "space = currentUser()",
+            "lastModified >= currentUser()",
+            "ORDER BY currentUser()",
+        ] {
+            let error = parse(raw, CredentialMode::PerUser).unwrap_err();
+            assert_eq!(error.reason_code(), ReasonCode::InputInvalid, "{raw}");
+            assert!(!error.message.contains("private-input"));
+        }
+        for raw in [r#"creator = "currentUser()""#, r#"title ~ "currentUser()""#] {
+            assert_eq!(parse(raw, CredentialMode::Service).unwrap().emit(), raw);
+        }
+    }
+}
+
+#[test]
 fn raw_cql_is_reemitted_and_rejects_unsafe_literals() {
     let query = build_fixture_page_query(
         &ConfluenceSearchQueryInput::Cql {
@@ -205,6 +264,7 @@ fn cql_omitted_spaces_use_authority_and_explicit_spaces_only_narrow() {
             &SearchLimitsConfig::default(),
             ConfluenceSearchContentKind::Page,
             "https://example.atlassian.net",
+            CredentialMode::Service,
         )
     };
     assert_eq!(

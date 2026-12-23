@@ -351,6 +351,17 @@
     }
   },
   "actions": {
+    "account.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "integer", "minimum": 1, "description": "GitLab user ID for assignee and reviewer lists on writes."},
+          "username": {"type": "string", "minLength": 1, "maxLength": 255, "description": "Username for author, assignee and reviewer search filters."},
+          "name": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "Display name when available without an email address."}
+        },
+        "required": ["id", "username"]
+      }
+    },
     "project.view": {
       "success": {
         "type": "object",

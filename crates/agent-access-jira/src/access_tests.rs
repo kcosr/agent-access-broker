@@ -8,6 +8,7 @@
 //! keys, moved issues and `issue.view`'s embedded links resolve through the
 //! gateway like any other read, with browser links on the site.
 use super::*;
+mod account_view;
 mod worklog_reads;
 use agent_access_atlassian::ATLASSIAN_OAUTH_AUDIENCE;
 use agent_access_provider::host::{HostPort, delegated_credential, port_failure};
@@ -69,6 +70,7 @@ impl DelegatedLease for Lease {
             format!("v{n}"),
             i64::MAX,
         )
+        .with_subject_id("personal:123")
     }
     fn binding_identity(&self) -> DelegatedBindingId {
         delegated_binding_id("alice-atlassian")

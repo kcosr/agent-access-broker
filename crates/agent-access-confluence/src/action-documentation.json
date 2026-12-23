@@ -1,4 +1,16 @@
 {
+  "account.view": {
+    "account": "Return the accountId of the selected personal Confluence credential. A stored token can also return displayName. OAuth returns only the connected account ID. This action takes no inputs and cannot select another account.",
+    "scope": "Requires a separate per_user grant without a space or content resource. Searching and reading content require their own permissions.",
+    "workflow": "Compare accountId with updatedBy.accountId in search results to identify content whose latest version is yours. A contributor match also includes earlier edits. Use the ID from this connection, even if you have a separate Jira account.",
+    "inputExamples": [
+      {
+        "label": "My Confluence account",
+        "inputs": {}
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access confluence account [OPTIONS]; run agent-access confluence account --help for flags and input alternatives."
+  },
   "attachment.add": {
     "scope": "Authorize the current page location using space, exact-page or page/folder subtree resources. Owner-bound comment and attachment actions resolve the actual page and membership; each action needs its own permission. An exact page does not cover child pages.",
     "attachments": "Use the current content locator; draft attachments require the separate draft actions. Add, list and download are independently authorized; attachment delete is not exposed. Use the multipart upload contract; local file descriptors generate attachment metadata.",

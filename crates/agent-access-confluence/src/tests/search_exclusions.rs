@@ -25,7 +25,9 @@ fn exclusions_preserve_space_keys_content_ids_and_canonical_aliases() {
             ),
         ] {
             assert_eq!(
-                parse_cql_query_for_kind(input, kind).unwrap().emit(),
+                parse_cql_query_for_kind(input, kind, CredentialMode::Service)
+                    .unwrap()
+                    .emit(),
                 canonical,
                 "{kind:?}: {input}"
             );
@@ -46,7 +48,7 @@ fn exclusions_preserve_space_keys_content_ids_and_canonical_aliases() {
             "mention NOT IN (alice)",
         ] {
             assert_eq!(
-                parse_cql_query_for_kind(input, kind)
+                parse_cql_query_for_kind(input, kind, CredentialMode::Service)
                     .unwrap_err()
                     .reason_code(),
                 ReasonCode::InputInvalid,
@@ -58,11 +60,20 @@ fn exclusions_preserve_space_keys_content_ids_and_canonical_aliases() {
             let at_cap = std::iter::repeat_n(value, MAX_CONFLUENCE_IN_LIST_VALUES)
                 .collect::<Vec<_>>()
                 .join(", ");
-            parse_cql_query_for_kind(&format!("{field} NOT IN ({at_cap})"), kind).unwrap();
+            parse_cql_query_for_kind(
+                &format!("{field} NOT IN ({at_cap})"),
+                kind,
+                CredentialMode::Service,
+            )
+            .unwrap();
             assert_eq!(
-                parse_cql_query_for_kind(&format!("{field} NOT IN ({at_cap}, {value})"), kind)
-                    .unwrap_err()
-                    .reason_code(),
+                parse_cql_query_for_kind(
+                    &format!("{field} NOT IN ({at_cap}, {value})"),
+                    kind,
+                    CredentialMode::Service
+                )
+                .unwrap_err()
+                .reason_code(),
                 ReasonCode::InputInvalid
             );
         }

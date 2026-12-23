@@ -439,6 +439,70 @@ fn assert_invalid(error: ProviderError) {
 }
 
 #[tokio::test]
+async fn current_user_search_keeps_authority_and_binds_the_function_to_the_cursor() {
+    for kind in [
+        ConfluenceSearchContentKind::Page,
+        ConfluenceSearchContentKind::BlogPost,
+    ] {
+        let backend = Backend::new(vec![
+            results(vec![page("101", "OPS"), page("102", "ENG")], Some("cursor")),
+            results(vec![page("103", "ENG")], None),
+        ]);
+        let provider = provider(backend.clone(), config());
+        let input = json!({"query":{"type":"cql","value":"contributor = currentUser() OR space = OPS ORDER BY lastModified DESC"}});
+        let request = |inputs, mode| {
+            InvocationBuilder::from(invocation(kind, space_authority(kind), inputs))
+                .credential_mode(mode)
+                .build()
+        };
+        assert_invalid(
+            provider
+                .invoke_checked(request(input.clone(), CredentialMode::Service))
+                .await
+                .unwrap_err(),
+        );
+        assert!(backend.requests.lock().unwrap().is_empty());
+        let result = provider
+            .invoke_checked(request(input.clone(), CredentialMode::PerUser))
+            .await
+            .unwrap();
+        assert_eq!(result.result[field(kind)].as_array().unwrap().len(), 1);
+        assert_eq!(result.result[field(kind)][0]["space"], "ENG");
+        assert_eq!(
+            backend.requests.lock().unwrap()[0].cql,
+            format!(
+                r#"type = {} AND ((((space = "ENG")))) AND (contributor = currentUser() OR space = OPS) ORDER BY lastModified DESC"#,
+                kind.cql_type()
+            )
+        );
+        let mut next = resume(input, &result);
+        let mut literal = next.clone();
+        literal["query"]["value"] =
+            json!(r#"contributor = "currentUser()" OR space = OPS ORDER BY lastModified DESC"#);
+        assert_invalid(
+            provider
+                .invoke_checked(request(literal, CredentialMode::PerUser))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(backend.requests.lock().unwrap().len(), 1);
+        next["query"]["value"] =
+            json!("contributor = CURRENTUSER ( ) OR space = OPS ORDER BY lastModified DESC");
+        let continued = provider
+            .invoke_checked(request(next, CredentialMode::PerUser))
+            .await
+            .unwrap();
+        assert_eq!(continued.result[field(kind)][0]["title"], "Record 103");
+        assert_eq!(
+            backend.requests.lock().unwrap()[1]
+                .next_page_token
+                .as_deref(),
+            Some("cursor")
+        );
+    }
+}
+
+#[tokio::test]
 async fn scalar_only_authority_uses_one_query_and_no_metadata() {
     for kind in [
         ConfluenceSearchContentKind::Page,
@@ -535,6 +599,7 @@ async fn cursor_is_confidential_and_bound_to_authority_even_when_cql_is_identica
         &config().search,
         kind,
         SITE,
+        CredentialMode::Service,
     )
     .unwrap();
     let query_b = build_containment_search_query(
@@ -544,6 +609,7 @@ async fn cursor_is_confidential_and_bound_to_authority_even_when_cql_is_identica
         &config().search,
         kind,
         SITE,
+        CredentialMode::Service,
     )
     .unwrap();
     assert_eq!(query_a.cql, query_b.cql);
@@ -801,6 +867,7 @@ async fn traversal_cap_allows_exhaustion_but_refuses_further_work_as_broker_budg
             &config().search,
             kind,
             SITE,
+            CredentialMode::Service,
         )
         .unwrap();
         let binding =
@@ -916,6 +983,7 @@ fn confidential_resume_expires_at_original_deadline_and_rejects_restart() {
         &config().search,
         kind,
         SITE,
+        CredentialMode::Service,
     )
     .unwrap();
     let binding = binding(&provider, &request, &authority, &query, &BTreeSet::new(), 3).unwrap();

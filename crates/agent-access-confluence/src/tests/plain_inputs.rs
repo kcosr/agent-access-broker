@@ -44,11 +44,11 @@ fn configurations() -> Vec<(&'static str, ConfluenceProviderConfig, usize)> {
     let mut object = all.clone();
     object.content.page_formats = vec!["atlas_doc_format".into()];
     vec![
-        ("default", default, 62),
-        ("content-disabled", disabled, 47),
-        ("pages-text-only", text, 64),
-        ("pages-object-only", object, 64),
-        ("all-enabled", all, 64),
+        ("default", default, 63),
+        ("content-disabled", disabled, 48),
+        ("pages-text-only", text, 65),
+        ("pages-object-only", object, 65),
+        ("all-enabled", all, 65),
     ]
 }
 

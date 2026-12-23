@@ -341,6 +341,11 @@
 .pt-action-column + .pt-action-column {
   border-left: 1px solid var(--wb-border);
 }
+.pt-action-column.pt-action-unscoped {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--wb-border);
+  border-left: 0;
+}
 .pt-action-column-head {
   display: flex;
   flex-wrap: wrap;

@@ -22,6 +22,7 @@ export function GrantActionSelector({
   selected,
   disabled,
   filterLabel = "Filter actions",
+  separateUnscoped = false,
   hint = true,
   commandCaveatId,
   onChange
@@ -30,6 +31,7 @@ export function GrantActionSelector({
   selected: string[];
   disabled: boolean;
   filterLabel?: string;
+  separateUnscoped?: boolean;
   /** False when the page explains All / None once for several selectors. */
   hint?: boolean;
   /** The element explaining what a command must enforce, which command-checked actions point to. */
@@ -38,22 +40,25 @@ export function GrantActionSelector({
 }) {
   const id = useId();
   const [search, setSearch] = useState("");
-  const groups = grantActionGroups(available, selected, search);
+  const groups = grantActionGroups(available, selected, search, separateUnscoped);
   return (
     <div className="pt-action-selector">
       <FilterInput value={search} onChange={setSearch} placeholder="Filter actions…" label={filterLabel} hotkey={null} />
       {hint ? <p className="pt-prose">{ACTION_COLUMNS_HINT}</p> : null}
+      {groups.some((group) => group.withoutResources) ? <p className="pt-prose">Use separate grants for actions with and without resources. Clear your selected actions to switch between them.</p> : null}
       {available.some((action) => action.supplementalTo) ? <p className="pt-prose">Supplemental permissions require the primary action on the same resource, with the same independently winning credential mode. You can select either permission separately.</p> : null}
       <div className="pt-action-columns">
         {groups.map((group) => {
           const matching = group.matching.map((action) => action.action);
           const selectable = group.matching.filter((action) => action.available !== false).map((action) => action.action);
           const category = group.label.toLowerCase();
+          const suffix = group.withoutResources ? " without resources" : "";
+          const groupId = `${id}-${category}${group.withoutResources ? "-without-resources" : ""}`;
           return (
-            <div className="pt-action-column" role="group" aria-labelledby={`${id}-${category}`} key={group.label}>
+            <div className={group.withoutResources ? "pt-action-column pt-action-unscoped" : "pt-action-column"} role="group" aria-labelledby={groupId} key={groupId}>
               <div className="pt-action-column-head">
-                <span className="wb-label-caps" id={`${id}-${category}`}>
-                  {group.label}
+                <span className="wb-label-caps" id={groupId}>
+                  {group.label}{suffix}
                 </span>
                 <span className="pt-action-column-count wb-small wb-muted mr-auto">
                   {group.selected} of {group.total}
@@ -62,15 +67,15 @@ export function GrantActionSelector({
                   <span className="pt-action-column-buttons">
                     <Button
                       size="sm"
-                      aria-label={`Select all matching ${category} actions`}
-                      disabled={selectable.every((action) => selected.includes(action))}
+                      aria-label={`Select all matching ${category} actions${suffix}`}
+                      disabled={group.blocked || selectable.every((action) => selected.includes(action))}
                       onClick={() => onChange(selectMatchingActions(selected, selectable, true))}
                     >
                       All
                     </Button>
                     <Button
                       size="sm"
-                      aria-label={`Select none of the matching ${category} actions`}
+                      aria-label={`Select none of the matching ${category} actions${suffix}`}
                       disabled={!matching.some((action) => selected.includes(action))}
                       onClick={() => onChange(selectMatchingActions(selected, matching, false))}
                     >
@@ -99,7 +104,7 @@ export function GrantActionSelector({
                       </span>
                     }
                     checked={selected.includes(action.action)}
-                    disabled={disabled || (action.available === false && !selected.includes(action.action))}
+                    disabled={disabled || ((group.blocked || action.available === false) && !selected.includes(action.action))}
                     onChange={(event) => onChange(selectMatchingActions(selected, [action.action], event.target.checked))}
                   />
                 ))}

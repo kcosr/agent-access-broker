@@ -7,7 +7,9 @@ attribution notes. Shared provider concepts and runtime discovery guidance are i
 
 Service name `confluence`. Space operations use `confluence_space`; content
 operations use typed location scopes over spaces and exact page/blog or page/folder
-subtree resources. Every action advertises credential modes `[service, per_user]`.
+subtree resources. These actions support both `service` and `per_user` credentials.
+[`account.view`](#personal-account) is a separate read-only action that requires
+`per_user` credentials and has no resource scope.
 See [content access](confluence-content-access.md) for URL entry, overlap,
 exclusions, token restrictions, current evidence and upgrade requirements.
 
@@ -228,6 +230,7 @@ use classic scopes and its v2 calls granular ones:
 
 | Actions | Scopes |
 | --- | --- |
+| `account.view` | `read:me` at connection time |
 | `space.list` | `read:space:confluence` |
 | `page.view`, `attachment.list`, `verify` | `read:confluence-content.all` |
 | `search`, `blog.search` | `search:confluence` |
@@ -255,8 +258,8 @@ use classic scopes and its v2 calls granular ones:
 
 A comment's container reads are `read:confluence-content.all` for a page and
 `read:page:confluence` with `read:space:confluence` for a blog post.
-`read:confluence-user` serves only token verification and is not needed. The
-registration also requests `read:me` and `offline_access`; see
+The OAuth registration already requests `read:me` and `offline_access`.
+It needs no additional `read:confluence-user` scope for `account.view`. See
 [Atlassian scopes](oauth.md#atlassian-scopes).
 
 ### Personal spaces
@@ -486,6 +489,27 @@ carry no receipt. Page create, page draft create and page move audit records
 keep `sideEffectPossible: true` for every mutation failure. Inspect the content
 before repeating a write with a `retrySafe: false` receipt.
 
+## Personal account
+
+Use `agent-access confluence account` or
+`agent-access invoke confluence.account.view --input-json '{}'` to get the
+Atlassian `accountId` behind the caller's selected Confluence credential.
+The action accepts only an empty input object. Grant `account.view` with
+`credential_mode = "per_user"` and no resources. It requires no lookup
+credential and grants no permission to read or search content.
+
+With a stored token, the Broker requests
+[`GET /wiki/rest/api/user/current`](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-users/#api-wiki-rest-api-user-current-get)
+on the token's route. The token must permit that read. The response may include
+a `displayName` when Confluence provides a usable name. With OAuth, the Broker
+revalidates the connection for this site and returns only the account ID
+established at consent. The Broker marks both fields sensitive and excludes
+their values from the action's audit metadata.
+
+Use the ID from this Confluence connection when comparing authors. A separate
+Jira connection can belong to another account. To find pages you contributed
+to, a personal [CQL search](#search-and-cql) can use `currentUser()` directly.
+
 ## Live space listing
 
 `space.list` and `agent-access confluence space list` enumerate current spaces
@@ -544,10 +568,12 @@ connections are not broadened automatically.
 
 ## Actions and lookup requirements
 
-Thirty-eight page, blog, draft, attachment, and space actions; comment actions follow below:
+The table covers account, space, page, blog, draft and attachment actions.
+Comment actions follow below.
 
 | Action | Required scope type | Pre-authorization metadata lookup |
 | --- | --- | --- |
+| `account.view` | none | no |
 | `space.list` | `space` | no |
 | `page.view` | `page_location` | yes |
 | `search` | `page_location` | no |
@@ -588,7 +614,7 @@ Thirty-eight page, blog, draft, attachment, and space actions; comment actions f
 | `blog.draft.attachment.download` | `blog_location` | local signed handle, then current space/parent evidence |
 
 `space.list`, `search`, and `blog.search` authorize their collection before
-retrieving candidates. Other actions resolve the location obligations declared
+retrieving candidates. Other scoped actions resolve the location obligations declared
 by their scope. Page creation resolves its requested space and page/folder
 parent, including the default homepage. Blog creation resolves the space key to
 its v2 space ID. Point operations resolve the actual content or comment owner;
@@ -844,9 +870,32 @@ values follow Confluence's matching behavior. The broker does not add an
 implicit empty-value branch, and quoted empty text remains subject to upstream
 validation.
 
-CQL functions and `IS EMPTY`/`IS NOT EMPTY` are not supported. Date values must
-be valid dates in `YYYY-MM-DD` or `YYYY/MM/DD` form, optionally with `HH:MM`;
-they canonicalize to quoted dash-separated values. User-field operands for
+With `per_user` search credentials, use `currentUser()` on `creator` or
+`contributor` with `=` or `!=`, or on `mention` with `=`. The function takes
+no arguments. Confluence resolves it under the search credential, so the
+search needs no `account.view` grant. A search using a shared credential
+rejects the function with `input_invalid` before sending the query.
+Lists accept only literals. Quoted `"currentUser()"` is a string literal.
+Other functions, `IS EMPTY` and `IS NOT EMPTY` are unsupported.
+
+To find recently updated pages you contributed to, run
+
+```bash
+agent-access confluence page search --cql 'contributor = currentUser() ORDER BY lastModified DESC'
+```
+
+The [contributor filter](https://developer.atlassian.com/cloud/confluence/cql-fields/#contributor)
+includes pages you created or edited at any time. The sort uses each page's
+latest update by anyone. To find the most recent page where you are still
+the latest editor, compare `updatedBy.accountId` with the ID from
+[`account.view`](#personal-account) in order, following `nextPageToken` as
+needed. A missing editor ID leaves that page's authorship uncertain. Search
+results cannot establish the date of your own earlier edit when someone else
+has since updated the page.
+
+Date values must be valid dates in `YYYY-MM-DD` or `YYYY/MM/DD` form,
+optionally with `HH:MM`. They canonicalize to quoted dash-separated values.
+Literal user-field operands for
 `creator`, `contributor`, and `mention` canonicalize to quoted strings whether
 they were entered as bare identifiers or quoted strings, which matches
 Atlassian's account-id examples. `ORDER BY` supports only `created`,
@@ -904,7 +953,7 @@ The nested grouping keeps policy unions, exclusions and token intersections
 separate from caller filters. Page/folder grants add their ID/ancestor constraints.
 
 Examples rejected by page search include `type = blogpost`, `space = "*"`,
-`space !~ "ENG"`, `label !~ "obsolete"`, `currentUser()`, `content.property.foo = bar`,
+`space !~ "ENG"`, `label !~ "obsolete"`, `creator IN (currentUser())`, `content.property.foo = bar`,
 `label IS EMPTY`, `created >= 2024-01-01T12:30:00Z`, and mixed `AND`/`OR`
 without explicit parentheses.
 
@@ -959,10 +1008,12 @@ are bound to the credential method that reaches Confluence and:
   other's continuations or handles, and a draft handle used with a classic API
   token on the tenant route survives a `cloud_id` change.
 
-A switch between a token and OAuth, between token types, or to another account
-or gateway site rejects a continuation with `input_invalid` and a draft handle
-with `invalid_draft_handle`. Draft handles and list tokens signed with the
-stable key keep working across restarts while their binding is unchanged.
+A switch between a token and OAuth, between token types, or to another OAuth
+account or gateway site rejects a continuation with `input_invalid` and a draft
+handle with `invalid_draft_handle`. When a replacement stored token changes
+accounts, repeat `account.view` and restart searches, including those with
+`currentUser()`. Draft handles and list tokens signed with the stable key
+keep working across restarts while their binding is unchanged.
 
 ## Output content formats
 

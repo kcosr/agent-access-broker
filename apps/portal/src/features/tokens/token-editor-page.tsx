@@ -403,9 +403,12 @@ function TokenServiceCard({ service, name, draft, options, disabled, update, ope
 }) {
   const bodyId = `${fieldElementId(`service:${service}`)}-body`;
   const { selected, actions, resourceScoped, selection, summary } = serviceSelection(draft, options, service);
-  const incomplete = options.services.find((item) => item.service === service)?.actions.some((action) =>
+  const serviceActions = options.services.find((item) => item.service === service)?.actions ?? [];
+  const restrictedUnscoped = selection !== undefined && serviceActions.some((action) =>
+    action.scope === "unscoped" && selected.includes(action.action));
+  const incomplete = serviceActions.some((action) =>
     selected.includes(action.action) && action.scope === "location" && draft.selectedExecutionContexts.some((context) =>
-      action.effectiveAccessByExecutionContext[context]?.projectionStatus === "too_complex")) ?? false;
+      action.effectiveAccessByExecutionContext[context]?.projectionStatus === "too_complex"));
   return (
     <Card
       id={fieldElementId(`service:${service}`)}
@@ -425,7 +428,9 @@ function TokenServiceCard({ service, name, draft, options, disabled, update, ope
           {selected.length === 0 ? <p className="wb-small wb-muted m-0">Select at least one action.</p> : null}
           {resourceScoped ? (
             <>
-              <FieldGroup label="Resources" hint="Group membership stays live. Selections can only narrow current grants.">
+              <FieldGroup label="Resources" hint={restrictedUnscoped
+                ? "This resource restriction blocks selected actions that take no resources. Choose Follow available grants to include those actions."
+                : "Group membership stays live. Selections can only narrow current grants."}>
                 <Seg label={`${service} resources`} value={selection === undefined ? "grants" : "selected"} onChange={(value) => update({ ...draft, resourceSelections: { ...draft.resourceSelections, [service]: value === "grants" ? undefined : { resourceIds: [], resourceGroupIds: [] } } })} options={[{ value: "grants", label: "Follow available grants", disabled }, { value: "selected", label: "Selected resources and groups", disabled: disabled || incomplete }]} />
               </FieldGroup>
               {incomplete ? <p className="pt-prose">Coverage preview unavailable. Existing resource selections are preserved. Choose Follow available grants explicitly or remove the affected action to change the restriction.</p> : null}

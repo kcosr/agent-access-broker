@@ -14,6 +14,19 @@ const actions = [
 ];
 
 describe("grant action classification and selection", () => {
+  test("only mixed grant catalogs separate actions by resource requirements, even when a selection is filtered out", () => {
+    const scoped = { action: "issue.view", readOnly: true, requiredScopeTypes: ["project"] };
+    const unscoped = { action: "account.view", readOnly: true, requiredScopeTypes: [] };
+    const mixed = [scoped, unscoped];
+    const groups = grantActionGroups(mixed, ["issue.view"], "account", true);
+    expect(groups[0]).toMatchObject({ selected: 1, matching: [], blocked: false });
+    expect(groups[2]).toMatchObject({ withoutResources: true, matching: [unscoped], blocked: true });
+    expect(grantActionGroups([unscoped], [], "", true)).toHaveLength(2);
+    expect(grantActionGroups([scoped], [], "", true)).toHaveLength(2);
+    // Token action lists can follow separate grants at once.
+    expect(grantActionGroups(mixed, [], "")[0].matching).toEqual(mixed);
+  });
+
   test("labels supplemental tag permission while preserving a tag-only selection", () => {
     const available = [
       { action: "repo.push", readOnly: false, description: "Push" },

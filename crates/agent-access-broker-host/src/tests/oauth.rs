@@ -433,6 +433,24 @@ impl crate::state::MicrosoftOidcTransport for UnreachableMicrosoft {
 }
 
 impl OAuthFixture {
+    fn grant_account_view(&self, service: &str) {
+        self.runtime
+            .create_managed_policy_grant(agent_access_core::ManagedPolicyGrantCreateRequest {
+                grant_id: None,
+                subjects: vec!["user:alice".into()],
+                service: service.into(),
+                actions: vec!["account.view".into()],
+                resources: ResourceSelection::default(),
+                execution_contexts: vec!["default".into()],
+                credential_mode: "per_user".into(),
+                priority: None,
+                status: None,
+                description: None,
+                created_by: "admin".into(),
+            })
+            .unwrap();
+    }
+
     async fn browser(
         &self,
         method: Method,

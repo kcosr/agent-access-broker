@@ -2132,6 +2132,8 @@ struct TokenResourceReference {
 
 #[derive(Debug, Subcommand)]
 enum JiraCommand {
+    /// Read the Atlassian account ID for your Jira credential.
+    Account,
     Project {
         #[command(subcommand)]
         command: JiraProjectCommand,
@@ -2682,6 +2684,8 @@ enum JiraAttachmentCommand {
 
 #[derive(Debug, Subcommand)]
 enum ConfluenceCommand {
+    /// Read the Atlassian account ID for your Confluence credential.
+    Account,
     Space {
         #[command(subcommand)]
         command: ConfluenceSpaceCommand,
@@ -4037,6 +4041,8 @@ enum CloudbeesCiQueueCommand {
 
 #[derive(Debug, Subcommand)]
 enum GitlabCommand {
+    /// Read the user ID and username for your GitLab credential.
+    Account,
     /// Search native GitLab content across authorized repositories or one project.
     Search {
         #[command(subcommand)]
@@ -5597,6 +5603,10 @@ async fn run_cli_command(ctx: &CliContext<'_>, command: &Command) -> Result<()> 
 
 async fn run_confluence_command(ctx: &CliContext<'_>, command: &ConfluenceCommand) -> Result<()> {
     match command {
+        ConfluenceCommand::Account => {
+            run_typed_invoke_value(ctx, "confluence.account.view", serde_json::json!({}), None)
+                .await
+        }
         ConfluenceCommand::Space {
             command:
                 ConfluenceSpaceCommand::List {
@@ -7424,6 +7434,9 @@ fn cloudbees_ci_invocation(command: &CloudbeesCiCommand) -> CloudbeesCiInvocatio
 
 async fn run_gitlab_command(ctx: &CliContext<'_>, command: &GitlabCommand) -> Result<()> {
     match command {
+        GitlabCommand::Account => {
+            run_typed_invoke_value(ctx, "gitlab.account.view", serde_json::json!({}), None).await
+        }
         GitlabCommand::Search { command } => gitlab_search::run_content(ctx, command).await,
         GitlabCommand::ServiceAccount { command } => {
             gitlab_provisioning::run_service_account(ctx, command).await
@@ -15263,6 +15276,9 @@ impl JiraIssueUpdateFields {
 
 async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result<()> {
     match command {
+        JiraCommand::Account => {
+            run_typed_invoke_value(ctx, "jira.account.view", serde_json::json!({}), None).await
+        }
         JiraCommand::Project {
             command:
                 JiraProjectCommand::View {

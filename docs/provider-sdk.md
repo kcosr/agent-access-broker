@@ -1215,7 +1215,8 @@ token serves, so the provider must check that on every use:
    [static credentials](#static-credentials)). The client presents it only to
    the provider's own origin (see
    [credentials and origins](#credentials-and-origins)). The provider reads the
-   access's target, audience, version and expiry, never its token.
+   access's target, audience, version, expiry and optional upstream account ID.
+   The SDK keeps the token private.
 4. Follow a redirect chain with a `RedirectAuthorizer` given to
    `RedirectRules::with_authorizer`, never with one access for the whole chain:
    the client asks it for each authorized hop immediately before sending that
@@ -1314,6 +1315,15 @@ async fn download_attachment(
 `access_for(target, audience)` makes the same comparison without revalidating,
 for a check that sends nothing upstream, such as comparing a continuation's
 binding with the selected lease before opening it.
+
+For an authorized account read, call `revalidated_access_for(target, audience)`
+on the execution credential even when no upstream request is needed.
+`DelegatedAccess::subject_id()` returns the stable account ID the OAuth
+dialect established at consent, or `None` when it established no identity.
+Refresh preserves this ID. Replacing the connection invalidates the old lease.
+Never infer a missing ID from the Broker principal or a display name. Keep the
+ID out of diagnostics, audit metadata and continuation tokens. Host and test
+leases can set the ID with `DelegatedAccess::with_subject_id`.
 
 Return lease failures unchanged, from `revalidated_access_for` as above and from
 the other lease methods with `?`. They are host-origin failures; a refresh

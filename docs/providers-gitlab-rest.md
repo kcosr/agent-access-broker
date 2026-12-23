@@ -6,13 +6,40 @@ repository metadata, CI/job actions, audit metadata, and attribution notes.
 Shared provider concepts and runtime discovery guidance are in
 [providers.md](providers.md); CLI-wide behavior is in [cli.md](cli.md).
 
-Service name `gitlab`. Scope type `repository`. Every action advertises
-credential modes `[service, per_user]`. It presents `bearer_token` credentials
-or, in `per_user` mode, a person's [GitLab OAuth connection](#oauth-connections).
+Service name `gitlab`. Repository actions support `service` and `per_user`
+credentials. [Account identity](#account-identity) requires `per_user` and has
+no repository scope. The provider presents a `bearer_token` or, in `per_user`
+mode, a person's [GitLab OAuth connection](#oauth-connections).
 
 This provider is for GitLab REST API access. It does not implement native Git
 fetch/push, clone, checkout, or merge-request checkout flows; those remain the
 job of Git HTTP gateway services.
+
+## Account identity
+
+Use `agent-access gitlab account` or invoke `account.view` with `{}` to answer
+“Who am I on GitLab?” The Broker calls GitLab's
+[current user endpoint](https://docs.gitlab.com/api/users/#retrieve-the-current-user)
+at `GET /api/v4/user` with the caller's selected personal token or OAuth access.
+It accepts no project or user selector and never uses shared or lookup credentials.
+The identity belongs to the account authenticated by that credential on this
+GitLab instance. Other actions can independently select a shared service account.
+
+Grant this read-only action separately in `per_user` mode without a resource
+selection. A Broker token with a resource restriction on `gitlab` cannot invoke
+this action. GitLab accepts `read_user`, `read_api` or `api` for the account
+read. Each project action requires its own authorization.
+
+The sensitive result contains a positive numeric `id`, a `username` and an optional
+display `name`. A missing or malformed name, a blank name, or a name exceeding
+1024 bytes or containing a control character or `@` is omitted. Email, linked
+identities and other profile fields are excluded. The provider omits account
+fields from this action's audit data and object identifiers.
+
+- Use `username` in `author` or `assignee` on `issue.search` and
+  `merge_request.search`, or in `reviewer` on `merge_request.search`.
+- Use `id` in the `assignees` array for issue or merge request writes and the
+  `reviewers` array for merge request writes.
 
 ## Input arguments
 
@@ -603,6 +630,7 @@ Current GitLab REST actions:
 
 | Action | Required scope type | Lookup requirement |
 | --- | --- | --- |
+| `account.view` | none | no lookup, personal execution credential only |
 | `project.list`, `project.search` | `repository` | no separate lookup; execution credential only |
 | `search.issues`, `search.merge_requests`, `search.code`, `search.commits`, `search.wiki`, `search.comments` | `repository` | no separate lookup; execution credential confirms ownership |
 | `project.upload` | `repository` | yes; one multipart file |
@@ -695,8 +723,8 @@ Current GitLab REST actions:
 | `webhook.custom_header.set` | `repository` | yes |
 | `webhook.custom_header.delete` | `repository` | yes |
 
-All current GitLab REST actions confirm the project through `/projects/:id`
-before final policy authorization. For service-mode grants, configure
+Actions requiring lookup confirm the project through `/projects/:id`
+before final policy authorization. For service-mode grants on those actions, configure
 `credentials.lookup.gitlab` as a read-only `bearer_token`. For per-user-only
 paths, the caller's per-user GitLab credential is used for lookup and invocation.
 

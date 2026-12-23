@@ -1,8 +1,8 @@
-//! Confluence backend: page, blog, draft, comment, attachment, search, and
-//! verification actions against Confluence Cloud, authorized against
-//! `confluence_space` and `confluence_content` resources.
+//! Confluence Cloud account access and content operations. Space and content
+//! actions use `confluence_space` and `confluence_content` resources.
 #[cfg(test)]
 mod access_tests;
+mod account;
 mod backend;
 mod config;
 mod content_access;
@@ -432,6 +432,7 @@ static RESULT_SCHEMAS: ResultSchemaBundle =
 /// configuration alone.
 pub fn confluence_descriptor(config: &ConfluenceProviderConfig) -> ServiceDescriptor {
     let mut actions = confluence_content_actions(config);
+    actions.push(account::descriptor());
     actions.push(space_list::descriptor(&config.listing));
     actions.extend(confluence_draft_actions(config));
     actions.extend(confluence_comment_actions(config));
@@ -548,14 +549,19 @@ fn confluence_resource_scopes() -> BTreeMap<String, ResourceScopeCapabilities> {
     scopes
 }
 
-fn confluence_scope_name(action: &str) -> &'static str {
+fn confluence_scope_name(action: &str) -> Option<&'static str> {
     match action {
-        "space.list" | "blog.create" | "blog.draft.create" => "space",
-        "page.create" | "page.draft.create" => "page_destination",
-        "page.move" => "page_move",
-        action if action.starts_with("blog.") => "blog_location",
-        _ => "page_location",
+        "account.view" => None,
+        "space.list" | "blog.create" | "blog.draft.create" => Some("space"),
+        "page.create" | "page.draft.create" => Some("page_destination"),
+        "page.move" => Some("page_move"),
+        action if action.starts_with("blog.") => Some("blog_location"),
+        _ => Some("page_location"),
     }
+}
+
+fn uses_content_scopes(action: &str) -> bool {
+    confluence_scope_name(action).is_some_and(|scope| scope != "space")
 }
 
 fn consumes_draft_handle(action: &str) -> bool {
@@ -595,8 +601,7 @@ fn confluence_lookup_requirement(action: &str) -> LookupRequirement {
     }
 }
 
-/// A space-scoped Confluence action with the lookup requirement its name
-/// implies.
+/// A read-only Confluence action with its scope and lookup requirements.
 fn confluence_read_action(
     action: impl Into<String>,
     description: impl Into<String>,
@@ -611,8 +616,11 @@ fn confluence_action(
     input_schema: Value,
 ) -> ActionDescriptor {
     let action = action.into();
+    let Some(scope) = confluence_scope_name(&action) else {
+        return ActionDescriptor::new(action, description, input_schema)
+            .credential_modes(["per_user"]);
+    };
     let lookup = confluence_lookup_requirement(&action);
-    let scope = confluence_scope_name(&action);
     let validates_locator = consumes_draft_handle(&action);
     let descriptor = ActionDescriptor::new(action, description, input_schema)
         .scope(scope)
@@ -1444,6 +1452,10 @@ fn confluence_comment_actions(config: &ConfluenceProviderConfig) -> Vec<ActionDe
 impl ConfluenceProvider {
     fn local_scopes(&self, action: &str, inputs: &Value) -> Result<ResourceScopes, ProviderError> {
         match action {
+            "account.view" => {
+                account::validate_inputs(inputs)?;
+                Ok(ResourceScopes::new())
+            }
             "space.list" => {
                 space_list::parse_inputs(inputs, &self.config.listing, &self.limits)?;
                 Ok(ResourceScopes::new())
@@ -1697,7 +1709,7 @@ impl Provider for ConfluenceProvider {
         &self,
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
-        if confluence_scope_name(request.action()) != "space" {
+        if uses_content_scopes(request.action()) {
             return self.resolve_content_scopes(&request).await;
         }
         self.local_scopes(request.action(), request.inputs())
@@ -1777,7 +1789,7 @@ impl Provider for ConfluenceProvider {
     }
 
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
-        let point = confluence_scope_name(request.action()) != "space"
+        let point = uses_content_scopes(request.action())
             && !matches!(request.action(), "search" | "blog.search");
         if point {
             ProviderState::require::<ContentOperationState>(request.state())?;
@@ -1825,6 +1837,7 @@ impl ConfluenceProvider {
             return self.invoke_comment_action(request, comment_action).await;
         }
         match request.action() {
+            "account.view" => self.invoke_account_view(request).await,
             "space.list" => self.invoke_space_list(request).await,
             "page.view" => self.invoke_page_view(request).await,
             "search" => self.invoke_search(request).await,

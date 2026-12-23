@@ -55,6 +55,40 @@ pub(super) struct Fixture {
     _directory: tempfile::TempDir,
 }
 
+/// Include the personal account read alongside a product's scoped grants
+/// in the full schema projections. Each fixture owns its synthetic store.
+pub(super) fn grant_account_view(
+    config: &mut BrokerConfig,
+    service: &str,
+    credential: &CredentialConfig,
+) {
+    let store = Path::new(&config.audit.as_ref().unwrap().path)
+        .with_file_name(format!("{service}-user.json"));
+    std::fs::write(
+        &store,
+        json!({"credentials":[{
+            "principal":"mcp-user", "type":credential.kind,
+            "username_ref":credential.username_ref, "token_ref":credential.token_ref
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    config.credentials.per_user.insert(
+        service.into(),
+        serde_json::from_value(json!({"type":"secret_store","provider":"local_file","path":store}))
+            .unwrap(),
+    );
+    config.policy.grants.push(PolicyGrantConfig {
+        subjects: vec!["user:mcp-user".into()],
+        execution_contexts: None,
+        service: service.into(),
+        actions: vec!["account.view".into()],
+        resources: ResourceSelection::default(),
+        credential_mode: "per_user".into(),
+        priority: None,
+    });
+}
+
 impl Fixture {
     pub(super) async fn new(configure: impl FnOnce(&mut BrokerConfig)) -> Self {
         Self::start(configure, |application| application).await

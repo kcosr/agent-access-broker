@@ -2956,6 +2956,44 @@ function brokerSecrets(root: string) {
   };
 }
 
+test("Jira account access is granted separately from project actions", async ({ page }) => {
+  await signInAsAdmin(page);
+  await page.goto(`${baseUrl}/ui/admin/policies`);
+  await browserManagementRequest(page, "/v1/admin/policy/resources", { method: "POST", body: {
+    id: "account-project", displayName: "Account project", resourceType: "jira_project",
+    selector: { kind: "exact", value: "ACCOUNT" }, allowedExecutionContexts: ["default"], enabled: true
+  } });
+  await page.goto(`${baseUrl}/ui/admin/policies/new`);
+  const editor = grantEditor(page);
+  await page.getByLabel("Grant ID").fill("jira-account");
+  await addGrantSubject(page, "User", "admin", /^admin/);
+  await editor.service.selectOption("jira");
+  const account = page.getByRole("checkbox", { name: "account.view", exact: true });
+  const issue = page.getByRole("checkbox", { name: "issue.view", exact: true });
+  const project = editor.resources.getByRole("checkbox", { name: /^Account project/ });
+  const sections = page.getByRole("complementary", { name: "Grant sections" });
+  await project.check();
+  await page.getByRole("button", { name: "Select all matching read-only actions", exact: true }).click();
+  await expect(issue).toBeChecked();
+  await expect(account).not.toBeChecked();
+  await expect(account).toBeDisabled();
+  await page.getByRole("button", { name: "Select none of the matching read-only actions", exact: true }).click();
+  await account.check();
+  await expect(issue).toBeDisabled();
+  await expect(project).toBeChecked();
+  await expect(sections.getByText("Resources", { exact: true })).toBeVisible();
+  await expect(editor.create).toBeDisabled();
+  await project.click();
+  await expect(editor.resources).toHaveCount(0);
+  await expect(sections.getByText("Resources", { exact: true })).toHaveCount(0);
+  const creating = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/v1/admin/policy/grants");
+  await editor.create.click();
+  expect((await creating).postDataJSON()).toMatchObject({
+    actions: ["account.view"], credentialMode: "per_user", resources: { resourceIds: [], resourceGroupIds: [] }
+  });
+  await expect(page).toHaveURL(/\/ui\/admin\/policies\?grant=jira-account$/);
+});
+
 test("grant action columns preserve hidden selections and show write capability", async ({ page }, testInfo) => {
   await signInAsAdmin(page);
   await page.goto(`${baseUrl}/ui/admin/policies`);
