@@ -1,7 +1,7 @@
 import type { ResourcesCheckedBy } from "../types";
 
 /** Classification describes upstream effects; it never changes a grant's actions. */
-export type ClassifiedAction = { action: string; description?: string; supplementalTo?: string; readOnly?: boolean; available?: boolean; unavailableReason?: string; resourcesCheckedBy?: ResourcesCheckedBy };
+export type ClassifiedAction = { action: string; description?: string; supplementalTo?: string; readOnly?: boolean; available?: boolean; unavailableReason?: string; resourcesCheckedBy?: ResourcesCheckedBy; requiredScopeTypes?: string[] };
 
 export function supplementalActionLabel(action: ClassifiedAction): string | null {
   if (!action.supplementalTo) return null;
@@ -24,21 +24,29 @@ export function selectMatchingActions(selected: readonly string[], matching: rea
   return selected.filter((action) => !removed.has(action));
 }
 
-export function grantActionGroups(available: readonly ClassifiedAction[], selected: readonly string[], search: string) {
+export function grantActionGroups(available: readonly ClassifiedAction[], selected: readonly string[], search: string, separateUnscoped = false) {
   const known = new Set(available.map((action) => action.action));
   const choices: ClassifiedAction[] = [
     ...available,
     ...[...new Set(selected)].filter((action) => !known.has(action)).map((action) => ({ action, description: "Not configured", available: false, unavailableReason: "Not in the current catalog" })),
   ];
   const query = search.trim().toLowerCase();
-  return [true, false].map((readOnly) => {
-    const all = choices.filter((action) => (action.readOnly === true) === readOnly);
-    return {
-      readOnly,
-      label: readOnly ? "Read-only" : "Write-capable",
-      selected: all.filter((action) => selected.includes(action.action)).length,
-      total: all.length,
-      matching: all.filter((action) => !query || `${action.action} ${action.description ?? ""}`.toLowerCase().includes(query)),
-    };
+  // Each grant has one resource selection. Tokens can follow multiple grants.
+  const unscoped = (action: ClassifiedAction) => action.requiredScopeTypes?.length === 0;
+  const split = separateUnscoped && available.some(unscoped) && available.some((action) => action.requiredScopeTypes?.length);
+  return (split ? [false, true] : [false]).flatMap((withoutResources) => {
+    const blocked = split && available.some((action) => selected.includes(action.action) && unscoped(action) !== withoutResources);
+    return [true, false].map((readOnly) => {
+      const all = choices.filter((action) => (action.readOnly === true) === readOnly && (!split || unscoped(action) === withoutResources));
+      return {
+        readOnly,
+        label: readOnly ? "Read-only" : "Write-capable",
+        withoutResources,
+        blocked,
+        selected: all.filter((action) => selected.includes(action.action)).length,
+        total: all.length,
+        matching: all.filter((action) => !query || `${action.action} ${action.description ?? ""}`.toLowerCase().includes(query)),
+      };
+    }).filter((group) => !withoutResources || group.total > 0);
   });
 }

@@ -517,7 +517,7 @@ async fn a_person_reads_jira_and_a_personal_confluence_space_through_the_gateway
         .and(path(search.as_str()))
         .and(query_param(
             "cql",
-            "type = page AND ((((space = \"~alice\"))))",
+            "type = page AND ((((space = \"~alice\")))) AND (contributor = currentUser())",
         ))
         .and(header_is("authorization", "Bearer atlassian-access-1"))
         .respond_with(
@@ -560,7 +560,7 @@ async fn a_person_reads_jira_and_a_personal_confluence_space_through_the_gateway
             "confluence",
             "search",
             "confluence-search",
-            json!({"query": {"type": "cql", "value": ""}}),
+            json!({"query": {"type": "cql", "value": "contributor = currentUser()"}}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -598,6 +598,90 @@ async fn a_person_reads_jira_and_a_personal_confluence_space_through_the_gateway
         assert_eq!(record["credentialMode"], "per_user", "{record}");
         assert_eq!(record["credentialConnection"], "atlassian", "{record}");
         assert_eq!(record["decision"], "allow", "{record}");
+    }
+}
+
+/// Product scopes permit ordinary reads, but neither grants account access
+/// nor includes the profile scopes required by the product identity routes.
+#[tokio::test]
+async fn account_view_uses_only_the_authorized_personal_oauth_subject() {
+    let atlassian = MockServer::start().await;
+    let fixture = products_fixture(&atlassian, false).await;
+    fixture.atlassian_connected(&atlassian, 1, "connect").await;
+    let consented = atlassian.received_requests().await.unwrap().len();
+    for (product, resource) in [("jira", "jira-eng"), ("confluence", "confluence-alice")] {
+        let (status, _) = fixture
+            .invoke_product(product, "account.view", "no-account-grant", json!({}))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        fixture.grant_account_view(product);
+        let issue = |restricted: bool| {
+            let mut scopes = json!({
+                "readOnly":true, "allowedExecutionContexts":["default"], "allowedServices":[product],
+                "serviceRestrictions":{(product):{"actions":["account.view"]}}
+            });
+            if restricted {
+                scopes["serviceRestrictions"][product]["resources"] =
+                    json!({"resourceIds":[resource]});
+            }
+            fixture
+                .runtime
+                .managed_store()
+                .unwrap()
+                .issue_broker_token(
+                    fixture.runtime.broker_token_hasher().unwrap(),
+                    BrokerTokenIssueRequest {
+                        principal_id: "alice".into(),
+                        name: format!("{product}-account-{restricted}"),
+                        token_class: BrokerTokenClass::AgentInvoke,
+                        scopes,
+                        expires_at: None,
+                        created_by: "test".into(),
+                    },
+                )
+                .unwrap()
+                .token
+        };
+        let (status, denied) = fixture
+            .invoke_as(
+                &issue(true),
+                product,
+                "account.view",
+                "resource-restricted",
+                json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        let (status, body) = fixture
+            .invoke_as(
+                &issue(false),
+                product,
+                "account.view",
+                "read-account",
+                json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["result"],
+            json!({"accountId":"5b10ac8d82e05b22cc7d4ef5"})
+        );
+        assert!(!body.to_string().contains("alice@example.com"));
+    }
+    assert_eq!(
+        atlassian.received_requests().await.unwrap().len(),
+        consented
+    );
+    let records = read_audit_records(&fixture.audit_path);
+    let allowed = records
+        .iter()
+        .filter(|r| r["action"] == "account.view" && r["decision"] == "allow")
+        .collect::<Vec<_>>();
+    assert_eq!(allowed.len(), 2);
+    for record in allowed {
+        assert_eq!(record["credentialMode"], "per_user");
+        assert!(!record.to_string().contains("5b10ac8d82e05b22cc7d4ef5"));
+        assert!(!record.to_string().contains("alice@example.com"));
     }
 }
 

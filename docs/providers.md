@@ -142,6 +142,32 @@ use the narrowest upstream role that supports the approved workflow.
 
 ## Built-In Providers
 
+### Personal account reads
+
+Use `agent-access confluence account`, `agent-access jira account` or
+`agent-access gitlab account` to identify the account behind the selected
+personal credential. Each service exposes a read-only `account.view` action
+with empty inputs. [Confluence](providers-confluence.md#personal-account)
+and [Jira](providers-jira.md#connected-jira-account) return an Atlassian
+`accountId`. [GitLab](providers-gitlab-rest.md#account-identity) returns
+a numeric `id` and a `username` for that GitLab instance.
+
+Grant the action separately in `per_user` mode with no resource selection.
+For example, with inline policy and personal Confluence credentials configured,
+
+```toml
+[[policy.grants]]
+subjects = ["user:alice"]
+service = "confluence"
+actions = ["account.view"]
+credential_mode = "per_user"
+```
+
+An agent token restricted to resources of that service cannot use this
+action. Keep content permissions separate. Personal Confluence and Jira
+searches can use `currentUser()` without account access. A shared credential
+on another action can represent a different account.
+
 ### Search boundaries
 
 An all-resource grant expands authorization; it does not remove resource

@@ -13,28 +13,11 @@ async fn fixture() -> Fixture {
         let mut credential = config.credentials.service["fake"].clone();
         credential.kind = "basic_api_token".into();
         credential.username_ref = credential.token_ref.clone();
-        // Worklog mutations require a personal grant. Use the same test
-        // principal for every action so this fixture covers the full catalog.
-        let store = std::path::Path::new(&config.audit.as_ref().unwrap().path)
-            .with_file_name("jira-user.json");
-        std::fs::write(
-            &store,
-            json!({"credentials":[{
-                "principal":"mcp-user", "type":"basic_api_token",
-                "username_ref":credential.username_ref, "token_ref":credential.token_ref
-            }]})
-            .to_string(),
-        )
-        .unwrap();
-        config.credentials.per_user.insert(
-            "jira".into(),
-            serde_json::from_value(
-                json!({"type":"secret_store","provider":"local_file","path":store}),
-            )
-            .unwrap(),
-        );
         credential.read_only = Some(true);
-        config.credentials.lookup.insert("jira".into(), credential);
+        config
+            .credentials
+            .lookup
+            .insert("jira".into(), credential.clone());
         let jira_config = serde_json::from_value::<agent_access_jira::JiraProviderConfig>(json!({
             "tenant_host": "example.atlassian.net",
             "allowed_upstream_hosts": ["https://example.atlassian.net/rest/api/3/**"],
@@ -46,6 +29,7 @@ async fn fixture() -> Fixture {
             .actions
             .into_iter()
             .map(|action| action.action)
+            .filter(|action| action != "account.view")
             .collect();
         config.providers.insert(jira_config);
         config.policy.grants = vec![PolicyGrantConfig {
@@ -57,6 +41,7 @@ async fn fixture() -> Fixture {
             credential_mode: "per_user".into(),
             priority: None,
         }];
+        super::mcp::grant_account_view(config, "jira", &credential);
     })
     .await
 }
@@ -101,7 +86,7 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
         .iter()
         .find(|service| service.service == "jira")
         .unwrap();
-    assert_eq!(jira.actions.len(), 37);
+    assert_eq!(jira.actions.len(), 38);
     assert!(jira.actions.iter().all(|action| !matches!(
         action.action.as_str(),
         "issue.create.with_fields" | "issue.custom_field.set"

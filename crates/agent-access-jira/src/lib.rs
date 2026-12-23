@@ -1,8 +1,8 @@
-//! Jira backend: issue, search, comment, attachment, and verification
-//! actions against Jira Cloud, authorized against `jira_project`
-//! resources.
+//! Jira Cloud account identity and project-authorized issue, search,
+//! comment, attachment, and verification actions.
 #[cfg(test)]
 mod access_tests;
+mod account;
 mod backend;
 mod comment_pages;
 mod config;
@@ -46,7 +46,8 @@ use validation::*;
 
 pub use agent_access_atlassian::AtlassianCredential;
 use agent_access_atlassian::{
-    AtlassianWriteVerification, bind_atlassian_access, validate_atlassian_routes,
+    ACCOUNT_ID_BYTES, ACCOUNT_ID_PATTERN, AtlassianWriteVerification, bind_atlassian_access,
+    valid_account_id, validate_atlassian_routes,
 };
 use agent_access_content::{ContentWriteError, markdown_to_adf_bounded, plain_text_to_adf_bounded};
 use agent_access_content::{append_adf_attribution, validate_adf_bounded_with_budget};
@@ -235,9 +236,8 @@ const JIRA_OAUTH_CONNECTION: &str = "Lets agents act on Jira as your Atlassian a
 static RESULT_SCHEMAS: ResultSchemaBundle =
     ResultSchemaBundle::new(&[include_str!("result-schemas.json")]);
 
-/// Jira's authoritative service definition. Every action is authorized
-/// against a project; comment writes are offered only while ADF comment
-/// bodies are enabled.
+/// Jira's authoritative service definition. Only the personal account read
+/// has no project scope. Comment writes require ADF comment bodies.
 pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
     let mut actions = vec![
         jira_read_action(
@@ -742,6 +742,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         .audit_input("expectCommentId", "Expected comment ID")
         .audit_input("expectAttachmentId", "Expected attachment ID"),
     ];
+    actions.push(account::descriptor());
     actions.push(project_list::descriptor(&config.listing));
     actions.push(project_view::descriptor());
     actions.push(create_fields::list_descriptor());
@@ -952,6 +953,10 @@ impl Provider for JiraProvider {
         &self,
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
+        if request.action() == account::VIEW {
+            account::parse_inputs(request.inputs())?;
+            return Ok(ScopeResolution::no_resources());
+        }
         let lookup_credential = self.optional_lookup_credential(request.lookup_access())?;
         if matches!(request.action(), worklogs::LIST | worklogs::VIEW) {
             let inputs = worklogs::parse(request.action(), request.inputs(), &self.config)?;
@@ -1026,6 +1031,7 @@ impl Provider for JiraProvider {
 
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
         match request.action() {
+            account::VIEW => account::invoke(self, request).await,
             "project.list" => self.invoke_project_list(request).await,
             "project.view" => self.invoke_project_view(request).await,
             "issue_type.list" => self.invoke_issue_type_list(request).await,
@@ -6664,17 +6670,6 @@ fn valid_bounded_numeric_id(value: &str) -> bool {
     value.len() <= NUMERIC_ID_BYTES
         && matches!(value.as_bytes().first(), Some(b'1'..=b'9'))
         && value.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-const ACCOUNT_ID_BYTES: usize = 128;
-const ACCOUNT_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9:-]*$";
-
-fn valid_account_id(id: &str) -> bool {
-    id.len() <= ACCOUNT_ID_BYTES
-        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':'))
 }
 
 fn validate_numeric_id(value: &str, label: &str) -> Result<(), ProviderError> {

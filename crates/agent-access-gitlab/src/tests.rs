@@ -1,3 +1,4 @@
+mod account_view;
 mod documentation;
 mod file_reads;
 mod job_trace;
@@ -2258,8 +2259,8 @@ fn audit_inputs_record_targets_and_never_content_or_secrets() {
                 .insert(input.label());
         }
     }
-    // Only project.list, which takes nothing but paging, records no input.
-    assert_eq!(undeclared, BTreeSet::from(["project.list"]));
+    // The account read has no inputs and the project list only takes paging.
+    assert_eq!(undeclared, BTreeSet::from(["account.view", "project.list"]));
     // Apart from iid (labeled by context) and name (by the object named), an
     // input keeps one label everywhere.
     for (input, labels) in labels {
@@ -2400,7 +2401,7 @@ fn gitlab_descriptor_marks_issued_tokens_and_transfer_io() {
         .filter(|action| {
             !action.sensitive_output_pointers.is_empty()
                 && !search::is_search_action(&action.action)
-                && action.action != "job.trace.read"
+                && !matches!(action.action.as_str(), "account.view" | "job.trace.read")
         })
         .map(|action| {
             assert_eq!(
@@ -7555,15 +7556,19 @@ fn position_input_failure_categories_are_closed_and_non_refreshable() {
 }
 
 fn provider_for_server(server: &MockServer) -> GitlabProvider {
+    provider_for_server_with_limits(server, ProviderLimits::default())
+}
+
+fn provider_for_server_with_limits(server: &MockServer, limits: ProviderLimits) -> GitlabProvider {
     let mut config = config();
     config.api_base_url = format!("{}/api/v4", server.uri());
     config.allowed_upstream_hosts = vec![format!("{}/api/v4/**", server.uri())];
-    let host = agent_access_provider::test_support::TestHost::default();
+    let host = agent_access_provider::test_support::TestHost::with_limits(limits);
     GitlabProvider::new(config, &host.context()).unwrap()
 }
 
 #[test]
-fn gitlab_rest_is_a_project_scoped_invoke_surface_over_the_host_repository_type() {
+fn gitlab_rest_scopes_every_action_except_account_view_to_the_host_repository_type() {
     // GitLab consumes the host-owned repository type and declares none itself.
     assert!(GITLAB_BACKEND.resource_types().is_empty());
     let descriptor = gitlab_descriptor(&config());
@@ -7582,6 +7587,12 @@ fn gitlab_rest_is_a_project_scoped_invoke_surface_over_the_host_repository_type(
     );
     for action in &descriptor.actions {
         let name = action.action.as_str();
+        if name == "account.view" {
+            assert_eq!(action.resource_scope, None);
+            assert_eq!(action.lookup, LookupRequirement::None);
+            assert!(action.native_search.is_none());
+            continue;
+        }
         assert_eq!(
             action.resource_scope.as_deref(),
             Some("repository"),

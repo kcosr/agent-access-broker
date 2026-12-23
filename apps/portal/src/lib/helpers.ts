@@ -433,6 +433,9 @@ export function policyGrantBody(
     messages.push({ field: "credentialMode", code: "invalid", message: "Choose a configured credential mode supported by the selected actions." });
   }
   const selectedActions = selectedPolicyActions(service, draft.actions);
+  if ((draft.resources.resourceIds.length || draft.resources.resourceGroupIds.length) && selectedActions.some((action) => action.available !== false && action.requiredScopeTypes.length === 0)) {
+    messages.push({ field: "resources", code: "resource_selection_unsupported", message: "Remove selected resources and groups to grant actions that take no resources." });
+  }
   if (draft.credentialMode === "service" && selectedActions.some((action) => action.lookupRequired) && !service?.lookupCredentialConfigured) {
     messages.push({ field: "credentialMode", code: "lookup_missing", message: "Service-mode lookup-backed actions require a configured lookup credential." });
   }

@@ -88,6 +88,7 @@ fn parse_example(
     config: &JiraProviderConfig,
 ) -> Result<(), ProviderError> {
     match action {
+        account::VIEW => account::parse_inputs(inputs),
         "project.list" => project_list::parse_inputs(inputs, &config.listing).map(|_| ()),
         "project.view" => project_view::parse_inputs(inputs).map(|_| ()),
         worklog_search::ACTION => {
@@ -236,7 +237,8 @@ fn every_published_action_declares_bundled_result_schemas() {
     }
     // Comment writes appear only with ADF comment bodies; the bundle covers
     // every configuration's actions and declares no other.
-    assert_eq!(published.len(), 37);
+    assert_eq!(published.len(), 38);
+    assert!(published.contains(account::VIEW));
     assert!(published.contains(worklog_search::ACTION));
     assert!(published.contains("issue.create"));
     assert!(!published.contains("issue.create.with_fields"));

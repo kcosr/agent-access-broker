@@ -208,6 +208,7 @@ fn parse_example(
         };
     }
     match action {
+        "account.view" => account::validate_inputs(inputs),
         "space.list" => {
             space_list::parse_inputs(inputs, &config.listing, &ProviderLimits::default())
                 .map(|_| ())

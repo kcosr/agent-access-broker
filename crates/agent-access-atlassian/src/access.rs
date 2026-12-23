@@ -29,9 +29,10 @@ use crate::{
 };
 use agent_access_provider::host::HostPort;
 use agent_access_provider::{
-    DelegatedAccessError, DelegatedCredential, ExecutionAccess, ExecutionCredential, LookupAccess,
-    MutationReceipt, ProviderError, ReasonCode, RedirectAuthorizer, RedirectRules,
-    UpstreamAuthorization, UpstreamError, complete_upstream_trace,
+    DelegatedAccess, DelegatedAccessError, DelegatedCredential, ExecutionAccess,
+    ExecutionCredential, LookupAccess, MutationReceipt, ProviderError, ReasonCode,
+    RedirectAuthorizer, RedirectRules, UpstreamAuthorization, UpstreamError,
+    complete_upstream_trace,
 };
 use async_trait::async_trait;
 use reqwest::{Response, StatusCode};
@@ -175,6 +176,30 @@ impl AtlassianCredential {
         matches!(self.0, Material::Delegated { .. })
     }
 
+    /// Identity for a personal account read. Only a static token needs a
+    /// product request. OAuth uses the verified subject of this exact lease,
+    /// without exposing the connection label (which can be an email address).
+    pub async fn delegated_account(&self) -> Result<Option<Value>, ProviderError> {
+        let Material::Delegated {
+            credential,
+            cloud_id,
+        } = &self.0
+        else {
+            return Ok(None);
+        };
+        let access = site_access(credential, cloud_id.as_deref()).await?;
+        let id = access
+            .subject_id()
+            .filter(|id| known_account_id(id))
+            .ok_or_else(|| {
+                ProviderError::deny(
+                    ReasonCode::CredentialInvalid,
+                    "the connected Atlassian account has no usable account ID",
+                )
+            })?;
+        Ok(Some(serde_json::json!({"accountId": id})))
+    }
+
     /// The route this credential's requests take. Delegated access always
     /// takes the gateway. A static token takes its token profile's route:
     /// a classic API token the site, a scoped API token or a bearer token
@@ -207,16 +232,9 @@ impl AtlassianCredential {
                 credential,
                 cloud_id,
             } => {
-                let cloud_id = cloud_id.as_deref().ok_or_else(site_mismatch)?;
-                let access = credential
-                    .revalidated_access_for(cloud_id, ATLASSIAN_OAUTH_AUDIENCE)
+                let access = site_access(credential, cloud_id.as_deref())
                     .await
-                    .map_err(|error| match error {
-                        DelegatedAccessError::Revalidation(failure) => {
-                            AtlassianAccessError::Credential(failure)
-                        }
-                        _ => site_mismatch(),
-                    })?;
+                    .map_err(AtlassianAccessError::Credential)?;
                 Ok(PresentedAccess {
                     authorization: access.authorization(),
                     version: Some(access.version().to_owned()),
@@ -405,13 +423,72 @@ impl RedirectAuthorizer for HopPresenter<'_> {
     }
 }
 
-/// The lease's access is not for the site this provider acts on, or the
-/// site has no gateway route.
-fn site_mismatch() -> AtlassianAccessError {
-    AtlassianAccessError::Credential(ProviderError::deny(
-        ReasonCode::CredentialInvalid,
-        "the Atlassian OAuth connection does not grant access to this site through the Atlassian gateway",
-    ))
+/// Apply the same site and audience checks to a local account read as to
+/// the authorization sent with a product request.
+async fn site_access(
+    credential: &DelegatedCredential,
+    cloud_id: Option<&str>,
+) -> Result<DelegatedAccess, ProviderError> {
+    let mismatch = || {
+        ProviderError::deny(
+            ReasonCode::CredentialInvalid,
+            "the Atlassian OAuth connection does not grant access to this site through the Atlassian gateway",
+        )
+    };
+    credential
+        .revalidated_access_for(cloud_id.ok_or_else(mismatch)?, ATLASSIAN_OAUTH_AUDIENCE)
+        .await
+        .map_err(|error| match error {
+            DelegatedAccessError::Revalidation(failure) => failure,
+            _ => mismatch(),
+        })
+}
+
+/// Account ID grammar used by Jira's account selectors.
+pub const ACCOUNT_ID_BYTES: usize = 128;
+pub const ACCOUNT_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9:-]*$";
+
+pub fn valid_account_id(id: &str) -> bool {
+    id.len() <= ACCOUNT_ID_BYTES
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':'))
+}
+
+pub(crate) fn known_account_id(id: &str) -> bool {
+    valid_account_id(id)
+        && !id.eq_ignore_ascii_case("unknown")
+        && !id.eq_ignore_ascii_case("anonymous")
+}
+
+/// Project a Jira or Confluence current-user response onto the fields an
+/// agent needs. Never substitute a username or email for the account ID.
+pub fn account_result(user: &Value) -> Result<Value, ProviderError> {
+    let id = user
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|id| known_account_id(id))
+        .ok_or_else(|| {
+            ProviderError::error(
+                ReasonCode::UpstreamProtocolFailed,
+                "Atlassian returned no usable current account ID",
+            )
+        })?;
+    let mut result = serde_json::json!({"accountId": id});
+    if let Some(name) = user
+        .get("displayName")
+        .and_then(Value::as_str)
+        .filter(|name| {
+            !name.trim().is_empty()
+                && name.len() <= 512
+                && !name.contains('@')
+                && !name.contains(char::is_control)
+        })
+    {
+        result["displayName"] = Value::from(name);
+    }
+    Ok(result)
 }
 
 /// Whether `error` is delegated access failing: the lease's own failure, or

@@ -537,6 +537,16 @@
     }
   },
   "actions": {
+    "account.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "accountId": {"type": "string", "description": "Atlassian account ID for the selected personal Confluence credential."},
+          "displayName": {"type": "string", "description": "Present only when supplied by the stored token's current-user endpoint."}
+        },
+        "required": ["accountId"]
+      }
+    },
     "space.list": {
       "success": {
         "type": "object",

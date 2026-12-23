@@ -436,7 +436,9 @@ they do not establish live provider access or runtime credential availability.
 The CLI's `published_typed_commands_match_clap_paths_and_usage` test resolves
 every native and OAuth fixture action's documented help path through the actual
 Clap command tree and compares its published Usage template with Clap's output.
-Optional action families are enabled, covering all 231 typed wrappers.
+Optional action families are enabled. The CLI's `account_view` tests exercise
+personal account reads against synthetic upstreams across CLI, HTTP and MCP
+and check that shared grants are rejected.
 Budget tests check that large inputs and
 schemas with thousands of failing branches keep the provider's message
 without being validated. Command-authority tests check that imported and

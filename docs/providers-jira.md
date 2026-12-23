@@ -6,8 +6,10 @@ metadata, and attribution notes. Shared provider concepts and runtime discovery
 guidance are in [providers.md](providers.md); CLI-wide behavior is in
 [cli.md](cli.md).
 
-Service name `jira`. Policy scope type `project`, bound to `jira_project` resources. Worklog writes
-require `per_user`. Other actions support `service` and `per_user`.
+Service name `jira`. The [account read](#connected-jira-account) is unscoped.
+All other actions use policy scope type `project`, bound to `jira_project`
+resources. `account.view` and worklog writes require `per_user`. Other actions
+support `service` and `per_user`.
 
 ## Input arguments
 
@@ -205,6 +207,7 @@ The following table lists the classic Atlassian OAuth scopes.
 
 | Actions | Scopes |
 | --- | --- |
+| `account.view` | `read:me` at connection time |
 | `issue.watcher.candidate.search` | `read:jira-work`, `read:jira-user` |
 | `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `worklog.search`, `worklog.list`, `worklog.view`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
 | `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.watcher.add`, `worklog.add`, `worklog.update`, `worklog.delete`, `issue.watcher.remove`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
@@ -300,6 +303,35 @@ For raw attachment downloads, use `agent-access invoke --output`, a typed downlo
 command, or a `send` output sink.
 Direct HTTP multipart and raw-download negotiation are specified in
 [http-api.md](http-api.md).
+
+## Connected Jira account
+
+Use `jira.account.view` to get the Atlassian account ID behind your personal
+Jira credential. It takes only an empty input object. Grant this read-only
+action separately in `per_user` mode with no project selection. The grant
+gives no access to issues, worklogs, or other accounts.
+
+```bash
+agent-access jira account
+agent-access invoke jira.account.view --input-json '{}'
+```
+
+Use `result.accountId` for comparisons and for inputs such as
+`assigneeAccountId` or watcher `accountIds`. Each follow-up action has its
+own grant and can execute as a different account. For a personal
+[issue search](#search-and-jql), `assignee = currentUser()` works directly.
+
+- A stored token reads [Jira's current user](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-myself/#api-rest-api-3-myself-get)
+  at `GET /rest/api/3/myself` through its selected route. A usable
+  `displayName` may accompany the ID. The token needs access to that endpoint.
+- OAuth returns only the account ID recorded by the
+  [Atlassian connection](oauth.md#atlassian) after the Broker revalidates the
+  selected lease for this site. This uses the existing `read:me` permission
+  without a Jira profile request or an additional `read:jira-user` scope.
+
+The Broker marks both result fields as sensitive and omits their values from
+the action's audit metadata. Never infer an account ID from a display name,
+Broker username, or shared credential.
 
 ## Project issue types
 
@@ -510,6 +542,7 @@ The provider exposes these actions.
 
 | Action | Required scope type | Lookup requirement |
 | --- | --- | --- |
+| `account.view` | none | no |
 | `project.list` | `project` | no |
 | `project.view` | `project` | no |
 | `issue_type.list` | `project` | no |
@@ -1581,8 +1614,9 @@ OAuth credentials need the scopes for
 
 ### Reporting time across issues
 
-To total one person's time from 7 December through 13 December 2026 UTC,
-start with a wider calendar window in a personal connection.
+To total your time from 7 December through 13 December 2026 UTC, get your
+account ID from [`jira.account.view`](#connected-jira-account) when granted.
+Search with a wider calendar window using the same personal connection.
 
 ```json
 {"query":{"type":"jql","value":"worklogAuthor = currentUser() AND worklogDate >= 2026-12-06 AND worklogDate < 2026-12-15"},"projects":["OPS"],"maxResults":25}
@@ -1596,8 +1630,8 @@ For local dates compute both endpoints in the user's time zone separately.
 {"issue":"OPS-42","expectedIssueId":"10042","startedAfter":1796601599999,"startedBefore":1797206400001,"maxResults":50}
 ```
 
-1. Page through both actions. Confirm the person's Jira account ID independently.
-   Never infer it from a display name, Broker username or shared account.
+1. Page through both actions. If the account read is unavailable, obtain
+   independent confirmation of your exact Jira account ID before totaling.
 2. Check every row for that exact `author.accountId` and a start instant at or
    after 7 December 00:00 UTC and before 14 December 00:00 UTC. Different
    entries can satisfy different issue predicates.

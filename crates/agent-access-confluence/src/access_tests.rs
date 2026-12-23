@@ -124,6 +124,7 @@ impl DelegatedLease for Lease {
             format!("v{n}"),
             i64::MAX,
         )
+        .with_subject_id("abc:personal-123")
     }
     fn binding_identity(&self) -> DelegatedBindingId {
         delegated_binding_id("alice-atlassian")
@@ -556,6 +557,117 @@ async fn oauth_searches_a_personal_space_through_the_gateway() {
     );
 }
 
+#[tokio::test]
+async fn account_view_requires_an_empty_object_and_no_lookup_or_resource() {
+    let server = MockServer::start().await;
+    let provider = provider(&server);
+    let fixture = ScopeRequestFixture::new("confluence", "account.view", json!({}));
+    let resolution = provider.resolve_scopes(fixture.request()).await.unwrap();
+    assert!(resolution.scopes().unwrap().is_empty());
+    assert!(resolution.state().is_none());
+    let builder = InvocationBuilder::new("confluence", "account.view")
+        .credential_mode(CredentialMode::PerUser)
+        .credential(basic_credential("alice@example.com", "token"));
+    for invalid in [
+        json!(null),
+        json!([]),
+        json!("me"),
+        json!({"accountId":"private-input"}),
+        json!({"space":null}),
+    ] {
+        let fixture = ScopeRequestFixture::new("confluence", "account.view", invalid.clone());
+        let error = provider
+            .resolve_scopes(fixture.request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
+        assert!(!error.message.contains("private-input"));
+        let request = builder.clone().inputs(invalid).build();
+        assert_eq!(invoke(&provider, request).await.unwrap_err(), error);
+    }
+    let request = builder
+        .body_part(BrokerBodyPart::in_memory("file", None, None, vec![1]))
+        .build();
+    let error = invoke(&provider, request).await.unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::BodyMalformed);
+    assert!(requests(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn oauth_account_uses_only_the_validated_lease_subject() {
+    let server = MockServer::start().await;
+    let mut provider = provider(&server);
+    let lease = Lease::new(CLOUD_ID);
+    let request = |lease| {
+        InvocationBuilder::new("confluence", "account.view")
+            .credential_mode(CredentialMode::PerUser)
+            .delegated(delegated_credential(lease))
+            .build()
+    };
+    let result = invoke(&provider, request(lease.clone())).await.unwrap();
+    assert_eq!(result.result, json!({"accountId":"abc:personal-123"}));
+    assert!(result.upstream_status.is_none());
+    assert!(result.object_ids.is_none());
+    assert!(
+        !result
+            .audit
+            .unwrap()
+            .to_string()
+            .contains("abc:personal-123")
+    );
+
+    let error = invoke(&provider, request(Lease::new(OTHER_CLOUD_ID)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::CredentialInvalid);
+    let failure = lease_failures()[1].clone();
+    lease.fail_revalidation(failure.clone());
+    assert_eq!(
+        invoke(&provider, request(lease)).await.unwrap_err(),
+        failure
+    );
+    provider.limits = ProviderLimits::default().with_max_upstream_response_bytes(8);
+    let error = invoke(&provider, request(Lease::new(CLOUD_ID)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+    assert!(requests(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn account_view_reports_profile_failures_without_content_or_version_errors() {
+    for (status, reason) in [
+        (200, ReasonCode::UpstreamProtocolFailed),
+        (404, ReasonCode::UpstreamFailed),
+        (409, ReasonCode::UpstreamFailed),
+    ] {
+        let server = MockServer::start().await;
+        answer(
+            &server,
+            "GET",
+            &format!("{GATEWAY}/rest/api/user/current"),
+            "Bearer personal-token",
+            status,
+            json!({"displayName":"Private", "email":"private@example.com"}),
+        )
+        .await;
+        let request = InvocationBuilder::new("confluence", "account.view")
+            .credential_mode(CredentialMode::PerUser)
+            .credential(bearer_credential("personal-token"))
+            .build();
+        let error = invoke(&provider(&server), request).await.unwrap_err();
+        assert_eq!(error.reason_code(), reason);
+        assert_eq!(error.upstream_status, Some(status));
+        assert_eq!(error.audit.as_ref().unwrap()["operation"], "account.view");
+        if status == 200 {
+            assert!(error.upstream_duration_ms.is_some());
+        }
+        assert!(error.result.is_none());
+        assert!(!format!("{error:?}").contains("Private"));
+        assert_eq!(requests(&server).await.len(), 1);
+    }
+}
+
 /// Static tokens take the route their token type selects: an unprofiled
 /// Basic token or a classic API token reaches the site, and an unprofiled
 /// bearer token, a service-account token or a scoped API token (Basic) the
@@ -584,7 +696,12 @@ async fn static_tokens_route_by_token_type() {
                 &route,
                 authorization,
                 200,
-                json!({ "accountId": "5b10ac8d82e05b22cc7d4ef5" }),
+                json!({
+                    "accountId": "5b10ac8d82e05b22cc7d4ef5",
+                    "displayName": "Alice Example",
+                    "email": "private@example.com",
+                    "personalSpace": {"key": "~private"}
+                }),
             )
             .await;
         }
@@ -629,12 +746,34 @@ async fn static_tokens_route_by_token_type() {
             .await
             .unwrap()
             .unwrap();
+        let account = invoke(
+            &provider,
+            InvocationBuilder::new("confluence", "account.view")
+                .credential_mode(CredentialMode::PerUser)
+                .credential(credential.clone())
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            account.result,
+            json!({
+                "accountId":"5b10ac8d82e05b22cc7d4ef5", "displayName":"Alice Example"
+            })
+        );
+        assert_eq!(account.upstream_status, Some(200));
+        assert!(account.object_ids.is_none());
+        let audit = account.audit.unwrap().to_string();
+        for private in ["5b10ac8d82e05b22cc7d4ef5", "Alice Example", "private"] {
+            assert!(!audit.contains(private));
+        }
         let probe = route.replace("content/123456", "user/current");
         assert_eq!(
             requests(&server).await[before..],
             {
                 let prefix = route.split_once("/rest/api/").unwrap().0;
                 let mut expected = expected_page_read_requests(prefix, "123456", authorization);
+                expected.push(format!("GET {probe} {authorization}"));
                 expected.push(format!("GET {probe} {authorization}"));
                 expected
             },

@@ -42,10 +42,11 @@ impl ConfluenceProvider {
                     ))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let contract = confluence_resource_scopes()[confluence_scope_name(request.action())]
-                .as_containment()
-                .unwrap()
-                .clone();
+            let contract = confluence_resource_scopes()
+                [confluence_scope_name(request.action()).unwrap()]
+            .as_containment()
+            .unwrap()
+            .clone();
             let digest = sha256_hex(&serde_json::to_vec(&boundaries).unwrap());
             let authorization = agent_access_provider::host::containment_collection_authorization(
                 &format!("https://{}", self.config.tenant_host),
@@ -60,7 +61,7 @@ impl ConfluenceProvider {
                 .containment_collection(authorization)
                 .build());
         }
-        if confluence_scope_name(request.action()) == "space" {
+        if !uses_content_scopes(request.action()) {
             return Ok(request);
         }
         if request.containment_authorization().is_ok() && request.state().is_some() {
@@ -103,10 +104,11 @@ impl ConfluenceProvider {
                 return Err(location_unresolved());
             }
         }
-        let contract = confluence_resource_scopes()[confluence_scope_name(request.action())]
-            .as_containment()
-            .unwrap()
-            .clone();
+        let contract = confluence_resource_scopes()
+            [confluence_scope_name(request.action()).unwrap()]
+        .as_containment()
+        .unwrap()
+        .clone();
         let registry =
             ResourceTypeRegistry::new([&CONFLUENCE_SPACE_RESOURCE, &CONFLUENCE_CONTENT_RESOURCE])
                 .unwrap();

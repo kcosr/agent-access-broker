@@ -3278,8 +3278,10 @@ pub fn agent_access_provider::DelegatedAccess::authorization(&self) -> agent_acc
 pub fn agent_access_provider::DelegatedAccess::authorization_as(&self, &agent_access_provider::CredentialPlacement) -> core::result::Result<agent_access_provider::UpstreamAuthorization, agent_access_provider::CredentialPlacementError>
 pub fn agent_access_provider::DelegatedAccess::expires_at(&self) -> i64
 pub fn agent_access_provider::DelegatedAccess::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, i64) -> Self
+pub fn agent_access_provider::DelegatedAccess::subject_id(&self) -> core::option::Option<&str>
 pub fn agent_access_provider::DelegatedAccess::target(&self) -> &str
 pub fn agent_access_provider::DelegatedAccess::version(&self) -> &str
+pub fn agent_access_provider::DelegatedAccess::with_subject_id(self, impl core::convert::Into<alloc::string::String>) -> Self
 impl core::clone::Clone for agent_access_provider::DelegatedAccess
 pub fn agent_access_provider::DelegatedAccess::clone(&self) -> agent_access_provider::DelegatedAccess
 impl core::cmp::Eq for agent_access_provider::DelegatedAccess

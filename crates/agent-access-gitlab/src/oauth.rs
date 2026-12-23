@@ -24,6 +24,7 @@
 //! GitLab refresh tokens do not expire, so the dialect revokes the tokens of
 //! a family the host ends through `POST /oauth/revoke` (RFC 7009), with
 //! `client_secret_post` and a `token_type_hint`.
+use super::MAX_USERNAME_BYTES;
 use agent_access_provider::{
     AuthorizationRequest, CodeExchange, ConnectedIdentity, IssuedRefreshToken, LinkedIdentity,
     OAuthCallbackIssuer, OAuthClient, OAuthClientAuth, OAuthDialect, OAuthDialectError,
@@ -44,7 +45,6 @@ pub(crate) const GITLAB_OAUTH_AUDIENCE: &str = "gitlab";
 const DEFAULT_EXPIRES_IN_SECONDS: u64 = 7200;
 /// The manager's bound on access and refresh tokens.
 const MAX_TOKEN_BYTES: usize = 32_768;
-const MAX_USERNAME_BYTES: usize = 255;
 /// Bounds on the linked identities read from `/api/v4/user`.
 const MAX_LINKED_IDENTITIES: usize = 64;
 const MAX_LINKED_IDENTITY_BYTES: usize = 1024;

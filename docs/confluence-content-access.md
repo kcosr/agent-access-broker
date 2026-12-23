@@ -1,9 +1,10 @@
 # Confluence content access
 
 Confluence grants can cover spaces, exact pages or blogs, and page or folder
-subtrees. The same resources can restrict agent tokens. This applies to all
-published Confluence actions; an action still needs its own grant and supported
-content-format configuration. Upstream permissions remain an additional limit.
+subtrees. The same resources can restrict agent tokens. Content actions still
+need their own grants and supported content formats. The personal
+[`account.view` action](providers-confluence.md#personal-account) requires a
+separate grant without resources. Upstream permissions remain an additional limit.
 
 ## Resources and URL entry
 

@@ -67,6 +67,10 @@ actions and exposes typed wrappers for supported services.
   unused groups. Never silently drop an unsupported exclusion. Imported-type
   acceptance rechecks group blockers transactionally against the candidate
   registry; retained declarations keep their accepted capability.
+- Keep Jira, Confluence and GitLab `account.view` personal and resource-free.
+  Resolve the selected execution credential only, mark identity fields sensitive
+  and keep them out of audit records. Confluence CQL `currentUser()` requires
+  personal search execution and preserves all existing content boundaries.
 - Runtime specs are part of the supported interface. When changing broker
   actions, typed CLI commands, `agent-access invoke`, JSON `send`, or HTTP
   routes, keep the caller-filtered catalog, OpenAPI projection, send schema,

@@ -357,6 +357,7 @@ fn confluence_broker_config(audit_file: &str) -> BrokerConfig {
     let actions = agent_access_confluence::confluence_descriptor(&provider_config)
         .actions
         .into_iter()
+        .filter(|action| action.credential_modes.iter().any(|mode| mode == "service"))
         .map(|action| action.action)
         .collect();
     config.policy.grants = vec![PolicyGrantConfig {

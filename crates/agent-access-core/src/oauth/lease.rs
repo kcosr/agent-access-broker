@@ -88,8 +88,8 @@ pub(crate) fn delegated_binding_identity(service: &str, lease: &OAuthLease) -> D
         lease.binding.registration.as_bytes(),
         lease.binding.permission_profile.as_bytes(),
         lease.config_fingerprint.as_bytes(),
-        lease.generation.as_bytes(),
-        lease.connection_id.as_bytes(),
+        lease.connection.generation.as_bytes(),
+        lease.connection.id.as_bytes(),
     ] {
         digest.update((field.len() as u64).to_be_bytes());
         digest.update(field);
@@ -114,13 +114,17 @@ impl DelegatedLease for ManagedOAuthLease {
     }
     fn access(&self) -> DelegatedAccess {
         let lease = self.current();
-        DelegatedAccess::new(
-            lease.token().to_owned(),
-            lease.target().to_owned(),
-            lease.audience().to_owned(),
-            lease.access_version().to_owned(),
-            lease.expires_at(),
-        )
+        let access = DelegatedAccess::new(
+            lease.token,
+            lease.target,
+            lease.audience,
+            lease.access_version,
+            lease.expires_at,
+        );
+        match lease.connection.subject {
+            Some(subject) => access.with_subject_id(subject),
+            None => access,
+        }
     }
 
     /// A stale lease (expired, superseded, or its connection changed) is
@@ -176,9 +180,8 @@ impl OAuthManager {
         self.update(&lease.owner, &lease.binding.registration, |_, current| {
             let mut slot = current.ok_or(OAuthError::Stale)?;
             let connection = slot.connection.as_mut().ok_or(OAuthError::Stale)?;
-            if slot.generation != lease.generation
-                || slot.config_fingerprint != lease.config_fingerprint
-                || connection.id != lease.connection_id
+            if slot.config_fingerprint != lease.config_fingerprint
+                || !lease.connection.matches(&slot.generation, connection)
             {
                 return Err(OAuthError::Stale);
             }

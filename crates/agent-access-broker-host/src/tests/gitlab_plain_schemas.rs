@@ -30,7 +30,7 @@ async fn fixture() -> Fixture {
         config
             .credentials
             .service
-            .insert("gitlab".into(), credential);
+            .insert("gitlab".into(), credential.clone());
         config.credentials.lookup.insert("gitlab".into(), lookup);
         config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
             hash_key_ref: format!(
@@ -47,6 +47,7 @@ async fn fixture() -> Fixture {
             .actions
             .into_iter()
             .map(|action| action.action)
+            .filter(|action| action != "account.view")
             .collect();
         config.providers.insert(provider);
         config.policy.grants = vec![PolicyGrantConfig {
@@ -58,6 +59,7 @@ async fn fixture() -> Fixture {
             credential_mode: "service".into(),
             priority: None,
         }];
+        super::mcp::grant_account_view(config, "gitlab", &credential);
     })
     .await
 }
@@ -116,7 +118,7 @@ async fn gitlab_plain_inputs_project_through_stdio_http_send_and_openapi() {
         .iter()
         .find(|service| service.service == "gitlab")
         .unwrap();
-    assert_eq!(gitlab.actions.len(), 111);
+    assert_eq!(gitlab.actions.len(), 112);
     for action in &gitlab.actions {
         let schema = &action.input_schema;
         assert_eq!(schema["type"], "object", "{}", action.action);
