@@ -362,6 +362,7 @@ impl ConfluenceProvider {
             &self.config.search,
             kind,
             &site,
+            request.credential_mode(),
         )?;
         let max_results = capped_max_results(inputs.max_results, &self.config.search)?;
         let binding = binding(self, &request, authority, &query, &requested, max_results)?;

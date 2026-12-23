@@ -32,7 +32,7 @@ pub(crate) const MAX_CONFLUENCE_QUERY_TOKENS: usize = 512;
 pub(crate) const MAX_CONFLUENCE_IN_LIST_VALUES: usize = 100;
 pub(crate) const MAX_CONFLUENCE_STRING_LITERAL_BYTES: usize = 512;
 pub(crate) const MAX_CONFLUENCE_ORDER_TERMS: usize = 5;
-pub(crate) const CONFLUENCE_QUERY_AST_VERSION: u32 = 3;
+pub(crate) const CONFLUENCE_QUERY_AST_VERSION: u32 = 4;
 
 fn cql_operator_names(field: CqlField) -> Vec<&'static str> {
     CqlOperator::ALL
@@ -80,7 +80,15 @@ pub(crate) fn cql_documentation(kind: ConfluenceSearchContentKind) -> Value {
             "fields": fields,
             "booleanOperators": ["AND", "OR"],
             "grouping": "Parentheses are supported and required when mixing AND and OR at the same level. Prefix NOT is unsupported.",
-            "functions": [],
+            "functions": [{
+                "name": "currentUser",
+                "arguments": "none",
+                "fields": ["creator", "contributor", "mention"],
+                "operatorsByField": {"creator": ["=", "!="], "contributor": ["=", "!="], "mention": ["="]},
+                "credentialModes": ["per_user"],
+                "usage": "Confluence resolves currentUser() against the selected personal search credential. Lists require literal values."
+            }],
+            "myEdits": "contributor = currentUser() matches any creation or edit. ORDER BY lastModified DESC sorts by each item's latest update by anyone. For items whose latest editor is you, compare updatedBy.accountId with the accountId from account.view and continue paging as needed.",
             "literals": "Bare identifiers use ASCII letters, digits, underscore, hyphen and dot; quote other values. Single or double quotes delimit strings. Supported escapes are backslash, double quote, n, r and t. Control characters other than newline, carriage return and tab are rejected; punctuation outside supported grammar is rejected.",
             "unsupported": ["IS EMPTY", "IS NOT EMPTY", "prefix NOT"],
             "textMatching": "Title and text accept ~ and !~ with a quoted string. Matching uses Confluence's text index, including phrase and wildcard semantics, not literal substring comparison. Empty and absent values retain upstream semantics; the broker does not add an empty-value alternative.",
@@ -101,6 +109,7 @@ pub(crate) fn cql_documentation(kind: ConfluenceSearchContentKind) -> Value {
             "errors": "Malformed or unsupported CQL returns input_invalid. Authorization and returned-content containment errors remain distinct.",
             "examples": [
                 {"query": {"type": "cql", "value": "ORDER BY lastModified DESC"}},
+                {"query": {"type": "cql", "value": "contributor = currentUser() ORDER BY lastModified DESC"}},
                 {"query": {"type": "cql", "value": ""}},
                 {"query": {"type": "cql", "value": "title ~ \"runbook\" ORDER BY created DESC"}, "spaces": ["ENG"]},
                 {"query": {"type": "cql", "value": "title !~ \"obsolete\" AND text !~ \"deprecated\""}, "spaces": ["ENG"]},
@@ -658,6 +667,7 @@ impl CqlOperand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CqlValue {
+    CurrentUser,
     Identifier(String),
     String(String),
     Number(String),
@@ -667,6 +677,7 @@ pub(crate) enum CqlValue {
 impl CqlValue {
     pub(crate) fn emit_for_field(&self, field: CqlField) -> String {
         match self {
+            Self::CurrentUser => "currentUser()".to_string(),
             Self::Identifier(value) if field.is_user() => cql_string_literal(value),
             Self::Identifier(value) => cql_bare_or_string_literal(value),
             Self::String(value) if field.is_text() => cql_string_literal(value),
@@ -687,6 +698,7 @@ impl CqlValue {
 
     pub(crate) fn shape(&self) -> Value {
         match self {
+            Self::CurrentUser => json!({ "type": "function", "name": "currentUser" }),
             Self::Identifier(_) => json!({ "type": "identifier" }),
             Self::String(_) => json!({ "type": "string" }),
             Self::Number(_) => json!({ "type": "number" }),
@@ -769,12 +781,17 @@ impl CqlSortDirection {
 
 #[cfg(test)]
 pub(crate) fn parse_cql_query(cql: &str) -> Result<CqlQueryAst, ProviderError> {
-    parse_cql_query_for_kind(cql, ConfluenceSearchContentKind::Page)
+    parse_cql_query_for_kind(
+        cql,
+        ConfluenceSearchContentKind::Page,
+        CredentialMode::Service,
+    )
 }
 
 pub(crate) fn parse_cql_query_for_kind(
     cql: &str,
     content_kind: ConfluenceSearchContentKind,
+    credential_mode: CredentialMode,
 ) -> Result<CqlQueryAst, ProviderError> {
     if cql.len() > MAX_CONFLUENCE_RAW_QUERY_BYTES {
         return Err(cql_input_invalid("CQL exceeded the byte cap"));
@@ -784,7 +801,7 @@ pub(crate) fn parse_cql_query_for_kind(
     if tokens.len() > MAX_CONFLUENCE_QUERY_TOKENS {
         return Err(cql_input_invalid("CQL exceeded the token cap"));
     }
-    let mut parser = CqlParser::new(tokens, content_kind);
+    let mut parser = CqlParser::new(tokens, content_kind, credential_mode);
     let filter = if parser.is_at_end() || parser.peek_keyword("ORDER") {
         None
     } else {
@@ -820,14 +837,20 @@ pub(crate) struct CqlParser {
     pub(crate) tokens: Vec<CqlToken>,
     pub(crate) index: usize,
     pub(crate) content_kind: ConfluenceSearchContentKind,
+    credential_mode: CredentialMode,
 }
 
 impl CqlParser {
-    pub(crate) fn new(tokens: Vec<CqlToken>, content_kind: ConfluenceSearchContentKind) -> Self {
+    fn new(
+        tokens: Vec<CqlToken>,
+        content_kind: ConfluenceSearchContentKind,
+        credential_mode: CredentialMode,
+    ) -> Self {
         Self {
             tokens,
             index: 0,
             content_kind,
+            credential_mode,
         }
     }
 
@@ -910,11 +933,14 @@ impl CqlParser {
             )));
         }
         let (operator, operand) = if self.consume(&CqlToken::Eq) {
-            (CqlOperator::Eq, CqlOperand::Single(self.next_value(field)?))
+            (
+                CqlOperator::Eq,
+                CqlOperand::Single(self.equality_value(field)?),
+            )
         } else if self.consume(&CqlToken::NotEq) {
             (
                 CqlOperator::NotEq,
-                CqlOperand::Single(self.next_value(field)?),
+                CqlOperand::Single(self.equality_value(field)?),
             )
         } else if self.consume(&CqlToken::Lt) {
             (CqlOperator::Lt, CqlOperand::Single(self.next_value(field)?))
@@ -982,6 +1008,29 @@ impl CqlParser {
         }))
     }
 
+    /// Only scalar comparisons can call currentUser. Field-specific operator
+    /// checks still apply, and a quoted spelling remains a string literal.
+    fn equality_value(&mut self, field: CqlField) -> Result<CqlValue, ProviderError> {
+        if !self.peek_keyword("currentUser") || !self.peek_next_is_lparen() {
+            return self.next_value(field);
+        }
+        self.index += 2;
+        if !self.consume(&CqlToken::RParen) {
+            return Err(cql_input_invalid("CQL currentUser() takes no arguments"));
+        }
+        if !field.is_user() {
+            return Err(cql_input_invalid(
+                "CQL currentUser() requires creator, contributor or mention",
+            ));
+        }
+        if self.credential_mode != CredentialMode::PerUser {
+            return Err(cql_input_invalid(
+                "CQL currentUser() requires per_user credentials",
+            ));
+        }
+        Ok(CqlValue::CurrentUser)
+    }
+
     pub(crate) fn next_value_list(
         &mut self,
         field: CqlField,
@@ -1014,7 +1063,7 @@ impl CqlParser {
     pub(crate) fn next_value(&mut self, field: CqlField) -> Result<CqlValue, ProviderError> {
         match self.tokens.get(self.index).cloned() {
             Some(CqlToken::Word(_)) if self.peek_next_is_lparen() => {
-                Err(cql_input_invalid("CQL functions are unsupported"))
+                Err(cql_input_invalid("CQL function is unsupported here"))
             }
             Some(CqlToken::Word(value)) => {
                 self.index += 1;

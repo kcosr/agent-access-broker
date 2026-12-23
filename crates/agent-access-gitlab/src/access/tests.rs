@@ -339,6 +339,38 @@ async fn lookup_rejection_failure_stops_recovery_and_replay() {
     assert_eq!(requests(&server).await.len(), 1);
 }
 
+#[tokio::test]
+async fn account_view_uses_personal_oauth_without_a_project_and_recovers_once() {
+    let server = MockServer::start().await;
+    let provider = provider(&server);
+    answer(&server, "GET", "/api/v4/user", "oauth-1", 401, json!({})).await;
+    answer(
+        &server,
+        "GET",
+        "/api/v4/user",
+        "oauth-2",
+        200,
+        json!({"id":45,"username":"person","name":"private@example.test"}),
+    )
+    .await;
+    let lease = Arc::new(Lease::new(&server.uri()));
+    let request = InvocationBuilder::new("gitlab", "account.view")
+        .credential_mode(CredentialMode::PerUser)
+        .delegated(delegated_credential(lease.clone()))
+        .build();
+    let result = provider.invoke_strict(request).await.unwrap();
+    assert_eq!(result.result, json!({"id":45,"username":"person"}));
+    assert_eq!(
+        requests(&server).await,
+        [
+            "GET /api/v4/user Bearer oauth-1",
+            "GET /api/v4/user Bearer oauth-2"
+        ]
+    );
+    assert_eq!(lease.rejected(), ["v1"]);
+    assert_eq!(lease.recoveries.load(Ordering::SeqCst), 1);
+}
+
 /// A lookup's 401 spends the operation's one recovery: the rejected version
 /// is marked, the lookup repeats once with renewed access, and the rest of
 /// the operation, including execution, presents the renewed access.

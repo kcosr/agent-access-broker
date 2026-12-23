@@ -845,7 +845,7 @@ async fn admitted_inputs(
         !boundary("OPS").matches_evidence(&evidence).unwrap(),
         "{action}"
     );
-    let contract = confluence_resource_scopes()[confluence_scope_name(action)]
+    let contract = confluence_resource_scopes()[confluence_scope_name(action).unwrap()]
         .as_containment()
         .unwrap()
         .clone();
@@ -870,13 +870,18 @@ async fn admitted_inputs(
 #[tokio::test]
 async fn every_point_action_admits_its_complete_operation_and_rechecks_current_location() {
     let descriptor = confluence_descriptor(&config());
-    assert_eq!(descriptor.actions.len(), 64);
+    assert_eq!(descriptor.actions.len(), 65);
     let mut count = 0;
     let mut handles = 0;
     for action in descriptor.actions.iter().filter(|action| {
         !matches!(
             action.action.as_str(),
-            "space.list" | "search" | "blog.search" | "blog.create" | "blog.draft.create"
+            "account.view"
+                | "space.list"
+                | "search"
+                | "blog.search"
+                | "blog.create"
+                | "blog.draft.create"
         )
     }) {
         let backend = Arc::new(EvidenceBackend::new());

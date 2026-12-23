@@ -832,6 +832,12 @@ metadata. When a concealed `scope_unresolved` result repeats that value under
 fixed independently of the requested locator and must never encode resource
 existence, ownership of a particular object, or an authorization outcome.
 
+Jira, Confluence and GitLab each expose a
+[personal `account.view` action](providers.md#personal-account-reads). Each
+requires a separate `per_user` grant without resources. A resource restriction
+on that service blocks the account read. The scopes below describe the remaining
+actions.
+
 - **Jira** (`jira`) — `project.list`, `project.view`, `issue_type.list`,
   `issue_type.fields.list`, `issue.view`, `issue.create`,
   `issue.child.create`, `issue.update`,
@@ -920,7 +926,8 @@ existence, ownership of a particular object, or an authorization outcome.
   Draft actions reauthorize their current location,
   using signed broker draft handles after create/stage. Page search
   remains page-only and blog search is a separate action that injects
-  `type = blogpost`. Page and page-draft creation optionally place content below
+  `type = blogpost`. Both searches allow the CQL function `currentUser()`
+  only with a personal execution credential. Page and page-draft creation optionally place content below
   a resolved same-space parent and use space-homepage placement otherwise.
   Existing page hierarchy changes use `page.move`, are same-space only,
   support `before`, `after`, and `append` placement, and verify the parent and

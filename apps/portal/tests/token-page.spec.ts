@@ -596,6 +596,12 @@ test("a command service restricts its typed actions to resources of its imported
   const ticketing = service(page, "Ticketing");
   await reads(ticketing).getByLabel("issue.search", { exact: true }).check();
   await ticketing.getByRole("group", { name: "ticketing resources", exact: true }).getByRole("button", { name: "Selected resources and groups", exact: true }).click();
+  const whoami = ticketing.getByRole("checkbox", { name: "whoami", exact: true });
+  const warning = ticketing.getByText(/This resource restriction blocks/);
+  await whoami.check();
+  await expect(warning).toBeVisible();
+  await whoami.uncheck();
+  await expect(warning).toHaveCount(0);
   // Only resources of the actions' imported type are offered, labelled by the type the import declared.
   await expect(ticketing.getByLabel("Operations · OPS", { exact: true })).toBeVisible();
   await expect(ticketing.getByText("Project · internal, external", { exact: true })).toBeVisible();

@@ -17266,6 +17266,7 @@ async fn spec_token_fixture_with_restrictions(
         )
         .actions
         .into_iter()
+        .filter(|action| action.credential_modes.iter().any(|mode| mode == "service"))
         .map(|action| action.action)
         .collect();
         config.policy.grants.push(PolicyGrantConfig {
@@ -17326,6 +17327,7 @@ async fn spec_token_fixture_with_restrictions(
         )
         .actions
         .into_iter()
+        .filter(|action| action.credential_modes.iter().any(|mode| mode == "service"))
         .map(|action| action.action)
         .collect();
         config.policy.grants.push(PolicyGrantConfig {

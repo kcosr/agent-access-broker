@@ -868,6 +868,18 @@ async fn identity_is_the_account_id_shown_by_email_or_name() {
             OAuthDialectError::InvalidResponse,
         ),
         (
+            ok(json!({"account_id": "unknown"})),
+            OAuthDialectError::InvalidResponse,
+        ),
+        (
+            ok(json!({"account_id": "anonymous"})),
+            OAuthDialectError::InvalidResponse,
+        ),
+        (
+            ok(json!({"account_id": "x".repeat(crate::ACCOUNT_ID_BYTES + 1)})),
+            OAuthDialectError::InvalidResponse,
+        ),
+        (
             ok(json!({"account_id": "two words"})),
             OAuthDialectError::InvalidResponse,
         ),

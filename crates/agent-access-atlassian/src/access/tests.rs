@@ -961,3 +961,55 @@ async fn basic_tokens_never_leave_their_route_site() {
     assert_eq!(hops(&gateway).await[6..], [format!("{} -", content("6"))]);
     assert_eq!(hops(&media).await[2..], ["/file/7 -"]);
 }
+
+#[test]
+fn current_account_projects_only_a_usable_id_and_optional_non_email_name() {
+    for id in [
+        json!(null),
+        json!(42),
+        json!(""),
+        json!("unknown"),
+        json!("anonymous"),
+        json!("bad id"),
+        json!("x".repeat(129)),
+        json!("user@example.test"),
+    ] {
+        let error = account_result(&json!({"accountId":id,"displayName":"Alice"})).unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+    }
+    let user = json!({"accountId":"abc:123-xyz","displayName":"Alice","email":"private@example.test","groups":["Private"]});
+    assert_eq!(
+        account_result(&user).unwrap(),
+        json!({"accountId":"abc:123-xyz","displayName":"Alice"})
+    );
+    for name in [
+        json!(null),
+        json!([]),
+        json!("   "),
+        json!("bad\nname"),
+        json!("private@example.test"),
+        json!("x".repeat(513)),
+    ] {
+        assert_eq!(
+            account_result(&json!({"accountId":"valid","displayName":name})).unwrap(),
+            json!({"accountId":"valid"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_static_account_reads_may_fall_through_to_a_product_request() {
+    let token = AtlassianCredential::from_static(bearer_credential("site-secret"));
+    assert!(token.delegated_account().await.unwrap().is_none());
+    let lease = Lease::new(CLOUD_ID);
+    let account = delegated(&lease, Some(CLOUD_ID));
+    assert_eq!(
+        account.delegated_account().await.unwrap_err().reason_code(),
+        ReasonCode::CredentialInvalid
+    );
+    *lease.revalidation_failure.lock().unwrap() = Some(refresh_busy());
+    assert_eq!(
+        account.delegated_account().await.unwrap_err(),
+        refresh_busy()
+    );
+}

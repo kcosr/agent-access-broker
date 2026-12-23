@@ -1,4 +1,15 @@
 {
+  "account.view": {
+    "account": "Reads the current GitLab account using the caller's personal token or OAuth connection. This read requires its own per_user grant without a resource selection. No project or user selector is accepted.",
+    "workflow": "Use username for author or assignee on issue.search and merge_request.search, and for reviewer on merge_request.search. Use numeric id in assignees or reviewers on writes. These project actions need their own grants. The optional name is for display only.",
+    "inputExamples": [
+      {
+        "label": "My GitLab account",
+        "inputs": {}
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access gitlab account [OPTIONS]; run agent-access gitlab account --help for flags and input alternatives."
+  },
   "branch.create": {
     "scope": "Use the canonical namespace/project path. Authorization is repository scoped; a Broker resource ID is not a provider locator.",
     "typedCommand": "Typed CLI wrapper: agent-access gitlab branch create [OPTIONS] --ref <REF_NAME> <PROJECT> <BRANCH>; run agent-access gitlab branch create --help for flags and input alternatives."

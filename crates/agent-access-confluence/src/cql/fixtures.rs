@@ -83,6 +83,7 @@ pub(crate) fn build_fixture_search_query(
         limits,
         kind,
         "https://example.atlassian.net",
+        CredentialMode::PerUser,
     )
 }
 

@@ -3,6 +3,7 @@
 //! against the GitLab REST API, authorized against `git_repository`
 //! resources, and the `gitlab` OAuth dialect ([`GITLAB_OAUTH_DIALECT`]).
 mod access;
+mod account;
 mod backend;
 mod config;
 mod documentation;
@@ -67,6 +68,7 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 const GITLAB_MAX_PER_PAGE: u32 = 100;
+const MAX_USERNAME_BYTES: usize = 255;
 const GITLAB_MAX_SUGGESTIONS_PER_APPLY: usize = 100;
 const GITLAB_WEBHOOK_EVENT_MAX_PER_PAGE: u32 = 20;
 const GITLAB_WEBHOOK_HEADER_MAX_BYTES: usize = 8192;
@@ -487,6 +489,10 @@ impl Provider for GitlabProvider {
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
         let (action, inputs) = (request.action(), request.inputs());
+        if action == account::ACTION {
+            account::parse_inputs(inputs)?;
+            return Ok(ScopeResolution::no_resources());
+        }
         let locator = project_locator_for_action(action, inputs, &self.config)?;
         let credential = &self.required_lookup_credential(request.lookup_access())?;
         let project = self
@@ -607,6 +613,7 @@ impl Provider for GitlabProvider {
             return self.invoke_native_search(request).await;
         }
         match request.action() {
+            account::ACTION => self.invoke_account_view(request).await,
             "project.view" => self.invoke_project_view(request).await,
             "project.upload" => self.invoke_project_upload(request).await,
             "issue.view" => self.invoke_issue_view(request).await,
@@ -6576,6 +6583,7 @@ pub fn gitlab_descriptor(config: &GitlabProviderConfig) -> ServiceDescriptor {
         AttributionRepresentation::GitlabMarkdown,
     );
     let mut actions = vec![
+        account::descriptor(),
         gitlab_action(
             "project.upload",
             "Upload one bounded attachment to an authorized GitLab project",
@@ -7358,8 +7366,7 @@ fn gitlab_upstream_authority(api_base_url: &str) -> Option<UpstreamAuthority> {
     UpstreamAuthority::from_base_url(instance).ok()
 }
 
-/// Every GitLab action is authorized against one repository resolved from
-/// upstream project metadata before policy.
+/// Ordinary project actions resolve their repositories before policy.
 fn gitlab_read_action(action: &str, description: &str, input_schema: Value) -> ActionDescriptor {
     gitlab_action(action, description, input_schema).read_only()
 }

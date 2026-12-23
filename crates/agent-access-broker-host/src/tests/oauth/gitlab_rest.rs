@@ -303,6 +303,34 @@ fn issue_inputs() -> Value {
     json!({ "project": "sip/service", "iid": 7 })
 }
 
+#[tokio::test]
+async fn account_view_reads_the_live_gitlab_identity_only_after_a_separate_grant() {
+    let gitlab = MockServer::start().await;
+    let fixture = gitlab_rest_fixture(&gitlab).await;
+    mount_consent(&gitlab, 1, 7200).await;
+    fixture.gitlab_rest_consent("connect").await;
+    let consented = gitlab.received_requests().await.unwrap().len();
+    let (status, _) = fixture
+        .invoke_gitlab("account.view", "gitlab-no-account-grant", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(gitlab_requests(&gitlab, consented).await.is_empty());
+
+    fixture.grant_account_view("gitlab").await;
+    let (status, body) = fixture
+        .invoke_gitlab("account.view", "gitlab-account", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["result"],
+        json!({"id":42, "username":"alice", "name":"Alice Example"})
+    );
+    assert_eq!(
+        gitlab_requests(&gitlab, consented).await,
+        ["GET /api/v4/user Bearer gitlab-access-1"]
+    );
+}
+
 /// Alice reads a project and runs a lookup-backed action through her GitLab
 /// connection: the lookup before policy, the lookup at execution and the
 /// execution all present her access, and audit names the connection.

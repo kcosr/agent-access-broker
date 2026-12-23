@@ -245,6 +245,7 @@ pub(crate) fn build_containment_search_query(
     limits: &SearchLimitsConfig,
     content_kind: ConfluenceSearchContentKind,
     site_origin: &str,
+    credential_mode: CredentialMode,
 ) -> Result<BuiltConfluenceSearchQuery, ProviderError> {
     if authority_kind(authorization)? != content_kind {
         return Err(authority_error());
@@ -261,9 +262,10 @@ pub(crate) fn build_containment_search_query(
         }
     }
     let (ast, kind) = match query {
-        ConfluenceSearchQueryInput::Cql { value } => {
-            (parse_cql_query_for_kind(value, content_kind)?, "cql")
-        }
+        ConfluenceSearchQueryInput::Cql { value } => (
+            parse_cql_query_for_kind(value, content_kind, credential_mode)?,
+            "cql",
+        ),
         ConfluenceSearchQueryInput::Text { value } => {
             (confluence_text_query(value, limits)?, "text")
         }

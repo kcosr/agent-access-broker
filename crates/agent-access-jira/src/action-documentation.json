@@ -1,4 +1,13 @@
 {
+  "account.view": {
+    "scope": "Identifies the account behind your per_user Jira credential. Requires a separate read-only grant with no project selection. Pass an empty object. You cannot select another user.",
+    "result": "Use accountId for exact matches. A stored token reads Jira's current user and may include displayName. OAuth returns only the account ID from the revalidated connection. Neither the Broker username nor a display name establishes the Jira account ID.",
+    "workflow": "Use this ID as assigneeAccountId for self-assignment, in accountIds for watcher changes, or to match author.accountId on each worklog. Each action needs its own permission and may use a different execution account. For issues assigned to you, per_user search supports assignee = currentUser() directly.",
+    "inputExamples": [
+      {"label": "Identify my connected Jira account", "inputs": {}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira account [OPTIONS]; run agent-access jira account --help for flags and input alternatives."
+  },
   "worklog.list": {
     "scope": "Give an issue key or tenant issue URL. Each page requires its own Jira project authorization and reflects the selected account's current issue and worklog visibility.",
     "workflow": "Read visible worklogs in creation order, oldest first. Start with metadata to find a worklog ID and updated time. Include notes only with worklog.view in the same credential mode. Jira time tracking must be enabled.",
@@ -249,7 +258,7 @@
     "scope": "Authorization is by Jira project. Use the Jira project key, not a policy resource ID; an issue locator does not introduce a separate issue grant.",
     "content": "Supply content with explicit contentFormat for the description. The pair is optional; omit both for no description. When advertised, adf is a JSON document object; markdown and plain_text are strings converted to ADF. Format is never inferred; read this action's contentFormat enum. Do not append your own attribution footer; configured attribution is applied in native ADF when content is written. Oversize content returns body_size_denied/413 and an unsupported format returns body_format_unsupported/415; source and converted content are omitted from audit and diagnostics.",
     "workflow": "Discover issueTypeId with jira.issue_type.list using the intended credential context and pass its decimal-string ID unchanged. With its read grant, use issue_type.fields.list to inspect create requirements and options for the same project and issue type. Creating an Epic, creating children and adding dependencies are separate authorized mutations. Use issue.child.create for a new child or issue.parent.set for an existing issue.",
-    "standardFields": "Existing create grants cover optional priorityId, labels, assigneeAccountId, dueDate, componentIds, affectedVersionIds, and fixVersionIds in the authorized project. Use issue_type.fields.list to inspect choices and issue.view for an assignee's Jira account ID. Jira checks the selected credential's permissions for assigning the issue and setting its due date. Send any combination together in the original create request.",
+    "standardFields": "Existing create grants cover optional priorityId, labels, assigneeAccountId, dueDate, componentIds, affectedVersionIds, and fixVersionIds in the authorized project. Use issue_type.fields.list to inspect choices, jira.account.view for your own account ID, and issue.view for an existing assignee's ID. Jira checks the selected credential's permissions for assigning the issue and setting its due date. Send any combination together in the original create request.",
     "customFields": "The project-scoped create grant covers optional customFields. Omit the array when you have no custom values. Supply one to sixteen entries with a canonical fieldId and value. When documentation.customFieldDefaultPolicy is deny, use only IDs in documentation.allowedFieldIds. When it is allow, exclude IDs in documentation.deniedFieldIds. Supply supported text, a JSON number, or a single-select value with an enabled decimal-string optionId. The Broker validates submitted values against live Jira create metadata. Jira evaluates omitted fields, defaults, and workflow rules. Use --custom-fields-file with the typed CLI to pass a JSON array of entries.",
     "limits": "The custom fields input array and the serialized additional standard and custom entries in the Jira body each have a limit of 16 KiB, lowered by content.max_body_bytes when configured smaller. Preflight reads up to eight Jira metadata pages of 50 fields with a 1 MiB cap per response. Use issue_type.fields.list with a smaller maxResults to inspect large metadata pages.",
     "result": "Returns the verified issue and optional standardFieldIds and customFieldIds for the fields sent in the accepted Jira create request. The returned issue includes priority, labels, and assignee. Use issue.view for due date, components, and versions. A definitive validation failure reports safe field IDs when available. Reconcile an uncertain or unverified mutation before retrying.",
@@ -413,7 +422,7 @@
   "issue.watcher.add": {
     "scope": "Use one issue key. This action authorizes its own Jira project grant. Pass the issue.id returned by discovery as expectedIssueId on a later page or selection.",
     "workflow": "Add 1–10 distinct, case-sensitive account IDs to an existing issue. Use issue.watcher.candidate.search for discovery if granted, or supply known IDs directly. Jira acknowledges an account already watching. Broker validates all IDs, rechecks the issue project before each write and stops at the first failure.",
-    "requirements": "Jira watching must be enabled. The execution account needs Browse Projects, applicable issue visibility and Manage watcher list to add another account. Supply an explicit account ID even for self-watch.",
+    "requirements": "Jira watching must be enabled. The execution account needs Browse Projects, applicable issue visibility and Manage watcher list to add another account. Supply an explicit account ID even for self-watch. Use jira.account.view for your personal ID.",
     "result": "The execution account must confirm issue visibility before the batch starts. A failed initial check returns the ordinary error without issue locators or items and sends no watcher writes. A started batch returns one ordered items entry per account. status=complete acknowledges all requests. A later stop retains the rows in the error result. Keep accepted accounts out of retries. Reconcile unknown and applied_unverified rows using an authorized roster or someone with sufficient visibility. retrySafe, when present, applies to the entire batch.",
     "inputExamples": [
       {
@@ -464,7 +473,7 @@
   "issue.watcher.remove": {
     "scope": "Use one issue key. This action authorizes its own Jira project grant. Pass the issue.id returned by discovery as expectedIssueId on a later page or selection.",
     "workflow": "Remove 1–10 distinct, case-sensitive account IDs from an existing issue. Use issue.watcher.list if granted, or supply known IDs directly. Broker validates all IDs, rechecks the issue project before each write and stops at the first failure.",
-    "requirements": "Jira watching must be enabled. The execution account needs Browse Projects, applicable issue visibility and Manage watcher list to remove another account. Supply an explicit account ID even for self-watch.",
+    "requirements": "Jira watching must be enabled. The execution account needs Browse Projects, applicable issue visibility and Manage watcher list to remove another account. Supply an explicit account ID even for self-watch. Use jira.account.view for your personal ID.",
     "result": "The execution account must confirm issue visibility before the batch starts. A failed initial check returns the ordinary error without issue locators or items and sends no watcher writes. A started batch returns one ordered items entry per account. status=complete acknowledges all requests. A later stop retains the rows in the error result. Keep accepted accounts out of retries. Reconcile unknown and applied_unverified rows using an authorized roster or someone with sufficient visibility. retrySafe, when present, applies to the entire batch.",
     "inputExamples": [
       {
@@ -537,6 +546,7 @@
     "typedCommand": "Typed CLI wrapper: agent-access jira project view [OPTIONS] <PROJECT>; run agent-access jira project view --help for flags and input alternatives."
   },
   "search": {
+    "personalSearch": "With per_user access, use assignee = currentUser(), reporter = currentUser() or creator = currentUser() directly. Use the separate jira.account.view action when you need your exact accountId.",
     "worklogs": "Use the separate jira.worklog.search action for worklog predicates. Ordinary jira.search records submitted queries in audit logs, including rejected queries.",
     "parentFilters": "Use parent = PROJ-100 for direct children, or parent IN (PROJ-100, 10001) for keys and positive decimal IDs. Also supports != and NOT IN. Projects narrow children; parent references may name inaccessible projects and reveal relationships without parent lookups or parent metadata. Search permission suffices. Embedded issue.view hierarchy remains gated by effective all-project access. No parentEpic, recursion, EMPTY, functions or parent sorting. Negative parent filters alone require finite projects or an additional filter.",
     "resultMetadata": "Search results contain issue timestamps, small user summaries, priority and labels when supplied. They omit description bodies, detailed issue context, customFields, parent, subtasks and issueLinks. The Broker does not fetch those fields; use a separately authorized issue.view when needed.",
@@ -643,6 +653,7 @@
     "typedCommand": "Typed CLI wrapper: agent-access jira issue search [OPTIONS]; run agent-access jira issue search --help for flags and input alternatives."
   },
   "worklog.search": {
+    "personalReport": "With per_user access, use worklogAuthor = currentUser() to find candidate issues. Get your exact accountId from jira.account.view when granted, then compare each worklog author's ID. Never infer the ID from a display name.",
     "scope": "This read requires a separate jira.worklog.search grant. Use projects to narrow effective access. Omit projects to apply all authorized projects and exclusions. Jira resolves former project keys, and the Broker checks current keys against your authorization. Results reflect the execution credential, which may be a shared service identity.",
     "privacy": "Submit worklog predicates here. Ordinary jira.search records submitted queries even if rejected. Comment operands use Jira text-search semantics.",
     "coverage": "Only the most recent 1,000 worklogs per issue are indexed. Different entries may satisfy different predicates. To report time, page through separately authorized jira.worklog.list using expectedIssueId, verify each author.accountId and exact start instant, and deduplicate by issue ID and worklog ID. Allow for time zones and flag incomplete coverage. No worklog entries are fetched here.",

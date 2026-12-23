@@ -9,16 +9,17 @@ use std::sync::Arc;
 
 /// The access a delegated credential currently grants. Like static
 /// credential material it is read-only: a lease creates it, and providers
-/// read its target, audience, version and expiry through the accessors. They
-/// never read the token: they obtain an [`UpstreamAuthorization`] with
+/// read its target, audience, version, expiry and optional connected account
+/// ID through the accessors. They obtain an [`UpstreamAuthorization`] with
 /// [`Self::authorization`] or [`Self::authorization_as`] and hand it to the
-/// upstream client's send methods. The token never appears in Debug output.
+/// upstream client's send methods. Debug output omits the token and account ID.
 /// Only with the `test-support` feature does access compare (`==`), with the
 /// token compared in constant time over digests.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct DelegatedAccess {
     token: String,
+    subject_id: Option<String>,
     target: String,
     audience: String,
     version: String,
@@ -39,11 +40,26 @@ impl DelegatedAccess {
     ) -> Self {
         Self {
             token: token.into(),
+            subject_id: None,
             target: target.into(),
             audience: audience.into(),
             version: version.into(),
             expires_at,
         }
+    }
+
+    /// Records the stable upstream account ID established by this connection.
+    /// Leave it absent when the grant proves only access to a resource.
+    pub fn with_subject_id(mut self, subject_id: impl Into<String>) -> Self {
+        self.subject_id = Some(subject_id.into());
+        self
+    }
+
+    /// The connected account's ID, if the OAuth dialect established one.
+    /// For an authorized account read, use the access returned by
+    /// [`DelegatedCredential::revalidated_access_for`] on the execution credential.
+    pub fn subject_id(&self) -> Option<&str> {
+        self.subject_id.as_deref()
     }
 
     /// The token as `Authorization: Bearer <token>`, presented as issued,
@@ -99,6 +115,7 @@ impl PartialEq for DelegatedAccess {
             &Material::Token(&other.token).digest(),
         );
         token
+            & (self.subject_id == other.subject_id)
             & (self.target == other.target)
             & (self.audience == other.audience)
             & (self.version == other.version)
@@ -375,6 +392,16 @@ mod tests {
                 Err(DelegatedAccessError::Revalidation(revoked()))
             );
         }
+    }
+
+    #[test]
+    fn connected_subject_is_optional_and_omitted_from_debug() {
+        let access = DelegatedAccess::new("token", TARGET, AUDIENCE, "v1", i64::MAX);
+        assert_eq!(access.subject_id(), None);
+        let connected = access.clone().with_subject_id("private-subject");
+        assert_eq!(connected.subject_id(), Some("private-subject"));
+        assert_ne!(connected, access);
+        assert_eq!(format!("{connected:?}"), format!("{access:?}"));
     }
 
     #[test]

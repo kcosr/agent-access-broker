@@ -351,6 +351,15 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- [Personal account reads](docs/providers.md#personal-account-reads) expose the
+  connected user's ID through `account.view` and the `account` command for
+  Confluence, Jira and GitLab. Each requires a separate personal grant.
+  The grant editor separates actions with and without resources.
+  Confluence searches now accept `currentUser()` with personal credentials
+  and record `queryAstVersion` 4 in audit data.
+  Provider authors can read the OAuth subject through `DelegatedAccess::subject_id`.
+  ([#172](https://github.com/kcosr/agent-access-broker/pull/172))
+
 - `agent-access admin principals identity-token set` accepts an exact token
   from `--identity-token-env NAME`. Both HTTPS listeners can read certificate
   and private key file paths from [named variables](docs/configuration.md#listener-transport).

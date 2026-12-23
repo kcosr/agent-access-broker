@@ -32,9 +32,15 @@ export function subjectsPreview(grant: GrantLike, catalog: PolicyCatalogResult |
   return previewParts(grant.subjects.map((subject) => policySubjectShortLabel(subject, catalog)));
 }
 
-export function actionsPreview(grant: GrantLike, catalog: PolicyCatalogResult | null) {
+export function actionsPreview(grant: Pick<GrantLike, "service" | "actions">, catalog: PolicyCatalogResult | null) {
   const service = policyService(catalog, grant.service);
   if (selectsAllPolicyActions(service, grant.actions)) return { text: `All ${grant.actions.length} ${grant.actions.length === 1 ? "action" : "actions"}`, more: 0 };
+  if (service && grant.actions.length > 1) {
+    const scoped = service.actions.filter((action) => action.requiredScopeTypes.length > 0);
+    if (selectsAllPolicyActions({ ...service, actions: scoped }, grant.actions)) {
+      return { text: `All ${scoped.length} resource actions`, more: 0 };
+    }
+  }
   return previewParts(grant.actions);
 }
 

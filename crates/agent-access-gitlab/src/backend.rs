@@ -29,6 +29,11 @@ pub trait GitlabBackend: Send + Sync {
         credential: &GitlabCredential,
     ) -> Result<GitlabBackendResponse<GitlabUser>, GitlabBackendError>;
 
+    async fn account(
+        &self,
+        credential: &GitlabCredential,
+    ) -> Result<GitlabBackendResponse<Value>, GitlabBackendError>;
+
     /// The project GitLab currently identifies with `project`, a path or a
     /// numeric ID: the old path of a renamed, moved or transferred project
     /// answers with that project's current identity.
@@ -2600,6 +2605,14 @@ impl GitlabBackend for HttpGitlabBackend {
             .get_json("credential.verify", self.endpoint("user")?, credential)
             .await?;
         Ok(response.map_json(user_from_value)?)
+    }
+
+    async fn account(
+        &self,
+        credential: &GitlabCredential,
+    ) -> Result<GitlabBackendResponse<Value>, GitlabBackendError> {
+        self.get_json(account::ACTION, self.endpoint("user")?, credential)
+            .await
     }
 
     async fn project(

@@ -11,6 +11,7 @@ import {
   commonCredentialModes,
   commonSupportedCredentialModes,
   errorMessage,
+  isActionOnlyGrant,
   policyGrantBody,
   policyGrantDraft,
   policyGrantDraftForSubject,
@@ -176,6 +177,7 @@ function GrantEditor({
   const readonly = !canWritePolicies(session, draft.service) || draft.mode === "inspect" || !draft.writable || !writableAuthority;
   const lockService = policyServiceLocked(session, draft.mode);
   const service = policyService(catalog, draft.service);
+  const showResources = !service || (Object.keys(service.resourceScopes).length > 0 && !isActionOnlyGrant(service, draft));
   const { body, messages, preview } = policyGrantBody(draft, catalog);
   const shownMessages = serverMessages.length ? serverMessages : messages;
   const dirty = useMemo(() => JSON.stringify({ ...draft, validationMessages: [] }) !== JSON.stringify({ ...initial, validationMessages: [] }), [draft, initial]);
@@ -213,7 +215,7 @@ function GrantEditor({
   const sidebar = (
     <Sidebar label="Grant sections">
       <SidebarSection title="Sections">
-        {SECTIONS.filter((section) => section.id !== "resources" || !service || Object.keys(service.resourceScopes).length > 0).map((section) => {
+        {SECTIONS.filter((section) => section.id !== "resources" || showResources).map((section) => {
           const issues = shownMessages.filter((message) => sectionOf(message) === section.id).length;
           return (
             <SidebarAction
@@ -306,7 +308,7 @@ function GrantEditor({
             <SubjectsSection draft={draft} catalog={catalog} readonly={readonly} update={update} messages={shownMessages} />
             <ServiceSection draft={draft} catalog={catalog} readonly={readonly} lockService={lockService} update={update} messages={shownMessages} />
             <ContextsSection draft={draft} catalog={catalog} readonly={readonly} update={update} messages={shownMessages} />
-            {!service || Object.keys(service.resourceScopes).length > 0 ? (
+            {showResources ? (
               <Card title="Resources" subtitle="Which resource entries and groups the actions may reach." id={sectionElementId("resources")}>
                 <div className="pt-card-body">
                   <GrantResourcePicker
@@ -483,7 +485,8 @@ function ServiceSection({ draft, catalog, readonly, lockService, update, message
 
   function setActions(actions: string[]) {
     const modes = commonCredentialModes(service, actions);
-    const retained = draft.mode === "edit" && draft.service === draft.originalService && draft.credentialMode === draft.originalCredentialMode;
+    const retained = draft.mode === "edit" && draft.service === draft.originalService && draft.credentialMode === draft.originalCredentialMode
+      && actions.every((action) => draft.originalActions?.includes(action));
     update({ ...draft, actions, credentialMode: modes.includes(draft.credentialMode) || retained ? draft.credentialMode : modes[0] ?? "" });
   }
 
@@ -507,7 +510,7 @@ function ServiceSection({ draft, catalog, readonly, lockService, update, message
           </Select>
         </Field>
         {service ? (
-          <GrantActionSelector key={service.service} available={service.actions} selected={draft.actions} disabled={readonly} commandCaveatId={commandChecked ? caveatId : undefined} onChange={setActions} />
+          <GrantActionSelector key={service.service} available={service.actions} selected={draft.actions} separateUnscoped disabled={readonly} commandCaveatId={commandChecked ? caveatId : undefined} onChange={setActions} />
         ) : (
           <p className="pt-prose">Choose a service to select its actions.</p>
         )}

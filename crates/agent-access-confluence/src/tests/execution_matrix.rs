@@ -1,6 +1,6 @@
-//! Every published action executes under narrow content and ordinary space
+//! Every scoped action executes under narrow content and ordinary space
 //! authority, then repeats after its admitted target moves outside its region.
-//! The matrix checks effects and release, not only the scope-resolution helpers.
+//! Account access exercises the personal credential boundary instead.
 use super::*;
 use agent_access_provider::test_support::{ScopeRequestFixture, test_signing_key};
 use std::sync::{
@@ -255,6 +255,14 @@ fn parent(id: &str) -> ConfluenceParent {
 
 #[async_trait]
 impl ConfluenceBackend for MatrixBackend {
+    async fn current_user(
+        &self,
+        _credential: &AtlassianCredential,
+    ) -> Result<ConfluenceBackendResponse<Value>, ConfluenceBackendError> {
+        self.record("current_user");
+        ok(json!({"accountId":"matrix-user"}))
+    }
+
     async fn hierarchy_node(
         &self,
         kind: ConfluenceNodeKind,
@@ -1098,7 +1106,7 @@ async fn admitted(
         boundary.matches_evidence(&evidence).unwrap(),
         "{action} must fit selected content boundary"
     );
-    let contract = confluence_resource_scopes()[confluence_scope_name(action)]
+    let contract = confluence_resource_scopes()[confluence_scope_name(action).unwrap()]
         .as_containment()
         .unwrap()
         .clone();
@@ -1126,6 +1134,22 @@ async fn exercise(action: &str, operation: &str) {
             backend.clone(),
             test_signing_key(97),
         );
+        if action == "account.view" {
+            let personal = InvocationBuilder::new("confluence", action)
+                .credential_mode(CredentialMode::PerUser)
+                .credential(credential());
+            let result = provider
+                .invoke_checked(personal.clone().build())
+                .await
+                .unwrap();
+            assert_eq!(result.result, json!({"accountId":"matrix-user"}));
+            let shared = personal.credential_mode(CredentialMode::Service).build();
+            let error = provider.invoke_checked(shared).await.unwrap_err();
+            assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
+            assert_eq!(backend.calls.lock().unwrap().as_slice(), [operation]);
+            assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+            return;
+        }
         let mut request = admitted(&provider, action, space_only).await;
         let before = backend.calls.lock().unwrap().len();
         if outside {
@@ -1204,7 +1228,7 @@ macro_rules! cases {
             let expected=BTreeSet::from([$($action,)*]);
             let descriptor=confluence_descriptor(&confluence_config());
             let published=descriptor.actions.iter().map(|action|action.action.as_str()).collect::<BTreeSet<_>>();
-            assert_eq!(expected.len(),64);assert_eq!(expected,published);
+            assert_eq!(expected.len(),65);assert_eq!(expected,published);
             let documentation: Value = serde_json::from_str(include_str!("../action-documentation.json")).unwrap();
             let documented = documentation.as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>();
             assert_eq!(expected, documented);
@@ -1213,6 +1237,7 @@ macro_rules! cases {
 }
 
 cases! {
+    account_view: "account.view" => "current_user",
     attachment_add: "attachment.add" => "add_attachment",
     attachment_download: "attachment.download" => "attachment_content",
     attachment_list: "attachment.list" => "page_attachments_page",

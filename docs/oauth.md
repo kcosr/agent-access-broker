@@ -597,9 +597,13 @@ and Confluence content. Choose additional scopes for the actions you grant.
 [Confluence's](providers-confluence.md#oauth-connections) provider guides list
 the scopes of each action. A deployment that grants only some actions, such as
 reads, may request only their scopes; Atlassian refuses an action whose scope
-the profile omits. Confluence's `read:confluence-user` serves only token
-verification, which OAuth connections do not use. Request only scopes the
-integration's permissions include.
+the profile omits. For [personal account reads](providers.md#personal-account-reads)
+the Broker revalidates the OAuth connection and returns the account ID
+obtained with `read:me`. Consent and account reads reject anonymous, unknown
+or malformed [Atlassian account IDs](https://developer.atlassian.com/cloud/bitbucket/user-privacy-developer-guide/).
+This requires no additional product scope and does not establish product access. Confluence token verification and
+`account.view` with a stored token use the current-user endpoint, which
+requires user read access (`read:confluence-user` for classic scopes).
 
 Changing the profile's scopes changes the registration, so every person
 reconnects.

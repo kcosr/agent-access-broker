@@ -144,17 +144,34 @@ pub struct OAuthLease {
     owner: String,
     binding: OAuthBinding,
     config_fingerprint: String,
-    generation: String,
-    connection_id: String,
+    connection: LeaseConnection,
     access_version: String,
     target: String,
     audience: String,
     expires_at: i64,
 }
+
+/// Refresh can replace a token while the connected account stays fixed.
+/// Keep the optional subject with the connection that established it.
+#[derive(Clone)]
+struct LeaseConnection {
+    generation: String,
+    id: String,
+    subject: Option<String>,
+}
+
+impl LeaseConnection {
+    fn matches(&self, generation: &str, connection: &ConnectionState) -> bool {
+        self.generation == generation
+            && self.id == connection.id
+            && self.subject == connection.subject
+    }
+}
+
 impl std::fmt::Debug for OAuthLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthLease")
-            .field("connection_id", &self.connection_id)
+            .field("connection_id", &self.connection.id)
             .field("access_version", &self.access_version)
             .finish_non_exhaustive()
     }
@@ -173,7 +190,7 @@ impl OAuthLease {
         &self.access_version
     }
     pub fn connection_id(&self) -> &str {
-        &self.connection_id
+        &self.connection.id
     }
     pub fn expires_at(&self) -> i64 {
         self.expires_at
@@ -579,6 +596,8 @@ pub(crate) struct SlotMetadata {
 
 #[derive(Clone)]
 pub(crate) struct ConnectionMetadata {
+    // Pin the account without caching its plaintext ID in the shared snapshot.
+    subject_digest: Option<[u8; 32]>,
     pub(crate) id: String,
     pub(crate) status: OAuthConnectionStatus,
     pub(crate) reason: Option<String>,
@@ -600,6 +619,10 @@ pub(crate) struct AccessMetadata {
     pub(crate) targets_validated: bool,
 }
 
+fn subject_digest(subject: Option<&str>) -> Option<[u8; 32]> {
+    subject.map(|value| Sha256::digest(value.as_bytes()).into())
+}
+
 impl SlotMetadata {
     pub(crate) fn from_slot(slot: &SlotState) -> Self {
         Self {
@@ -607,6 +630,7 @@ impl SlotMetadata {
             config_fingerprint: slot.config_fingerprint.clone(),
             max_flow_expires_at: slot.flows.values().map(|flow| flow.expires_at).max(),
             connection: slot.connection.as_ref().map(|c| ConnectionMetadata {
+                subject_digest: subject_digest(c.subject.as_deref()),
                 id: c.id.clone(),
                 status: c.status.clone(),
                 reason: c.reason.clone(),
@@ -1716,9 +1740,10 @@ impl OAuthManager {
         let result = self.validate_selected_metadata(
             &lease.owner,
             &lease.binding,
-            &lease.generation,
+            &lease.connection.generation,
             &lease.config_fingerprint,
-            &lease.connection_id,
+            &lease.connection.id,
+            lease.connection.subject.as_deref(),
             &lease.access_version,
             lease.expires_at,
             &slot,
@@ -1740,6 +1765,7 @@ impl OAuthManager {
         generation: &str,
         config_fingerprint: &str,
         connection_id: &str,
+        subject: Option<&str>,
         access_version: &str,
         expires_at: i64,
         slot: &SlotMetadata,
@@ -1755,6 +1781,7 @@ impl OAuthManager {
             || slot.generation != generation
             || slot.config_fingerprint != config_fingerprint
             || c.id != connection_id
+            || c.subject_digest != subject_digest(subject)
             || c.status != OAuthConnectionStatus::Ready
             || expires_at <= at
             || entry.expires_at != expires_at
@@ -1792,7 +1819,7 @@ impl OAuthManager {
             &lease.owner,
             &lease.binding,
             rejected.then(|| lease.access_version.clone()),
-            Some((lease.generation.clone(), lease.connection_id.clone())),
+            Some(lease.connection.clone()),
         )
         .await
     }
@@ -1800,7 +1827,7 @@ impl OAuthManager {
         &self,
         owner: &str,
         binding: &OAuthBinding,
-        pinned: Option<&(String, String)>,
+        pinned: Option<&LeaseConnection>,
     ) -> Result<SnapshotAcquire, OAuthError> {
         let (r, profile) = self.profile(binding)?;
         let mut min_at = now();
@@ -1819,9 +1846,7 @@ impl OAuthManager {
                 && let Some(entry) = c.usable_access(binding, min_at)
                 && entry.targets_validated
             {
-                if pinned
-                    .is_some_and(|(generation, id)| generation != &slot.generation || id != &c.id)
-                {
+                if pinned.is_some_and(|pin| !pin.matches(&slot.generation, c)) {
                     return Err(OAuthError::Stale);
                 }
                 eligible(profile, &entry.scopes, &c.family.targets)?;
@@ -1838,14 +1863,14 @@ impl OAuthManager {
         owner: &str,
         binding: &OAuthBinding,
         rejected: Option<String>,
-        pinned: Option<(String, String)>,
+        pinned: Option<LeaseConnection>,
     ) -> Result<OAuthLease, OAuthError> {
         self.active()?;
         self.profile(binding)?;
         // Keep the invocation context and the per-connection lock through
         // durable commitment even if every waiter cancels.
         let select =
-            async |rejected: Option<String>, pinned: Option<(String, String)>, min_at: i64| {
+            async |rejected: Option<String>, pinned: Option<LeaseConnection>, min_at: i64| {
                 let manager = self.clone();
                 let owner = owner.to_owned();
                 let binding = binding.clone();
@@ -1886,7 +1911,7 @@ impl OAuthManager {
         }
         // Join a single refresh after the rejection is durable, under
         // the original consent. Never follow a replacement.
-        let pin = (lease.generation.clone(), lease.connection_id.clone());
+        let pin = lease.connection;
         let (next, _guard) = select(Some(lease.access_version), Some(pin), 0).await?;
         self.ensure_not_rejected(&next)?;
         Ok(next)
@@ -1904,7 +1929,7 @@ impl OAuthManager {
         owner: &str,
         binding: &OAuthBinding,
         rejected: Option<&str>,
-        pinned: Option<&(String, String)>,
+        pinned: Option<&LeaseConnection>,
         min_at: i64,
     ) -> Result<(OAuthLease, Arc<AccessVersion>), OAuthError> {
         let lock = self.lock(owner, &binding.registration);
@@ -1921,9 +1946,7 @@ impl OAuthManager {
             .connection
             .as_ref()
             .ok_or(OAuthError::ReconnectRequired)?;
-        if pinned
-            .is_some_and(|(generation, id)| generation != &slot.generation || id != &connection.id)
-        {
+        if pinned.is_some_and(|pin| !pin.matches(&slot.generation, connection)) {
             return Err(OAuthError::Stale);
         }
         if connection.status != OAuthConnectionStatus::Ready {
@@ -2813,8 +2836,11 @@ fn make_lease(
         owner: owner.into(),
         binding: binding.clone(),
         config_fingerprint: slot.config_fingerprint.clone(),
-        generation: slot.generation.clone(),
-        connection_id: connection.id.clone(),
+        connection: LeaseConnection {
+            generation: slot.generation.clone(),
+            id: connection.id.clone(),
+            subject: connection.subject.clone(),
+        },
         access_version: entry.version.clone(),
         target: profile.target.clone(),
         audience: profile.audience.clone(),
@@ -4112,6 +4138,17 @@ pub(crate) mod tests {
                 .is_none()
         );
         assert_eq!(
+            manager.validate_lease(&old_lease).await,
+            Err(OAuthError::Stale)
+        );
+        // Without a subject, neither the owner nor the display label identifies
+        // an upstream account. Replacing that connection invalidates its lease.
+        let unknown =
+            ManagedOAuthLease::acquire(manager.clone(), "records".into(), "user".into(), binding())
+                .await
+                .unwrap();
+        assert_eq!(unknown.access().subject_id(), None);
+        assert_eq!(
             manager
                 .connect(
                     "user",
@@ -4139,6 +4176,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(manager.validate_lease(&old_lease).await.is_err());
+        assert!(unknown.revalidate().await.is_err());
     }
 
     #[tokio::test]
@@ -5066,8 +5104,8 @@ pub(crate) mod tests {
             .await;
     }
 
-    /// `access` presenting `token`: equal to `access` exactly when it presents
-    /// that token, so tests compare the lent token without reading it.
+    /// Expected access for the connected fixture account, so tests compare
+    /// the lent token without reading it.
     fn presenting(
         access: &agent_access_provider::DelegatedAccess,
         token: &str,
@@ -5079,6 +5117,7 @@ pub(crate) mod tests {
             access.version(),
             access.expires_at(),
         )
+        .with_subject_id("alice")
     }
 
     #[tokio::test]
@@ -5297,6 +5336,7 @@ pub(crate) mod tests {
         let first = credential.access();
         assert_eq!(first, presenting(&first, "protected-access-0"));
         assert_eq!(first.target(), "workspace-one");
+        assert_eq!(first.subject_id(), Some("alice"));
         credential.revalidate().await.unwrap();
         assert_eq!(credential.access(), first);
 
@@ -5305,11 +5345,16 @@ pub(crate) mod tests {
         expire(&manager).await;
         let current = manager.acquire("user", &binding()).await.unwrap();
         assert_eq!(current.token(), "protected-access-1");
-        credential.revalidate().await.unwrap();
-        assert_eq!(credential.access().version(), current.access_version());
+        let refreshed = credential
+            .revalidated_access_for("workspace-one", "records-api")
+            .await
+            .unwrap();
+        assert_eq!(refreshed.version(), current.access_version());
+        assert_eq!(refreshed.subject_id(), Some("alice"));
 
         let recovered = credential.recover_after_unauthorized().await.unwrap();
         assert_eq!(recovered, presenting(&recovered, "protected-access-2"));
+        assert_eq!(recovered.subject_id(), Some("alice"));
         assert_eq!(credential.access(), recovered);
         let again = credential.recover_after_unauthorized().await.unwrap_err();
         assert_eq!(again.reason_code(), ReasonCode::CredentialInvalid);
@@ -5404,14 +5449,18 @@ pub(crate) mod tests {
             owner: "user".into(),
             binding: binding(),
             config_fingerprint: "fingerprint".into(),
-            generation: "generation".into(),
-            connection_id: "connection".into(),
+            connection: LeaseConnection {
+                generation: "generation".into(),
+                id: "connection".into(),
+                subject: Some("private-subject".into()),
+            },
             access_version: "version-1".into(),
             target: "target".into(),
             audience: "audience".into(),
             expires_at: 100,
         };
         let identity = lease::delegated_binding_identity("records", &lease);
+        assert!(!format!("{lease:?}").contains("private-subject"));
         let refreshed = OAuthLease {
             token: "renewed-token".into(),
             access_version: "version-2".into(),
@@ -5427,13 +5476,15 @@ pub(crate) mod tests {
             change(&mut changed);
             lease::delegated_binding_identity("records", &changed)
         };
+        // Continuations still bind the connection without encoding its subject.
+        assert_eq!(changed(|lease| lease.connection.subject = None), identity);
         for other in [
             changed(|lease| lease.owner = "other-user".into()),
             changed(|lease| lease.binding.registration = "other-registration".into()),
             changed(|lease| lease.binding.permission_profile = "write".into()),
             changed(|lease| lease.config_fingerprint = "other-fingerprint".into()),
-            changed(|lease| lease.generation = "other-generation".into()),
-            changed(|lease| lease.connection_id = "other-connection".into()),
+            changed(|lease| lease.connection.generation = "other-generation".into()),
+            changed(|lease| lease.connection.id = "other-connection".into()),
             lease::delegated_binding_identity("other-service", &lease),
         ] {
             assert_ne!(other, identity);
@@ -5553,6 +5604,12 @@ pub(crate) mod tests {
                 result.unwrap_err().reason_code(),
                 ReasonCode::CredentialInvalid
             );
+            assert_eq!(credential.access().subject_id(), Some("alice"));
+            let replacement =
+                ManagedOAuthLease::acquire(manager, "records".into(), "user".into(), binding())
+                    .await
+                    .unwrap();
+            assert_eq!(replacement.access().subject_id(), Some("different-account"));
             assert!(server.received_requests().await.unwrap().is_empty());
         }
     }

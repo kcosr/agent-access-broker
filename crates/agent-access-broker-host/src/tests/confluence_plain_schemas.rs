@@ -43,7 +43,7 @@ async fn fixture() -> Fixture {
             config
                 .credentials
                 .service
-                .insert("confluence".into(), credential);
+                .insert("confluence".into(), credential.clone());
             config
                 .credentials
                 .lookup
@@ -63,6 +63,7 @@ async fn fixture() -> Fixture {
                 .actions
                 .into_iter()
                 .map(|action| action.action)
+                .filter(|action| action != "account.view")
                 .collect();
             config.providers.insert(provider_config);
             config.policy.grants = vec![PolicyGrantConfig {
@@ -74,6 +75,7 @@ async fn fixture() -> Fixture {
                 credential_mode: "service".into(),
                 priority: None,
             }];
+            super::mcp::grant_account_view(config, "confluence", &credential);
         },
         |application| {
             application.provider_fixture(
@@ -328,7 +330,7 @@ async fn confluence_plain_inputs_project_through_stdio_http_send_and_openapi() {
         .iter()
         .find(|service| service.service == "confluence")
         .unwrap();
-    assert_eq!(confluence.actions.len(), 64);
+    assert_eq!(confluence.actions.len(), 65);
     let mut uploads = Vec::new();
     for action in &confluence.actions {
         let schema = &action.input_schema;

@@ -450,7 +450,7 @@ async fn late_401_from_a_deactivated_manager_can_be_settled_only_under_the_origi
             }
             block.rollback().await.unwrap();
             let next = manager.acquire("user", &binding()).await.unwrap();
-            assert_ne!(selected.connection_id, next.connection_id);
+            assert_ne!(selected.connection_id(), next.connection_id());
             assert!(server.received_requests().await.unwrap().is_empty());
             continue;
         }
@@ -482,7 +482,7 @@ async fn late_401_from_a_deactivated_manager_can_be_settled_only_under_the_origi
             assert!(server.received_requests().await.unwrap().is_empty());
         }
         let next = manager.acquire("user", &binding()).await.unwrap();
-        assert_eq!(selected.connection_id, next.connection_id);
+        assert_eq!(selected.connection_id(), next.connection_id());
         assert_ne!(selected.access_version(), next.access_version());
         assert!(credential.recover_after_unauthorized().await.is_err());
         assert_eq!(
@@ -739,11 +739,19 @@ async fn warm_metadata_cache_eliminates_repeat_decrypts_and_rejects_wrong_ring()
 
         // Validation, dispatch, and discovery checks all reuse non-secret metadata (0 decrypts).
         manager.validate_lease(&lease).await.unwrap();
+        let mut wrong_account = lease.clone();
+        wrong_account.connection.subject = Some("changed-account".into());
+        assert_eq!(
+            manager.validate_lease(&wrong_account).await,
+            Err(OAuthError::Stale)
+        );
+        assert_eq!(store.snapshot_oauth_decrypt_count(), 1);
         let credential =
             ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
                 .await
                 .unwrap();
         credential.revalidate().await.unwrap();
+        assert_eq!(credential.access().subject_id(), Some("alice"));
         let guard = manager
             .check_dispatch_access(
                 "user",
@@ -784,6 +792,12 @@ async fn warm_metadata_cache_eliminates_repeat_decrypts_and_rejects_wrong_ring()
             Some(Ok(_))
         ));
         assert_eq!(store.snapshot_oauth_decrypt_count(), 2);
+
+        // A warm acquire also checks the account pin on the decrypted slot.
+        assert!(matches!(
+            manager.reacquire_pinned(&wrong_account, false).await,
+            Err(OAuthError::Stale)
+        ));
     })
     .await;
 }

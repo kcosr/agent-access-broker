@@ -9675,7 +9675,7 @@ fn jira_descriptor_audits_targets_searches_and_create_summaries_only() {
     for action in &descriptor.actions {
         assert_eq!(
             action.audit_inputs.is_empty(),
-            action.action == "project.list",
+            matches!(action.action.as_str(), "account.view" | "project.list"),
             "{}",
             action.action
         );

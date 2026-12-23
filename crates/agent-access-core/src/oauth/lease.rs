@@ -240,7 +240,9 @@ impl ManagedOAuthLease {
 
     fn install(&self, revision: u64, lease: OAuthLease) -> Result<(), ProviderError> {
         let mut state = self.unchanged(revision)?;
-        if delegated_binding_identity(&self.service, &lease) != self.binding {
+        if delegated_binding_identity(&self.service, &lease) != self.binding
+            || state.current.connection.subject != lease.connection.subject
+        {
             return Err(self.error(OAuthError::Stale));
         }
         let version = self
@@ -306,8 +308,8 @@ pub(crate) fn delegated_binding_identity(service: &str, lease: &OAuthLease) -> D
         &lease.owner,
         &lease.binding,
         &lease.config_fingerprint,
-        &lease.generation,
-        &lease.connection_id,
+        &lease.connection.generation,
+        &lease.connection.id,
     )
 }
 
@@ -393,13 +395,17 @@ impl DelegatedLease for ManagedOAuthLease {
 
     fn access(&self) -> DelegatedAccess {
         let lease = self.state.lock().expect("OAuth lease").current.clone();
-        DelegatedAccess::new(
-            lease.token().to_owned(),
-            lease.target().to_owned(),
-            lease.audience().to_owned(),
-            lease.access_version().to_owned(),
-            lease.expires_at(),
-        )
+        let access = DelegatedAccess::new(
+            lease.token,
+            lease.target,
+            lease.audience,
+            lease.access_version,
+            lease.expires_at,
+        );
+        match lease.connection.subject {
+            Some(subject) => access.with_subject_id(subject),
+            None => access,
+        }
     }
 
     /// A stale lease (expired, superseded, or its connection changed) is
@@ -566,6 +572,7 @@ impl OAuthManager {
                 &slot.generation,
                 &slot.config_fingerprint,
                 &connection.id,
+                held.subject_id(),
                 &entry.version,
                 entry.expires_at,
                 &slot,
@@ -621,7 +628,7 @@ impl OAuthManager {
                 let ended = self.inner.store.oauth_generation_ended(
                     &lease.owner,
                     &lease.binding.registration,
-                    &lease.generation,
+                    &lease.connection.generation,
                 );
                 matches!(timeout_at(deadline, ended).await, Ok(Ok(true)))
             }
@@ -649,9 +656,8 @@ impl OAuthManager {
                 async |_, current| {
                     let mut slot = current.ok_or(OAuthError::Stale)?;
                     let connection = slot.connection.as_mut().ok_or(OAuthError::Stale)?;
-                    if slot.generation != lease.generation
-                        || slot.config_fingerprint != lease.config_fingerprint
-                        || connection.id != lease.connection_id
+                    if slot.config_fingerprint != lease.config_fingerprint
+                        || !lease.connection.matches(&slot.generation, connection)
                     {
                         return Err(OAuthError::Stale);
                     }

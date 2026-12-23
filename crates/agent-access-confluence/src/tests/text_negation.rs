@@ -20,10 +20,11 @@ fn text_negation_preserves_quoted_literals_and_canonical_polarity() {
                 "déjà vu",
             ] {
                 let raw = format!("{field} !~ {}", cql_string_literal(value));
-                let parsed = parse_cql_query_for_kind(&raw, kind).unwrap();
+                let parsed = parse_cql_query_for_kind(&raw, kind, CredentialMode::Service).unwrap();
                 assert_eq!(parsed.emit(), raw);
                 assert_eq!(
-                    parse_cql_query_for_kind(&parsed.emit(), kind).unwrap(),
+                    parse_cql_query_for_kind(&parsed.emit(), kind, CredentialMode::Service)
+                        .unwrap(),
                     parsed
                 );
                 assert_eq!(parsed.text_operand_hashes(), [sha256_hex(value.as_bytes())]);
@@ -33,9 +34,12 @@ fn text_negation_preserves_quoted_literals_and_canonical_polarity() {
                     json!({"type": "single", "value": {"type": "string"}})
                 );
             }
-            let parsed =
-                parse_cql_query_for_kind(&format!("{} !~ 'obsolete'", field.to_uppercase()), kind)
-                    .unwrap();
+            let parsed = parse_cql_query_for_kind(
+                &format!("{} !~ 'obsolete'", field.to_uppercase()),
+                kind,
+                CredentialMode::Service,
+            )
+            .unwrap();
             assert_eq!(parsed.emit(), format!("{field} !~ \"obsolete\""));
         }
     }
@@ -58,8 +62,12 @@ fn text_negation_rejects_other_fields_and_invalid_operands_without_echoing_value
             "created",
             "lastModified",
         ] {
-            let error = parse_cql_query_for_kind(&format!("{field} !~ \"sensitive-value\""), kind)
-                .unwrap_err();
+            let error = parse_cql_query_for_kind(
+                &format!("{field} !~ \"sensitive-value\""),
+                kind,
+                CredentialMode::Service,
+            )
+            .unwrap_err();
             assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
             assert!(!error.message.contains("sensitive-value"));
         }
@@ -75,7 +83,7 @@ fn text_negation_rejects_other_fields_and_invalid_operands_without_echoing_value
             "title != \"sensitive-value\"",
             "text IS EMPTY",
         ] {
-            let error = parse_cql_query_for_kind(raw, kind).unwrap_err();
+            let error = parse_cql_query_for_kind(raw, kind, CredentialMode::Service).unwrap_err();
             assert_eq!(error.reason_code(), ReasonCode::InputInvalid, "{raw}");
             assert!(!error.message.contains("sensitive-value"), "{raw}");
         }
@@ -95,7 +103,7 @@ fn text_negation_rejects_other_fields_and_invalid_operands_without_echoing_value
             ),
         ] {
             assert_eq!(
-                parse_cql_query_for_kind(&raw, kind)
+                parse_cql_query_for_kind(&raw, kind, CredentialMode::Service)
                     .unwrap_err()
                     .reason_code(),
                 ReasonCode::InputInvalid
@@ -268,7 +276,7 @@ async fn text_negation_filters_denied_rows_and_preserves_hashed_diagnostics() {
                     assert_eq!(result.result[collection].as_array().unwrap().len(), 1);
                     assert!(result.result[collection][0].get("body").is_none());
                     let audit = result.audit.as_ref().unwrap();
-                    assert_eq!(audit["queryAstVersion"], 3);
+                    assert_eq!(audit["queryAstVersion"], 4);
                     assert_eq!(
                         audit["textOperandHashes"],
                         json!([sha256_hex(b"obsolete"), sha256_hex(b"deprecated")])

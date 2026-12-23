@@ -11,8 +11,9 @@ mod access;
 mod oauth;
 
 pub use access::{
-    AtlassianAccessError, AtlassianCredential, AtlassianDownloadError, AtlassianWriteVerification,
-    PresentedAccess, first_write_access_failure, is_delegated_access_failure, is_transfer_refusal,
+    ACCOUNT_ID_BYTES, ACCOUNT_ID_PATTERN, AtlassianAccessError, AtlassianCredential,
+    AtlassianDownloadError, AtlassianWriteVerification, PresentedAccess, account_result,
+    first_write_access_failure, is_delegated_access_failure, is_transfer_refusal, valid_account_id,
 };
 pub use oauth::{ATLASSIAN_OAUTH_AUDIENCE, ATLASSIAN_OAUTH_DIALECT};
 
@@ -296,8 +297,9 @@ pub fn validate_atlassian_routes(
 ///   bound too, so a scoped API token (Basic on the gateway) never opens what
 ///   a classic one (Basic on the site) sealed, or the reverse.
 ///
-/// A token sealed under one method, account, connection generation, route or
-/// gateway site therefore never opens under another. Every input is fixed by
+/// A change of method, OAuth connection or generation, route or gateway
+/// site invalidates the token. Replacing a static token with one of the same
+/// kind and route can change the account without invalidation. Every input is fixed by
 /// configuration or the host's selection, so a token survives a restart
 /// whenever its family's key does. Execution material Atlassian providers do
 /// not accept, including none, material with no route, and a gateway route

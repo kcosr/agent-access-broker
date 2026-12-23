@@ -1240,6 +1240,23 @@ manager retains normal self-service commands when `selfServiceEnabled` is true. 
 service invocation, and self-service agent-token issuance still requires explicit
 issuance permission in every selected context and an effective invocation grant.
 
+### Find your account on a service
+
+Use these commands to identify the account behind your personal credential.
+`agent-access auth status` identifies the Broker caller.
+
+| Command | Action | Result |
+| --- | --- | --- |
+| `agent-access jira account` | `jira.account.view` | Atlassian `accountId`, optional `displayName` |
+| `agent-access confluence account` | `confluence.account.view` | Atlassian `accountId`, optional `displayName` |
+| `agent-access gitlab account` | `gitlab.account.view` | Numeric `id`, `username`, optional `name` |
+
+Each command sends `{}` and needs its own read-only `per_user` action grant.
+A Broker token restricted to particular resources on that service cannot use
+the unscoped account action. Check each service separately because the
+credentials can identify different accounts. Use GitLab's `username` in
+issue and merge request searches and its `id` for assignments.
+
 ### `jira` (typed)
 
 Each typed Jira command lowers to a generic `invoke` of the corresponding
@@ -1938,6 +1955,7 @@ agent-access --url http://127.0.0.1:8787 confluence page view 123456 --output-co
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --output-content-format storage
 agent-access --url http://127.0.0.1:8787 confluence page view --page-url 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456'
 agent-access --url http://127.0.0.1:8787 confluence page search --text 'runbook' --max-results 10
+agent-access --url http://127.0.0.1:8787 confluence page search --cql 'contributor = currentUser() ORDER BY lastModified DESC'
 agent-access --url http://127.0.0.1:8787 confluence page create --space ENG --title "Deploy Runbook" --content-file page.md --content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page create --space ENG --title "Child Runbook" --parent-kind page --parent-id 123456 --content-file child.storage.html --content-format storage
 agent-access --url http://127.0.0.1:8787 confluence page update 123456 --base-version 7 --content-file page.adf.json --content-format atlas_doc_format
@@ -1949,6 +1967,12 @@ agent-access --url http://127.0.0.1:8787 confluence page footer-comment list 123
 agent-access --url http://127.0.0.1:8787 confluence blog view 222222
 agent-access --url http://127.0.0.1:8787 confluence blog create --space ENG --title "Release Notes" --content-file release.md --content-format markdown
 ```
+
+The `currentUser()` search requires a `per_user` search grant. It finds pages
+you created or edited and sorts by the latest change from anyone. To find the
+most recent page where you are still the last editor, compare each page’s
+`updatedBy.accountId` with `result.accountId` from `agent-access confluence account`.
+Continue with `--next-page-token` as needed.
 
 See [providers-confluence.md](providers-confluence.md) for provider examples,
 canonical `confluence.<action>` invoke inputs, JSON `send` payloads, content-format

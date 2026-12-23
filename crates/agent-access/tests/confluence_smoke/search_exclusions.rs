@@ -237,7 +237,7 @@ async fn confluence_exclusions_keep_token_scope_across_cli_send_http_and_mcp() {
             "confluence",
             action,
             &inputs(QUERY)["query"],
-            3,
+            4,
             &[("title", "obsolete"), ("text", "deprecated")],
         );
 

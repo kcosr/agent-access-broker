@@ -28,6 +28,7 @@ import {
   tokenExecutionContextItems,
   tokenExecutionContextsSummary,
 } from "../src/lib/helpers";
+import { actionsPreview } from "../src/features/policies/grant-format";
 
 const catalog: PolicyCatalogResult = {
   resources: [], resourceGroups: [],
@@ -202,6 +203,20 @@ describe("portal helper policy logic", () => {
     expect(selectsAllPolicyActions(service, ["issues.list", "unknown"])).toBe(false);
     expect(selectsAllPolicyActions(service, [])).toBe(false);
     expect(selectsAllPolicyActions(null, ["issues.list"])).toBe(false);
+  });
+
+  test("distinguishes all resource actions from account access in a mixed catalog", () => {
+    const service = catalog.services[0];
+    const action = service.actions[0];
+    const mixed = { ...catalog, services: [{ ...service, actions: [
+      action,
+      { ...action, action: "issue.view" },
+      { ...action, action: "account.view", requiredScopeTypes: [] }
+    ] }] };
+    const grant = { service: service.service, actions: ["issues.list", "issue.view"] };
+    expect(actionsPreview(grant, mixed)).toEqual({ text: "All 2 resource actions", more: 0 });
+    expect(actionsPreview({ ...grant, actions: ["account.view"] }, mixed).text).toBe("account.view");
+    expect(actionsPreview({ ...grant, actions: ["issue.view", "unknown"] }, mixed).text).toBe("issue.view, unknown");
   });
 
   test("keeps semantic list values in bounded text previews", () => {

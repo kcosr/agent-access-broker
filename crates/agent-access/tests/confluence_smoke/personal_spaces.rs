@@ -507,6 +507,27 @@ async fn cli_personal_spaces_respect_all_grants_exclusions_and_token_ceilings() 
             "{}",
             request.cql
         );
+        personal_cli(
+            &broker,
+            &restricted,
+            &[
+                "confluence",
+                "page",
+                "search",
+                "--cql",
+                "contributor = currentUser() ORDER BY lastModified DESC",
+            ],
+            true,
+        );
+        let request = backend.searches.lock().unwrap().last().unwrap().clone();
+        assert!(
+            request.cql.contains("space = \"~alice\"")
+                && request
+                    .cql
+                    .ends_with("(contributor = currentUser()) ORDER BY lastModified DESC"),
+            "{}",
+            request.cql
+        );
         stop(broker).await;
     }
 }

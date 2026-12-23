@@ -198,6 +198,7 @@ fn caller_filter_is_grouped_after_complete_authority_and_sort_is_last() {
         &SearchLimitsConfig::default(),
         ConfluenceSearchContentKind::Page,
         SITE,
+        CredentialMode::Service,
     )
     .unwrap();
     assert_eq!(
@@ -237,6 +238,7 @@ fn requested_spaces_keep_unpinned_content_roots_conditional_in_every_space() {
         &SearchLimitsConfig::default(),
         ConfluenceSearchContentKind::Page,
         SITE,
+        CredentialMode::Service,
     )
     .unwrap();
     assert!(query.cql.contains("(space = \"ENG\" OR space = \"OTHER\")"));

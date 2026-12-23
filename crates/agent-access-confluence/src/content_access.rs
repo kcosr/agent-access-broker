@@ -1300,7 +1300,7 @@ impl ConfluenceProvider {
         inputs: &Value,
         credential: Option<&AtlassianCredential>,
     ) -> Result<ResourceScopes, ProviderError> {
-        if confluence_scope_name(action) == "space" || matches!(action, "search" | "blog.search") {
+        if !uses_content_scopes(action) || matches!(action, "search" | "blog.search") {
             return self.local_scopes(action, inputs);
         }
         let plan = self.content_plan(action, inputs, None)?;

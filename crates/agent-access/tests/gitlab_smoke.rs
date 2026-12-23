@@ -6872,6 +6872,18 @@ impl GitlabBackend for StubGitlabBackend {
         })
     }
 
+    async fn account(
+        &self,
+        credential: &agent_access_gitlab::GitlabCredential,
+    ) -> Result<GitlabBackendResponse<serde_json::Value>, GitlabBackendError> {
+        let user = self.current_user(credential).await?;
+        Ok(GitlabBackendResponse {
+            value: serde_json::json!(user.value),
+            status: user.status,
+            duration_ms: user.duration_ms,
+        })
+    }
+
     async fn current_user(
         &self,
         credential: &agent_access_gitlab::GitlabCredential,

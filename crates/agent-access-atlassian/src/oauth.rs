@@ -304,7 +304,7 @@ impl OAuthDialect for AtlassianDialect {
                 .filter(|value| bounded_text(value, MAX_IDENTITY_BYTES))
         };
         let account_id = field("account_id")
-            .filter(|id| !id.contains(char::is_whitespace))
+            .filter(|id| crate::access::known_account_id(id))
             .ok_or(OAuthDialectError::InvalidResponse)?;
         let display_name = field("email")
             .or_else(|| field("name"))
