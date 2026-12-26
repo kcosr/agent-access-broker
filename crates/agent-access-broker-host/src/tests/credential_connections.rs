@@ -907,11 +907,20 @@ async fn retained_rows_are_listed_read_only_and_deleted_by_id_never_the_active_r
         )
         .await;
     let records = read_audit_records(&fixture.audit_path);
-    assert!(records.iter().any(|record| {
-        record["action"] == "credentials.retained.delete"
-            && record["providerAudit"]["management"]["target"]
-                == json!({"principal": "alice", "credentialId": other_name})
-    }));
+    let phases: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record["action"] == "credentials.retained.delete"
+                && record["providerAudit"]["management"]["target"]
+                    == json!({"principal": "alice", "credentialId": other_name})
+        })
+        .map(|record| {
+            record["providerAudit"]["management"]["phase"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(phases, ["preflight", "success"]);
 }
 
 #[tokio::test]

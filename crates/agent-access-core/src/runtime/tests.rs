@@ -803,9 +803,15 @@ async fn writer_exit_is_visible_and_refuses_confirmed_appends() {
         let (config, _) = audit_config_for(kind, "writer-exit");
         let (sink, registry) = test_audit_runtime_parts(Some(config.clone()));
         let writer = sink.writer.as_ref().unwrap();
-        assert!(writer.sender.try_send(AuditCommand::ExitForTest).is_ok());
+        assert!(
+            writer
+                .sender
+                .try_send(AuditCommand::PanicDuringWriteForTest)
+                .is_ok()
+        );
         let join = writer.join.lock().unwrap().take().unwrap();
-        join.join().unwrap();
+        assert!(join.join().is_err());
+        assert!(writer.config.lock.is_poisoned());
 
         assert!(sink.check_writable().await.is_err(), "{kind:?}");
         assert!(sink.append_for_test(test_audit_record()).await.is_err());
