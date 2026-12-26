@@ -65,7 +65,7 @@ async fn session(fixture: &BrowserRateFixture, cookie: &str) -> Value {
     response_json(response).await["result"].clone()
 }
 
-fn link_microsoft(fixture: &BrowserRateFixture) -> String {
+async fn link_microsoft(fixture: &BrowserRateFixture) -> String {
     let snapshot = fixture.state.current();
     let store = snapshot.runtime.managed_store().unwrap();
     store
@@ -79,6 +79,7 @@ fn link_microsoft(fixture: &BrowserRateFixture) -> String {
             invalidate_existing_evidence: false,
             actor: "test".into(),
         })
+        .await
         .unwrap();
     let method = store
         .link_oidc_login_method(OidcLoginMethodLinkRequest {
@@ -86,6 +87,7 @@ fn link_microsoft(fixture: &BrowserRateFixture) -> String {
             user_object_id: "12345678-1234-1234-1234-123456789abc".into(),
             actor: "test".into(),
         })
+        .await
         .unwrap();
     let issued = store
         .issue_browser_session(
@@ -99,6 +101,7 @@ fn link_microsoft(fixture: &BrowserRateFixture) -> String {
                 created_by: "alice".into(),
             },
         )
+        .await
         .unwrap();
     format!("aab_session={}", issued.token)
 }
@@ -123,6 +126,7 @@ async fn local_password_admin_requires_explicit_enrollment_and_audits_previous_s
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let path = "/v1/admin/principals/bob/login-methods/local-password";
     let enable = format!("{path}/enable");
@@ -142,7 +146,7 @@ async fn local_password_admin_requires_explicit_enrollment_and_audits_previous_s
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
         assert_eq!(response_json(rejected).await["reasonCode"], "input_invalid");
     }
-    assert!(store.list_login_methods("bob").unwrap().is_empty());
+    assert!(store.list_login_methods("bob").await.unwrap().is_empty());
     let accepted = json!({"password":"temporary-password", "acknowledgeSeparateSignIn":true});
     let non_admin = authed_json_request(
         fixture.app.clone(),
@@ -180,14 +184,14 @@ async fn local_password_admin_requires_explicit_enrollment_and_audits_previous_s
             "local_password_not_enabled"
         );
     }
-    store.set_principal_enabled("bob", false).unwrap();
+    store.set_principal_enabled("bob", false).await.unwrap();
     assert_eq!(
         admin(&fixture, Method::POST, &enable, Some(accepted))
             .await
             .status(),
         StatusCode::OK
     );
-    assert_eq!(store.principal("bob").unwrap().status, "disabled");
+    assert_eq!(store.principal("bob").await.unwrap().status, "disabled");
     let listing =
         response_json(admin(&fixture, Method::GET, "/v1/admin/principals", None).await).await;
     let bob = listing["result"]
@@ -218,7 +222,7 @@ async fn local_password_admin_requires_explicit_enrollment_and_audits_previous_s
 #[tokio::test]
 async fn hybrid_password_change_preserves_microsoft_session_and_revokes_only_local_sessions() {
     let fixture = browser_rate_fixture(test_limits()).await;
-    let oidc_cookie = link_microsoft(&fixture);
+    let oidc_cookie = link_microsoft(&fixture).await;
     let local_before = session(&fixture, &fixture.cookie).await;
     let oidc_before = session(&fixture, &oidc_cookie).await;
     for view in [&local_before, &oidc_before] {
@@ -287,7 +291,7 @@ async fn hybrid_password_change_preserves_microsoft_session_and_revokes_only_loc
         session(&fixture, &local_cookie).await["authenticated"],
         true
     );
-    let oidc_cookie = link_microsoft(&fixture);
+    let oidc_cookie = link_microsoft(&fixture).await;
     let disabled = admin(
         &fixture,
         Method::DELETE,
@@ -368,62 +372,24 @@ async fn login_admitted_before_registry_reload_reports_conflict_without_mutating
         let old_store = old_snapshot.runtime.managed_store().unwrap().clone();
         let before_tokens = old_store
             .list_broker_tokens_for_principal("alice")
+            .await
             .unwrap()
             .into_iter()
             .map(|token| token.token_id)
             .collect::<Vec<_>>();
-        let db = rusqlite::Connection::open(&fixture.store_path).unwrap();
-        let auth_state = || {
-            let password: String = db.query_row(
-                "SELECT password_hash_phc FROM principal_login_methods WHERE principal_id = 'alice' AND method = 'local_password'",
-                [], |row| row.get(0),
-            ).unwrap();
-            let failures = db.prepare("SELECT source, failed_attempts, last_failed_at, locked_until FROM local_password_failures WHERE principal_id = 'alice' ORDER BY source").unwrap()
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))).unwrap()
-                .collect::<Result<Vec<_>, _>>().unwrap();
+        let db = fixture.database.store().pg_client().await;
+        let auth_state = async || {
+            let password: String = db.query_one("SELECT password_hash_phc FROM principal_login_methods WHERE principal_id = 'alice' AND method = 'local_password'", &[]).await.unwrap().get(0);
+            let failures = db.query("SELECT source, failed_attempts, last_failed_at, locked_until FROM local_password_failures WHERE principal_id = 'alice' ORDER BY source", &[]).await.unwrap().iter().map(|row| (row.get::<_, String>(0),row.get::<_, i64>(1),row.get::<_,String>(2),row.get::<_,Option<String>>(3))).collect::<Vec<_>>();
             (password, failures)
         };
-        let before_auth = auth_state();
+        let before_auth = auth_state().await;
         assert_eq!(before_auth.1.len(), 1);
 
-        // This existing validation API holds the old connection mutex in a
-        // read-only transaction. New runtime connections can still write WAL.
-        // No timing assumption or production test hook is needed to hold the
-        // admitted login before its first store read.
-        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let blocked_store = old_store.clone();
-        let blocker = tokio::task::spawn_blocking(move || {
-            let mut held_tx = Some(held_tx);
-            blocked_store.validate_policy_grant_create(
-                agent_access_core::ManagedPolicyGrantCreateRequest {
-                    grant_id: None,
-                    subjects: vec!["user:alice".into()],
-                    execution_contexts: vec!["default".into()],
-                    service: "fake".into(),
-                    actions: vec!["echo".into()],
-                    resources: ResourceSelection::default(),
-                    credential_mode: "service".into(),
-                    priority: None,
-                    status: None,
-                    description: None,
-                    created_by: "test".into(),
-                },
-                |_, _, _, _| {
-                    held_tx.take().unwrap().send(()).unwrap();
-                    release_rx
-                        .recv_timeout(Duration::from_secs(30))
-                        .map_err(|_| {
-                            agent_access_core::ManagedStoreError::Unavailable(
-                                "stale-registry test released its read barrier before completion"
-                                    .into(),
-                            )
-                        })?;
-                    Ok(())
-                },
-            )
-        });
-        held_rx.await.unwrap();
+        // Hold the admitted owner after password verification and before the
+        // publication check. PostgreSQL connections can run concurrently.
+        let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
+        *fixture.state.sign_in_completion_barrier.lock().unwrap() = Some(barrier.clone());
         let mut headers = HeaderMap::new();
         headers.insert(
             REQUEST_ID_HEADER,
@@ -434,7 +400,7 @@ async fn login_admitted_before_registry_reload_reports_conflict_without_mutating
         let body =
             serde_json::from_value(json!({"principalId":"alice","password":"alice-password"}))
                 .unwrap();
-        let mut login = Box::pin(crate::handlers::auth::auth_local_login(
+        let login = tokio::spawn(crate::handlers::auth::auth_local_login(
             State(crate::state::AppState {
                 reloadable: fixture.state.clone(),
             }),
@@ -442,7 +408,10 @@ async fn login_admitted_before_registry_reload_reports_conflict_without_mutating
             headers,
             Json(body),
         ));
-        assert!(futures_util::poll!(&mut login).is_pending());
+        tokio::time::timeout(Duration::from_secs(10), barrier.reached.notified())
+            .await
+            .expect("the admitted login reached its publication check");
+        *fixture.state.sign_in_completion_barrier.lock().unwrap() = None;
 
         let mut config = old_snapshot.runtime.config().clone();
         config.execution_context = Some(ExecutionContextConfig {
@@ -479,17 +448,17 @@ async fn login_admitted_before_registry_reload_reports_conflict_without_mutating
             "agentTokenIssuance":{"mode":"read_only","allowedExecutionContexts":["new-context"]},
         }))).await;
         assert_eq!(updated.status(), StatusCode::OK);
-        release_tx.send(()).unwrap();
-        blocker.await.unwrap().unwrap();
-        let response = login.await.into_response();
+        barrier.release();
+        let response = login.await.unwrap().into_response();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert!(response.headers().get("set-cookie").is_none());
         let response = response_json(response).await;
         assert_eq!(response["reasonCode"], "version_conflict");
-        assert_eq!(auth_state(), before_auth);
+        assert_eq!(auth_state().await, before_auth);
         assert_eq!(
             old_store
                 .list_broker_tokens_for_principal("alice")
+                .await
                 .unwrap()
                 .into_iter()
                 .map(|token| token.token_id)
@@ -526,7 +495,7 @@ async fn login_admitted_before_registry_reload_reports_conflict_without_mutating
 async fn auth_policy_projection_failure_preserves_password_and_existing_sessions() {
     for operation in ["login", "local_change", "oidc_change"] {
         let fixture = browser_rate_fixture(test_limits()).await;
-        let oidc_cookie = link_microsoft(&fixture);
+        let oidc_cookie = link_microsoft(&fixture).await;
         let oidc_before = session(&fixture, &oidc_cookie).await;
         let snapshot = fixture.state.current();
         let store = snapshot.runtime.managed_store().unwrap();
@@ -546,17 +515,16 @@ async fn auth_policy_projection_failure_preserves_password_and_existing_sessions
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
-        store.add_group("alice", "issuers", "admin").unwrap();
+        store.add_group("alice", "issuers", "admin").await.unwrap();
         let before_tokens = store
             .list_broker_tokens_for_principal("alice")
+            .await
             .unwrap()
             .len();
-        let conn = rusqlite::Connection::open(&fixture.store_path).unwrap();
-        let before_hash: String = conn.query_row(
-            "SELECT password_hash_phc FROM principal_login_methods WHERE principal_id = 'alice' AND method = 'local_password'",
-            [], |row| row.get(0),
-        ).unwrap();
+        let conn = fixture.database.store().pg_client().await;
+        let before_hash: String = conn.query_one("SELECT password_hash_phc FROM principal_login_methods WHERE principal_id = 'alice' AND method = 'local_password'", &[]).await.unwrap().get(0);
         let failed_login = browser(
             &fixture,
             Method::POST,
@@ -567,16 +535,12 @@ async fn auth_policy_projection_failure_preserves_password_and_existing_sessions
         )
         .await;
         assert_eq!(failed_login.status(), StatusCode::UNAUTHORIZED);
-        let failure_counters = || {
-            conn.prepare("SELECT source, failed_attempts, last_failed_at, locked_until FROM local_password_failures WHERE principal_id = 'alice' ORDER BY source").unwrap()
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))).unwrap()
-                .collect::<Result<Vec<_>, _>>().unwrap()
+        let failure_counters = async || {
+            conn.query("SELECT source, failed_attempts, last_failed_at, locked_until FROM local_password_failures WHERE principal_id = 'alice' ORDER BY source", &[]).await.unwrap().iter().map(|row| (row.get::<_, String>(0),row.get::<_, i64>(1),row.get::<_,String>(2),row.get::<_,Option<String>>(3))).collect::<Vec<_>>()
         };
-        let before_failures = failure_counters();
+        let before_failures = failure_counters().await;
         assert_eq!(before_failures.len(), 1);
-        conn.execute_batch(
-            "UPDATE group_agent_token_issuance_contexts SET execution_context = 'private-invalid-policy!' WHERE group_id = 'issuers';",
-        ).unwrap();
+        conn.batch_execute("UPDATE group_agent_token_issuance_contexts SET execution_context = 'private-invalid-policy!' WHERE group_id = 'issuers';").await.unwrap();
         // Ordinary session reads must still fail closed when current policy is
         // unavailable, while a failed mutation must leave durable auth intact.
         let session_error = browser(
@@ -635,21 +599,19 @@ async fn auth_policy_projection_failure_preserves_password_and_existing_sessions
         assert_eq!(
             store
                 .list_broker_tokens_for_principal("alice")
+                .await
                 .unwrap()
                 .len(),
             before_tokens,
             "{operation}"
         );
-        let after_hash: String = conn.query_row(
-            "SELECT password_hash_phc FROM principal_login_methods WHERE principal_id = 'alice' AND method = 'local_password'",
-            [], |row| row.get(0),
-        ).unwrap();
+        let after_hash: String = conn.query_one("SELECT password_hash_phc FROM principal_login_methods WHERE principal_id = 'alice' AND method = 'local_password'", &[]).await.unwrap().get(0);
         assert!(
             after_hash == before_hash,
             "password changed after {operation} failed"
         );
         assert_eq!(
-            failure_counters(),
+            failure_counters().await,
             before_failures,
             "projection failure cleared failed-password accounting for {operation}"
         );
@@ -659,12 +621,10 @@ async fn auth_policy_projection_failure_preserves_password_and_existing_sessions
                     snapshot.runtime.broker_token_hasher().unwrap(),
                     cookie.strip_prefix("aab_session=").unwrap(),
                 )
+                .await
                 .unwrap();
         }
-        conn.execute(
-            "UPDATE group_agent_token_issuance_contexts SET execution_context = 'default' WHERE group_id = 'issuers'",
-            [],
-        )
+        conn.execute("UPDATE group_agent_token_issuance_contexts SET execution_context = 'default' WHERE group_id = 'issuers'", &[]).await
         .unwrap();
         for cookie in [&fixture.cookie, &oidc_cookie] {
             let current = session(&fixture, cookie).await;
@@ -681,16 +641,16 @@ async fn auth_policy_projection_failure_preserves_password_and_existing_sessions
 async fn password_change_sanitizes_store_failures_without_losing_validation_messages() {
     for malformed_hash in [true, false] {
         let fixture = browser_rate_fixture(test_limits()).await;
-        let conn = rusqlite::Connection::open(&fixture.store_path).unwrap();
+        let conn = fixture.database.store().pg_client().await;
         if malformed_hash {
-            conn.execute(
-                "UPDATE principal_login_methods SET password_hash_phc = ?1 WHERE principal_id = 'alice' AND method = 'local_password'",
-                ["private-malformed-password-hash"],
-            ).unwrap();
+            conn.execute("UPDATE principal_login_methods SET password_hash_phc = $1 WHERE principal_id = 'alice' AND method = 'local_password'", &[&"private-malformed-password-hash"]).await.unwrap();
         } else {
-            conn.execute_batch(
-                "CREATE TRIGGER fail_password_write BEFORE UPDATE OF password_hash_phc ON principal_login_methods BEGIN SELECT RAISE(ABORT, 'private-password-store-failure'); END;",
-            ).unwrap();
+            conn.batch_execute("CREATE FUNCTION main.fail_password_write() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            RAISE EXCEPTION 'private-password-store-failure' USING ERRCODE = '58000';
+         END $$;
+         CREATE TRIGGER fail_password_write BEFORE UPDATE OF password_hash_phc ON main.principal_login_methods
+         FOR EACH ROW EXECUTE FUNCTION main.fail_password_write();").await.unwrap();
         }
         let response = browser(
             &fixture,
@@ -784,6 +744,7 @@ async fn local_password_enable_keeps_committed_success_if_completion_audit_fails
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         let conn = rusqlite::Connection::open(&fixture.audit_path).unwrap();
         conn.execute_batch(&format!(
@@ -801,7 +762,7 @@ async fn local_password_enable_keeps_committed_success_if_completion_audit_fails
         if failing_phase == "preflight" {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body["reasonCode"], "audit_unavailable");
-            assert!(store.list_login_methods("bob").unwrap().is_empty());
+            assert!(store.list_login_methods("bob").await.unwrap().is_empty());
         } else {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["ok"], true);
@@ -819,6 +780,7 @@ async fn local_password_enable_keeps_committed_success_if_completion_audit_fails
                             lockout_ttl_seconds: 900,
                         }
                     )
+                    .await
                     .is_ok()
             );
             let recorded_preflight: i64 = conn.query_row(
@@ -907,6 +869,7 @@ async fn password_change_requires_preflight_and_preserves_committed_success() {
                     lockout_ttl_seconds: 900,
                 },
             )
+            .await
             .unwrap();
         let phases: Vec<String> = conn
             .prepare("SELECT phase FROM audit_events WHERE action = 'auth.local.password.change' ORDER BY id")
@@ -933,19 +896,30 @@ async fn password_change_requires_preflight_and_preserves_committed_success() {
 async fn logout_reports_failed_session_lookup_and_allows_retry_after_recovery() {
     for fail_schema_read in [false, true] {
         let fixture = browser_rate_fixture(test_limits()).await;
-        let conn = rusqlite::Connection::open(&fixture.store_path).unwrap();
-        let (fail, recover) = if fail_schema_read {
+        let conn = fixture.database.store().pg_client().await;
+        // Browser sessions always resolve live, even on a warm owner.
+        fixture.database.store().activate_request_snapshot().await;
+        let (fail, recover, expected_status, reason) = if fail_schema_read {
             (
                 "ALTER TABLE browser_sessions RENAME TO private_unavailable_sessions;",
                 "ALTER TABLE private_unavailable_sessions RENAME TO browser_sessions;",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "operation_failed",
             )
         } else {
             (
-                "CREATE TRIGGER fail_session_lookup BEFORE UPDATE OF last_used_at ON broker_tokens BEGIN SELECT RAISE(ABORT, 'private-session-lookup-failure'); END;",
-                "DROP TRIGGER fail_session_lookup;",
+                "CREATE FUNCTION main.fail_session_lookup() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            RAISE EXCEPTION 'private-session-lookup-failure' USING ERRCODE = '58000';
+         END $$;
+         CREATE TRIGGER fail_session_lookup BEFORE UPDATE OF last_used_at ON main.broker_tokens
+         FOR EACH ROW EXECUTE FUNCTION main.fail_session_lookup();",
+                "DROP TRIGGER fail_session_lookup ON main.broker_tokens; DROP FUNCTION main.fail_session_lookup();",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "managed_store_unavailable",
             )
         };
-        conn.execute_batch(fail).unwrap();
+        conn.batch_execute(fail).await.unwrap();
         let response = browser(
             &fixture,
             Method::POST,
@@ -955,12 +929,12 @@ async fn logout_reports_failed_session_lookup_and_allows_retry_after_recovery() 
             None,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), expected_status);
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         assert!(response.headers().get("set-cookie").is_none());
         let body = response_json(response).await;
         assert_eq!(body["ok"], false);
-        assert_eq!(body["reasonCode"], "managed_store_unavailable");
+        assert_eq!(body["reasonCode"], reason);
         assert_eq!(
             body["error"]["message"],
             "browser session could not be revoked"
@@ -968,11 +942,11 @@ async fn logout_reports_failed_session_lookup_and_allows_retry_after_recovery() 
         assert!(!body.to_string().contains("private"));
         let audit = rusqlite::Connection::open(&fixture.audit_path).unwrap();
         let failures: i64 = audit.query_row(
-            "SELECT count(*) FROM audit_events WHERE action = 'auth.logout' AND decision = 'deny' AND reason_code = 'managed_store_unavailable'", [], |row| row.get(0),
+            "SELECT count(*) FROM audit_events WHERE action = 'auth.logout' AND decision = 'deny' AND reason_code = ?1", [reason], |row| row.get(0),
         ).unwrap();
         assert_eq!(failures, 1);
 
-        conn.execute_batch(recover).unwrap();
+        conn.batch_execute(recover).await.unwrap();
         assert_eq!(
             session(&fixture, &fixture.cookie).await["authenticated"],
             true
@@ -1003,10 +977,16 @@ async fn logout_reports_failed_session_lookup_and_allows_retry_after_recovery() 
 #[tokio::test]
 async fn logout_reports_failed_revocation_and_keeps_session_cookie() {
     let fixture = browser_rate_fixture(test_limits()).await;
-    let conn = rusqlite::Connection::open(&fixture.store_path).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER fail_session_revoke BEFORE UPDATE OF revoked_at ON broker_tokens WHEN NEW.revoked_at IS NOT NULL AND OLD.token_id IN (SELECT token_id FROM browser_sessions) BEGIN SELECT RAISE(ABORT, 'private-session-revoke-failure'); END;",
-    ).unwrap();
+    let conn = fixture.database.store().pg_client().await;
+    conn.batch_execute("CREATE FUNCTION main.fail_session_revoke() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF NEW.revoked_at IS NOT NULL AND OLD.token_id IN (SELECT token_id FROM browser_sessions) THEN
+                RAISE EXCEPTION 'private-session-revoke-failure' USING ERRCODE = '58000';
+            END IF;
+            RETURN NEW;
+         END $$;
+         CREATE TRIGGER fail_session_revoke BEFORE UPDATE OF revoked_at ON main.broker_tokens
+         FOR EACH ROW EXECUTE FUNCTION main.fail_session_revoke();").await.unwrap();
     let response = browser(
         &fixture,
         Method::POST,
@@ -1035,7 +1015,7 @@ async fn logout_reports_failed_revocation_and_keeps_session_cookie() {
         "SELECT count(*) FROM audit_events WHERE action = 'auth.logout' AND decision = 'deny' AND reason_code = 'managed_store_unavailable'", [], |row| row.get(0),
     ).unwrap();
     assert_eq!(failures, 1);
-    conn.execute_batch("DROP TRIGGER fail_session_revoke;")
+    conn.batch_execute("DROP TRIGGER fail_session_revoke ON main.broker_tokens; DROP FUNCTION main.fail_session_revoke();").await
         .unwrap();
     let response = browser(
         &fixture,
@@ -1160,15 +1140,22 @@ async fn auth_session_and_errors_are_not_cacheable() {
 #[tokio::test]
 async fn local_login_reports_infrastructure_failure_without_exposing_store_details() {
     let fixture = browser_rate_fixture(test_limits()).await;
-    let conn = rusqlite::Connection::open(&fixture.store_path).unwrap();
+    let conn = fixture.database.store().pg_client().await;
     let before: i64 = conn
-        .query_row("SELECT count(*) FROM browser_sessions", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER fail_session_issue BEFORE INSERT ON browser_sessions BEGIN SELECT RAISE(ABORT, 'private-session-issue-failure'); END;",
-    ).unwrap();
+        .query_one("SELECT count(*) FROM browser_sessions", &[])
+        .await
+        .unwrap()
+        .get(0);
+    conn.batch_execute(
+        "CREATE FUNCTION main.fail_session_issue() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            RAISE EXCEPTION 'private-session-issue-failure' USING ERRCODE = '58000';
+         END $$;
+         CREATE TRIGGER fail_session_issue BEFORE INSERT ON main.browser_sessions
+         FOR EACH ROW EXECUTE FUNCTION main.fail_session_issue();",
+    )
+    .await
+    .unwrap();
     let response = browser(
         &fixture,
         Method::POST,
@@ -1187,10 +1174,10 @@ async fn local_login_reports_infrastructure_failure_without_exposing_store_detai
     assert!(!body.to_string().contains("private-session-issue-failure"));
     assert!(!body.to_string().contains("alice-password"));
     let after: i64 = conn
-        .query_row("SELECT count(*) FROM browser_sessions", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
+        .query_one("SELECT count(*) FROM browser_sessions", &[])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(before, after);
     assert_eq!(
         session(&fixture, &fixture.cookie).await["authenticated"],
@@ -1208,7 +1195,7 @@ async fn browser_session_cookie_security_uses_the_parsed_origin_scheme() {
     ] {
         let mut config = fixture.state.current().runtime.config().clone();
         config.browser_auth.public_origin = Some(origin.into());
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let snapshot = RuntimeSnapshot::new(
             1,
             "sha256:cookie-origin-test".into(),

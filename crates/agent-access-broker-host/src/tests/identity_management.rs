@@ -100,7 +100,7 @@ async fn admin(
         .await
 }
 
-fn auditor(fixture: &AuditFixture) -> String {
+async fn auditor(fixture: &AuditFixture) -> String {
     let snapshot = fixture.state.current();
     let store = snapshot.runtime.managed_store().unwrap();
     store
@@ -114,6 +114,7 @@ fn auditor(fixture: &AuditFixture) -> String {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .issue_broker_token(
@@ -127,6 +128,7 @@ fn auditor(fixture: &AuditFixture) -> String {
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -147,6 +149,7 @@ async fn identity_management_gate_is_independent_and_version_checked() {
             .managed_store()
             .unwrap()
             .identity_token_metadata("alice")
+            .await
             .unwrap()
             .configured
     );
@@ -346,7 +349,7 @@ async fn identity_management_binding_cas_ownership_and_namespace_availability() 
 #[tokio::test]
 async fn identity_management_admin_read_allows_auditors_and_rejects_invalid_writes() {
     let fixture = fixture().await;
-    let token = auditor(&fixture);
+    let token = auditor(&fixture).await;
     for path in [GATE, BINDINGS] {
         let (status, body) = fixture
             .request(Method::GET, &token, path, None, "auditor-identity-read")
@@ -478,6 +481,7 @@ async fn identity_management_audit_preflight_failure_prevents_mutation() {
         .managed_store()
         .unwrap()
         .identity_access("alice")
+        .await
         .unwrap();
     assert!(!gate.paused);
     assert_eq!(gate.version, 1);
@@ -497,6 +501,7 @@ async fn identity_management_audit_preflight_failure_prevents_mutation() {
         .managed_store()
         .unwrap()
         .identity_token_metadata("alice")
+        .await
         .unwrap();
     assert!(!inventory.read_only);
     assert_eq!(inventory.revision, 1);
@@ -522,8 +527,9 @@ async fn identity_management_browser_mutations_require_csrf_and_preserve_sign_in
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    let inventory = || {
+    let inventory = async || {
         fixture
             .state
             .current()
@@ -531,9 +537,10 @@ async fn identity_management_browser_mutations_require_csrf_and_preserve_sign_in
             .managed_store()
             .unwrap()
             .identity_token_metadata("alice")
+            .await
             .unwrap()
     };
-    let revision = inventory().revision;
+    let revision = inventory().await.revision;
     let token_body = json!({"readOnly":true,"expectedRevision":revision}).to_string();
     for ((uri, body), (csrf, expected)) in [
         (GATE, r#"{"paused":true,"expectedVersion":1}"#.to_owned()),
@@ -573,7 +580,7 @@ async fn identity_management_browser_mutations_require_csrf_and_preserve_sign_in
             assert_eq!(body["reasonCode"], "csrf_invalid");
         }
     }
-    let inventory = inventory();
+    let inventory = inventory().await;
     assert!(inventory.read_only);
     assert_eq!(inventory.revision, revision + 1);
     let (status, session) = super::management_read_audit::cookie_get(
@@ -606,6 +613,7 @@ async fn identity_management_browser_reads_need_no_csrf() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let request = |method: Method, uri: &str, body: Option<&str>, csrf: Option<&str>| {
         let mut request = Request::builder()
@@ -720,6 +728,7 @@ async fn identity_management_committed_write_keeps_success_when_completion_audit
             .managed_store()
             .unwrap()
             .identity_access("alice")
+            .await
             .unwrap()
             .paused
     );

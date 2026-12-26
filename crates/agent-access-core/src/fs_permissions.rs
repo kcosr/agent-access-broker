@@ -248,7 +248,7 @@ fn restrict_open_file(file: &File) -> io::Result<()> {
 /// symlink or a directory fails with the error that opening it for writing
 /// with `O_NOFOLLOW` reports (`ELOOP` or `EISDIR`).
 #[cfg(unix)]
-fn check_sensitive_file(metadata: &fs::Metadata) -> io::Result<()> {
+pub(crate) fn check_sensitive_file(metadata: &fs::Metadata) -> io::Result<()> {
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
         return Err(io::Error::from_raw_os_error(libc::ELOOP));

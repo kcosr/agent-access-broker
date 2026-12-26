@@ -74,6 +74,7 @@ async fn fixture() -> AuditFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     fixture
 }
@@ -330,7 +331,10 @@ async fn each_type_is_decided_by_the_account_or_else_by_its_groups_and_the_detai
     .await;
     assert_eq!(plain["accessKeyTypes"], json!({"allow": []}));
     for group in ["platform", "plain"] {
-        store(&fixture).add_group("alice", group, "admin").unwrap();
+        store(&fixture)
+            .add_group("alice", group, "admin")
+            .await
+            .unwrap();
     }
     assert_eq!(
         detail(&fixture, "alice").await.1,
@@ -560,7 +564,13 @@ async fn a_setting_is_refused_unless_it_is_the_complete_object_of_configured_acc
         detail(&fixture, "alice").await.0,
         json!({"allow": [], "deny": []})
     );
-    assert!(store(&fixture).group_access_key_types().unwrap().is_empty());
+    assert!(
+        store(&fixture)
+            .group_access_key_types()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Only an administrator changes the setting.
     let (status, envelope) = fixture
@@ -782,7 +792,13 @@ async fn a_positional_array_is_never_read_as_a_setting_or_as_the_body_that_carri
     assert_eq!(after.0["accessKeyTypes"], json!({"allow": [], "deny": []}));
     assert_eq!(after.1["accessKeyTypes"], json!({"allow": []}));
     assert_eq!(after.1["displayName"], "Platform");
-    assert!(store(&fixture).group_access_key_types().unwrap().is_empty());
+    assert!(
+        store(&fixture)
+            .group_access_key_types()
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let (status, _) = admin(
         &fixture,
         Method::GET,
@@ -921,20 +937,21 @@ async fn withdrawn_access_stops_a_token_that_exists_and_restored_access_resumes_
         lifetime: "3600s".into(),
         created_by: "admin".to_string(),
     };
-    let mint = || {
+    let mint = async || {
         store
             .mint_administrator_access_key(
                 runtime.broker_token_hasher().unwrap(),
                 runtime.access_key_types(),
                 &request,
             )
+            .await
             .unwrap()
     };
 
     // An administrator cannot issue a type the service account may not
     // hold, although the type is configured.
     assert_eq!(
-        mint().unwrap_err().refusal,
+        mint().await.unwrap_err().refusal,
         AccessKeyRefusal::AccessKeyTypeNotEligible
     );
     set_account(
@@ -944,7 +961,7 @@ async fn withdrawn_access_stops_a_token_that_exists_and_restored_access_resumes_
         "access-key-types-robot-allowed",
     )
     .await;
-    let issued = mint().unwrap();
+    let issued = mint().await.unwrap();
     let token = issued.key;
     let key_id = issued.record.key_id;
     let active = async |request_id: &str| {
@@ -1011,7 +1028,10 @@ async fn withdrawn_access_stops_a_token_that_exists_and_restored_access_resumes_
     )
     .await;
     inactive("access-key-types-resolve-not-member").await;
-    store.add_group("robot", "automation", "admin").unwrap();
+    store
+        .add_group("robot", "automation", "admin")
+        .await
+        .unwrap();
     active("access-key-types-resolve-group").await;
 
     // A disabled group contributes nothing, and contributes again enabled.
@@ -1061,7 +1081,7 @@ async fn withdrawn_access_stops_a_token_that_exists_and_restored_access_resumes_
     .await;
     inactive("access-key-types-resolve-denied-over-group").await;
     assert_eq!(
-        mint().unwrap_err().refusal,
+        mint().await.unwrap_err().refusal,
         AccessKeyRefusal::AccessKeyTypeNotEligible
     );
 }
@@ -1275,22 +1295,25 @@ async fn a_write_admitted_before_a_reload_never_saves_what_the_retired_access_ke
                 context,
                 operation,
                 None,
-                move |store, environment| {
-                    store.create_group_with_access(
-                        GroupWriteRequest {
-                            group_id: "platform".into(),
-                            display_name: None,
-                            description: None,
-                            auto_enroll_new_microsoft_users: false,
-                            agent_token_issuance: Default::default(),
-                            created_by: "admin".into(),
-                        },
-                        Some(AccessKeyTypesWrite {
-                            setting: &GroupAccessKeyTypes::new(vec!["packages".into()]).unwrap(),
-                            configured: retired.access_key_types(),
-                        }),
-                        environment.contexts(),
-                    )
+                move |store, environment| async move {
+                    store
+                        .create_group_with_access(
+                            GroupWriteRequest {
+                                group_id: "platform".into(),
+                                display_name: None,
+                                description: None,
+                                auto_enroll_new_microsoft_users: false,
+                                agent_token_issuance: Default::default(),
+                                created_by: "admin".into(),
+                            },
+                            Some(AccessKeyTypesWrite {
+                                setting: &GroupAccessKeyTypes::new(vec!["packages".into()])
+                                    .unwrap(),
+                                configured: retired.access_key_types(),
+                            }),
+                            environment.contexts(),
+                        )
+                        .await
                 },
             )
             .await
@@ -1300,25 +1323,27 @@ async fn a_write_admitted_before_a_reload_never_saves_what_the_retired_access_ke
                 context,
                 operation,
                 None,
-                move |store, environment| {
-                    let change = store.patch_principal_access_with_access_key_types(
-                        PrincipalAccessPatchRequest {
-                            agent_token_issuance: None,
-                            principal_id: "alice".into(),
-                            role: None,
-                            self_service_enabled: None,
-                            actor: "admin".into(),
-                        },
-                        Some(AccessKeyTypesWrite {
-                            setting: &PrincipalAccessKeyTypes::new(
-                                vec!["packages".into()],
-                                Vec::new(),
-                            )
-                            .unwrap(),
-                            configured: retired.access_key_types(),
-                        }),
-                        environment.contexts(),
-                    )?;
+                move |store, environment| async move {
+                    let change = store
+                        .patch_principal_access_with_access_key_types(
+                            PrincipalAccessPatchRequest {
+                                agent_token_issuance: None,
+                                principal_id: "alice".into(),
+                                role: None,
+                                self_service_enabled: None,
+                                actor: "admin".into(),
+                            },
+                            Some(AccessKeyTypesWrite {
+                                setting: &PrincipalAccessKeyTypes::new(
+                                    vec!["packages".into()],
+                                    Vec::new(),
+                                )
+                                .unwrap(),
+                                configured: retired.access_key_types(),
+                            }),
+                            environment.contexts(),
+                        )
+                        .await?;
                     Ok((json!(change.principal), json!({})))
                 },
             )
@@ -1331,10 +1356,10 @@ async fn a_write_admitted_before_a_reload_never_saves_what_the_retired_access_ke
         );
         let store = store(&fixture);
         assert_eq!(
-            store.principal_access_key_types("alice").unwrap(),
+            store.principal_access_key_types("alice").await.unwrap(),
             PrincipalAccessKeyTypes::default()
         );
-        assert!(store.group_access_key_types().unwrap().is_empty());
-        assert!(store.group("platform").is_err());
+        assert!(store.group_access_key_types().await.unwrap().is_empty());
+        assert!(store.group("platform").await.is_err());
     }
 }

@@ -15,8 +15,8 @@ fn configure(config: &mut BrokerConfig) {
         .get_mut(application::APP)
         .unwrap()
         .allowed_execution_contexts = vec!["default".into()];
-    let path = PathBuf::from(&config.managed_store.as_ref().unwrap().path)
-        .with_file_name("application-caller.token");
+    let path =
+        PathBuf::from(&config.limits.upload_spool_dir).with_file_name("application-caller.token");
     std::fs::write(&path, CALLER).unwrap();
     config.identity.trusted_callers.insert(
         "synthetic_ingress".into(),
@@ -73,8 +73,8 @@ async fn openapi_gateway_application_key_limits_precedence_and_opt_in() {
     )
     .await;
     let runtime = fixture.broker.runtime();
-    let connection = application::connect(&runtime, "alice");
-    let key = application::mint(&runtime, &connection, true);
+    let connection = application::connect(&runtime, "alice").await;
+    let key = application::mint(&runtime, &connection, true).await;
     let hash = application::fingerprint(&key.issued.key);
     for (method, id) in [
         (Method::GET, "application-read-allowed"),
@@ -104,7 +104,7 @@ async fn openapi_gateway_application_key_limits_precedence_and_opt_in() {
             assert!(!headers.contains_key(absent), "{absent}");
         }
     }
-    application::set_read_only(&runtime, &connection, true);
+    application::set_read_only(&runtime, &connection, true).await;
     let response = request(
         &fixture,
         &hash,
@@ -139,7 +139,7 @@ async fn openapi_gateway_application_key_limits_precedence_and_opt_in() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let proxy_only = application::mint(&runtime, &connection, false);
+    let proxy_only = application::mint(&runtime, &connection, false).await;
     let response = request(
         &fixture,
         &application::fingerprint(&proxy_only.issued.key),
@@ -213,8 +213,8 @@ async fn openapi_gateway_application_keys_revalidate_full_state_and_limits_befor
         )
         .await;
         let runtime = fixture.broker.runtime();
-        let connection = application::connect(&runtime, "alice");
-        let key = application::mint(&runtime, &connection, true);
+        let connection = application::connect(&runtime, "alice").await;
+        let key = application::mint(&runtime, &connection, true).await;
         let hash = application::fingerprint(&key.issued.key);
         let waiting = super::races::PausedRequest::start_with_request(
             &fixture,
@@ -229,16 +229,18 @@ async fn openapi_gateway_application_keys_revalidate_full_state_and_limits_befor
             "unchanged_reload" => {
                 fixture.broker.reload_config(&config).await;
             }
-            "read_only" => application::set_read_only(&runtime, &connection, true),
+            "read_only" => application::set_read_only(&runtime, &connection, true).await,
             "paused" => {
-                let gate = store.identity_access("alice").unwrap();
+                let gate = store.identity_access("alice").await.unwrap();
                 store
                     .set_identity_access_paused("alice", true, gate.version, "admin")
+                    .await
                     .unwrap();
             }
             "username" => {
                 store
                     .set_account_username("alice", "alice.changed", "admin")
+                    .await
                     .unwrap()
                     .unwrap();
             }
@@ -249,6 +251,7 @@ async fn openapi_gateway_application_keys_revalidate_full_state_and_limits_befor
                         application::APP,
                         &key.issued.key,
                     )
+                    .await
                     .unwrap();
             }
             _ => {

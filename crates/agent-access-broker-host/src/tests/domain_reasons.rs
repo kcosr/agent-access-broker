@@ -41,6 +41,10 @@ static VERIFIER_BACKEND: BackendRegistration = BackendRegistration::new(
 pub(super) struct VerifierConfig {}
 
 impl BackendConfig for VerifierConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }
@@ -100,12 +104,10 @@ impl Provider for VerifierConfig {
 async fn credential_verification_keeps_domain_reason_outcomes() {
     let admin_token_path = temp_path("domain-reason-admin-token");
     let key_path = temp_path("domain-reason-key");
-    let store_path = temp_path("domain-reason-store.sqlite");
     let audit_path = temp_path("domain-reason.audit.jsonl");
     std::fs::write(&admin_token_path, "admin-token").unwrap();
     std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([9_u8; 32])).unwrap();
-    let mut config =
-        managed_jira_verify_config(&admin_token_path, &key_path, &store_path, &audit_path);
+    let mut config = managed_jira_verify_config(&admin_token_path, &key_path, &audit_path).await;
     // The verifier replaces Jira.
     config.credentials.per_user.clear();
     config.credentials.connections.clear();
@@ -148,6 +150,7 @@ async fn credential_verification_keeps_domain_reason_outcomes() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let app = broker.app();
 
@@ -187,6 +190,7 @@ async fn credential_verification_keeps_domain_reason_outcomes() {
                 },
                 CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let request_id = format!("domain-reason-verify-{name}");
         let response = admin_request(
@@ -232,6 +236,7 @@ async fn credential_verification_keeps_domain_reason_outcomes() {
 
         let credential = store
             .credential_by_tuple("alice", SERVICE, "default")
+            .await
             .unwrap();
         if recorded {
             assert_eq!(

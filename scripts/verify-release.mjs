@@ -227,6 +227,8 @@ export function runQualification({ root = ROOT, outputDir, env = process.env } =
       ...JSON.parse(capture(root, "python3", ["-B", "scripts/release-prerequisites.py",
         ...toolchain.cargoConfigs.filter((config) => config.selected).flatMap((config) => ["--cargo-config", config.path])], baseEnv)),
     };
+    // Rust tests also need the selected server tools when only pg_config is on PATH.
+    baseEnv.AGENT_ACCESS_TEST_PG_BIN = report.prerequisites.postgresqlBin;
     report.toolchain = { ...toolchain, node: process.version,
       npm: capture(root, npmVersionCommand[0], npmVersionCommand.slice(1), baseEnv),
       python: capture(root, "python3", ["--version"], baseEnv),

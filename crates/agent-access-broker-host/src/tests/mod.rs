@@ -105,6 +105,7 @@ mod lingering_close;
 mod local_identity_socket;
 mod local_login_methods;
 mod login_lockout;
+pub(crate) mod managed_lifecycle;
 mod management_read_audit;
 mod management_service_metadata;
 mod mcp;
@@ -139,6 +140,14 @@ fn selected_resources(entries: &[(&str, &[&str])]) -> ResourceSelection {
             .collect(),
         resource_group_ids: vec![],
     }
+}
+
+async fn reload_runtime(
+    config: BrokerConfig,
+    previous: &BrokerRuntime,
+) -> Result<BrokerRuntime, agent_access_core::RuntimeError> {
+    let inputs = previous.runtime_inputs().reload(&config)?;
+    BrokerRuntime::new_for_reload(config, previous, &inputs).await
 }
 
 /// Fixture resources by id prefix. `project-*` entries are projects of the
@@ -254,7 +263,7 @@ fn fixture_scope_capabilities(
     )])
 }
 
-fn seed_managed_fixture_resources(store: &agent_access_core::ManagedStore) {
+async fn seed_managed_fixture_resources(store: &agent_access_core::ManagedStore) {
     for resource in fixture_resources(&["default"]) {
         store
             .create_resource(
@@ -271,6 +280,7 @@ fn seed_managed_fixture_resources(store: &agent_access_core::ManagedStore) {
                 },
                 |_, _, _, _| Ok(()),
             )
+            .await
             .unwrap();
     }
 }
@@ -2495,7 +2505,7 @@ async fn gateway_response_stream_completes_terminal_audit_with_byte_count() {
         priority: None,
     });
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
         None,
@@ -2647,7 +2657,7 @@ async fn gateway_response_stream_drop_records_partial_cancel_audit() {
         priority: None,
     });
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
         None,
@@ -3290,7 +3300,7 @@ async fn concurrent_admin_reload_reports_reload_in_progress_without_swapping() {
         .unwrap();
     let state = state_broker.state();
     let observed_generation = state
-        .managed_policy_mutation(|runtime| Ok(runtime.policy_generation()))
+        .managed_policy_mutation(|runtime| async move { Ok(runtime.policy_generation()) })
         .await
         .unwrap();
     assert_eq!(observed_generation, 1);
@@ -3362,7 +3372,7 @@ async fn admin_reload_reports_reload_in_progress_when_policy_mutation_is_active(
     );
     let lock = state.policy_mutation_lock.lock().await;
     let mutation = state
-        .managed_policy_mutation(|runtime| Ok(runtime.policy_generation()))
+        .managed_policy_mutation(|runtime| async move { Ok(runtime.policy_generation()) })
         .await
         .unwrap_err();
     assert_eq!(mutation.reason_code(), ReasonCode::ReloadInProgress);
@@ -3856,7 +3866,9 @@ async fn reload_changing_the_sqlite_audit_path_requires_an_existing_database() {
 
     // Once a startup has created it, the reload opens and validates it
     // before activation.
-    let creator = BrokerRuntime::new(fake_config(new_audit_path.to_str().unwrap())).unwrap();
+    let creator = BrokerRuntime::new(fake_config(new_audit_path.to_str().unwrap()))
+        .await
+        .unwrap();
     let new_database_id = creator
         .audit_store()
         .and_then(|store| store.database_id())
@@ -4024,72 +4036,70 @@ async fn admin_reload_candidate_upload_spool_lock_conflict_keeps_active_generati
 }
 
 #[tokio::test]
-async fn admin_reload_candidate_managed_store_lock_conflict_keeps_active_generation() {
-    let config_path = temp_path("reload-store-lock-conflict.toml");
-    let audit_path = temp_path("reload-store-lock-conflict.audit.jsonl");
-    let spool_dir = temp_path("reload-store-lock-conflict-spool");
-    let old_store_path = temp_path("reload-store-lock-conflict-old-store/managed.sqlite3");
-    let new_store_path = temp_path("reload-store-lock-conflict-new-store/managed.sqlite3");
-    let service_token = temp_path("reload-store-lock-conflict-service-token");
-    let admin_token = temp_path("reload-store-lock-conflict-admin-token");
+async fn admin_reload_cannot_change_managed_deployment_or_steal_another_database() {
+    let config_path = temp_path("reload-change-endpoint.toml");
+    let audit_path = temp_path("reload-change-endpoint.audit.jsonl");
+    let spool_dir = temp_path("reload-change-endpoint-spool");
+    let service_token = temp_path("reload-change-endpoint-service-token");
     std::fs::write(&service_token, "service-token").unwrap();
-    std::fs::write(&admin_token, "admin-token").unwrap();
-    write_reload_config_with_managed_store(
-        &config_path,
-        "TEST",
-        &audit_path,
-        &service_token,
-        &spool_dir,
-        1024,
-        &old_store_path,
-    );
-
-    let state_broker = reload_test_broker(config_path.clone(), Some(4096))
-        .await
-        .unwrap();
-
-    let state = state_broker.state();
-    let admin = state_broker.app();
-    let mut holder_config = fake_config("");
-    holder_config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: new_store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
-    let _held =
-        StateLockSet::acquire_for_config(&holder_config, &config_path, &TEST_LOCK_HOLDER, None)
-            .unwrap();
-
-    write_reload_config_with_managed_store(
-        &config_path,
-        "NEXT",
-        &audit_path,
-        &service_token,
-        &spool_dir,
-        1536,
-        &new_store_path,
-    );
-    let reload = admin_request_with_remote(
-        admin,
-        Method::POST,
-        "/v1/admin/config/reload",
-        Some("agent-req-admin-reload-store-lock-conflict"),
-        Some("admin-token"),
-        "127.0.0.1:43064",
+    let db = agent_access_core::postgresql::test_support::Database::new().await;
+    let other = agent_access_core::postgresql::test_support::Database::new().await;
+    let id = uuid::Uuid::new_v4();
+    let write = |database: &agent_access_core::postgresql::test_support::Database, deployment| {
+        write_reload_config_with_managed_store(
+            &config_path,
+            &audit_path,
+            &service_token,
+            &spool_dir,
+            database,
+            deployment,
+        );
+    };
+    write(&db, id);
+    let state_broker = TestBroker::try_start_with(
+        TestBroker::builder_at(config_path.clone())
+            .body_hard_cap(4096)
+            .initialize_managed(),
     )
-    .await;
-
-    assert_eq!(reload.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = response_json(reload).await;
-    assert_eq!(body["reasonCode"], "config_admission_failed");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("managed_store state lock is held")
-    );
-    assert_eq!(state.current().generation, 1);
+    .await
+    .unwrap();
+    let state = state_broker.state();
+    for (target, deployment) in [(&other, id), (&db, uuid::Uuid::new_v4())] {
+        write(target, deployment);
+        let reload = admin_request_with_remote(
+            state_broker.app(),
+            Method::POST,
+            "/v1/admin/config/reload",
+            Some("agent-req-admin-reload-deployment"),
+            Some("admin-token"),
+            "127.0.0.1:43064",
+        )
+        .await;
+        assert_eq!(reload.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response_json(reload).await;
+        assert_eq!(body["reasonCode"], "config_admission_failed");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("requires a restart")
+        );
+        assert_eq!(state.current().generation, 1);
+        assert!(
+            state
+                .current()
+                .runtime
+                .managed_store()
+                .unwrap()
+                .term()
+                .serving()
+        );
+    }
+    let untouched = agent_access_core::postgresql::driver::Driver::new(other.config());
+    assert!(matches!(
+        agent_access_core::postgresql::schema::verify(&untouched).await,
+        Err(agent_access_core::postgresql::schema::SchemaError::Incomplete)
+    ));
 }
 
 #[tokio::test]
@@ -4993,7 +5003,7 @@ async fn malformed_invoke_body_returns_envelope_and_audit() {
 #[tokio::test]
 async fn admin_principals_patch_distinguishes_null_from_omitted_fields() {
     let admin_token = temp_path("principal-patch-admin-token");
-    let store_path = temp_path("principal-patch-store.sqlite");
+
     let audit_path = temp_path("principal-patch.audit.jsonl");
     std::fs::write(&admin_token, "admin-token").unwrap();
 
@@ -5014,12 +5024,8 @@ async fn admin_principals_patch_distinguishes_null_from_omitted_fields() {
         }],
         groups: vec![],
     };
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management = agent_access_core::ManagementConfig {
         enabled: true,
         admin_principals: vec!["admin".to_string()],
@@ -5152,13 +5158,21 @@ async fn admin_principals_patch_distinguishes_null_from_omitted_fields() {
 }
 
 #[tokio::test]
-async fn management_sqlite_failure_is_logged_but_not_returned() {
+async fn management_postgresql_failure_is_classified_without_logging_server_diagnostics() {
     let captured = install_trace_capture().start();
     let fixture = token_context_fixture().await;
     let snapshot = fixture.state.current();
-    let conn =
-        rusqlite::Connection::open(snapshot.runtime.managed_store().unwrap().path()).unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_security_test_token BEFORE INSERT ON broker_tokens BEGIN SELECT RAISE(ABORT, 'private-sqlite-security-marker'); END;").unwrap();
+    let conn = snapshot.runtime.managed_store().unwrap().pg_client().await;
+    conn.batch_execute(
+        "CREATE FUNCTION main.reject_security_test_token() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            RAISE EXCEPTION 'private-postgresql-security-marker' USING ERRCODE = '58000';
+         END $$;
+         CREATE TRIGGER reject_security_test_token BEFORE INSERT ON main.broker_tokens
+         FOR EACH ROW EXECUTE FUNCTION main.reject_security_test_token();",
+    )
+    .await
+    .unwrap();
     let response = captured
         .run(authed_json_request(
             fixture.app,
@@ -5178,13 +5192,18 @@ async fn management_sqlite_failure_is_logged_but_not_returned() {
     let body = response_json(response).await;
     assert_eq!(body["reasonCode"], "managed_store_unavailable");
     assert_eq!(body["error"]["message"], "managed store is unavailable");
-    assert!(!body.to_string().contains("private-sqlite-security-marker"));
+    assert!(
+        !body
+            .to_string()
+            .contains("private-postgresql-security-marker")
+    );
     let events = captured.take_events();
+    assert!(!format!("{events:?}").contains("private-postgresql-security-marker"));
     assert!(events.iter().any(|event| {
         event
             .get("error")
             .and_then(Value::as_str)
-            .is_some_and(|error| error.contains("private-sqlite-security-marker"))
+            .is_some_and(|error| error.contains("PostgreSQL Unavailable"))
             && event.get("request_id").and_then(Value::as_str) == Some("security-store-error")
     }));
 }
@@ -6170,7 +6189,6 @@ async fn managed_store_admin_and_user_token_smoke() {
     let hash_key_path = temp_path("managed-hash-key");
     let csrf_key_path = temp_path("managed-csrf-key");
     let password_pepper_path = temp_path("managed-password-pepper");
-    let store_path = temp_path("managed-store.sqlite");
     let audit_path = temp_path("managed-store.audit.jsonl");
     std::fs::write(&mixed_service_token, "mixed-token").unwrap();
     std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([3_u8; 32])).unwrap();
@@ -6192,12 +6210,8 @@ async fn managed_store_admin_and_user_token_smoke() {
         }],
         groups: vec![],
     };
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.credential_encryption = Some(agent_access_core::CredentialEncryptionConfig {
         active_key: "k1".to_string(),
         keys: vec![agent_access_core::CredentialEncryptionKeyConfig {
@@ -6322,12 +6336,7 @@ async fn managed_store_admin_and_user_token_smoke() {
         credential_mode: "service".to_string(),
         priority: None,
     });
-    let managed_store = agent_access_core::ManagedStore::open(
-        config.managed_store.as_ref().unwrap(),
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let managed_store = database.store();
     managed_store
         .create_group(
             agent_access_core::GroupWriteRequest {
@@ -6340,6 +6349,7 @@ async fn managed_store_admin_and_user_token_smoke() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let browser_token_hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
@@ -6375,6 +6385,7 @@ async fn managed_store_admin_and_user_token_smoke() {
             invalidate_existing_evidence: false,
             actor: "system".to_string(),
         })
+        .await
         .unwrap();
 
     let admin_login = app
@@ -6929,6 +6940,7 @@ async fn managed_store_admin_and_user_token_smoke() {
                 membership_renewal: None,
             },
         )
+        .await
         .unwrap();
     assert!(matches!(
         completion,
@@ -8821,13 +8833,14 @@ async fn managed_store_admin_and_user_token_smoke() {
     );
 
     {
-        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        let conn = database.store().pg_client().await;
         conn.execute(
             "UPDATE credential_secret_material
              SET key_id = 'leaked-secret-key-id'
-             WHERE credential_id = ?1",
-            rusqlite::params![credential_id.as_str()],
+             WHERE credential_id = $1",
+            &[&credential_id.as_str()],
         )
+        .await
         .unwrap();
     }
     let missing_key_verify = authed_json_request(
@@ -8855,11 +8868,12 @@ async fn managed_store_admin_and_user_token_smoke() {
     );
     assert_no_secret_storage_fields(&missing_key_body);
     {
-        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        let conn = database.store().pg_client().await;
         conn.execute(
-            "UPDATE credential_secret_material SET key_id = 'k1' WHERE credential_id = ?1",
-            rusqlite::params![credential_id.as_str()],
+            "UPDATE credential_secret_material SET key_id = 'k1' WHERE credential_id = $1",
+            &[&credential_id.as_str()],
         )
+        .await
         .unwrap();
     }
 
@@ -11947,7 +11961,7 @@ async fn browser_login_audit_failure_does_not_issue_cookie() {
     let hash_key_path = temp_path("audit-failure-hash-key");
     let csrf_key_path = temp_path("audit-failure-csrf-key");
     let password_pepper_path = temp_path("audit-failure-password-pepper");
-    let store_path = temp_path("audit-failure-store.sqlite");
+
     let audit_dir = temp_path("audit-failure-directory");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([14_u8; 32])).unwrap();
     std::fs::write(&csrf_key_path, URL_SAFE_NO_PAD.encode([15_u8; 32])).unwrap();
@@ -11963,12 +11977,8 @@ async fn browser_login_audit_failure_does_not_issue_cookie() {
         scheme: "Bearer".to_string(),
         principals: vec![],
     }];
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management = agent_access_core::ManagementConfig {
         enabled: true,
         ..agent_access_core::ManagementConfig::default()
@@ -12018,6 +12028,7 @@ async fn browser_login_audit_failure_does_not_issue_cookie() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .enable_local_password(
@@ -12030,6 +12041,7 @@ async fn browser_login_audit_failure_does_not_issue_cookie() {
                 actor: "admin".to_string(),
             },
         )
+        .await
         .unwrap();
     let app = broker.app();
     // Startup refuses an unwritable audit store, so the store becomes a
@@ -12067,7 +12079,7 @@ async fn browser_login_audit_failure_does_not_issue_cookie() {
 
 /// Resolve the actual cookie against the managed store to check the persisted
 /// expiry independently of the sign-in response.
-fn assert_weeklong_browser_session(broker: &TestBroker, response: &axum::response::Response) {
+async fn assert_weeklong_browser_session(broker: &TestBroker, response: &axum::response::Response) {
     let cookie = response
         .headers()
         .get_all("set-cookie")
@@ -12086,6 +12098,7 @@ fn assert_weeklong_browser_session(broker: &TestBroker, response: &axum::respons
         .managed_store()
         .unwrap()
         .resolve_browser_session(runtime.broker_token_hasher().unwrap(), token)
+        .await
         .unwrap();
     let issued = chrono::DateTime::parse_from_rfc3339(&session.auth_time).unwrap();
     let expires = chrono::DateTime::parse_from_rfc3339(&session.expires_at.unwrap()).unwrap();
@@ -12100,7 +12113,7 @@ async fn browser_login_enforces_origin_and_sets_session_cookie() {
     let hash_key_path = temp_path("browser-login-origin-hash-key");
     let csrf_key_path = temp_path("browser-login-origin-csrf-key");
     let password_pepper_path = temp_path("browser-login-origin-password-pepper");
-    let store_path = temp_path("browser-login-origin-store.sqlite");
+
     let audit_path = temp_path("browser-login-origin.audit.jsonl");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([17_u8; 32])).unwrap();
     std::fs::write(&csrf_key_path, URL_SAFE_NO_PAD.encode([18_u8; 32])).unwrap();
@@ -12116,12 +12129,8 @@ async fn browser_login_enforces_origin_and_sets_session_cookie() {
         scheme: "Bearer".to_string(),
         principals: vec![],
     }];
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management = agent_access_core::ManagementConfig {
         enabled: true,
         ..agent_access_core::ManagementConfig::default()
@@ -12171,6 +12180,7 @@ async fn browser_login_enforces_origin_and_sets_session_cookie() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .enable_local_password(
@@ -12183,6 +12193,7 @@ async fn browser_login_enforces_origin_and_sets_session_cookie() {
                 actor: "admin".to_string(),
             },
         )
+        .await
         .unwrap();
     let app = broker.app();
 
@@ -12269,7 +12280,7 @@ async fn browser_login_enforces_origin_and_sets_session_cookie() {
     assert!(set_cookie.contains("Path=/v1"));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Lax"));
-    assert_weeklong_browser_session(&broker, &login);
+    assert_weeklong_browser_session(&broker, &login).await;
     assert!(!set_cookie.contains("Secure"));
     let body = response_json(login).await;
     assert_eq!(body["result"]["authenticated"], true);
@@ -12288,7 +12299,7 @@ struct BrowserRateFixture {
     agent_tokens: [String; 2],
     management_token: String,
     admin_token: String,
-    store_path: PathBuf,
+    database: agent_access_core::postgresql::test_support::ManagedFixture,
 }
 
 async fn browser_rate_fixture(limits: LimitsConfig) -> BrowserRateFixture {
@@ -12307,7 +12318,6 @@ async fn browser_rate_fixture_with(
     let hash_key_path = temp_path("browser-rate-isolation-hash-key");
     let csrf_key_path = temp_path("browser-rate-isolation-csrf-key");
     let password_pepper_path = temp_path("browser-rate-isolation-password-pepper");
-    let store_path = temp_path("browser-rate-isolation-store.sqlite");
     let audit_path = temp_path("browser-rate-isolation.audit.sqlite");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([17_u8; 32])).unwrap();
     std::fs::write(&csrf_key_path, URL_SAFE_NO_PAD.encode([18_u8; 32])).unwrap();
@@ -12323,12 +12333,8 @@ async fn browser_rate_fixture_with(
         scheme: "Bearer".to_string(),
         principals: vec![],
     }];
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management = agent_access_core::ManagementConfig {
         enabled: true,
         ..agent_access_core::ManagementConfig::default()
@@ -12362,12 +12368,7 @@ async fn browser_rate_fixture_with(
     config.limits = limits;
     config.policy.grants[0].subjects = vec!["user:alice".to_string()];
     configure(&mut config);
-    let store = agent_access_core::ManagedStore::open(
-        config.managed_store.as_ref().unwrap(),
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -12383,6 +12384,7 @@ async fn browser_rate_fixture_with(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_principal(
@@ -12399,6 +12401,7 @@ async fn browser_rate_fixture_with(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -12411,6 +12414,7 @@ async fn browser_rate_fixture_with(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let broker = TestBroker::start_config(&config).await;
     let runtime = broker.runtime();
@@ -12426,10 +12430,11 @@ async fn browser_rate_fixture_with(
                 actor: "admin".to_string(),
             },
         )
+        .await
         .unwrap();
 
     let hasher = runtime.broker_token_hasher().unwrap();
-    let issue = |token_class: agent_access_core::BrokerTokenClass| {
+    let issue = async |token_class: agent_access_core::BrokerTokenClass| {
         store
             .issue_broker_token(
                 hasher,
@@ -12446,14 +12451,15 @@ async fn browser_rate_fixture_with(
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
     let agent_tokens = [
-        issue(agent_access_core::BrokerTokenClass::AgentInvoke),
-        issue(agent_access_core::BrokerTokenClass::AgentInvoke),
+        issue(agent_access_core::BrokerTokenClass::AgentInvoke).await,
+        issue(agent_access_core::BrokerTokenClass::AgentInvoke).await,
     ];
-    let management_token = issue(agent_access_core::BrokerTokenClass::UserManage);
+    let management_token = issue(agent_access_core::BrokerTokenClass::UserManage).await;
     let admin_token = store
         .issue_broker_token(
             hasher,
@@ -12466,6 +12472,7 @@ async fn browser_rate_fixture_with(
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap()
         .token;
     let state = broker.state();
@@ -12514,7 +12521,7 @@ async fn browser_rate_fixture_with(
         agent_tokens,
         management_token,
         admin_token,
-        store_path,
+        database,
     }
 }
 
@@ -12620,6 +12627,7 @@ async fn browser_rate_isolation_covers_provisioning_discovery_specs_session_and_
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     // Login has already exhausted the independent authentication budgets.
     // Browsing and authenticated discovery are never counted.
@@ -12757,8 +12765,8 @@ async fn browser_rate_isolation_rejects_spoofed_and_expired_cookies_under_auth_l
     )
     .await;
     assert_eq!(malformed.status(), StatusCode::UNAUTHORIZED);
-    let conn = rusqlite::Connection::open(&fixture.store_path).unwrap();
-    conn.execute("UPDATE broker_tokens SET expires_at = '2000-01-01T00:00:00Z' WHERE token_id IN (SELECT token_id FROM browser_sessions)", []).unwrap();
+    let conn = fixture.database.store().pg_client().await;
+    conn.execute("UPDATE broker_tokens SET expires_at = '2000-01-01T00:00:00Z' WHERE token_id IN (SELECT token_id FROM browser_sessions)", &[]).await.unwrap();
     drop(conn);
     for uri in [
         "/v1/tokens",
@@ -12898,12 +12906,12 @@ async fn managed_jira_verify_marks_upstream_verified_after_provider_probe() {
 
     let admin_token_path = temp_path("managed-upstream-admin-token");
     let key_path = temp_path("managed-upstream-key");
-    let store_path = temp_path("managed-upstream-store.sqlite");
+
     let audit_path = temp_path("managed-upstream.audit.jsonl");
     std::fs::write(&admin_token_path, "admin-token").unwrap();
     std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([9_u8; 32])).unwrap();
 
-    let config = managed_jira_verify_config(&admin_token_path, &key_path, &store_path, &audit_path);
+    let config = managed_jira_verify_config(&admin_token_path, &key_path, &audit_path).await;
 
     let runtime_broker = TestBroker::start_with_providers(
         &config,
@@ -12927,6 +12935,7 @@ async fn managed_jira_verify_marks_upstream_verified_after_provider_probe() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .upsert_user_credential(
@@ -12943,6 +12952,7 @@ async fn managed_jira_verify_marks_upstream_verified_after_provider_probe() {
             },
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     let app = runtime_broker.app();
 
@@ -12999,12 +13009,12 @@ async fn managed_jira_verify_does_not_mark_credential_after_upstream_failure() {
 
     let admin_token_path = temp_path("managed-upstream-fail-admin-token");
     let key_path = temp_path("managed-upstream-fail-key");
-    let store_path = temp_path("managed-upstream-fail-store.sqlite");
+
     let audit_path = temp_path("managed-upstream-fail.audit.jsonl");
     std::fs::write(&admin_token_path, "admin-token").unwrap();
     std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([9_u8; 32])).unwrap();
 
-    let config = managed_jira_verify_config(&admin_token_path, &key_path, &store_path, &audit_path);
+    let config = managed_jira_verify_config(&admin_token_path, &key_path, &audit_path).await;
     let runtime_broker = TestBroker::start_with_providers(
         &config,
         vec![Arc::new(TestFailingCredentialVerificationProvider)],
@@ -13027,6 +13037,7 @@ async fn managed_jira_verify_does_not_mark_credential_after_upstream_failure() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .upsert_user_credential(
@@ -13043,6 +13054,7 @@ async fn managed_jira_verify_does_not_mark_credential_after_upstream_failure() {
             },
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     let app = runtime_broker.app();
 
@@ -13061,6 +13073,7 @@ async fn managed_jira_verify_does_not_mark_credential_after_upstream_failure() {
     assert_eq!(body["decision"], "error");
     let metadata = store
         .credential_by_tuple("alice", "jira", "default")
+        .await
         .unwrap();
     assert!(metadata.last_verified_at.is_none());
     assert_eq!(
@@ -13081,12 +13094,12 @@ async fn managed_verify_does_not_mark_credential_after_local_failure() {
 
     let admin_token_path = temp_path("managed-local-fail-admin-token");
     let key_path = temp_path("managed-local-fail-key");
-    let store_path = temp_path("managed-local-fail-store.sqlite");
+
     let audit_path = temp_path("managed-local-fail.audit.jsonl");
     std::fs::write(&admin_token_path, "admin-token").unwrap();
     std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([9_u8; 32])).unwrap();
 
-    let config = managed_jira_verify_config(&admin_token_path, &key_path, &store_path, &audit_path);
+    let config = managed_jira_verify_config(&admin_token_path, &key_path, &audit_path).await;
     let runtime_broker = TestBroker::start_with_providers(
         &config,
         vec![Arc::new(TestLocalCredentialVerificationFailureProvider)],
@@ -13109,6 +13122,7 @@ async fn managed_verify_does_not_mark_credential_after_local_failure() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .upsert_user_credential(
@@ -13125,6 +13139,7 @@ async fn managed_verify_does_not_mark_credential_after_local_failure() {
             },
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     let app = runtime_broker.app();
 
@@ -13145,6 +13160,7 @@ async fn managed_verify_does_not_mark_credential_after_local_failure() {
     assert_eq!(body["decision"], "deny");
     let metadata = store
         .credential_by_tuple("alice", "jira", "default")
+        .await
         .unwrap();
     assert!(metadata.last_verified_at.is_none());
     assert_eq!(
@@ -13162,12 +13178,12 @@ async fn admin_verify_rejects_disabled_managed_credential_owner() {
 
     let admin_token_path = temp_path("managed-disabled-owner-admin-token");
     let key_path = temp_path("managed-disabled-owner-key");
-    let store_path = temp_path("managed-disabled-owner-store.sqlite");
+
     let audit_path = temp_path("managed-disabled-owner.audit.jsonl");
     std::fs::write(&admin_token_path, "admin-token").unwrap();
     std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([9_u8; 32])).unwrap();
 
-    let config = managed_jira_verify_config(&admin_token_path, &key_path, &store_path, &audit_path);
+    let config = managed_jira_verify_config(&admin_token_path, &key_path, &audit_path).await;
     let runtime_broker = TestBroker::start_with_providers(
         &config,
         vec![Arc::new(TestCredentialVerificationProvider)],
@@ -13190,6 +13206,7 @@ async fn admin_verify_rejects_disabled_managed_credential_owner() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .upsert_user_credential(
@@ -13206,6 +13223,7 @@ async fn admin_verify_rejects_disabled_managed_credential_owner() {
             },
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     store
         .patch_principal(PrincipalPatchRequest {
@@ -13214,6 +13232,7 @@ async fn admin_verify_rejects_disabled_managed_credential_owner() {
             email: None,
             status: Some("disabled".to_string()),
         })
+        .await
         .unwrap();
     let app = runtime_broker.app();
 
@@ -13231,6 +13250,7 @@ async fn admin_verify_rejects_disabled_managed_credential_owner() {
     assert_eq!(body["reasonCode"], "principal_disabled");
     let metadata = store
         .credential_by_tuple("alice", "jira", "default")
+        .await
         .unwrap();
     assert_eq!(
         metadata.verification_status.as_deref(),
@@ -15110,10 +15130,9 @@ const GITLAB_REVIEW_COORDINATES_SECRET_SENTINEL: &str =
 const GITLAB_REVIEW_PATCH_SECRET_SENTINEL: &str = "gitlab-review-patch-secret-sentinel-f6c293";
 const GITLAB_SUGGESTION_COMMIT_SECRET_SENTINEL: &str = "gitlab-suggestion-commit-secret-81d2f7";
 
-fn managed_jira_verify_config(
+async fn managed_jira_verify_config(
     admin_token_path: &std::path::Path,
     key_path: &std::path::Path,
-    store_path: &std::path::Path,
     audit_path: &std::path::Path,
 ) -> BrokerConfig {
     let alice_token_path = admin_token_path.with_extension("alice");
@@ -15154,12 +15173,8 @@ fn managed_jira_verify_config(
         allow_classless_user_management: false,
         initial_admin: agent_access_core::InitialAdminConfig::default(),
     };
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.credential_encryption = Some(agent_access_core::CredentialEncryptionConfig {
         active_key: "k1".to_string(),
         keys: vec![agent_access_core::CredentialEncryptionKeyConfig {
@@ -16791,6 +16806,7 @@ fn fake_config(audit_file: &str) -> BrokerConfig {
             lookup: BTreeMap::new(),
         },
         managed_store: None,
+        postgresql: None,
         credential_encryption: Some(agent_access_core::CredentialEncryptionConfig {
             active_key: "fixture".into(),
             keys: vec![agent_access_core::CredentialEncryptionKeyConfig {
@@ -17049,7 +17065,7 @@ async fn spec_token_fixture_with_restrictions(
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let hash_key_path = temp_path("spec-agent-hash-key");
-    let store_path = temp_path("spec-agent-store.sqlite");
+
     let audit_path = temp_path("spec-agent.audit.jsonl");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([29_u8; 32])).unwrap();
 
@@ -17067,13 +17083,8 @@ async fn spec_token_fixture_with_restrictions(
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management = agent_access_core::ManagementConfig {
         enabled: true,
         initial_admin: agent_access_core::InitialAdminConfig::default(),
@@ -17330,12 +17341,7 @@ async fn spec_token_fixture_with_restrictions(
         });
     }
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -17351,6 +17357,7 @@ async fn spec_token_fixture_with_restrictions(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_principal(
@@ -17367,6 +17374,7 @@ async fn spec_token_fixture_with_restrictions(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -17379,6 +17387,7 @@ async fn spec_token_fixture_with_restrictions(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     if admin_role {
         store
@@ -17392,6 +17401,7 @@ async fn spec_token_fixture_with_restrictions(
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     let hasher =
@@ -17425,6 +17435,7 @@ async fn spec_token_fixture_with_restrictions(
                 resource_groups: config.policy.resource_groups.clone(),
             }),
         )
+        .await
         .unwrap();
     drop(store);
 
@@ -17466,7 +17477,6 @@ async fn token_context_fixture() -> TokenContextFixture {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let hash_key_path = temp_path("token-context-hash-key");
-    let store_path = temp_path("token-context-store.sqlite");
     let audit_path = temp_path("token-context.audit.sqlite");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([37_u8; 32])).unwrap();
 
@@ -17504,13 +17514,8 @@ async fn token_context_fixture() -> TokenContextFixture {
         groups: vec![],
     };
     install_context_caller(&mut config);
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management.enabled = true;
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
@@ -17562,12 +17567,7 @@ async fn token_context_fixture() -> TokenContextFixture {
         config.execution_context.as_ref(),
     )
     .unwrap();
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &registry,
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     for principal in ["alice", "bob", "admin"] {
         store
             .create_principal(
@@ -17584,6 +17584,7 @@ async fn token_context_fixture() -> TokenContextFixture {
                 },
                 &registry,
             )
+            .await
             .unwrap();
     }
     store
@@ -17603,6 +17604,7 @@ async fn token_context_fixture() -> TokenContextFixture {
             },
             &registry,
         )
+        .await
         .unwrap();
     store
         .create_principal(
@@ -17619,6 +17621,7 @@ async fn token_context_fixture() -> TokenContextFixture {
             },
             &registry,
         )
+        .await
         .unwrap();
     store
         .create_group(
@@ -17632,8 +17635,9 @@ async fn token_context_fixture() -> TokenContextFixture {
             },
             &registry,
         )
+        .await
         .unwrap();
-    store.add_group("alice", "operators", "test").unwrap();
+    store.add_group("alice", "operators", "test").await.unwrap();
     store
         .patch_principal_access(
             agent_access_core::PrincipalAccessPatchRequest {
@@ -17645,6 +17649,7 @@ async fn token_context_fixture() -> TokenContextFixture {
             },
             &registry,
         )
+        .await
         .unwrap();
     store
         .put_service_policy_management_assignment(
@@ -17654,6 +17659,7 @@ async fn token_context_fixture() -> TokenContextFixture {
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -17666,10 +17672,11 @@ async fn token_context_fixture() -> TokenContextFixture {
             },
             &registry,
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, token_class: agent_access_core::BrokerTokenClass| {
+    let issue = async |principal: &str, token_class: agent_access_core::BrokerTokenClass| {
         store
             .issue_broker_token(
                 &hasher,
@@ -17682,12 +17689,13 @@ async fn token_context_fixture() -> TokenContextFixture {
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let alice_user_token = issue("alice", agent_access_core::BrokerTokenClass::UserManage);
-    let bob_user_token = issue("bob", agent_access_core::BrokerTokenClass::UserManage);
-    let admin_token = issue("admin", agent_access_core::BrokerTokenClass::Admin);
+    let alice_user_token = issue("alice", agent_access_core::BrokerTokenClass::UserManage).await;
+    let bob_user_token = issue("bob", agent_access_core::BrokerTokenClass::UserManage).await;
+    let admin_token = issue("admin", agent_access_core::BrokerTokenClass::Admin).await;
     let _stale_agent_token = store
         .issue_broker_token(
             &hasher,
@@ -17700,10 +17708,11 @@ async fn token_context_fixture() -> TokenContextFixture {
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap()
         .token;
     let corrupt_agent_token = "aab_ai_corrupt_fixture".to_string();
-    let conn = rusqlite::Connection::open(&store_path).unwrap();
+    let conn = database.store().pg_client().await;
     for (token_id, raw_token, name, scopes) in [
         (
             "11111111-1111-4111-8111-111111111111",
@@ -17728,15 +17737,16 @@ async fn token_context_fixture() -> TokenContextFixture {
             "INSERT INTO broker_tokens
              (token_id, token_hash, principal_id, name, token_class, scopes_json, created_at,
               expires_at, revoked_at, revoked_by, last_used_at, created_by)
-             VALUES (?1, ?2, 'alice', ?3, 'agent_invoke', ?4, '2026-01-01T00:00:00Z',
+             VALUES ($1, $2, 'alice', $3, 'agent_invoke', $4, '2026-01-01T00:00:00Z',
                      NULL, NULL, NULL, NULL, 'test')",
-            rusqlite::params![
-                token_id,
-                hasher.hash(raw_token).unwrap(),
-                name,
-                scopes.to_string()
+            &[
+                &token_id,
+                &hasher.hash(raw_token).unwrap(),
+                &name,
+                &scopes.to_string(),
             ],
         )
+        .await
         .unwrap();
     }
     drop(conn);
@@ -17760,7 +17770,7 @@ async fn managed_policy_admin_fixture() -> ManagedPolicyAdminFixture {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let hash_key_path = temp_path("managed-policy-admin-hash-key");
-    let store_path = temp_path("managed-policy-admin-store.sqlite");
+
     let audit_path = temp_path("managed-policy-admin.audit.jsonl");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([21_u8; 32])).unwrap();
 
@@ -17778,13 +17788,8 @@ async fn managed_policy_admin_fixture() -> ManagedPolicyAdminFixture {
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management = agent_access_core::ManagementConfig {
         enabled: true,
         initial_admin: agent_access_core::InitialAdminConfig::default(),
@@ -17806,13 +17811,8 @@ async fn managed_policy_admin_fixture() -> ManagedPolicyAdminFixture {
         grants: vec![],
     };
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    seed_managed_fixture_resources(&store);
+    let store = database.store();
+    seed_managed_fixture_resources(&store).await;
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -17828,6 +17828,7 @@ async fn managed_policy_admin_fixture() -> ManagedPolicyAdminFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_principal(
@@ -17844,6 +17845,7 @@ async fn managed_policy_admin_fixture() -> ManagedPolicyAdminFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -17856,6 +17858,7 @@ async fn managed_policy_admin_fixture() -> ManagedPolicyAdminFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_group(
@@ -17869,8 +17872,9 @@ async fn managed_policy_admin_fixture() -> ManagedPolicyAdminFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    store.add_group("admin", "agents", "test").unwrap();
+    store.add_group("admin", "agents", "test").await.unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
     let issued = store
@@ -17885,6 +17889,7 @@ async fn managed_policy_admin_fixture() -> ManagedPolicyAdminFixture {
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap();
     drop(store);
 
@@ -17907,7 +17912,7 @@ async fn service_policy_management_fixture_with_policy_authority(
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let hash_key_path = temp_path("service-policy-management-hash-key");
-    let store_path = temp_path("service-policy-management-store.sqlite");
+
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([42_u8; 32])).unwrap();
 
     let mut config = fake_config("");
@@ -17924,13 +17929,8 @@ async fn service_policy_management_fixture_with_policy_authority(
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management.enabled = true;
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
@@ -17964,14 +17964,9 @@ async fn service_policy_management_fixture_with_policy_authority(
         },
     );
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     if policy_authority == "managed" {
-        seed_managed_fixture_resources(&store);
+        seed_managed_fixture_resources(&store).await;
     } else {
         config.policy.resources = fixture_resources(&["default"]);
     }
@@ -17991,6 +17986,7 @@ async fn service_policy_management_fixture_with_policy_authority(
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
@@ -18004,6 +18000,7 @@ async fn service_policy_management_fixture_with_policy_authority(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_group(
@@ -18017,9 +18014,11 @@ async fn service_policy_management_fixture_with_policy_authority(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .add_group("alice", "service-managers", "test")
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -18032,6 +18031,7 @@ async fn service_policy_management_fixture_with_policy_authority(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .put_service_policy_management_assignment(
@@ -18041,6 +18041,7 @@ async fn service_policy_management_fixture_with_policy_authority(
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap();
     if policy_authority != "managed" {
         store
@@ -18054,6 +18055,7 @@ async fn service_policy_management_fixture_with_policy_authority(
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         store
             .put_service_policy_management_assignment(
@@ -18063,12 +18065,13 @@ async fn service_policy_management_fixture_with_policy_authority(
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap();
     }
 
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, token_class: agent_access_core::BrokerTokenClass| {
+    let issue = async |principal: &str, token_class: agent_access_core::BrokerTokenClass| {
         store
             .issue_broker_token(
                 &hasher,
@@ -18081,12 +18084,13 @@ async fn service_policy_management_fixture_with_policy_authority(
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let admin_token = issue("admin", agent_access_core::BrokerTokenClass::Admin);
-    let alice_user_token = issue("alice", agent_access_core::BrokerTokenClass::UserManage);
-    let bob_user_token = issue("bob", agent_access_core::BrokerTokenClass::UserManage);
+    let admin_token = issue("admin", agent_access_core::BrokerTokenClass::Admin).await;
+    let alice_user_token = issue("alice", agent_access_core::BrokerTokenClass::UserManage).await;
+    let bob_user_token = issue("bob", agent_access_core::BrokerTokenClass::UserManage).await;
     drop(store);
 
     let broker = TestBroker::start_config(&config).await;
@@ -18140,7 +18144,7 @@ where
 
     let service_token_path = temp_path("gateway-service-token");
     let hash_key_path = temp_path("gateway-hash-key");
-    let store_path = temp_path("gateway-store.sqlite");
+
     let audit_path = temp_path("gateway.audit.jsonl");
     std::fs::write(&service_token_path, "git-service-token").unwrap();
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([17_u8; 32])).unwrap();
@@ -18159,13 +18163,8 @@ where
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
         default_agent_invoke_ttl: None,
@@ -18205,12 +18204,7 @@ where
     });
     configure(&mut config);
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -18226,6 +18220,7 @@ where
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
@@ -18244,6 +18239,7 @@ where
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap();
     drop(store);
 
@@ -19494,12 +19490,11 @@ path = "{audit_path}"
 
 fn write_reload_config_with_managed_store(
     config_path: &Path,
-    project: &str,
     audit_path: &Path,
     service_token: &Path,
     spool_dir: &Path,
-    max_http_body_bytes: u64,
-    managed_store_path: &Path,
+    database: &agent_access_core::postgresql::test_support::Database,
+    deployment_id: uuid::Uuid,
 ) {
     let key_path = config_path.with_extension("identity-key");
     std::fs::write(
@@ -19507,19 +19502,28 @@ fn write_reload_config_with_managed_store(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([19_u8; 32]),
     )
     .unwrap();
+    let pg = database.config();
     write_reload_config_with_extra_limits(
         config_path,
-        project,
+        "TEST",
         audit_path,
         service_token,
         spool_dir,
-        max_http_body_bytes,
+        1024,
         &format!(
             r#"
+[postgresql]
+host = "{}"
+port = {}
+database = "{}"
+user = "{}"
+ca_file = "{}"
+password_file = "{}"
 [managed_store]
-type = "sqlite"
-path = "{}"
-auto_migrate = true
+type = "postgresql"
+deployment_id = "{deployment_id}"
+configuration_revision = 1
+key_set_revision = 1
 [credential_encryption]
 active_key="fixture"
 [[credential_encryption.keys]]
@@ -19527,7 +19531,12 @@ id="fixture"
 provider="file"
 path="{}"
 "#,
-            managed_store_path.display(),
+            pg.host,
+            pg.port,
+            pg.database,
+            pg.user,
+            pg.ca_file.as_ref().unwrap().display(),
+            pg.password_file.as_ref().unwrap().display(),
             key_path.display()
         ),
     );
@@ -19777,7 +19786,7 @@ async fn token_issuance_waits_for_policy_coordinator_and_all_concurrent_requests
     let guard = fixture.state.policy_mutation_lock.lock().await;
     let queued = fixture
         .state
-        .token_store_call_from_snapshot(fixture.state.current(), |runtime| {
+        .token_store_call_from_snapshot(fixture.state.current(), |runtime| async move {
             Ok(runtime.policy_generation())
         });
     tokio::pin!(queued);

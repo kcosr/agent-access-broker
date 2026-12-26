@@ -73,7 +73,7 @@ fn configure(config: &mut BrokerConfig, resolver_secret: &Path) {
 /// Who may hold what: Alice's own setting allows `inference` and `batch`,
 /// and `research` is allowed only to the members of the group `research`,
 /// which has none.
-fn grant_access(
+async fn grant_access(
     store: &agent_access_core::ManagedStore,
     runtime: &agent_access_core::BrokerRuntime,
 ) {
@@ -82,7 +82,8 @@ fn grant_access(
         runtime,
         "alice",
         &["inference", "batch"],
-    );
+    )
+    .await;
     store
         .create_group_with_access(
             agent_access_core::GroupWriteRequest {
@@ -100,6 +101,7 @@ fn grant_access(
             }),
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
 }
 
@@ -112,7 +114,7 @@ async fn management() -> Management {
     let runtime = fixture.state.current().runtime.clone();
     let store = runtime.managed_store().unwrap().clone();
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    grant_access(&store, &runtime);
+    grant_access(&store, &runtime).await;
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -128,6 +130,7 @@ async fn management() -> Management {
             },
             &contexts,
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -140,6 +143,7 @@ async fn management() -> Management {
             },
             &contexts,
         )
+        .await
         .unwrap();
     let auditor = store
         .issue_broker_token(
@@ -153,6 +157,7 @@ async fn management() -> Management {
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     Management {
@@ -989,7 +994,7 @@ async fn reloadable(configure_names: impl FnOnce(&mut BrokerConfig)) -> (Managem
     .await;
     let runtime = fixture.state.current().runtime.clone();
     let store = runtime.managed_store().unwrap().clone();
-    grant_access(&store, &runtime);
+    grant_access(&store, &runtime).await;
     (
         Management {
             fixture,
@@ -1554,6 +1559,7 @@ async fn shutdown_stops_the_username_fill_between_batches_after_its_committed_au
     assert_eq!(
         m.store
             .principal_account_username("aaa-first")
+            .await
             .unwrap()
             .name
             .unwrap()
@@ -1564,6 +1570,7 @@ async fn shutdown_stops_the_username_fill_between_batches_after_its_committed_au
         assert!(
             m.store
                 .principal_account_username(principal)
+                .await
                 .unwrap()
                 .name
                 .is_none()
@@ -1584,7 +1591,7 @@ async fn shutdown_stops_the_username_fill_between_batches_after_its_committed_au
         state,
         ingress,
         audit_path,
-        store_path,
+        database,
         ..
     } = fixture;
     let owners = state.application_owners.clone();
@@ -1611,21 +1618,18 @@ async fn shutdown_stops_the_username_fill_between_batches_after_its_committed_au
 
     // No later batch ran after shutdown began. The committed name and its
     // audit remain, and the remaining names wait for the next startup.
-    let connection = rusqlite::Connection::open(&store_path).unwrap();
-    let mut statement = connection
-        .prepare(
-            "SELECT principal_id, account_username FROM account_usernames \
-             WHERE principal_id IN ('aaa-first', 'zzz-second', 'zzz-third') \
-             ORDER BY principal_id",
+    let connection = database.store().pg_client().await;
+    let assigned = connection
+        .query(
+            "SELECT principal_id, account_username FROM account_usernames
+        WHERE principal_id IN ('aaa-first', 'zzz-second', 'zzz-third') ORDER BY principal_id",
+            &[],
         )
-        .unwrap();
-    let assigned = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
+        .await
         .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+        .collect::<Vec<_>>();
     assert_eq!(assigned, [("aaa-first".to_string(), "first".to_string())]);
     let persisted = read_audit_records(&audit_path)
         .into_iter()
@@ -1641,7 +1645,7 @@ async fn the_fill_goes_on_when_an_imported_service_change_publishes_between_its_
 
     // A Broker with an imported service. Its people have an email of a
     // domain that is not listed yet, so they hold no name.
-    let fixture = super::imports_foundation::fixture();
+    let fixture = super::imports_foundation::fixture().await;
     {
         let store = fixture.runtime.managed_store().unwrap();
         for principal in &PEOPLE {
@@ -1652,22 +1656,28 @@ async fn the_fill_goes_on_when_an_imported_service_change_publishes_between_its_
                     email: Some(Some(format!("{principal}@example.com"))),
                     status: None,
                 })
+                .await
                 .unwrap();
         }
     }
     let broker = super::imports_foundation::import_broker(&fixture.config).await;
     let state = broker.state();
-    let names = || {
+    let names = async || {
         let store = state.current().runtime.managed_store().unwrap().clone();
-        PEOPLE.map(|principal| {
-            store
-                .principal_account_username(principal)
-                .unwrap()
-                .name
-                .map(|name| name.account_username)
-        })
+        let mut names = Vec::new();
+        for principal in PEOPLE {
+            names.push(
+                store
+                    .principal_account_username(principal)
+                    .await
+                    .unwrap()
+                    .name
+                    .map(|name| name.account_username),
+            );
+        }
+        names
     };
-    assert_eq!(names(), [None, None, None, None]);
+    assert_eq!(names().await, [None, None, None, None]);
 
     // The operator lists the domain and reloads. The fill takes one account
     // at a time and is held before its second batch.
@@ -1681,12 +1691,13 @@ async fn the_fill_goes_on_when_an_imported_service_change_publishes_between_its_
         .await
         .expect("the fill reaches its second batch");
     let reloaded = state.current();
-    assert_eq!(names(), [Some("admin".to_string()), None, None, None]);
+    assert_eq!(names().await, [Some("admin".to_string()), None, None, None]);
     let first = reloaded
         .runtime
         .managed_store()
         .unwrap()
         .principal_account_username("admin")
+        .await
         .unwrap()
         .name
         .unwrap();
@@ -1699,20 +1710,23 @@ async fn the_fill_goes_on_when_an_imported_service_change_publishes_between_its_
         ImportedServiceStatus::Disabled,
     );
     state
-        .imported_service_mutation(reloaded.clone(), move |runtime| {
+        .imported_service_mutation(reloaded.clone(), move |runtime| async move {
             let mut candidate = runtime
                 .imported_catalog()
                 .service("observability")
                 .unwrap()
                 .clone();
             candidate.status = request.status;
-            let prepared = runtime.prepare_imported_service_change(&candidate, None)?;
+            let prepared = runtime
+                .prepare_imported_service_change(&candidate, None)
+                .await?;
             let result = runtime
                 .managed_store()
                 .unwrap()
                 .update_imported_service(request, |catalog| {
                     runtime.with_imported_catalog(catalog.clone(), prepared)
-                })?;
+                })
+                .await?;
             Ok((result.value, ()))
         })
         .await
@@ -1736,7 +1750,7 @@ async fn the_fill_goes_on_when_an_imported_service_change_publishes_between_its_
         0
     );
     assert_eq!(
-        names(),
+        names().await,
         [
             Some("admin".to_string()),
             Some("alice".to_string()),
@@ -1751,6 +1765,7 @@ async fn the_fill_goes_on_when_an_imported_service_change_publishes_between_its_
             .managed_store()
             .unwrap()
             .principal_account_username("admin")
+            .await
             .unwrap()
             .name
             .unwrap(),
@@ -1912,6 +1927,7 @@ async fn an_administrator_confirms_that_an_account_is_the_person_a_listed_name_b
     assert_eq!(
         m.store
             .principal_account_username("usr-b")
+            .await
             .unwrap()
             .name
             .unwrap()
@@ -2197,6 +2213,7 @@ async fn a_person_lists_creates_and_revokes_their_own_access_keys_from_a_browser
                 m.fixture.state.current().runtime.access_key_types(),
                 "alice"
             )
+            .await
             .is_ok()
     );
 
@@ -2304,6 +2321,7 @@ async fn a_person_lists_creates_and_revokes_their_own_access_keys_from_a_browser
                 created_by: "admin".to_string(),
             },
         )
+        .await
         .unwrap()
         .unwrap();
     for (request_id, id) in [
@@ -2426,7 +2444,10 @@ async fn a_person_lists_creates_and_revokes_their_own_access_keys_from_a_browser
             ("research data".to_string(), data.to_string()),
         ])
     };
-    m.store.add_group("alice", "research", "admin").unwrap();
+    m.store
+        .add_group("alice", "research", "admin")
+        .await
+        .unwrap();
     assert_eq!(
         held(
             m.alice_ok(Method::GET, options, "options-member", None)
@@ -3110,8 +3131,12 @@ async fn neither_route_issues_a_key_for_an_account_whose_keys_could_not_resolve(
                 },
                 &contexts,
             )
+            .await
             .unwrap();
-        m.store.add_group("alice", &group_id, "admin").unwrap();
+        m.store
+            .add_group("alice", &group_id, "admin")
+            .await
+            .unwrap();
     }
     let denied = refused_for_her("group_limit_exceeded").await;
     assert_eq!(
@@ -3119,32 +3144,37 @@ async fn neither_route_issues_a_key_for_an_account_whose_keys_could_not_resolve(
         "the account exceeds the access-key limit of 256 active groups. Local memberships count, and Graph-confirmed Microsoft memberships also count while directory integration is on. Reduce the count to 256 or fewer to restore resolution"
     );
     refused_to_her("group_limit_exceeded").await;
-    m.store.remove_group("alice", "team-256").unwrap();
+    m.store.remove_group("alice", "team-256").await.unwrap();
     issues("issues-256-groups").await;
 
     // A person whose identity access is paused, and a disabled account:
     // her session is of no use then, so only the administrator can ask.
-    let pause = |paused: bool| {
-        let version = m.store.identity_access("alice").unwrap().version;
+    let pause = async |paused: bool| {
+        let version = m.store.identity_access("alice").await.unwrap().version;
         m.store
             .set_identity_access_paused("alice", paused, version, "admin")
+            .await
             .unwrap();
     };
-    pause(true);
+    pause(true).await;
     refused_for_her("identity_access_paused").await;
-    pause(false);
-    m.store.set_principal_enabled("alice", false).unwrap();
+    pause(false).await;
+    m.store.set_principal_enabled("alice", false).await.unwrap();
     refused_for_her("principal_disabled").await;
-    m.store.set_principal_enabled("alice", true).unwrap();
+    m.store.set_principal_enabled("alice", true).await.unwrap();
 
     // A person whose identity access has no record at all: no key of
     // hers resolves, so none is issued.
-    rusqlite::Connection::open(&m.fixture.store_path)
-        .unwrap()
+    m.fixture
+        .database
+        .store()
+        .pg_client()
+        .await
         .execute(
             "DELETE FROM principal_identity_access WHERE principal_id = 'alice'",
-            [],
+            &[],
         )
+        .await
         .unwrap();
     refused_for_her("identity_access_missing").await;
 }
@@ -3473,8 +3503,12 @@ async fn an_administrator_issues_for_a_person_and_the_token_is_the_person_s_own(
                 },
                 &contexts,
             )
+            .await
             .unwrap();
-        m.store.add_group("alice", &group_id, "admin").unwrap();
+        m.store
+            .add_group("alice", &group_id, "admin")
+            .await
+            .unwrap();
     }
     let crowded = options("options-too-many-groups").await;
     assert_eq!(facts(&crowded), (true, true, json!("group_limit_exceeded")));
@@ -3499,7 +3533,7 @@ async fn an_administrator_issues_for_a_person_and_the_token_is_the_person_s_own(
             "reason": "group_limit_exceeded"
         })
     );
-    m.store.remove_group("alice", "team-256").unwrap();
+    m.store.remove_group("alice", "team-256").await.unwrap();
     assert_eq!(
         facts(&options("options-256-groups").await),
         (true, true, Value::Null)
@@ -3732,7 +3766,7 @@ async fn reached(barrier: &HeldMint) {
         .expect("the mint's owner reaches its store call");
 }
 
-fn alice_tokens(m: &Management) -> Vec<agent_access_core::AccessKeyView> {
+async fn alice_tokens(m: &Management) -> Vec<agent_access_core::AccessKeyView> {
     m.fixture
         .state
         .current()
@@ -3748,6 +3782,7 @@ fn alice_tokens(m: &Management) -> Vec<agent_access_core::AccessKeyView> {
                 ..Default::default()
             },
         )
+        .await
         .unwrap()
         .keys
 }
@@ -3768,7 +3803,7 @@ async fn a_cancelled_mint_is_still_committed_and_audited_by_its_owner() {
     let waiter = tokio::spawn(async move { app.oneshot(request).await });
     reached(&held).await;
     *m.fixture.state.access_key_mint_barrier.lock().unwrap() = None;
-    assert!(alice_tokens(&m).is_empty());
+    assert!(alice_tokens(&m).await.is_empty());
     // The client goes away before anything is minted.
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
@@ -3777,7 +3812,7 @@ async fn a_cancelled_mint_is_still_committed_and_audited_by_its_owner() {
         .await
         .expect("the mint's owner finishes without its request");
 
-    let tokens = alice_tokens(&m);
+    let tokens = alice_tokens(&m).await;
     assert_eq!(tokens.len(), 1);
     let records = m.records("access_keys.issue", "issue-cancelled");
     assert_eq!(records.len(), 1, "{records:?}");
@@ -3807,7 +3842,7 @@ async fn shutdown_waits_for_the_completion_audit_of_a_mint_whose_request_was_can
     // store call: nothing is minted or audited yet.
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
-    assert!(alice_tokens(&m).is_empty());
+    assert!(alice_tokens(&m).await.is_empty());
     assert!(
         m.records("access_keys.issue", "issue-at-shutdown")
             .is_empty()
@@ -3820,7 +3855,7 @@ async fn shutdown_waits_for_the_completion_audit_of_a_mint_whose_request_was_can
         state,
         ingress,
         audit_path,
-        store_path,
+        database,
         ..
     } = fixture;
     drop((app, state, ingress, store));
@@ -3840,14 +3875,17 @@ async fn shutdown_waits_for_the_completion_audit_of_a_mint_whose_request_was_can
     assert!(report.is_clean(), "{report:?}");
 
     // The owner's mint and its only audit record both completed.
-    let key_id: String = rusqlite::Connection::open(&store_path)
-        .unwrap()
-        .query_row(
+    let key_id: String = database
+        .store()
+        .pg_client()
+        .await
+        .query_one(
             "SELECT key_id FROM access_keys WHERE principal_id = 'alice'",
-            [],
-            |row| row.get(0),
+            &[],
         )
-        .expect("exactly one token was minted");
+        .await
+        .expect("exactly one token was minted")
+        .get(0);
     let records = read_audit_records(&audit_path)
         .into_iter()
         .filter(|record| {
@@ -3895,17 +3933,21 @@ async fn a_cancelled_name_change_stays_in_the_shutdown_drain_until_it_is_audited
         .await
         .unwrap();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let waiter = tokio::spawn(committed_identity_mutation(
         state,
         context,
         operation,
         None,
-        move |store| {
+        move |store| async move {
             entered_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
             let change = store
-                .set_account_username("alice", "alice", "admin")?
+                .set_account_username("alice", "alice", "admin")
+                .await?
                 .unwrap();
             Ok((json!({}), change.audit_details()))
         },
@@ -3922,6 +3964,7 @@ async fn a_cancelled_name_change_stays_in_the_shutdown_drain_until_it_is_audited
     assert_eq!(
         m.store
             .principal_account_username("alice")
+            .await
             .unwrap()
             .name
             .unwrap()
@@ -3978,31 +4021,36 @@ async fn a_cancelled_access_key_type_change_stays_in_the_shutdown_drain_until_it
     // the change and writes the record that says what it changed.
     let operation = "admin.principals.access.patch";
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let configured = runtime.clone();
     let waiter = tokio::spawn(committed_principal_mutation(
         state.clone(),
         context(operation, "account-setting-cancelled").await,
         operation,
         None,
-        move |store, environment| {
+        move |store, environment| async move {
             entered_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
             let setting = PrincipalAccessKeyTypes::new(vec!["research".into()], vec![]).unwrap();
-            let change = store.patch_principal_access_with_access_key_types(
-                PrincipalAccessPatchRequest {
-                    agent_token_issuance: None,
-                    principal_id: "alice".into(),
-                    role: None,
-                    self_service_enabled: None,
-                    actor: "admin".into(),
-                },
-                Some(AccessKeyTypesWrite {
-                    setting: &setting,
-                    configured: configured.access_key_types(),
-                }),
-                environment.contexts(),
-            )?;
+            let change = store
+                .patch_principal_access_with_access_key_types(
+                    PrincipalAccessPatchRequest {
+                        agent_token_issuance: None,
+                        principal_id: "alice".into(),
+                        role: None,
+                        self_service_enabled: None,
+                        actor: "admin".into(),
+                    },
+                    Some(AccessKeyTypesWrite {
+                        setting: &setting,
+                        configured: configured.access_key_types(),
+                    }),
+                    environment.contexts(),
+                )
+                .await?;
             Ok((
                 json!({}),
                 json!({"principal": "alice", "accessKeyTypes": change.access_key_types.map(|access| access.current)}),
@@ -4023,31 +4071,36 @@ async fn a_cancelled_access_key_type_change_stays_in_the_shutdown_drain_until_it
     // A group's setting, the same.
     let operation = "admin.groups.patch";
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let waiter = tokio::spawn(committed_group_mutation(
         state.clone(),
         context(operation, "group-setting-cancelled").await,
         operation,
         None,
-        move |store, environment| {
+        move |store, environment| async move {
             entered_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            store.patch_group_with_access(
-                agent_access_core::GroupPatchRequest {
-                    group_id: "research".into(),
-                    display_name: None,
-                    description: None,
-                    status: None,
-                    auto_enroll_new_microsoft_users: None,
-                    agent_token_issuance: None,
-                    updated_by: "admin".into(),
-                },
-                Some(AccessKeyTypesWrite {
-                    setting: &GroupAccessKeyTypes::new(vec!["batch".into()]).unwrap(),
-                    configured: runtime.access_key_types(),
-                }),
-                environment.contexts(),
-            )
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .patch_group_with_access(
+                    agent_access_core::GroupPatchRequest {
+                        group_id: "research".into(),
+                        display_name: None,
+                        description: None,
+                        status: None,
+                        auto_enroll_new_microsoft_users: None,
+                        agent_token_issuance: None,
+                        updated_by: "admin".into(),
+                    },
+                    Some(AccessKeyTypesWrite {
+                        setting: &GroupAccessKeyTypes::new(vec!["batch".into()]).unwrap(),
+                        configured: runtime.access_key_types(),
+                    }),
+                    environment.contexts(),
+                )
+                .await
         },
     ));
     entered_rx.await.unwrap();
@@ -4084,9 +4137,10 @@ async fn a_mint_that_began_before_a_reload_mints_nothing_under_the_retired_setti
     .await;
     let runtime = fixture.state.current().runtime.clone();
     let store = runtime.managed_store().unwrap().clone();
-    grant_access(&store, &runtime);
+    grant_access(&store, &runtime).await;
     store
         .set_account_username("alice", "alice", "admin")
+        .await
         .unwrap()
         .unwrap();
     let m = Management {
@@ -4119,7 +4173,7 @@ async fn a_mint_that_began_before_a_reload_mints_nothing_under_the_retired_setti
     let envelope = response_json(response).await;
     assert_eq!(envelope["reasonCode"], "version_conflict", "{envelope}");
     assert!(envelope["result"].is_null());
-    assert!(alice_tokens(&m).is_empty());
+    assert!(alice_tokens(&m).await.is_empty());
     // The same request under the current settings is refused for what they
     // say.
     let (status, envelope) = m
@@ -4764,7 +4818,7 @@ async fn broker_secrets_are_not_management_identifiers_or_usernames() {
                 .unwrap()
                 .contains(secret)
         );
-        let saved = m.store.principal_account_username("alice").unwrap();
+        let saved = m.store.principal_account_username("alice").await.unwrap();
         assert_eq!(saved.name.unwrap().account_username, "alice");
         let resolved = m
             .resolve(&format!("secret-namespace-resolution-{n}"), key)
@@ -4791,15 +4845,23 @@ async fn broker_secrets_pasted_as_principal_group_or_token_ids_leave_no_trace() 
         )
         .await;
     let key = issued["key"].as_str().unwrap();
-    let tokens = |store: &agent_access_core::ManagedStore| {
-        let mut tokens = store.list_broker_tokens_for_principal("alice").unwrap();
-        tokens.extend(store.list_broker_tokens_for_principal("admin").unwrap());
+    let tokens = async |store: &agent_access_core::ManagedStore| {
+        let mut tokens = store
+            .list_broker_tokens_for_principal("alice")
+            .await
+            .unwrap();
+        tokens.extend(
+            store
+                .list_broker_tokens_for_principal("admin")
+                .await
+                .unwrap(),
+        );
         tokens
             .into_iter()
             .map(|token| (token.token_id, token.revoked_at, token.paused_at))
             .collect::<Vec<_>>()
     };
-    let before = tokens(&m.store);
+    let before = tokens(&m.store).await;
     let uuid = "00000000-0000-4000-8000-000000000000";
     let captured = install_trace_capture().start();
     for (n, secret) in [
@@ -5117,7 +5179,7 @@ async fn broker_secrets_pasted_as_principal_group_or_token_ids_leave_no_trace() 
     }
     // A principal and a group with other IDs in the namespace do not make a
     // pasted secret an ID, beside an existing group either.
-    historical_identities(&m);
+    historical_identities(&m).await;
     for (i, (method, uri, body)) in [
         (Method::GET, format!("/v1/admin/principals/{key}"), None),
         (Method::GET, format!("/v1/admin/groups/{key}/members"), None),
@@ -5162,7 +5224,7 @@ async fn broker_secrets_pasted_as_principal_group_or_token_ids_leave_no_trace() 
             .contains(key)
     );
     // Nothing was revoked, paused or resumed, and the key still resolves.
-    assert_eq!(tokens(&m.store), before);
+    assert_eq!(tokens(&m.store).await, before);
     assert_eq!(m.resolve("pasted-id-key", key).await["active"], true);
     // A well-formed token ID keeps its answer and target; another malformed
     // one keeps its status and reason without being echoed.
@@ -5193,7 +5255,7 @@ async fn broker_secrets_pasted_as_principal_group_or_token_ids_leave_no_trace() 
 /// Creates a person `aab_ops` and a group `aab_team` in the store, which
 /// still accepts IDs in the Broker secret namespace, as management creation
 /// once did.
-fn historical_identities(m: &Management) {
+async fn historical_identities(m: &Management) {
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
     m.store
         .create_principal(
@@ -5210,6 +5272,7 @@ fn historical_identities(m: &Management) {
             },
             &contexts,
         )
+        .await
         .unwrap();
     m.store
         .create_group(
@@ -5223,6 +5286,7 @@ fn historical_identities(m: &Management) {
             },
             &contexts,
         )
+        .await
         .unwrap();
 }
 
@@ -5233,7 +5297,7 @@ fn historical_identities(m: &Management) {
 #[tokio::test]
 async fn existing_identities_in_the_secret_namespace_stay_manageable() {
     let m = management().await;
-    historical_identities(&m);
+    historical_identities(&m).await;
     for (i, (uri, body)) in [
         (
             "/v1/admin/principals",
@@ -5260,8 +5324,8 @@ async fn existing_identities_in_the_secret_namespace_stay_manageable() {
         assert_eq!(response["reasonCode"], "input_invalid");
         assert!(response.get("target").is_none_or(Value::is_null));
     }
-    assert!(m.store.principal("aab_new").is_err());
-    assert!(m.store.group("aab_new").is_err());
+    assert!(m.store.principal("aab_new").await.is_err());
+    assert!(m.store.group("aab_new").await.is_err());
 
     let ops = "/v1/admin/principals/aab_ops";
     let team = "/v1/admin/groups/aab_team";
@@ -5383,15 +5447,15 @@ async fn existing_identities_in_the_secret_namespace_stay_manageable() {
     );
     assert!(next["result"]["nextCursor"].is_null());
     // The changes were made: Alice was added to the group and removed again.
-    let members = m.store.group_members("aab_team").unwrap();
+    let members = m.store.group_members("aab_team").await.unwrap();
     let members = members
         .iter()
         .map(|member| member.principal_id.as_str())
         .collect::<Vec<_>>();
     assert_eq!(members, ["aab_ops"]);
-    let ops = m.store.principal("aab_ops").unwrap();
+    let ops = m.store.principal("aab_ops").await.unwrap();
     assert_eq!(ops.display_name.as_deref(), Some("Operations"));
-    let team = m.store.group("aab_team").unwrap();
+    let team = m.store.group("aab_team").await.unwrap();
     assert_eq!(team.display_name.as_deref(), Some("Team"));
 }
 
@@ -5402,7 +5466,7 @@ async fn existing_identities_in_the_secret_namespace_stay_manageable() {
 #[tokio::test]
 async fn a_configured_group_in_the_secret_namespace_is_read_under_toml_identity_authority() {
     let token_path = temp_path("prefixed-toml-admin-token");
-    let store_path = temp_path("prefixed-toml-store.sqlite");
+
     let audit_path = temp_path("prefixed-toml.audit.sqlite");
     std::fs::write(&token_path, "synthetic-admin-token").unwrap();
     let mut config = fake_config(audit_path.to_str().unwrap());
@@ -5432,12 +5496,8 @@ async fn a_configured_group_in_the_secret_namespace_is_read_under_toml_identity_
         allow_classless_admin_identities: true,
         ..Default::default()
     };
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     let broker = TestBroker::start_config(&config).await;
     let send = async |method: Method, uri: &str, request_id: &str, body: Option<&str>| {
         let response = authed_json_request(
@@ -5519,6 +5579,7 @@ async fn a_configured_group_in_the_secret_namespace_is_read_under_toml_identity_
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let (status, bindings) = send(
         Method::GET,
@@ -5557,15 +5618,16 @@ async fn a_configured_group_in_the_secret_namespace_is_read_under_toml_identity_
 #[tokio::test]
 async fn a_failed_lookup_refuses_an_id_in_the_secret_namespace_without_recording_it() {
     let m = management().await;
-    historical_identities(&m);
+    historical_identities(&m).await;
     let uri = "/v1/admin/groups/aab_team/members";
     m.admin_result(Method::GET, uri, "lookup-before", None)
         .await;
     // Break a table the group lookup reads, under the running broker.
-    let db = rusqlite::Connection::open(&m.fixture.store_path).unwrap();
-    db.execute_batch(
+    let db = m.fixture.database.store().pg_client().await;
+    db.batch_execute(
         "ALTER TABLE group_agent_token_issuance_contexts RENAME TO group_contexts_moved",
     )
+    .await
     .unwrap();
     let captured = install_trace_capture().start();
     let (status, response) = captured
@@ -5603,12 +5665,47 @@ async fn a_failed_lookup_refuses_an_id_in_the_secret_namespace_without_recording
             None,
         )
         .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+    assert_eq!(response["reasonCode"], "operation_failed");
+    assert_eq!(response["target"], json!({"group": "research"}));
+
+    // A missing table is a schema error. A PostgreSQL system error on the
+    // same read is an availability failure. Neither establishes that an ID
+    // in the secret namespace is safe to expose.
+    db.batch_execute(
+        "CREATE FUNCTION main.fail_group_contexts() RETURNS SETOF main.group_contexts_moved
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'private-context-outage' USING ERRCODE = '58000';
+         END $$;
+         CREATE VIEW main.group_agent_token_issuance_contexts
+             AS SELECT * FROM main.fail_group_contexts()",
+    )
+    .await
+    .unwrap();
+    let (status, response) = m.admin(Method::GET, uri, "lookup-outage", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(response["reasonCode"], "input_invalid");
+    assert!(!response.to_string().contains("aab_team"));
+    assert!(!response.to_string().contains("private-context-outage"));
+    let (status, response) = m
+        .admin(
+            Method::GET,
+            "/v1/admin/groups/research/members",
+            "lookup-ordinary-outage",
+            None,
+        )
+        .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
     assert_eq!(response["reasonCode"], "managed_store_unavailable");
     assert_eq!(response["target"], json!({"group": "research"}));
-    db.execute_batch(
-        "ALTER TABLE group_contexts_moved RENAME TO group_agent_token_issuance_contexts",
+    assert!(!response.to_string().contains("private-context-outage"));
+    db.batch_execute(
+        "DROP VIEW main.group_agent_token_issuance_contexts;
+         DROP FUNCTION main.fail_group_contexts();
+         ALTER TABLE group_contexts_moved RENAME TO group_agent_token_issuance_contexts",
     )
+    .await
     .unwrap();
     m.admin_result(Method::GET, uri, "lookup-after", None).await;
 }
@@ -5697,6 +5794,7 @@ async fn issuance_routes_accept_offered_lifetime_strings_and_keep_null_expiry_in
     .await;
     m.store
         .set_account_username("alice", "alice", "admin")
+        .await
         .unwrap()
         .unwrap();
     for (who, path, list_path) in [

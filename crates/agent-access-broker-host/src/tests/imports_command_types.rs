@@ -198,11 +198,12 @@ async fn create_resource(
     .await
 }
 
-fn delete_resource(runtime: &BrokerRuntime, id: &str) {
+async fn delete_resource(runtime: &BrokerRuntime, id: &str) {
     let version = runtime
         .managed_store()
         .unwrap()
         .resource(id)
+        .await
         .unwrap()
         .version;
     runtime
@@ -211,6 +212,7 @@ fn delete_resource(runtime: &BrokerRuntime, id: &str) {
             expected_version: version,
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
 }
 
@@ -293,11 +295,12 @@ async fn patch_resource(app: &Router, token: &str, id: &str, patch: Value) -> (S
 }
 
 /// The runtime's published attribute bindings equal the store's.
-fn assert_bindings_match_store(runtime: &BrokerRuntime) {
+async fn assert_bindings_match_store(runtime: &BrokerRuntime) {
     let stored = runtime
         .managed_store()
         .unwrap()
         .load_policy_snapshot()
+        .await
         .unwrap();
     assert_eq!(
         runtime.published_attribute_bindings(),
@@ -309,8 +312,8 @@ fn assert_bindings_match_store(runtime: &BrokerRuntime) {
 #[cfg(unix)]
 #[tokio::test]
 async fn accepted_types_register_validate_privately_and_survive_restart() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let (status, created) = request(
@@ -524,18 +527,19 @@ async fn accepted_types_register_validate_privately_and_survive_restart() {
     }
     drop(app);
     broker.stop().await;
-    let restarted = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let restarted = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     let registered = registered_types(&restarted);
     assert!(
         registered.iter().any(|id| id == "ticket_project"),
         "{registered:?}"
     );
-    assert_bindings_match_store(&restarted);
+    assert_bindings_match_store(&restarted).await;
     assert_eq!(
         restarted
             .managed_store()
             .unwrap()
             .resource("ops")
+            .await
             .unwrap()
             .configured_attributes,
         ["region", "webhookSecret"]
@@ -545,8 +549,8 @@ async fn accepted_types_register_validate_privately_and_survive_restart() {
 #[cfg(unix)]
 #[tokio::test]
 async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     accepted_import(&app, &token).await;
@@ -563,17 +567,22 @@ async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values(
             create_resource(&app, &token, id, "tickets_project", value, attributes).await;
         assert_eq!(status, StatusCode::OK, "{created}");
     }
-    let versions_of = |runtime: &BrokerRuntime| {
-        ["ops", "eng", "web"].map(|id| {
-            runtime
-                .managed_store()
-                .unwrap()
-                .resource(id)
-                .unwrap()
-                .version
-        })
+    let versions_of = async |runtime: &BrokerRuntime| {
+        let mut versions = Vec::new();
+        for id in ["ops", "eng", "web"] {
+            versions.push(
+                runtime
+                    .managed_store()
+                    .unwrap()
+                    .resource(id)
+                    .await
+                    .unwrap()
+                    .version,
+            );
+        }
+        versions
     };
-    let before = versions_of(&broker.runtime());
+    let before = versions_of(&broker.runtime()).await;
 
     // Labels and a new optional attribute apply to a type with resources and
     // touch none of them.
@@ -607,7 +616,7 @@ async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values(
     let accepted = accept(&app, &token, &discovered).await;
     assert!(accepted.get("resourceTypeEffects").is_none(), "{accepted}");
     let runtime = broker.runtime();
-    assert_eq!(versions_of(&runtime), before);
+    assert_eq!(versions_of(&runtime).await, before);
     assert_eq!(runtime.policy_generation(), generation);
     assert_eq!(
         runtime
@@ -662,7 +671,7 @@ async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values(
     assert_eq!(effects["revision"]["generation"], generation + 1);
     let runtime = broker.runtime();
     assert_eq!(
-        versions_of(&runtime),
+        versions_of(&runtime).await,
         [before[0] + 1, before[1] + 1, before[2] + 2]
     );
     assert_eq!(runtime.policy_generation(), generation + 1);
@@ -671,6 +680,7 @@ async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values(
             .managed_store()
             .unwrap()
             .resource("web")
+            .await
             .unwrap()
             .configured_attributes
             .is_empty()
@@ -691,17 +701,18 @@ async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values(
     }
     let store = runtime.managed_store().unwrap();
     assert_eq!(
-        store.resource("ops").unwrap().configured_attributes,
+        store.resource("ops").await.unwrap().configured_attributes,
         ["region"]
     );
     assert!(
         store
             .resource("eng")
+            .await
             .unwrap()
             .configured_attributes
             .is_empty()
     );
-    assert_bindings_match_store(&runtime);
+    assert_bindings_match_store(&runtime).await;
     let (status, revealed) = request(
         &app,
         &token,
@@ -728,11 +739,11 @@ async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values(
     accept(&app, &token, &discovered).await;
     let runtime = broker.runtime();
     assert_eq!(
-        versions_of(&runtime),
+        versions_of(&runtime).await,
         [before[0] + 2, before[1] + 1, before[2] + 2]
     );
     assert!(runtime.published_attribute_bindings().is_empty());
-    assert_bindings_match_store(&runtime);
+    assert_bindings_match_store(&runtime).await;
 
     // A pattern or maxLength change applies only while every stored value
     // still matches; the preview lists the others until they are fixed.
@@ -776,7 +787,7 @@ async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values(
         rejected.to_string().contains("tickets_project: legacy"),
         "{rejected}"
     );
-    delete_resource(&broker.runtime(), "legacy");
+    delete_resource(&broker.runtime(), "legacy").await;
     // An exact value edited after the preview so that it no longer fits the
     // pending grammar rejects the acceptance too, naming the resource.
     let (status, patched) = patch_resource(
@@ -834,18 +845,18 @@ async fn refresh_applies_safe_type_changes_and_deletes_removed_attribute_values(
         .clone();
     assert!(project.is_canonical_target("OPS"));
     assert!(!project.is_canonical_target("LEGACY"));
-    assert_bindings_match_store(&runtime);
+    assert_bindings_match_store(&runtime).await;
     drop((runtime, app));
     broker.stop().await;
-    let restarted = BrokerRuntime::new(fixture.config.clone()).unwrap();
-    assert_bindings_match_store(&restarted);
+    let restarted = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    assert_bindings_match_store(&restarted).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn incompatible_changes_need_a_new_id_and_removed_types_stay_until_unused() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let accepted = accepted_import(&app, &token).await;
@@ -970,8 +981,8 @@ async fn incompatible_changes_need_a_new_id_and_removed_types_stay_until_unused(
 
     // Once the resources are deleted, a metadata-only acceptance drops the
     // types; nothing else is selectable.
-    delete_resource(&broker.runtime(), "ops");
-    delete_resource(&broker.runtime(), "triage");
+    delete_resource(&broker.runtime(), "ops").await;
+    delete_resource(&broker.runtime(), "triage").await;
     let discovered = discover(&app, &token).await;
     for id in ["project", "queue"] {
         let change = type_change(&discovered, id);
@@ -1007,7 +1018,7 @@ async fn incompatible_changes_need_a_new_id_and_removed_types_stay_until_unused(
         !registered.iter().any(|id| id.starts_with("tickets_")),
         "{registered:?}"
     );
-    assert_bindings_match_store(&runtime);
+    assert_bindings_match_store(&runtime).await;
 
     // A draft still needs a selection.
     let (status, created) = request(
@@ -1047,7 +1058,7 @@ async fn incompatible_changes_need_a_new_id_and_removed_types_stay_until_unused(
     );
     drop((runtime, app));
     broker.stop().await;
-    BrokerRuntime::new(fixture.config.clone()).unwrap();
+    BrokerRuntime::new(fixture.config.clone()).await.unwrap();
 }
 
 /// A resource-dependent change the preview allowed, the resource created
@@ -1106,8 +1117,8 @@ fn late_resource_cases() -> Vec<LateResourceCase> {
 #[tokio::test]
 async fn acceptance_rechecks_resources_created_after_the_preview() {
     for case in late_resource_cases() {
-        let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-        let token = fixture.admin_token();
+        let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+        let token = fixture.admin_token().await;
         let broker = import_broker(&fixture.config).await;
         let app = broker.app();
         accepted_import(&app, &token).await;
@@ -1149,7 +1160,7 @@ async fn acceptance_rechecks_resources_created_after_the_preview() {
         // resource is gone.
         let runtime = broker.runtime();
         assert!(registered_types(&runtime).contains(&resource_type.to_owned()));
-        delete_resource(&runtime, id);
+        delete_resource(&runtime, id).await;
         let (status, accepted) = accept_with(
             &app,
             &token,
@@ -1159,7 +1170,7 @@ async fn acceptance_rechecks_resources_created_after_the_preview() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{}: {accepted}", case.name);
-        assert_bindings_match_store(&broker.runtime());
+        assert_bindings_match_store(&broker.runtime()).await;
         drop((runtime, app));
         broker.stop().await;
     }
@@ -1168,8 +1179,8 @@ async fn acceptance_rechecks_resources_created_after_the_preview() {
 #[cfg(unix)]
 #[tokio::test]
 async fn concurrent_resource_writes_and_acceptance_leave_stored_resources_valid() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     accepted_import(&app, &token).await;
@@ -1210,6 +1221,7 @@ async fn concurrent_resource_writes_and_acceptance_leave_stored_resources_valid(
                     .managed_store()
                     .unwrap()
                     .resource("ops")
+                    .await
                     .is_err()
             );
         }
@@ -1221,17 +1233,17 @@ async fn concurrent_resource_writes_and_acceptance_leave_stored_resources_valid(
         }
         statuses => panic!("unexpected outcome {statuses:?}: {accepted} {created}"),
     }
-    assert_bindings_match_store(&broker.runtime());
+    assert_bindings_match_store(&broker.runtime()).await;
     drop(app);
     broker.stop().await;
-    BrokerRuntime::new(fixture.config.clone()).unwrap();
+    BrokerRuntime::new(fixture.config.clone()).await.unwrap();
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn attribute_rules_count_only_resources_that_can_hold_attribute_values() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     accepted_import(&app, &token).await;
@@ -1276,7 +1288,7 @@ async fn attribute_rules_count_only_resources_that_can_hold_attribute_values() {
     let project = &accepted["service"]["acceptedMetadata"]["resourceTypes"][0];
     assert_eq!(project["attributes"][2]["name"], "owner");
     assert_eq!(project["attributes"][2]["required"], true);
-    assert_bindings_match_store(&broker.runtime());
+    assert_bindings_match_store(&broker.runtime()).await;
 
     // An exact resource still holds values: the next required attribute
     // needs a new type id.
@@ -1305,7 +1317,7 @@ async fn attribute_rules_count_only_resources_that_can_hold_attribute_values() {
     assert_eq!(change["blockingResources"], json!(["ops"]));
     drop(app);
     broker.stop().await;
-    BrokerRuntime::new(fixture.config.clone()).unwrap();
+    BrokerRuntime::new(fixture.config.clone()).await.unwrap();
 }
 
 /// A credential-free manifest declaring `ids` as resource types and only an
@@ -1326,8 +1338,8 @@ fn many_types_manifest(ids: &[String]) -> Value {
 #[tokio::test]
 async fn a_full_command_renames_a_type_whose_old_type_keeps_its_resources() {
     let ids = (1..=16).map(|n| format!("t{n:02}")).collect::<Vec<_>>();
-    let fixture = CommandFixture::new(SERVICE, &many_types_manifest(&ids));
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &many_types_manifest(&ids)).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     accepted_import(&app, &token).await;
@@ -1359,14 +1371,14 @@ async fn a_full_command_renames_a_type_whose_old_type_keeps_its_resources() {
     assert!(registered.contains(&"tickets_t17".to_owned()));
     drop(app);
     broker.stop().await;
-    BrokerRuntime::new(fixture.config.clone()).unwrap();
+    BrokerRuntime::new(fixture.config.clone()).await.unwrap();
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn acceptance_checks_stored_resources_against_the_new_registry() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     accepted_import(&app, &token).await;
@@ -1382,14 +1394,8 @@ async fn acceptance_checks_stored_resources_against_the_new_registry() {
     assert_eq!(status, StatusCode::OK, "{created}");
     // Stored state no planning rule looks at, written behind the Broker's
     // back: an attribute the type does not declare.
-    let store_path = &fixture.config.managed_store.as_ref().unwrap().path;
-    rusqlite::Connection::open(store_path)
-        .unwrap()
-        .execute(
-            "INSERT INTO resource_secret_material(resource_id,attribute_name,material_version,key_id,nonce,ciphertext)
-             VALUES('ops','stray','stray-version','test',zeroblob(12),zeroblob(16))",
-            [],
-        )
+    agent_access_core::postgresql::test_support::test_client(fixture.config.postgresql.as_ref().unwrap()).await.execute("INSERT INTO resource_secret_material(resource_id,attribute_name,material_version,key_id,nonce,ciphertext)
+             VALUES('ops','stray','stray-version','test',decode(repeat('00', 12), 'hex'),decode(repeat('00', 16), 'hex'))", &[]).await
         .unwrap();
     // A label change applies no effects, yet the acceptance still checks
     // every stored resource of the import against the new registry.
@@ -1467,8 +1473,8 @@ async fn replace_group_exclusions(app: &Router, token: &str, id: &str, excluded:
 #[cfg(unix)]
 #[tokio::test]
 async fn exclusion_downgrade_rechecks_late_unused_groups_and_preserves_preaccept_state() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     accepted_import(&app, &token).await;
@@ -1549,7 +1555,7 @@ async fn exclusion_downgrade_rechecks_late_unused_groups_and_preserves_preaccept
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
     drop(app);
     broker.stop().await;
-    let restarted = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let restarted = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     assert!(
         !restarted
             .resource_type_metadata()
@@ -1564,6 +1570,7 @@ async fn exclusion_downgrade_rechecks_late_unused_groups_and_preserves_preaccept
             .managed_store()
             .unwrap()
             .imported_catalog()
+            .await
             .unwrap()
             .services
             .iter()
@@ -1583,8 +1590,8 @@ async fn exclusion_downgrade_rechecks_late_unused_groups_and_preserves_preaccept
 #[cfg(unix)]
 #[tokio::test]
 async fn combined_incompatible_change_retains_capability_and_quarantines_affected_actions() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let accepted = accepted_import(&app, &token).await;
@@ -1671,8 +1678,8 @@ async fn combined_incompatible_change_retains_capability_and_quarantines_affecte
 #[cfg(unix)]
 #[tokio::test]
 async fn concurrent_excluded_membership_and_capability_acceptance_cannot_publish_invalid_catalog() {
-    let fixture = CommandFixture::new(SERVICE, &initial_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new(SERVICE, &initial_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     accepted_import(&app, &token).await;
@@ -1722,5 +1729,5 @@ async fn concurrent_excluded_membership_and_capability_acceptance_cannot_publish
     }
     drop(app);
     broker.stop().await;
-    BrokerRuntime::new(fixture.config.clone()).unwrap();
+    BrokerRuntime::new(fixture.config.clone()).await.unwrap();
 }

@@ -11,6 +11,7 @@ use crate::{
     },
     schema::encode_header,
 };
+use agent_access_core::ImportedOperationScope;
 use agent_access_core::imports::HOST_IMPLEMENTATION;
 use agent_access_provider::{
     CredentialPlacement, DelegatedAccessError, DelegatedCredential, InvocationScope, ProviderError,
@@ -95,6 +96,7 @@ struct OperationContext {
     deadline: Instant,
     finalization: Option<ProviderFinalizationContext>,
     scope: InvocationScope,
+    operation: ImportedOperationScope,
 }
 
 impl Operation {
@@ -123,6 +125,7 @@ impl Operation {
                 deadline,
                 finalization,
                 scope: InvocationScope::current(),
+                operation: ImportedOperationScope::current(),
             }),
             state,
         }
@@ -264,7 +267,7 @@ impl Operation {
                 biased;
                 _ = self.context.parent.cancelled() => {},
                 _ = tokio::time::sleep_until(deadline) => {},
-                _ = self.context.scope.clone().run(cleanup) => {},
+                _ = self.context.run(cleanup) => {},
             }
         };
         tokio::pin!(completion);
@@ -295,6 +298,14 @@ impl Drop for Operation {
 }
 
 impl OperationContext {
+    // rmcp can drive this transport on its own tasks. A send or cleanup
+    // must retain the original admission even across a same-term reload.
+    // The SDK polls startup discovery on the caller's stack. Box the
+    // HTTP work before adding either scope, including for session DELETEs.
+    fn run<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
+        self.operation.run(self.scope.clone().run(Box::pin(future)))
+    }
+
     fn mark_locally_interrupted(&self) {
         let mut state = self.state.lock().expect("wire state");
         if !state.closed && !state.cleanup {
@@ -415,15 +426,20 @@ impl OperationContext {
                 if method == "tools/call"
                     && matches!(
                         error,
-                        UpstreamError::NotAllowed | UpstreamError::NotSent { .. }
+                        UpstreamError::NotAllowed
+                            | UpstreamError::NotSent { .. }
+                            | UpstreamError::Authorization(_)
                     )
                 {
                     self.state.lock().expect("wire state").call_dispatched = false;
                 }
-                ProviderError::error(
-                    error.reason_code(),
-                    "imported MCP request could not complete",
-                )
+                match error {
+                    UpstreamError::Authorization(failure) => *failure,
+                    error => ProviderError::error(
+                        error.reason_code(),
+                        "imported MCP request could not complete",
+                    ),
+                }
             })?;
         let status = response.status().as_u16();
         {
@@ -439,7 +455,7 @@ impl OperationContext {
         {
             // Only normal-operation 401s reject this exact access version. No
             // refresh or replay here; cleanup never runs this code.
-            let _ = credential.mark_rejected(&version);
+            let _ = credential.mark_rejected(&version).await;
         }
         let outcome = self.read_response(&mut response, method).await;
         complete_upstream_trace(
@@ -630,7 +646,7 @@ impl Transport<RoleClient> for HostTransport {
                     context.mark_locally_interrupted();
                     Err(cancelled())
                 },
-                result = tokio::time::timeout_at(context.deadline, context.scope.clone().run(operation)) => {
+                result = tokio::time::timeout_at(context.deadline, context.run(operation)) => {
                     result.unwrap_or_else(|_| {
                         context.mark_locally_interrupted();
                         Err(ProviderError::error(ReasonCode::UpstreamTimeout, "imported MCP request exceeded its deadline"))

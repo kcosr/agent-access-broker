@@ -107,9 +107,9 @@ async fn upload(app: &Router, token: &str, current: &Value, bytes: Vec<u8>) -> (
 async fn exact_upload_replaces_preview_quarantines_and_rediscovers_after_restart_without_http() {
     let api = wiremock::MockServer::start().await;
     let endpoint = format!("{}/api", api.uri());
-    let mut fixture = fixture();
+    let mut fixture = fixture().await;
     configure(&mut fixture, &endpoint);
-    let token = admin_token(&fixture);
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let created = create(&app, &token, &endpoint).await;
@@ -142,6 +142,7 @@ async fn exact_upload_replaces_preview_quarantines_and_rediscovers_after_restart
         .managed_store()
         .unwrap()
         .imported_preview("documents")
+        .await
         .unwrap();
     let invalid =
         format!(r#"{{"openapi":"3.1.1","openapi":"{PRIVATE_SOURCE_MARKER}"}}"#).into_bytes();
@@ -158,6 +159,7 @@ async fn exact_upload_replaces_preview_quarantines_and_rediscovers_after_restart
                 .managed_store()
                 .unwrap()
                 .imported_preview("documents")
+                .await
                 .unwrap()
         )
         .unwrap(),
@@ -242,10 +244,10 @@ async fn exact_upload_replaces_preview_quarantines_and_rediscovers_after_restart
 
 #[tokio::test]
 async fn upload_rejects_bad_metadata_media_source_and_versions_without_mutation() {
-    let mut fixture = fixture();
+    let mut fixture = fixture().await;
     let endpoint = "https://api.example.test/api";
     configure(&mut fixture, endpoint);
-    let token = admin_token(&fixture);
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let created = create(&app, &token, endpoint).await;
@@ -365,7 +367,7 @@ async fn upload_rejects_bad_metadata_media_source_and_versions_without_mutation(
 
 #[tokio::test]
 async fn upload_requires_admin_and_browser_csrf_before_publication() {
-    let mut fixture = fixture();
+    let mut fixture = fixture().await;
     let endpoint = "https://api.example.test/api";
     configure(&mut fixture, endpoint);
     let key = fixture
@@ -400,9 +402,10 @@ async fn upload_requires_admin_and_browser_csrf_before_publication() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    let token = admin_token(&fixture);
-    let auditor = admin_token_for(&fixture, "bob");
+    let token = admin_token(&fixture).await;
+    let auditor = admin_token_for(&fixture, "bob").await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let created = create(&app, &token, endpoint).await;
@@ -429,7 +432,7 @@ async fn upload_requires_admin_and_browser_csrf_before_publication() {
             expected
         );
         assert_eq!(
-            detail(&app, &admin_token(&fixture), "documents").await,
+            detail(&app, &admin_token(&fixture).await, "documents").await,
             created
         );
     }
@@ -447,6 +450,7 @@ async fn upload_requires_admin_and_browser_csrf_before_publication() {
                     actor: "admin".into(),
                 },
             )
+            .await
             .unwrap();
         let session = store
             .issue_browser_session(
@@ -460,6 +464,7 @@ async fn upload_requires_admin_and_browser_csrf_before_publication() {
                     created_by: "admin".into(),
                 },
             )
+            .await
             .unwrap();
         (
             format!(
@@ -509,11 +514,11 @@ async fn upload_requires_admin_and_browser_csrf_before_publication() {
 #[tokio::test]
 async fn upload_limit_accepts_exact_four_mib_and_respects_smaller_operator_cap() {
     for cap in [IMPORT_MAX_DOCUMENT_BYTES + 1, 2048] {
-        let mut fixture = fixture();
+        let mut fixture = fixture().await;
         let endpoint = "https://api.example.test/api";
         configure(&mut fixture, endpoint);
         fixture.config.limits.max_http_body_bytes = cap as u64;
-        let token = admin_token(&fixture);
+        let token = admin_token(&fixture).await;
         let broker = import_broker(&fixture.config).await;
         let app = broker.app();
         let created = create(&app, &token, endpoint).await;
@@ -569,13 +574,13 @@ async fn upload_limit_accepts_exact_four_mib_and_respects_smaller_operator_cap()
 
 #[tokio::test]
 async fn uploaded_document_discovery_byte_limit_returns_caller_denial_without_mutation() {
-    let mut fixture = fixture();
+    let mut fixture = fixture().await;
     let endpoint = "https://api.example.test/api";
     configure(&mut fixture, endpoint);
     let mut bytes = document(false);
     let limit = bytes.len();
     fixture.config.limits.max_upstream_response_bytes = limit as u64;
-    let token = admin_token(&fixture);
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let created = create(&app, &token, endpoint).await;
@@ -592,6 +597,7 @@ async fn uploaded_document_discovery_byte_limit_returns_caller_denial_without_mu
             .managed_store()
             .unwrap()
             .imported_preview("documents")
+            .await
             .unwrap()
             .is_none()
     );
@@ -601,7 +607,7 @@ async fn uploaded_document_discovery_byte_limit_returns_caller_denial_without_mu
 
 #[tokio::test]
 async fn empty_draft_source_transition_drops_uploaded_metadata_and_gate_still_applies() {
-    let mut fixture = fixture();
+    let mut fixture = fixture().await;
     let endpoint = "https://api.example.test/api";
     configure(&mut fixture, endpoint);
     fixture
@@ -609,7 +615,7 @@ async fn empty_draft_source_transition_drops_uploaded_metadata_and_gate_still_ap
         .imports
         .allowed_endpoints
         .push("https://docs.example.test/spec.json".into());
-    let token = admin_token(&fixture);
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let created = create(&app, &token, endpoint).await;
@@ -676,4 +682,132 @@ async fn empty_draft_source_transition_drops_uploaded_metadata_and_gate_still_ap
     assert_eq!(detail(&app, &token, "documents").await, current);
     drop(app);
     broker.stop().await;
+}
+
+#[tokio::test]
+async fn snapshot_imported_openapi_presents_the_published_execution_slot_during_a_cut() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let api = wiremock::MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/items"))
+        .and(header("authorization", "Bearer synthetic-documents"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&api)
+        .await;
+    let endpoint = format!("{}/api", api.uri());
+    let mut fixture = fixture().await;
+    configure(&mut fixture, &endpoint);
+    let admin = admin_token(&fixture).await;
+    let broker = import_broker(&fixture.config).await;
+    let app = broker.app();
+    let created = create(&app, &admin, &endpoint).await;
+    let mut secret = versions(&created);
+    secret["token"] = json!("synthetic-documents");
+    let (status, slot) = request(
+        &app,
+        &admin,
+        Method::PUT,
+        "/v1/admin/imports/documents/credentials/execution",
+        Some(secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{slot}");
+    let (status, discovered) = upload(&app, &admin, &slot["result"], document(false)).await;
+    assert_eq!(status, StatusCode::OK, "{discovered}");
+    let (status, accepted) =
+        accept_preview(&app, &admin, "documents", &discovered["result"], false).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let mut enable = versions(&accepted["result"]);
+    enable["status"] = json!("enabled");
+    let (status, enabled) = request(
+        &app,
+        &admin,
+        Method::POST,
+        "/v1/admin/imports/documents/status",
+        Some(enable),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let action = enabled["result"]["service"]["actions"][0]["definition"]["action"]
+        .as_str()
+        .unwrap();
+    let runtime = broker.runtime();
+    runtime
+        .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
+            grant_id: Some("documents-alice".into()),
+            subjects: vec!["user:alice".into()],
+            execution_contexts: vec!["default".into()],
+            service: "documents".into(),
+            actions: vec![action.into()],
+            resources: ResourceSelection::default(),
+            credential_mode: "service".into(),
+            priority: None,
+            status: None,
+            description: None,
+            created_by: "admin".into(),
+        })
+        .await
+        .unwrap();
+    let store = runtime.managed_store().unwrap();
+    let agent = store
+        .issue_broker_token(
+            runtime.broker_token_hasher().unwrap(),
+            BrokerTokenIssueRequest {
+                principal_id: "alice".into(),
+                name: "documents agent".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes: json!({
+                    "allowedServices": ["documents"],
+                    "readOnly": true,
+                    "allowedExecutionContexts": ["default"],
+                }),
+                expires_at: None,
+                created_by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .token;
+    store.activate_request_snapshot().await;
+    let control = store.disconnect_for_test().await;
+    let (status, result) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(request(
+            &app,
+            &agent,
+            Method::POST,
+            &format!("/v1/invoke/documents/{action}"),
+            Some(json!({"inputs":{}})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["result"]["upstreamHttp"],
+        json!({"status":204, "body":null})
+    );
+    // Administrative tokens still require a live lookup.
+    let (status, _) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(request(
+            &app,
+            &admin,
+            Method::GET,
+            "/v1/admin/imports",
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    control
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
 }

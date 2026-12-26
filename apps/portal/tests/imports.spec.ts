@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 test.use({ actionTimeout: 15_000 });
@@ -60,10 +60,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [execution_context]
 allowed_values = ["default", "internal"]
 default_context = "default"
@@ -119,13 +116,7 @@ default = { requests = 1000, window = "1m" }
 });
 
 test.afterAll(async ({}, testInfo) => {
-  if (broker && broker.exitCode === null) {
-    const stopped = once(broker, "exit");
-    broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000);
-    await stopped;
-    clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   if (upstream) await new Promise<void>((resolve) => upstream.close(() => resolve()));
   await releaseTestRoot(root, testInfo, logs.join(""));
 });
@@ -204,7 +195,8 @@ test("administrator imports, classifies, refreshes and retires an HTTP MCP servi
   await expect(dialog).not.toBeVisible();
   await page.getByRole("button", { name: "Enable", exact: true }).click();
   await page.getByRole("alertdialog", { name: "Enable metrics?", exact: true }).getByRole("button", { name: "Enable service" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
+  await expect(page.getByRole("button", { name: "Disable", exact: true })).toBeVisible();
   await browserManagementRequest(page, "/v1/admin/policy/grants", { method: "POST", body: { grantId: "metrics-grant", service: "metrics", subjects: ["user:admin"], actions: ["query", "update.item"], credentialMode: "service", executionContexts: ["internal"], resources: { resourceIds: [], resourceGroupIds: [] }, status: "active" } });
   await browserManagementRequest(page, "/v1/admin/principals", { method: "POST", body: { principalId: "writer", kind: "user" } });
   await browserManagementRequest(page, "/v1/admin/policy/grants", { method: "POST", body: { grantId: "metrics-write-grant", service: "metrics", subjects: ["user:writer"], actions: ["update.item"], credentialMode: "service", executionContexts: ["internal"], resources: { resourceIds: [], resourceGroupIds: [] }, status: "active" } });
@@ -269,7 +261,7 @@ test("administrator imports, classifies, refreshes and retires an HTTP MCP servi
   await expect(drawer.getByText("Write-capable").first()).toBeVisible();
   await drawer.getByRole("button", { name: "Retire", exact: true }).click();
   await page.getByRole("alertdialog", { name: "Retire update.item?", exact: true }).getByRole("button", { name: "Retire action" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
   await expect(tableRow(page, "update.item")).toContainText("Retired");
   await openTab(page, "Import");
   await page.getByRole("button", { name: "Refresh discovery", exact: true }).click();
@@ -290,11 +282,11 @@ test("administrator imports, classifies, refreshes and retires an HTTP MCP servi
   await openTab(page, "Import");
   await page.getByRole("button", { name: "Retire", exact: true }).click();
   await page.getByRole("alertdialog", { name: "Retire metrics?", exact: true }).getByRole("button", { name: "Retire service" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
   await expect(page.getByRole("button", { name: "Refresh discovery", exact: true })).toBeDisabled();
   await page.getByRole("button", { name: "Delete execution token", exact: true }).click();
   await page.getByRole("alertdialog", { name: "Delete execution token?" }).getByRole("button", { name: "Delete token" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
   await expect(page.getByRole("button", { name: "Delete execution token", exact: true })).toBeDisabled();
   await expect(page.locator("body")).not.toContainText("synthetic-execution-token");
   await expect(page.locator("body")).not.toContainText("synthetic-personal-token");

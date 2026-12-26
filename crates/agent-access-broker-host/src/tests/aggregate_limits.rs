@@ -688,6 +688,7 @@ async fn aggregate_policy_catalog_preserves_administrator_auditor_and_scoped_man
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let auditor = store
         .issue_broker_token(
@@ -702,6 +703,7 @@ async fn aggregate_policy_catalog_preserves_administrator_auditor_and_scoped_man
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap();
     let (status, audit_view) = catalog(auditor.token).await;
     assert_eq!(status, StatusCode::OK);

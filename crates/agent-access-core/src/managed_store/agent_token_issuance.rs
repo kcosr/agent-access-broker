@@ -349,9 +349,16 @@ pub(super) fn resolve_policy(
     }
 }
 
-pub(super) fn policy_at_conn(
+// A left join retains owners with no contexts, including invalid enabled
+// settings. Decode those as an empty list for the usual policy validation.
+const CONTEXTS: &str = "COALESCE(
+    array_agg(c.execution_context ORDER BY c.execution_context)
+        FILTER (WHERE c.execution_context IS NOT NULL),
+    ARRAY[]::text[])";
+
+pub(super) async fn policy_at_conn(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     principal: &PrincipalRecord,
     environment: &AgentTokenIssuanceEnvironment,
     resolved_at: &str,
@@ -363,26 +370,34 @@ pub(super) fn policy_at_conn(
     if principal.agent_token_issuance.mode == PrincipalAgentTokenIssuance::Inherit
         && environment.authority() == AgentTokenIssuanceAuthority::Managed
     {
-        let membership =
-            effective_membership_at_conn(directory_on, conn, &principal.principal_id, resolved_at)?;
-        for group_id in membership.policy_groups {
-            let mode: Option<String> = conn
-                .query_row(
-                    "SELECT agent_token_issuance FROM groups WHERE group_id=?1 AND status='active'",
-                    [&group_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_unavailable)?;
-            if let Some(mode) = mode {
-                let setting = GroupAgentTokenIssuanceSetting::new(
-                    mode.parse().map_err(|_| invalid_stored_policy())?,
-                    load_contexts(conn, false, &group_id)?,
-                )
-                .map_err(|_| invalid_stored_policy())?;
-                setting.validate_stored(environment.contexts())?;
-                contributions.push((group_id, setting));
-            }
+        let external = microsoft_contributions(directory_on);
+        let sql = format!(
+            "WITH membership AS (
+                SELECT group_id FROM principal_groups WHERE principal_id=$3
+                UNION
+                SELECT group_id FROM ({external}) AS microsoft WHERE principal_id=$3
+             )
+             SELECT g.group_id, g.agent_token_issuance, {CONTEXTS}
+             FROM membership m JOIN groups g USING (group_id)
+             LEFT JOIN group_agent_token_issuance_contexts c USING (group_id)
+             WHERE g.status='active'
+             GROUP BY g.group_id, g.agent_token_issuance ORDER BY g.group_id"
+        );
+        let rows = conn
+            .records(
+                &sql,
+                bind![resolved_at, directory_on, &principal.principal_id],
+            )
+            .await?;
+        for row in rows {
+            let mode = row.get::<String>(1)?;
+            let setting = GroupAgentTokenIssuanceSetting::new(
+                mode.parse().map_err(|_| invalid_stored_policy())?,
+                row.get(2)?,
+            )
+            .map_err(|_| invalid_stored_policy())?;
+            setting.validate_stored(environment.contexts())?;
+            contributions.push((row.get(0)?, setting));
         }
     }
     Ok(resolve_policy(
@@ -425,30 +440,34 @@ pub(super) fn authorize(
 }
 
 impl ManagedStore {
-    pub fn agent_token_issuance_policy(
+    pub async fn agent_token_issuance_policy(
         &self,
         principal_id: &str,
         environment: &AgentTokenIssuanceEnvironment,
     ) -> Result<AgentTokenIssuancePolicy, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let principal = principal_by_id_without_groups(&tx, principal_id)?;
-        let policy = policy_at_conn(
-            self.microsoft_directory,
-            &tx,
-            &principal,
-            environment,
-            &normalized_now_string(),
-        )?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(policy)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let principal = principal_by_id_without_groups(&tx, principal_id).await?;
+            let policy = policy_at_conn(
+                self.microsoft_directory,
+                &tx,
+                &principal,
+                environment,
+                &normalized_now_string(),
+            )
+            .await?;
+            Ok(policy)
+        }
+        .await;
+        tx.finish(result).await
     }
-    pub fn validate_agent_token_issuance_context_references(
+    pub async fn validate_agent_token_issuance_context_references(
         &self,
         environment: &AgentTokenIssuanceEnvironment,
     ) -> Result<(), ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
         for (table, owner_column) in [
             ("principal_agent_token_issuance_contexts", "principal_id"),
             ("group_agent_token_issuance_contexts", "group_id"),
@@ -458,12 +477,11 @@ impl ManagedStore {
             {
                 continue;
             }
-            let mut statement = conn.prepare(&format!("SELECT {owner_column}, execution_context FROM {table} ORDER BY {owner_column}, execution_context")).map_err(sql_unavailable)?;
+            let statement = &format!("SELECT {owner_column}, execution_context FROM {table} ORDER BY {owner_column}, execution_context");
             let rows = collect_rows(
-                statement
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
+                conn.fetch(statement, bind![], |row| {
+                        Ok((row.get::<String>(0)?, row.get::<String>(1)?))
+                    }).await
                     .map_err(sql_unavailable)?,
             )?;
             let invalid: Vec<_> = rows
@@ -482,11 +500,13 @@ impl ManagedStore {
             }
         }
         Ok(())
+    }.await;
+        conn.finish(result).await
     }
 }
 
-pub(super) fn load_contexts(
-    conn: &Connection,
+pub(super) async fn load_contexts(
+    conn: &Session,
     principal: bool,
     owner: &str,
 ) -> Result<Vec<String>, ManagedStoreError> {
@@ -495,19 +515,17 @@ pub(super) fn load_contexts(
     } else {
         ("group_agent_token_issuance_contexts", "group_id")
     };
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT execution_context FROM {table} WHERE {column}=?1 ORDER BY execution_context"
-        ))
-        .map_err(sql_unavailable)?;
+    let statement = &format!(
+        "SELECT execution_context FROM {table} WHERE {column}=$1 ORDER BY execution_context"
+    );
     collect_rows(
-        statement
-            .query_map([owner], |row| row.get(0))
+        conn.fetch(statement, bind![owner], |row| row.get(0))
+            .await
             .map_err(sql_unavailable)?,
     )
 }
-pub(super) fn replace_contexts(
-    conn: &Connection,
+pub(super) async fn replace_contexts(
+    conn: &Session,
     principal: bool,
     owner: &str,
     contexts: &[String],
@@ -517,75 +535,47 @@ pub(super) fn replace_contexts(
     } else {
         ("group_agent_token_issuance_contexts", "group_id")
     };
-    conn.execute(&format!("DELETE FROM {table} WHERE {column}=?1"), [owner])
-        .map_err(sql_unavailable)?;
+    conn.execute(
+        &format!("DELETE FROM {table} WHERE {column}=$1"),
+        bind![owner],
+    )
+    .await
+    .map_err(sql_unavailable)?;
     for context in contexts {
         conn.execute(
-            &format!("INSERT INTO {table} ({column}, execution_context) VALUES (?1,?2)"),
-            params![owner, context],
+            &format!("INSERT INTO {table} ({column}, execution_context) VALUES ($1,$2)"),
+            bind![owner, context],
         )
+        .await
         .map_err(sql_unavailable)?;
     }
     Ok(())
 }
 
-pub(super) fn seed_contexts(
-    conn: &Connection,
-    contexts: &ConfiguredExecutionContexts,
-) -> Result<(), ManagedStoreError> {
-    for (owners, table, column) in [
+pub(super) async fn validate_context_rows(conn: &Session) -> Result<(), ManagedStoreError> {
+    for (owners, column, children, principal) in [
         (
             "principals",
-            "principal_agent_token_issuance_contexts",
             "principal_id",
+            "principal_agent_token_issuance_contexts",
+            true,
         ),
-        ("groups", "group_agent_token_issuance_contexts", "group_id"),
+        (
+            "groups",
+            "group_id",
+            "group_agent_token_issuance_contexts",
+            false,
+        ),
     ] {
-        for context in contexts.iter() {
-            conn.execute(&format!("INSERT INTO {table} ({column}, execution_context) SELECT {column}, ?1 FROM {owners} WHERE agent_token_issuance IN ('read_only','write_capable')"), [context]).map_err(sql_unavailable)?;
-        }
-    }
-    Ok(())
-}
-pub(super) fn validate_context_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    // Admission of an already-current store is not a migration transaction.
-    // Keep modes and child rows in one snapshot even while another process writes.
-    if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;
-        validate_context_structure(&tx)?;
-        tx.commit().map_err(sql_unavailable)?;
-        return Ok(());
-    }
-    imported_store::validate_structure_through(
-        conn,
-        MANAGED_STORE_AGENT_TOKEN_ISSUANCE_CONTEXTS_VERSION,
-    )?;
-    validate_context_rows(conn)
-}
-
-pub(super) fn validate_context_rows(conn: &Connection) -> Result<(), ManagedStoreError> {
-    identity_access::check_identity_token_rows(conn)?;
-    oidc_membership_renewal::check_rows(conn)?;
-    imported_documents::check_rows(conn)?;
-    sqlite_support::run_foreign_key_check(conn, MANAGED_STORE_LABEL)?;
-    for (owners, column, principal) in [
-        ("principals", "principal_id", true),
-        ("groups", "group_id", false),
-    ] {
-        let mut statement = conn
-            .prepare(&format!(
-                "SELECT {column}, agent_token_issuance FROM {owners}"
-            ))
-            .map_err(sql_unavailable)?;
-        let rows = collect_rows(
-            statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(sql_unavailable)?,
-        )?;
-        for (owner, mode) in rows {
-            let contexts = load_contexts(conn, principal, &owner)?;
+        let sql = format!(
+            "SELECT o.{column}, o.agent_token_issuance, {CONTEXTS}
+             FROM {owners} o LEFT JOIN {children} c USING ({column})
+             GROUP BY o.{column}, o.agent_token_issuance ORDER BY o.{column}"
+        );
+        for row in conn.records(&sql, bind![]).await? {
+            let owner: String = row.get(0)?;
+            let mode: String = row.get(1)?;
+            let contexts = row.get(2)?;
             let valid = if principal {
                 mode.parse().and_then(|mode| {
                     PrincipalAgentTokenIssuanceSetting::new(mode, contexts).map(|_| ())
@@ -603,65 +593,4 @@ pub(super) fn validate_context_rows(conn: &Connection) -> Result<(), ManagedStor
         }
     }
     Ok(())
-}
-
-pub(super) fn seed(
-    conn: &Connection,
-    _: &ConfiguredExecutionContexts,
-) -> Result<(), ManagedStoreError> {
-    let mut statement = conn.prepare("SELECT token_id, scopes_json, revoked_at FROM broker_tokens WHERE token_class='agent_invoke' ORDER BY token_id").map_err(sql_unavailable)?;
-    let rows: Vec<(String, String, Option<String>)> = collect_rows(
-        statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(sql_unavailable)?,
-    )?;
-    let mut collisions = Vec::new();
-    let mut updates = Vec::new();
-    for (token_id, mut scopes, revoked_at) in rows {
-        let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&scopes) else {
-            continue;
-        };
-        if object.contains_key("readOnly") {
-            if revoked_at.is_none() {
-                collisions.push(token_id);
-            }
-            continue;
-        }
-        // Keep original member bytes, including unknown members and number
-        // spellings. Parsing decides eligibility, never normalizes old data.
-        let closing_brace = scopes
-            .rfind('}')
-            .expect("parsed object has a closing brace");
-        scopes.insert_str(
-            closing_brace,
-            if object.is_empty() {
-                "\"readOnly\":false"
-            } else {
-                ",\"readOnly\":false"
-            },
-        );
-        updates.push((token_id, scopes));
-    }
-    // Scan every row before writing any token. Revoked collisions remain exactly as stored.
-    if !collisions.is_empty() {
-        return Err(ManagedStoreError::SchemaInvalid(format!(
-            "agent token issuance migration found unsupported readOnly in unrevoked token IDs: {}",
-            collisions.join(", ")
-        )));
-    }
-    for (token_id, scopes) in updates {
-        conn.execute(
-            "UPDATE broker_tokens SET scopes_json=?2 WHERE token_id=?1",
-            params![token_id, scopes],
-        )
-        .map_err(sql_unavailable)?;
-    }
-    Ok(())
-}
-
-pub(super) fn validate_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    imported_store::validate_structure_through(conn, MANAGED_STORE_AGENT_TOKEN_ISSUANCE_VERSION)?;
-    identity_access::check_identity_token_rows(conn)?;
-    oidc_membership_renewal::check_rows(conn)?;
-    imported_documents::check_rows(conn)
 }

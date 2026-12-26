@@ -457,6 +457,7 @@ async fn managed_store_overrides_take_precedence_and_apply_without_reload() {
             limit: InvocationLimit::new(4, 60).unwrap(),
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     assert_eq!(
         serde_json::to_value(runtime.effective_invocation_limits("alice").await.unwrap()).unwrap(),
@@ -468,6 +469,7 @@ async fn managed_store_overrides_take_precedence_and_apply_without_reload() {
 
     store
         .delete_principal_service_limit("alice", "fake")
+        .await
         .unwrap()
         .unwrap();
     assert_limited(invoke("managed-cleared").await, 2).await;
@@ -480,6 +482,7 @@ async fn managed_store_overrides_take_precedence_and_apply_without_reload() {
             limit: InvocationLimit::new(1, 30).unwrap(),
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     assert_eq!(invoke("managed-window-0").await.status(), StatusCode::OK);
     let limited = assert_limited(invoke("managed-window-limited").await, 1).await;
@@ -563,30 +566,39 @@ async fn managed_override_lookup_failure_fails_closed_before_admission() {
         StatusCode::OK
     );
     assert_eq!(fixture.state.shared_invocations.key_count(), 1);
-    // Break the override table underneath the running broker so the managed
-    // override lookup fails.
-    rusqlite::Connection::open(&fixture.store_path)
-        .unwrap()
-        .execute_batch(
-            "ALTER TABLE principal_service_limits RENAME TO principal_service_limits_broken",
-        )
-        .unwrap();
-
-    let response = fixture.token_invoke("override-lookup-failed", &token).await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = response_json(response).await;
-    assert_eq!(body["reasonCode"], "managed_store_unavailable", "{body}");
-    assert!(body.get("result").is_none_or(Value::is_null), "{body}");
-    // Nothing was admitted or dispatched: no default limit was substituted.
-    let state = fixture.state.shared_invocations.state_for_test();
-    assert_eq!(state, vec![("alice".to_string(), "fake".to_string(), 1)]);
-    let records = read_audit_records(&fixture.audit_path);
-    let record = records
-        .iter()
-        .find(|record| record["agentRequestId"] == "override-lookup-failed")
-        .unwrap();
-    assert_eq!(record["reasonCode"], "managed_store_unavailable");
-    assert!(record.get("matchedGrant").is_none());
-    assert!(record.get("credentialMode").is_none());
-    assert!(record.get("upstreamStatus").is_none_or(Value::is_null));
+    // The same managed lookup can encounter a damaged schema or a
+    // database outage. Neither may fall back to default limits.
+    let db = fixture.database.store().pg_client().await;
+    for (fault, id, status, reason) in [
+        ("ALTER TABLE principal_service_limits RENAME TO principal_service_limits_broken",
+         "override-lookup-invalid", StatusCode::INTERNAL_SERVER_ERROR, "operation_failed"),
+        ("CREATE FUNCTION main.fail_limits_read() RETURNS SETOF main.principal_service_limits_broken
+          LANGUAGE plpgsql AS $$
+          BEGIN
+              RAISE EXCEPTION 'private-limit-outage' USING ERRCODE = '58000';
+          END $$;
+          CREATE VIEW main.principal_service_limits AS SELECT * FROM main.fail_limits_read()",
+         "override-lookup-failed", StatusCode::SERVICE_UNAVAILABLE, "managed_store_unavailable"),
+    ] {
+        db.batch_execute(fault).await.unwrap();
+        let response = fixture.token_invoke(id, &token).await;
+        assert_eq!(response.status(), status);
+        let body = response_json(response).await;
+        assert_eq!(body["reasonCode"], reason, "{body}");
+        assert!(body.get("result").is_none_or(Value::is_null), "{body}");
+        assert!(!body.to_string().contains("private-limit-outage"));
+        // Neither failed lookup was admitted or dispatched.
+        let state = fixture.state.shared_invocations.state_for_test();
+        assert_eq!(state, vec![("alice".to_string(), "fake".to_string(), 1)]);
+        let records = read_audit_records(&fixture.audit_path);
+        let record = records
+            .iter()
+            .find(|record| record["agentRequestId"] == id)
+            .unwrap();
+        assert_eq!(record["reasonCode"], reason);
+        assert!(record.get("matchedGrant").is_none());
+        assert!(record.get("credentialMode").is_none());
+        assert!(record.get("upstreamStatus").is_none_or(Value::is_null));
+        assert!(!record.to_string().contains("private-limit-outage"));
+    }
 }

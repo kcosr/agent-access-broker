@@ -223,14 +223,14 @@ async fn assert_view_agrees(
 #[cfg(unix)]
 #[tokio::test]
 async fn imported_types_enforce_broker_and_command_authority_and_discovery_agrees() {
-    let mut fixture = CommandFixture::new("tickets", &manifest(view_action()));
+    let mut fixture = CommandFixture::new("tickets", &manifest(view_action())).await;
     fixture.config.mcp.enabled = true;
     fixture.config.mcp.public_url = Some("https://broker.example.test/mcp".into());
     fixture.config.execution_context = Some(agent_access_core::ExecutionContextConfig {
         allowed_values: vec!["default".into(), "external".into()],
         default_context: Some("default".into()),
     });
-    let token = fixture.admin_token();
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let enabled = enabled_tickets(&app, &token, &["service", "per_user"]).await;
@@ -286,9 +286,10 @@ async fn imported_types_enforce_broker_and_command_authority_and_discovery_agree
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         for principal in ["alice", "charlie"] {
-            store.add_group(principal, group, "admin").unwrap();
+            store.add_group(principal, group, "admin").await.unwrap();
         }
     }
     store
@@ -310,6 +311,7 @@ async fn imported_types_enforce_broker_and_command_authority_and_discovery_agree
                 .unwrap()
                 .unwrap(),
         )
+        .await
         .unwrap();
     let broker_enforced = ["issue.view", "issue.bulk"];
     for grant in [
@@ -360,7 +362,7 @@ async fn imported_types_enforce_broker_and_command_authority_and_discovery_agree
             &[],
         ),
     ] {
-        runtime.create_managed_policy_grant(grant).unwrap();
+        runtime.create_managed_policy_grant(grant).await.unwrap();
     }
     drop(runtime);
     let every = set(&["issue.view", "issue.bulk", "issue.search"]);
@@ -376,7 +378,9 @@ async fn imported_types_enforce_broker_and_command_authority_and_discovery_agree
 
     // Alice holds both credentials: the search passes both grants; the
     // excluded, disabled and ineligible projects are reachable by nothing.
-    let alice = fixture.issue("alice", BrokerTokenClass::AgentInvoke, scopes(None));
+    let alice = fixture
+        .issue("alice", BrokerTokenClass::AgentInvoke, scopes(None))
+        .await;
     assert_eq!(
         outcome(&app, &alice, "issue.search", json!({})).await,
         "admitted"
@@ -449,11 +453,13 @@ async fn imported_types_enforce_broker_and_command_authority_and_discovery_agree
 
     // A token restricted to ENG and SEC: the personal grant keeps ENG, the
     // service grant's OPS lies outside the token and is not passed.
-    let narrowed = fixture.issue(
-        "alice",
-        BrokerTokenClass::AgentInvoke,
-        scopes(Some(&["eng", "sec"])),
-    );
+    let narrowed = fixture
+        .issue(
+            "alice",
+            BrokerTokenClass::AgentInvoke,
+            scopes(Some(&["eng", "sec"])),
+        )
+        .await;
     assert_eq!(
         outcome(&app, &narrowed, "issue.search", json!({})).await,
         "admitted"
@@ -466,11 +472,13 @@ async fn imported_types_enforce_broker_and_command_authority_and_discovery_agree
     assert_view_agrees(&app, &narrowed, &reach).await;
     // A token reaching nothing the top band allows denies the search and
     // hides it, even though the lower band covers SEC.
-    let outside = fixture.issue(
-        "alice",
-        BrokerTokenClass::AgentInvoke,
-        scopes(Some(&["sec"])),
-    );
+    let outside = fixture
+        .issue(
+            "alice",
+            BrokerTokenClass::AgentInvoke,
+            scopes(Some(&["sec"])),
+        )
+        .await;
     assert_eq!(
         outcome(&app, &outside, "issue.search", json!({})).await,
         "service_action_denied"
@@ -490,7 +498,9 @@ async fn imported_types_enforce_broker_and_command_authority_and_discovery_agree
     // Charlie has no personal credential: the search passes the service
     // grant alone, and a resource only the personal grant covers is denied
     // when its credential is resolved.
-    let charlie = fixture.issue("charlie", BrokerTokenClass::AgentInvoke, scopes(None));
+    let charlie = fixture
+        .issue("charlie", BrokerTokenClass::AgentInvoke, scopes(None))
+        .await;
     assert_eq!(
         outcome(&app, &charlie, "issue.search", json!({})).await,
         "admitted"
@@ -636,8 +646,8 @@ async fn an_action_naming_a_dropped_type_fails_closed_alone() {
         .unwrap()
         .push(queue.clone());
     initial["actions"].as_array_mut().unwrap().push(queue_list);
-    let fixture = CommandFixture::new("tickets", &initial);
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("tickets", &initial).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     enabled_tickets(&app, &token, &["service", "per_user"]).await;
@@ -671,7 +681,7 @@ async fn an_action_naming_a_dropped_type_fails_closed_alone() {
             &[],
         ),
     ] {
-        runtime.create_managed_policy_grant(grant).unwrap();
+        runtime.create_managed_policy_grant(grant).await.unwrap();
     }
     drop(runtime);
 
@@ -735,7 +745,7 @@ async fn an_action_naming_a_dropped_type_fails_closed_alone() {
         "alice",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     assert_eq!(
         outcome(&app, &alice, "issue.view", json!({"project": "OPS"})).await,
         "admitted"
@@ -748,5 +758,5 @@ async fn an_action_naming_a_dropped_type_fails_closed_alone() {
     drop(app);
     broker.stop().await;
     // The retained grant on the quarantined action still loads.
-    BrokerRuntime::new(fixture.config.clone()).unwrap();
+    BrokerRuntime::new(fixture.config.clone()).await.unwrap();
 }

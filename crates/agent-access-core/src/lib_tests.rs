@@ -1473,11 +1473,11 @@ fn access_key_types_and_account_usernames_validate_their_settings_and_prerequisi
         "usernames requires identity.authority = \"managed\"",
     );
     invalid(
-        &|config| config.managed_store = None,
+        &disable_test_managed_store,
         "access_key_types requires [managed_store]",
     );
     invalid(
-        &|config| config.managed_store = None,
+        &disable_test_managed_store,
         "usernames requires [managed_store]",
     );
     invalid(
@@ -1630,7 +1630,7 @@ fn access_key_type_and_account_username_tables_are_never_read_from_arrays() {
 /// written out independently of the sizing in the store.
 #[test]
 fn the_largest_resolution_answer_the_limits_admit_fits() {
-    const TIME: &str = "2026-12-31T23:59:59Z";
+    const TIME: &str = "2026-12-31T23:59:59.999999999Z";
     let largest = |kind: &str, origin: &str, expiry: Option<&str>, valid_until: Option<&str>| {
         serde_json::to_vec(&serde_json::json!({
             "active": true,
@@ -1657,7 +1657,7 @@ fn the_largest_resolution_answer_the_limits_admit_fits() {
     assert!(written > largest("user", "administrator", Some(TIME), Some(TIME)));
     assert!(written > largest("user", "portal", Some(TIME), Some(TIME)));
     assert_eq!(largest_access_key_resolution_answer_bytes(), written);
-    assert_eq!(written, 35_956);
+    assert_eq!(written, 36_126);
     assert!(written <= ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES);
     // Both permitted null-expiry forms are smaller than the finite bound.
     assert!(largest("service_account", "administrator", None, Some(TIME)) < written);
@@ -1748,7 +1748,7 @@ fn access_key_resolution_capability_and_limits_validate() {
         "identity.trusted_callers.proxy.allow_access_key_resolution requires [broker_tokens]",
     );
     invalid(
-        &|config| config.managed_store = None,
+        &disable_test_managed_store,
         "identity.trusted_callers.proxy.allow_access_key_resolution requires [managed_store]",
     );
     invalid(
@@ -1870,7 +1870,7 @@ fn identity_token_resolution_and_username_prerequisites_are_independent_of_broke
                     config.identity.authority = "toml".into();
                 }
                 if !store {
-                    config.managed_store = None;
+                    disable_test_managed_store(&mut config);
                 }
                 if !encryption {
                     config.credential_encryption = None;
@@ -1962,7 +1962,7 @@ fn local_socket_configuration_validates_prerequisites_and_effective_path() {
                         config.identity.authority = "toml".into();
                     }
                     if !store {
-                        config.managed_store = None;
+                        disable_test_managed_store(&mut config);
                     }
                     if !encryption {
                         config.credential_encryption = None;
@@ -2048,8 +2048,8 @@ fn local_socket_configuration_is_an_object_with_no_aliases() {
     }
 }
 
-#[test]
-fn runtime_usernames_and_identity_token_resolution_work_without_broker_tokens() {
+#[tokio::test]
+async fn runtime_usernames_and_identity_token_resolution_work_without_broker_tokens() {
     use sha2::Digest as _;
     let temp = tempfile::tempdir().unwrap();
     #[cfg(unix)]
@@ -2075,10 +2075,6 @@ credential_ref = "file:{}"
 context_mode = "fixed"
 execution_context = "default"
 allow_identity_token_resolution = true
-[managed_store]
-type = "sqlite"
-path = "{}"
-auto_migrate = true
 [credential_encryption]
 active_key = "fixture"
 [[credential_encryption.keys]]
@@ -2097,14 +2093,17 @@ default_decision = "deny"
 upload_spool_dir = "{}"
 "#,
         caller_path.display(),
-        temp.path().join("managed.sqlite").display(),
         key_path.display(),
         temp.path().join("spool").display()
     );
-    let runtime = BrokerRuntime::new(parse_test_config(&raw).unwrap()).unwrap();
+    let mut config = parse_test_config(&raw).unwrap();
+    postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert!(runtime.broker_token_hasher().is_none());
     let store = runtime.managed_store().unwrap();
-    let create = |id: &str, email: &str| {
+    let create = async |id: &str, email: &str| {
         store
             .create_principal(
                 PrincipalWriteRequest {
@@ -2124,11 +2123,13 @@ upload_spool_dir = "{}"
                 },
                 runtime.execution_context_registry(),
             )
+            .await
             .unwrap();
     };
-    create("usr-alice", "alice@example.com");
+    create("usr-alice", "alice@example.com").await;
     let name = store
         .principal_account_username("usr-alice")
+        .await
         .unwrap()
         .name
         .unwrap();
@@ -2136,11 +2137,13 @@ upload_spool_dir = "{}"
     assert!(!name.is_usable());
     store
         .confirm_account_username("usr-alice", "alice", "admin")
+        .await
         .unwrap()
         .unwrap();
     assert!(
         store
             .principal_account_username("usr-alice")
+            .await
             .unwrap()
             .name
             .unwrap()
@@ -2148,15 +2151,17 @@ upload_spool_dir = "{}"
     );
     // A stored person predating the policy is filled after it becomes configured.
     store.configure_account_usernames(AccountUsernamePolicy::default());
-    create("usr-bob", "bob@example.com");
+    create("usr-bob", "bob@example.com").await;
     store
         .configure_account_usernames(AccountUsernamePolicy::from_config(runtime.config()).unwrap());
     store
         .fill_missing_account_usernames(None, 10, "system")
+        .await
         .unwrap();
     assert_eq!(
         store
             .principal_account_username("usr-bob")
+            .await
             .unwrap()
             .name
             .unwrap()
@@ -2169,11 +2174,13 @@ upload_spool_dir = "{}"
             &AccountUsernameSetting::ManualName("robert".into()),
             "admin",
         )
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(
         store
             .principal_account_username("usr-bob")
+            .await
             .unwrap()
             .name
             .unwrap()
@@ -2183,10 +2190,12 @@ upload_spool_dir = "{}"
     let token = "synthetic-identity-token-0123456789abcdef";
     store
         .set_identity_token("usr-alice", token, runtime.credential_key_ring().unwrap())
+        .await
         .unwrap();
     let fingerprint = format!("sha256:{:x}", sha2::Sha256::digest(token.as_bytes()));
     let IdentityTokenResolution::Active(facts) = runtime
         .resolve_identity_token_fingerprint(&fingerprint)
+        .await
         .unwrap()
     else {
         panic!("stored identity token must resolve without a Broker-token key")
@@ -2430,12 +2439,12 @@ fn browser_auth_validation_requires_backing_store_and_secret_refs() {
         "browser_auth.local_password.enabled must be true when browser_auth.enabled is true",
     );
 
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: "/var/lib/agent-access-broker/managed-store.sqlite3".to_string(),
-        require_registered_principal_for_invocation: true,
-        auto_migrate: false,
-    });
+    enable_test_managed_store(&mut config);
+    config
+        .managed_store
+        .as_mut()
+        .unwrap()
+        .require_registered_principal_for_invocation = true;
     config.management.enabled = true;
     config.broker_tokens = Some(BrokerTokensConfig {
         hash_key_ref: "env:AGENT_ACCESS_BROKER_TOKEN_HASH_KEY".to_string(),
@@ -2554,7 +2563,7 @@ fn microsoft_oidc_requires_managed_browser_auth_backing() {
     let mut config = microsoft_oidc_broker();
     config.browser_auth.enabled = false;
     config.identity.authority = "toml".to_string();
-    config.managed_store = None;
+    disable_test_managed_store(&mut config);
     config.broker_tokens = None;
     config.management.enabled = false;
     config.browser_auth.local_password.enabled = false;
@@ -3401,12 +3410,7 @@ fn managed_policy_authority_requires_managed_store_and_rejects_toml_grants() {
         "policy.grants must be empty when policy.authority = managed",
     );
 
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: "/var/lib/agent-access-broker/managed-store.sqlite3".to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    enable_test_managed_store(&mut config);
     config.policy.grants.clear();
     config.policy.resources.clear();
     config.policy.resource_groups.clear();
@@ -6430,18 +6434,76 @@ fn rejects_secret_store_outside_per_user_and_relative_store_paths() {
 }
 
 #[test]
-fn rejects_relative_managed_store_path_before_state_lock_admission() {
+fn managed_storage_rejects_sqlite_and_literal_credentials_without_echoing_values() {
+    for (setting, diagnostic) in [
+        (
+            "[managed_store]\ntype='sqlite'\npath='/SENSITIVE/old.db'",
+            "store import-sqlite",
+        ),
+        (
+            "[managed_store]\ntype='postgresql'\nauto_migrate=true",
+            "store import-sqlite",
+        ),
+        ("[postgresql]\npassword='SENSITIVE'", "password_file"),
+        (
+            "[postgresql]\nurl='postgresql://u:SENSITIVE@db'",
+            "password_file",
+        ),
+        ("[postgresql]\noptions='SENSITIVE'", "password_file"),
+    ] {
+        let errors = config_error_messages(parse_test_config(setting));
+        assert_contains(&errors, diagnostic);
+        assert!(errors.iter().all(|error| !error.contains("SENSITIVE")));
+    }
+}
+
+#[test]
+fn managed_storage_requires_both_sections_and_valid_revisions() {
     let mut config = sample_broker();
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: "relative-managed.sqlite3".to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
+    enable_test_managed_store(&mut config);
+    validate_broker_config(&config).unwrap();
+    let mut invalid = config.clone();
+    invalid.postgresql = None;
+    assert_contains(
+        &validation_errors(validate_broker_config(&invalid)),
+        "managed_store requires [postgresql]",
+    );
+    let mut invalid = config.clone();
+    invalid.managed_store = None;
+    assert_contains(
+        &validation_errors(validate_broker_config(&invalid)),
+        "postgresql requires [managed_store]",
+    );
+    for (configuration, keys) in [(0, 1), (1, -1)] {
+        let mut invalid = config.clone();
+        let store = invalid.managed_store.as_mut().unwrap();
+        store.configuration_revision = configuration;
+        store.key_set_revision = keys;
+        assert_contains(
+            &validation_errors(validate_broker_config(&invalid)),
+            "key_set_revision must be positive",
+        );
+    }
+    for id in [None, Some(uuid::Uuid::nil())] {
+        config.managed_store.as_mut().unwrap().deployment_id = id;
+        assert_contains(
+            &validation_errors(validate_broker_config(&config)),
+            "managed_store.deployment_id",
+        );
+    }
+    config.managed_store.as_mut().unwrap().kind = "sqlite".into();
+    assert_contains(
+        &validation_errors(validate_broker_config(&config)),
+        "managed_store.type must be postgresql",
+    );
+    disable_test_managed_store(&mut config);
+    config.deployment.route_check = Some(postgresql::config::RouteCheckConfig {
+        proxy_peers: vec!["192.0.2.8".parse().unwrap()],
     });
-
-    let errors = validation_errors(validate_broker_config(&config));
-
-    assert_contains(&errors, "managed_store.path must be absolute");
+    assert_contains(
+        &validation_errors(validate_broker_config(&config)),
+        "deployment.route_check requires [managed_store]",
+    );
 }
 
 #[test]
@@ -6486,7 +6548,7 @@ fn management_defaults_do_not_allow_classless_admin_identities() {
 fn management_enabled_without_store_requires_classless_admin_bootstrap() {
     let mut config = sample_broker();
     config.management.enabled = true;
-    config.managed_store = None;
+    disable_test_managed_store(&mut config);
 
     let errors = validation_errors(validate_broker_config(&config));
 
@@ -6499,7 +6561,7 @@ fn management_enabled_without_store_allows_explicit_classless_admin_bootstrap() 
     config.management.enabled = true;
     config.management.allow_classless_admin_identities = true;
     config.management.admin_principals = vec!["admin".to_string()];
-    config.managed_store = None;
+    disable_test_managed_store(&mut config);
 
     validate_broker_config(&config).unwrap();
 }
@@ -7353,16 +7415,17 @@ fn git_http_gateway_upstream_token_auth_validates_the_basic_username() {
 }
 
 #[test]
-fn managed_store_deserialization_defaults_auto_migrate_false() {
-    let config = toml::from_str::<ManagedStoreConfig>(
-        r#"
-type = "sqlite"
-path = "/var/lib/agent-access-broker/managed-store.sqlite3"
-"#,
-    )
-    .unwrap();
-
-    assert!(!config.auto_migrate);
+fn managed_store_provisions_an_identity_only_on_explicit_request() {
+    let mut config: ManagedStoreConfig = toml::from_str("type = 'postgresql'").unwrap();
+    assert!(config.deployment_id.is_none());
+    assert_eq!(
+        (config.configuration_revision, config.key_set_revision),
+        (1, 1)
+    );
+    let id = config.provision_id();
+    assert!(!id.is_nil());
+    assert_eq!(config.provision_id(), id);
+    assert_eq!(config.deployment_id, Some(id));
 }
 
 #[test]
@@ -8093,26 +8156,18 @@ rotate_bytes = 1048576
 }
 
 #[test]
-fn audit_path_must_not_be_the_managed_store_database() {
+fn local_audit_remains_separate_from_managed_postgresql() {
     let temp = tempfile::TempDir::new().unwrap();
-    let store_path = temp.path().join("managed.sqlite3");
-    let equivalent = temp.path().join(".").join("managed.sqlite3");
+    let local = temp.path().join("audit.sqlite");
     for kind in [AuditStoreType::Sqlite, AuditStoreType::Jsonl] {
-        for audit_path in [&store_path, &equivalent] {
-            let mut config = sample_broker();
-            config.managed_store = Some(ManagedStoreConfig {
-                kind: "sqlite".to_string(),
-                path: store_path.display().to_string(),
-                require_registered_principal_for_invocation: false,
-                auto_migrate: true,
-            });
-            config.audit = Some(AuditConfig::new(kind, audit_path.display().to_string()));
-            let errors = validation_errors(validate_broker_config(&config));
-            assert_contains(
-                &errors,
-                "audit.path must not be the managed_store.path database",
-            );
-        }
+        let mut config = sample_broker();
+        enable_test_managed_store(&mut config);
+        config.audit = Some(AuditConfig::new(kind, local.display().to_string()));
+        validate_broker_config(&config).unwrap();
+        assert!(
+            !local.exists(),
+            "offline validation must not open local state"
+        );
     }
 
     let mut config = sample_broker();
@@ -8506,12 +8561,12 @@ fn microsoft_oidc_broker() -> BrokerConfig {
     let mut config = sample_broker();
     config.identity.authority = "managed".to_string();
     config.identity.groups.clear();
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: "/var/lib/agent-access-broker/managed-store.sqlite3".to_string(),
-        require_registered_principal_for_invocation: true,
-        auto_migrate: false,
-    });
+    enable_test_managed_store(&mut config);
+    config
+        .managed_store
+        .as_mut()
+        .unwrap()
+        .require_registered_principal_for_invocation = true;
     config.management.enabled = true;
     config.broker_tokens = Some(BrokerTokensConfig {
         hash_key_ref: "env:AGENT_ACCESS_BROKER_TOKEN_HASH_KEY".to_string(),
@@ -8644,12 +8699,18 @@ fn use_connection(
 }
 
 fn enable_test_managed_store(config: &mut BrokerConfig) {
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: "/var/lib/agent-access-broker/managed-store.sqlite3".to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    // Validation-only fixtures never contact this endpoint. Runtime tests
+    // provision an isolated PostgreSQL server with ManagedFixture instead.
+    let mut store: ManagedStoreConfig = toml::from_str("type='postgresql'").unwrap();
+    store.provision_id();
+    config.managed_store = Some(store);
+    config.postgresql =
+        Some(toml::from_str("host='db.example.test'\ndatabase='managed'\nuser='broker'").unwrap());
+}
+
+fn disable_test_managed_store(config: &mut BrokerConfig) {
+    config.managed_store = None;
+    config.postgresql = None;
 }
 
 /// Makes the sample's static `service` credential and shared lookup
@@ -8824,8 +8885,13 @@ scheme = "Bearer"
 hash_key_ref = "env:TEST_BROKER_TOKEN_HASH_KEY"
 
 [managed_store]
-type = "sqlite"
-path = "/var/lib/agent-access-broker/test.sqlite3"
+type = "postgresql"
+deployment_id = "fe152eed-5a51-4fef-8f2d-dd7050765e81"
+
+[postgresql]
+host = "db.example.test"
+user = "broker"
+database = "broker"
 
 [credential_encryption]
 active_key = "fixture"
@@ -9441,12 +9507,7 @@ fn trusted_user_configuration_enforces_transport_namespace_and_context_contract(
     let mut config = parse_test_config(MINIMAL_BROKER_CONFIG).unwrap();
     config.identity.authority = "managed".into();
     config.identity.mode = "required".into();
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: "/operator/managed.sqlite".into(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: false,
-    });
+    enable_test_managed_store(&mut config);
     config.credential_encryption = Some(CredentialEncryptionConfig {
         active_key: "identity".into(),
         keys: vec![CredentialEncryptionKeyConfig {
@@ -9523,7 +9584,7 @@ execution_context = "default"
         "requires managed identity and managed_store",
     );
     let mut no_store = config;
-    no_store.managed_store = None;
+    disable_test_managed_store(&mut no_store);
     assert_contains(
         &validation_errors(validate_broker_config(&no_store)),
         "requires managed identity and managed_store",

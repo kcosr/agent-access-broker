@@ -6,6 +6,26 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Managed access requires PostgreSQL 16 or later.** Back up the SQLite
+  installation and keys. Prepare the source through migration `046` with the
+  [SQLite upgrade build](docs/postgresql-commands.md#import-a-stopped-sqlite-copy).
+  Stop all writers, import a checked copy into a fresh database and verify
+  before admitting traffic. Replace managed file and automatic migration
+  settings with the PostgreSQL connection and deployment settings. Upgrade
+  Broker, CLI and portal together. Audit stays local. Static configurations
+  can still run without a managed database. See
+  [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#170](https://github.com/kcosr/agent-access-broker/pull/170))
+
+- **Update provider SDK implementations.** Implement `deployment_settings`
+  on backend and gateway configurations and make `DelegatedLease::mark_rejected`
+  asynchronous. Record the rejected version before recovery. Keep the
+  transport intact, inspect `route()` and propagate `UpstreamError::Authorization`.
+  Host implementations must accept the presented delegated access version
+  in `TransferAuthority::start`, retain transfer authority and await the async
+  managed-store APIs. See the [provider SDK](docs/provider-sdk.md).
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
+
 - **Review Jira `issue.view` access before upgrading.** Every view now returns
   nullable time totals that can include restricted worklogs. All views use
   sensitive delivery, including no-store responses and sensitive file receipts.
@@ -18,15 +38,14 @@ All notable changes to this project are documented in this file.
   See [browser configuration](docs/configuration.md#browser_auth).
   ([#164](https://github.com/kcosr/agent-access-broker/pull/164))
 
-- **Managed-store migration `044_access_key_snapshots`.** New portal and administrator keys can be included in explicitly authorized, type-scoped exports. Existing keys keep their point lookup and can require reissue for export. See [the upgrade procedure](docs/operator-guide.md#upgrade-and-rollback) and [wire contract](docs/http-api.md#access-key-resolution-snapshots). ([#159](https://github.com/kcosr/agent-access-broker/pull/159))
+- **Access-key snapshots.** New portal and administrator keys can be included in explicitly authorized, type-scoped exports. Existing keys keep their point lookup and can require reissue for export. See [the upgrade procedure](docs/operator-guide.md#upgrade-and-rollback) and [wire contract](docs/http-api.md#access-key-resolution-snapshots). ([#159](https://github.com/kcosr/agent-access-broker/pull/159))
 - **Microsoft sign-in keeps assigned usernames.** Profile updates preserve
   the allocation and its keys. With directory integration off, a usable Microsoft
   email replaces an administrator's profile email edit at the next sign-in.
   Group overage clears Microsoft memberships and permits automatic retry with
   a valid renewal credential. Directory mode ignores token groups. Review
   transition deadlines and keep a local administrator available. A confirmed
-  Microsoft block ends browser sessions and provider connections. Back up
-  before migration `045_microsoft_directory`.
+  Microsoft block ends browser sessions and provider connections. See
   [Upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
 
@@ -37,15 +56,11 @@ All notable changes to this project are documented in this file.
   `membership_renewal = false` to require sign-in at expiry (eight hours by
   default). With `external_membership_ttl = "never"`, omit renewal or set it
   to false. Fresh groups can then grant access indefinitely. Directory mode
-  skips renewal consent and capture. Back up before migration
-  `046_microsoft_membership_lifetime` and upgrade the portal with the Broker.
+  skips renewal consent and capture. Upgrade the portal with the Broker. See
   [Microsoft membership renewal](docs/operator-guide.md#microsoft-membership-renewal).
   ([#163](https://github.com/kcosr/agent-access-broker/pull/163))
 
-- **Application sign-in requires managed-store migrations
-  `042_application_grants` and `043_application_client_ids`.**
-  Back up before startup with `auto_migrate = true` and upgrade the Broker,
-  CLI and portal together.
+- **Application sign-in requires the new application grants and client IDs.**
   Token and revocation requests without an `Authorization` header can now
   return 400. Rollback requires the matching pre-migration database,
   configuration, keys and executable. See
@@ -70,9 +85,7 @@ All notable changes to this project are documented in this file.
   [effective access](docs/resources.md#management-and-effective-access).
   ([#138](https://github.com/kcosr/agent-access-broker/pull/138))
 
-- **Application keys add migration `041_application_access_keys` and remove
-  the `origin_unsupported` inactive reason.** Back up before upgrading Broker
-  and portal; rollback requires the matching pre-migration database and binary.
+- **Application keys remove the `origin_unsupported` inactive reason.**
   Application IDs cannot begin with `aab_`. Consent reads now include
   `accessKeyTypes`, and `revokedTokens` counts ended application keys as well
   as Broker tokens. `liveTokenCount` counts live Broker tokens and application
@@ -105,10 +118,8 @@ All notable changes to this project are documented in this file.
   [response formats](docs/http-api.md).
   ([#123](https://github.com/kcosr/agent-access-broker/pull/123))
 
-- **Confluence content grants add migrations `038_confluence_content_resources`
-  and `039_resource_browser_urls`.**
-  Back up first and upgrade Broker, CLI and portal together; rollback needs the
-  matching pre-migration database. Resolve existing drafts before upgrading to
+- **Confluence content grants use typed parents and browser URLs.**
+  Resolve existing drafts before upgrading to
   typed-parent v5 handles. Page creation takes `parent: {kind, id}` or `parentUrl`,
   and the CLI uses `--parent-kind` with `--parent-id`. Access previews/options now
   distinguish unscoped, scalar and location authority; grant-selection previews
@@ -123,11 +134,9 @@ All notable changes to this project are documented in this file.
   upstream route; the independent absolute-URI ceiling still applies.
   ([#122](https://github.com/kcosr/agent-access-broker/pull/122))
 
-- **Access keys and usernames add managed-store migration
-  `040_access_keys`.** Back up first and upgrade Broker and CLI together
-  (the runtime catalog's `requiredFeature` gains `applications` and
-  `access_keys`, which an older CLI does not parse); rollback requires the
-  matching pre-migration database and binary. The migration gives each
+- **Access keys and usernames require an updated CLI.** The runtime catalog's
+  `requiredFeature` gains `applications` and `access_keys`. During the SQLite
+  source upgrade, migration `040` gives each
   existing service account with a valid ID outside `aab_` its username and
   changes no other row. The new
   `[access_key_types.<id>]` table defines a type an access key may carry (a
@@ -170,10 +179,7 @@ All notable changes to this project are documented in this file.
   [database reference](docs/database.md#access-keys-and-usernames).
   ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
 
-- **Application access adds managed-store migration `037_application_access`.**
-  Back up first and upgrade Broker and CLI together; rollback requires the
-  matching pre-migration database and binary. The migration changes no existing
-  row. The runtime catalog gains the `account_management` route access for the
+- **Application access adds `account_management` route access** for the
   new personal routes, listed only while an application is registered, which an
   older CLI cannot parse. Downstream code matching `ManagedStoreError` or
   `RouteAccess` exhaustively must handle the new variants, and `BrokerConfig`
@@ -181,9 +187,8 @@ All notable changes to this project are documented in this file.
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#113](https://github.com/kcosr/agent-access-broker/pull/113))
 
-- **Microsoft enrollment adds managed-store migration `036_microsoft_enrollments`.**
-  Back up first and upgrade Broker, CLI and portal together; rollback requires
-  the matching pre-migration database and binary. Existing principals are marked
+- **Microsoft enrollment changes the initial group assignment.**
+  During the source upgrade existing principals are marked
   processed without group backfill. For principals created after migration,
   initial local groups now apply once at the first Microsoft sign-in, including
   prepared, Object-ID-linked and established local accounts. Every successful
@@ -213,10 +218,8 @@ All notable changes to this project are documented in this file.
   administrator service-limits routes.
   ([#102](https://github.com/kcosr/agent-access-broker/pull/102))
 
-- **Managed HTTP gateways add a managed-store migration.** Back up before
-  applying `035_imported_gateway_routes` and upgrade the Broker, CLI and portal
-  together. Existing imports retain their definitions and credentials; rollback
-  across this schema change requires the pre-migration backup. See
+- **Managed HTTP gateways add persisted route definitions.** Existing
+  imports retain their definitions and credentials. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#104](https://github.com/kcosr/agent-access-broker/pull/104))
 
@@ -237,9 +240,8 @@ All notable changes to this project are documented in this file.
   `{mode, allowedExecutionContexts}` object; scalar writes are rejected. Effective
   permission reports `{source, contexts}` with per-context modes and group IDs.
   Enabled modes require context selections; CLI management adds repeatable
-  `--agent-token-issuance-context`. Back up before migrations
-  `033_agent_token_issuance` and `034_agent_token_issuance_contexts`; apply 034 with
-  the unchanged context registry so its atomic seed preserves existing permission.
+  `--agent-token-issuance-context`. Keep the context registry unchanged during
+  SQLite source migration `034` to preserve existing permission.
   New accounts inherit, new groups are Disabled, and new registry values do not
   expand saved policies. Existing tokens retain their behavior. Agent-token issue
   and preview requests require `readOnly`; CLI issuance requires
@@ -285,10 +287,8 @@ All notable changes to this project are documented in this file.
   [presentation metadata](docs/http-api.md).
   ([#84](https://github.com/kcosr/agent-access-broker/pull/84), [#168](https://github.com/kcosr/agent-access-broker/pull/168))
 
-- **Uploaded import documents add a managed-store migration.** Back up before
-  applying `032_imported_source_documents` and upgrade the Broker, CLI and
-  portal together. Existing imports are unchanged; rollback across this schema
-  change requires the pre-migration backup. See
+- **Broker stores uploaded import documents.** The source upgrade keeps
+  existing imports unchanged. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#66](https://github.com/kcosr/agent-access-broker/pull/66))
 
@@ -365,6 +365,23 @@ All notable changes to this project are documented in this file.
   and private key file paths from [named variables](docs/configuration.md#listener-transport).
   ([#171](https://github.com/kcosr/agent-access-broker/pull/171))
 
+- **One or more Brokers can share a managed deployment.** Route only to
+  the ready owner. Standbys take over automatically on release or expiry.
+  Brokers preload [request snapshots](docs/availability.md#request-snapshots)
+  for local and Microsoft Entra accounts, including application-issued
+  agent tokens. Eligible Git, native API, MCP and OpenAPI requests can
+  continue through a brief database interruption while group evidence
+  and credentials remain valid. Token and credential usage times
+  for these requests are approximate. Configure background refresh checks
+  with `[postgresql].request_snapshot_poll_interval` (default `5s`) and tune the
+  ordinary PostgreSQL data pool with `[postgresql].max_data_connections`
+  (default `8`, range `1`–`64`). Per-domain snapshot revision counters enable
+  incremental owner reloads, and a partial active-token index accelerates
+  active-token scans on `main.broker_tokens`.
+  Reconcile uncertain writes before retrying. See
+  [availability and recovery](docs/availability.md).
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
+
 - **Jira worklogs.** Grant `worklog.list` for time entries and `worklog.view`
   for individual entries and notes. With both grants, request the first page
   alongside an issue using `includeWorklogs` or `--include-worklogs`.
@@ -374,6 +391,7 @@ All notable changes to this project are documented in this file.
   personal connections. Jira controls access to other authors' entries.
   See [worklog permissions and paging](docs/providers-jira.md#issue-worklogs).
   ([#168](https://github.com/kcosr/agent-access-broker/pull/168))
+
 - **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
   to pick users and security groups in the portal, verify identities before binding,
   and preview group members. The portal flags disabled users before linking and
@@ -1133,6 +1151,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The portal waits for import settings before showing the new service form.
+  Opening the dialog while the catalog loads can no longer erase the service
+  ID when the portal learns which import types are available.
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
+
 - When the [identity store is unavailable](docs/http-api.md#broker-token-and-browser-session-availability),
   the Broker returns 503 and preserves the browser session cookie. HTTP MCP
   and gateway clients can also reuse valid credentials after recovery.
@@ -1166,10 +1189,6 @@ All notable changes to this project are documented in this file.
 - Broker uses `serde_json` 1.0.157, which addresses RUSTSEC-2026-0649 and
   RUSTSEC-2026-0650.
   ([#147](https://github.com/kcosr/agent-access-broker/pull/147))
-
-- Concurrent managed-store initializers wait for a transient SQLite WAL lock
-  instead of failing during startup.
-  ([#134](https://github.com/kcosr/agent-access-broker/pull/134))
 
 - **A Broker secret pasted as a principal, group or token ID is no longer
   audited or echoed.** Management routes refuse a principal or group ID from

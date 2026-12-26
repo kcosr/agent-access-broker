@@ -4503,7 +4503,7 @@ impl ConfluenceProvider {
                     ConfluenceBackendError::Credential(error)
                     | ConfluenceBackendError::Unroutable(error),
                 ) if successes.is_empty() => {
-                    return Err(error);
+                    return Err(agent_access_atlassian::first_write_access_failure(error));
                 }
                 Err(error) => {
                     if let ConfluenceBackendError::RateLimited(retry_after) = &error {
@@ -4914,7 +4914,7 @@ impl ConfluenceProvider {
                     ConfluenceBackendError::Credential(error)
                     | ConfluenceBackendError::Unroutable(error),
                 ) if successes.is_empty() => {
-                    return Err(error);
+                    return Err(agent_access_atlassian::first_write_access_failure(error));
                 }
                 Err(error) => {
                     if let ConfluenceBackendError::RateLimited(retry_after) = &error {
@@ -6544,7 +6544,7 @@ impl ConfluenceProvider {
                     ConfluenceBackendError::Credential(error)
                     | ConfluenceBackendError::Unroutable(error),
                 ) if successes.is_empty() => {
-                    return Err(error);
+                    return Err(agent_access_atlassian::first_write_access_failure(error));
                 }
                 Err(error) => {
                     if let ConfluenceBackendError::RateLimited(retry_after) = &error {
@@ -6962,7 +6962,7 @@ impl ConfluenceProvider {
                     ConfluenceBackendError::Credential(error)
                     | ConfluenceBackendError::Unroutable(error),
                 ) if successes.is_empty() => {
-                    return Err(error);
+                    return Err(agent_access_atlassian::first_write_access_failure(error));
                 }
                 Err(error) => {
                     if let ConfluenceBackendError::RateLimited(retry_after) = &error {
@@ -12235,6 +12235,11 @@ impl ConfluenceWrite {
         map: impl FnOnce(ConfluenceBackendError) -> ProviderError,
     ) -> ProviderError {
         let receipt = match &error {
+            ConfluenceBackendError::Credential(error)
+                if agent_access_atlassian::is_transfer_refusal(error) =>
+            {
+                Some(MutationReceipt::not_applied())
+            }
             ConfluenceBackendError::NotSent { .. } => Some(MutationReceipt::not_applied()),
             ConfluenceBackendError::NoResponse { .. }
             | ConfluenceBackendError::Redirected

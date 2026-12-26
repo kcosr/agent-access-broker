@@ -186,8 +186,8 @@ async fn spec_document_response(
         );
     }
     let failure_request_id = context.request_id.clone();
-    let (context, access, catalog) = match tokio::task::spawn_blocking(move || {
-        let catalog = render_catalog(&context, &access);
+    let (context, access, catalog) = match crate::state::spawn_with_permit(async move {
+        let catalog = render_catalog(&context, &access).await;
         (context, access, catalog)
     })
     .await
@@ -386,12 +386,18 @@ async fn spec_access(
             "visibility must be caller or all",
         )));
     }
-    let managed = effective_management_authority(&context.snapshot, &context.identity)
-        .await
-        .ok();
+    // An agent token can never obtain management visibility. This applies
+    // even if its principal is also an administrator.
+    let class = token_class(context);
+    let managed = if class == Some(BrokerTokenClass::AgentInvoke) {
+        None
+    } else {
+        effective_management_authority(&context.snapshot, &context.identity)
+            .await
+            .ok()
+    };
     let enabled = context.snapshot.runtime.config().management.enabled;
     let config = &context.snapshot.runtime.config().management;
-    let class = token_class(context);
     let browser = context.browser_session.is_some();
     let classless_admin = class.is_none()
         && config.allow_classless_admin_identities
@@ -448,7 +454,7 @@ async fn spec_access(
     })
 }
 
-fn render_catalog(context: &SpecContext, access: &SpecAccess) -> ApiCatalog {
+async fn render_catalog(context: &SpecContext, access: &SpecAccess) -> ApiCatalog {
     let mut catalog = empty_catalog(
         serde_json::to_value(context.identity.summary()).expect("identity serializes"),
     );
@@ -459,6 +465,7 @@ fn render_catalog(context: &SpecContext, access: &SpecAccess) -> ApiCatalog {
             .snapshot
             .runtime
             .api_services_for_identity(&context.identity, execution_context)
+            .await
     } else {
         Vec::new()
     };

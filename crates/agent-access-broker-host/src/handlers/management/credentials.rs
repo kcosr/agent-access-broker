@@ -235,9 +235,9 @@ pub(super) async fn credential_owner_identity(
     if context.snapshot.runtime.managed_store().is_some() {
         let principal_for_store = principal.to_string();
         let owner =
-            match management_store_call(context, move |store| {
-                let record = store.principal(&principal_for_store)?;
-                let policy_groups = store.policy_groups(&principal_for_store)?;
+            match management_store_call(context, move |store| async move {
+                let record = store.principal(&principal_for_store).await?;
+                let policy_groups = store.policy_groups(&principal_for_store).await?;
                 Ok((record, policy_groups))
             })
             .await
@@ -363,13 +363,15 @@ async fn admit(
             let principal = request.principal.clone();
             let connection = request.connection.clone();
             let right = operation.classless_right();
-            if let Err(error) = management_store_call(context, move |store| {
-                store.require_credential_right(
-                    &principal,
-                    right,
-                    &connection,
-                    CONNECTION_CREDENTIAL_NAME,
-                )
+            if let Err(error) = management_store_call(context, move |store| async move {
+                store
+                    .require_credential_right(
+                        &principal,
+                        right,
+                        &connection,
+                        CONNECTION_CREDENTIAL_NAME,
+                    )
+                    .await
             })
             .await
             {
@@ -396,9 +398,10 @@ pub(super) async fn get_connection_credential(
     let principal = request.principal.clone();
     let connection = request.connection.clone();
     let accepted = admitted.profile_names();
-    match management_store_call(&context, move |store| {
-        let credential =
-            store.credential_by_tuple(&principal, &connection, CONNECTION_CREDENTIAL_NAME)?;
+    match management_store_call(&context, move |store| async move {
+        let credential = store
+            .credential_by_tuple(&principal, &connection, CONNECTION_CREDENTIAL_NAME)
+            .await?;
         // A row of a profile the owner's list does not accept is retained,
         // not this connection's token.
         if !accepted.contains(&credential.profile) {
@@ -528,22 +531,29 @@ pub(super) async fn put_connection_credential(
     let result = match contract {
         Some(contract) => {
             // The imported snapshot and publication fence stay owned until the
-            // blocking write finishes, even if this response waiter is canceled.
+            // write finishes, even if this response waiter is canceled.
             // Store validation also checks the prepared import definition and
             // revisions in its transaction.
             state
                 .reloadable
-                .token_store_call_from_snapshot(context.snapshot.clone(), move |runtime| {
-                    let store = runtime.managed_store().ok_or_else(|| {
-                        ManagedStoreError::Unavailable("managed store is unavailable".into())
-                    })?;
-                    store.upsert_imported_user_credential(&key_ring, write, purpose, &contract)
-                })
+                .token_store_call_from_snapshot(
+                    context.snapshot.clone(),
+                    move |runtime| async move {
+                        let store = runtime.managed_store().ok_or_else(|| {
+                            ManagedStoreError::Unavailable("managed store is unavailable".into())
+                        })?;
+                        store
+                            .upsert_imported_user_credential(&key_ring, write, purpose, &contract)
+                            .await
+                    },
+                )
                 .await
         }
         None => {
-            management_store_call(&context, move |store| {
-                store.upsert_user_credential(&key_ring, write, purpose)
+            management_store_call(&context, move |store| async move {
+                store
+                    .upsert_user_credential(&key_ring, write, purpose)
+                    .await
             })
             .await
         }
@@ -757,16 +767,18 @@ pub(super) async fn verify_connection_credential(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    let candidate = match management_store_call(&context, move |store| {
-        store.resolve_user_credential_for_verification_with_imported_contract(
-            &key_ring,
-            &principal,
-            &connection,
-            CONNECTION_CREDENTIAL_NAME,
-            &profiles,
-            purpose,
-            imported_requirement.as_ref(),
-        )
+    let candidate = match management_store_call(&context, move |store| async move {
+        store
+            .resolve_user_credential_for_verification_with_imported_contract(
+                &key_ring,
+                &principal,
+                &connection,
+                CONNECTION_CREDENTIAL_NAME,
+                &profiles,
+                purpose,
+                imported_requirement.as_ref(),
+            )
+            .await
     })
     .await
     {
@@ -850,12 +862,14 @@ pub(super) async fn verify_connection_credential(
                 let failure_target = candidate.target.clone();
                 let provider_reason_code = error.reason_code().as_str();
                 let error_code = error.reason_code().as_str().to_string();
-                match management_store_call(&context, move |store| {
-                    store.mark_user_credential_verification_failed_if_current(
-                        &failure_target,
-                        &error_code,
-                        purpose,
-                    )
+                match management_store_call(&context, move |store| async move {
+                    store
+                        .mark_user_credential_verification_failed_if_current(
+                            &failure_target,
+                            &error_code,
+                            purpose,
+                        )
+                        .await
                 })
                 .await
                 {
@@ -899,12 +913,14 @@ pub(super) async fn verify_connection_credential(
         "local_verified"
     };
     let verification_target = candidate.target;
-    match management_store_call(&context, move |store| {
-        store.mark_user_credential_verified_if_current(
-            &verification_target,
-            verification_status,
-            purpose,
-        )
+    match management_store_call(&context, move |store| async move {
+        store
+            .mark_user_credential_verified_if_current(
+                &verification_target,
+                verification_status,
+                purpose,
+            )
+            .await
     })
     .await
     {
@@ -938,8 +954,10 @@ pub(super) async fn delete_connection_credential(
     let principal = request.principal.clone();
     let connection = request.connection.clone();
     let profiles = admitted.profile_names();
-    match management_store_call(&context, move |store| {
-        store.delete_connection_credential(&principal, &connection, &profiles, purpose)
+    match management_store_call(&context, move |store| async move {
+        store
+            .delete_connection_credential(&principal, &connection, &profiles, purpose)
+            .await
     })
     .await
     {

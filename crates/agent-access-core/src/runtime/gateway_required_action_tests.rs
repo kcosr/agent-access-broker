@@ -16,7 +16,7 @@ fn grant(actions: &[&str], resources: &[&str], mode: &str, priority: i32) -> Pol
     }
 }
 
-fn fixture(grants: Vec<PolicyGrantConfig>) -> (BrokerRuntime, TempDir, IdentityContext) {
+async fn fixture(grants: Vec<PolicyGrantConfig>) -> (BrokerRuntime, TempDir, IdentityContext) {
     let directory = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -42,7 +42,7 @@ fn fixture(grants: Vec<PolicyGrantConfig>) -> (BrokerRuntime, TempDir, IdentityC
     config.audit = Some(jsonl_audit_config(
         directory.path().join("audit.jsonl").display().to_string(),
     ));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "agent-one".into(),
         None,
@@ -95,7 +95,7 @@ async fn gateway_required_actions_combine_independent_grants_on_one_target() {
                 grant(&[PUSH], &["repository-sip-tool"], "service", 0),
             ]
         };
-        let (runtime, _directory, identity) = fixture(grants);
+        let (runtime, _directory, identity) = fixture(grants).await;
         let plan = runtime
             .plan_gateway_operation(
                 operation(identity.clone(), "both"),
@@ -168,7 +168,8 @@ async fn gateway_required_action_winners_never_fall_back_to_a_compatible_mode() 
                 grant(&[PUSH], &["repository-all"], primary, 0),
                 losing,
                 winning,
-            ]);
+            ])
+            .await;
             // The conflicting winner must not trigger an unrelated provisioning
             // error, even if that mode is no longer configured locally.
             let credentials = Arc::make_mut(&mut runtime.effective_credentials);
@@ -221,7 +222,7 @@ async fn gateway_required_action_winners_never_fall_back_to_a_compatible_mode() 
 #[tokio::test]
 async fn gateway_required_action_obeys_token_ceilings_and_follow_grants() {
     let (runtime, _directory, _) =
-        fixture(vec![grant(&[PUSH, TAG], &["repository-all"], "service", 0)]);
+        fixture(vec![grant(&[PUSH, TAG], &["repository-all"], "service", 0)]).await;
     for (actions, expected) in [
         (Some(vec![PUSH]), false),
         (Some(vec![TAG]), false),
@@ -265,7 +266,7 @@ async fn gateway_complete_refusal_checks_supplement_before_local_error_without_c
     for allowed in [false, true] {
         let actions = if allowed { vec![PUSH, TAG] } else { vec![PUSH] };
         let (runtime, directory, identity) =
-            fixture(vec![grant(&actions, &["repository-all"], "service", 0)]);
+            fixture(vec![grant(&actions, &["repository-all"], "service", 0)]).await;
         fs::remove_file(directory.path().join("token")).unwrap();
         let response = runtime
             .reject_gateway_operation_without_credential(
@@ -307,7 +308,7 @@ async fn gateway_complete_refusal_checks_supplement_before_local_error_without_c
 #[tokio::test]
 async fn gateway_required_action_contract_rejects_invalid_requests() {
     let (runtime, _directory, identity) =
-        fixture(vec![grant(&[PUSH, TAG], &["repository-all"], "service", 0)]);
+        fixture(vec![grant(&[PUSH, TAG], &["repository-all"], "service", 0)]).await;
     for required in [
         vec![GatewayRequiredAction::new("repo.fetch")],
         vec![GatewayRequiredAction::new("foreign.repo.tag.create")],
@@ -360,7 +361,7 @@ async fn gateway_required_action_contract_rejects_invalid_requests() {
 #[tokio::test]
 async fn gateway_required_action_audit_survives_started_terminal_and_policy_publication() {
     let grants = vec![grant(&[PUSH, TAG], &["repository-all"], "service", 0)];
-    let (runtime, directory, identity) = fixture(grants);
+    let (runtime, directory, identity) = fixture(grants).await;
     let mut admitted = (*runtime.policy_snapshot()).clone();
     admitted.generation = 17;
     runtime.policy_snapshot.store(Arc::new(admitted));
@@ -439,10 +440,10 @@ impl GatewayVerificationProbe for WriteProbe {
         panic!("write-classified verification must be refused before upstream work")
     }
 }
-#[test]
-fn gateway_supplemental_verification_probe_is_rejected_by_existing_read_only_guard() {
+#[tokio::test]
+async fn gateway_supplemental_verification_probe_is_rejected_by_existing_read_only_guard() {
     let (mut runtime, _directory, identity) =
-        fixture(vec![grant(&[PUSH, TAG], &["repository-all"], "service", 0)]);
+        fixture(vec![grant(&[PUSH, TAG], &["repository-all"], "service", 0)]).await;
     Arc::make_mut(&mut runtime.gateways).insert(SERVICE.into(), Arc::new(SupplementalProbe));
     let error = runtime
         .preflight_execution_credential_verification(
@@ -465,7 +466,8 @@ async fn gateway_required_action_preserves_ambiguity_and_required_audit_failure(
         grant(&[PUSH], &["repository-all"], "service", 0),
         grant(&[TAG], &["repository-all"], "service", 0),
         grant(&[TAG], &["repository-all"], "per_user", 10),
-    ]);
+    ])
+    .await;
     // Publication validation ordinarily rejects this ambiguity; keep the
     // runtime winner check fail-closed if it nevertheless encounters that band.
     let mut ambiguous = (*runtime.config).clone();
@@ -488,7 +490,7 @@ async fn gateway_required_action_preserves_ambiguity_and_required_audit_failure(
     );
 
     let (runtime, directory, identity) =
-        fixture(vec![grant(&[PUSH], &["repository-all"], "service", 0)]);
+        fixture(vec![grant(&[PUSH], &["repository-all"], "service", 0)]).await;
     // Refusal accounting still depends on the required audit owner. An unusable
     // sink must win over a missing supplement and a retained protocol refusal.
     fs::create_dir(directory.path().join("audit.jsonl")).unwrap();

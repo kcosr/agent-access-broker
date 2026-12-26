@@ -13,22 +13,22 @@ fn directory() -> TempDir {
     directory
 }
 
-fn load_error(config: BrokerConfig) -> String {
-    match BrokerRuntime::new(config) {
+async fn load_error(config: BrokerConfig) -> String {
+    match BrokerRuntime::new(config).await {
         Ok(_) => panic!("a credential with the access-key prefix was loaded"),
         Err(error) => format!("{error} {error:?}"),
     }
 }
 
-#[test]
-fn trusted_caller_credentials_cannot_use_the_access_key_prefix_on_either_transport() {
+#[tokio::test]
+async fn trusted_caller_credentials_cannot_use_the_access_key_prefix_on_either_transport() {
     for value in [ACCESS_KEY, MALFORMED_ACCESS_KEY] {
         for transport in [
             TrustedCallerCredentialTransport::AuthorizationUser,
             TrustedCallerCredentialTransport::CallerAuthorization,
         ] {
             let directory = directory();
-            let mut config = managed_policy_fake_config(&directory.path().join("managed.sqlite"));
+            let mut config = managed_policy_fake_config().await;
             config.identity.mode = "required".into();
             let path = directory.path().join("caller.token");
             fs::write(&path, value).unwrap();
@@ -47,20 +47,20 @@ fn trusted_caller_credentials_cannot_use_the_access_key_prefix_on_either_transpo
                     allow_identity_token_resolution: false,
                 },
             );
-            let error = load_error(config);
+            let error = load_error(config).await;
             assert!(error.contains("reserved"), "{error}");
             assert!(!error.contains(value), "{error}");
         }
     }
 }
 
-#[test]
-fn static_principal_tokens_cannot_use_the_access_key_prefix() {
+#[tokio::test]
+async fn static_principal_tokens_cannot_use_the_access_key_prefix() {
     for value in [ACCESS_KEY, MALFORMED_ACCESS_KEY] {
         let token_path = write_temp_secret(value);
         let mut config = base_fake_config();
         config.identity = static_identity_config("required", &token_path, "agent-one", Vec::new());
-        let error = load_error(config);
+        let error = load_error(config).await;
         assert!(
             error.contains("must not use the reserved access-key prefix"),
             "{error}"
@@ -69,11 +69,11 @@ fn static_principal_tokens_cannot_use_the_access_key_prefix() {
     }
 }
 
-#[test]
-fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_holder() {
-    let build = |allow_access_key_resolution: bool, allow_identity_token_resolution: bool| {
+#[tokio::test]
+async fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_holder() {
+    let build = async |allow_access_key_resolution: bool, allow_identity_token_resolution: bool| {
         let directory = directory();
-        let mut config = managed_policy_fake_config(&directory.path().join("managed.sqlite"));
+        let mut config = managed_policy_fake_config().await;
         config.identity.mode = "required".into();
         let hash_key = directory.path().join("hash.key");
         fs::write(
@@ -135,11 +135,11 @@ fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_
                 },
             );
         }
-        (BrokerRuntime::new(config).unwrap(), directory)
+        (BrokerRuntime::new(config).await.unwrap(), directory)
     };
-    let (with, _with_directory) = build(true, false);
-    let (without, _without_directory) = build(false, false);
-    let (identity_only, _identity_directory) = build(false, true);
+    let (with, _with_directory) = build(true, false).await;
+    let (without, _without_directory) = build(false, false).await;
+    let (identity_only, _identity_directory) = build(false, true).await;
     // Granting or withdrawing the capability changes the caller's contract,
     // which advances the caller security epoch at publication.
     assert_ne!(
@@ -294,10 +294,10 @@ fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_
     }
 }
 
-#[test]
-fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() {
+#[tokio::test]
+async fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() {
     let directory = directory();
-    let mut config = managed_policy_fake_config(&directory.path().join("managed.sqlite"));
+    let mut config = managed_policy_fake_config().await;
     config.identity.mode = "required".into();
     let hash_key = directory.path().join("hash.key");
     fs::write(
@@ -343,7 +343,7 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
     };
 
     // A robot may hold `web-search` and has a key of it; a group allows it.
-    let running = BrokerRuntime::new(config.clone()).unwrap();
+    let running = BrokerRuntime::new(config.clone()).await.unwrap();
     let store = running.managed_store().unwrap().clone();
     let contexts = crate::ConfiguredExecutionContexts::from_config(None).unwrap();
     store
@@ -361,6 +361,7 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
             },
             &contexts,
         )
+        .await
         .unwrap();
     let setting = crate::PrincipalAccessKeyTypes::new(vec!["web-search".into()], vec![]).unwrap();
     store
@@ -378,6 +379,7 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
             }),
             &contexts,
         )
+        .await
         .unwrap();
     store
         .create_group_with_access(
@@ -395,6 +397,7 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
             }),
             &contexts,
         )
+        .await
         .unwrap();
     let issued = store
         .mint_administrator_access_key(
@@ -408,9 +411,16 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .unwrap();
-    assert!(running.resolve_access_key(&issued.key).unwrap().is_active());
+    assert!(
+        running
+            .resolve_access_key(&issued.key)
+            .await
+            .unwrap()
+            .is_active()
+    );
 
     // A reload and a startup with the type removed are both refused, by the
     // configuration, in words that say what stands in the way and what to
@@ -420,27 +430,30 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
         it. Take it out of those settings, or keep its table, then reload or start again: see \
         \"Retire an access key type\" in the administrator guide";
     assert_eq!(
-        refusal(BrokerRuntime::new_for_reload(
-            without("web-search"),
-            &running
-        )),
+        refusal(BrokerRuntime::reload_for_test(without("web-search"), &running).await),
         [expected]
     );
     // The running generation is untouched by the refused reload.
-    assert!(running.resolve_access_key(&issued.key).unwrap().is_active());
+    assert!(
+        running
+            .resolve_access_key(&issued.key)
+            .await
+            .unwrap()
+            .is_active()
+    );
     drop(store);
     drop(running);
     assert_eq!(
-        refusal(BrokerRuntime::new(without("web-search"))),
+        refusal(BrokerRuntime::new(without("web-search")).await),
         [expected]
     );
     // A type nobody's setting names goes without a word.
-    BrokerRuntime::new(without("inference")).unwrap();
+    BrokerRuntime::new(without("inference")).await.unwrap();
 
     // With the settings cleared the type retires at startup and at reload.
     // The key that carried only that type stays, holds nothing, and holds
     // the type again once the type and the setting are back.
-    let running = BrokerRuntime::new(config.clone()).unwrap();
+    let running = BrokerRuntime::new(config.clone()).await.unwrap();
     let store = running.managed_store().unwrap().clone();
     let cleared = crate::PrincipalAccessKeyTypes::new(vec![], vec![]).unwrap();
     store
@@ -458,6 +471,7 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
             }),
             &contexts,
         )
+        .await
         .unwrap();
     store
         .patch_group_with_access(
@@ -476,24 +490,35 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
             }),
             &contexts,
         )
+        .await
         .unwrap();
-    let retired = BrokerRuntime::new_for_reload(without("web-search"), &running).unwrap();
-    assert!(!retired.resolve_access_key(&issued.key).unwrap().is_active());
+    let retired = BrokerRuntime::reload_for_test(without("web-search"), &running)
+        .await
+        .unwrap();
+    assert!(
+        !retired
+            .resolve_access_key(&issued.key)
+            .await
+            .unwrap()
+            .is_active()
+    );
     drop(retired);
     drop(store);
     drop(running);
-    let restarted = BrokerRuntime::new(without("web-search")).unwrap();
+    let restarted = BrokerRuntime::new(without("web-search")).await.unwrap();
     assert!(
         !restarted
             .resolve_access_key(&issued.key)
+            .await
             .unwrap()
             .is_active()
     );
     drop(restarted);
-    let restored = BrokerRuntime::new(config).unwrap();
+    let restored = BrokerRuntime::new(config).await.unwrap();
     assert!(
         !restored
             .resolve_access_key(&issued.key)
+            .await
             .unwrap()
             .is_active()
     );
@@ -514,10 +539,12 @@ fn startup_and_reload_refuse_to_drop_an_access_key_type_a_saved_setting_names() 
             }),
             &contexts,
         )
+        .await
         .unwrap();
     assert!(
         restored
             .resolve_access_key(&issued.key)
+            .await
             .unwrap()
             .is_active()
     );

@@ -277,7 +277,7 @@ impl MicrosoftOidcRuntimeConfig {
         self.membership_renewal && !self.directory_enabled
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn enable_directory_fixture(&mut self) {
         self.directory_enabled = true;
     }
@@ -834,6 +834,8 @@ impl MicrosoftOidcHttpClient {
             .apply(reqwest::Client::builder())
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
+            // Every retry needs a new authority check, including HTTP/2.
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))
             .no_proxy()

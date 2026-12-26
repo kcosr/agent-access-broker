@@ -1,3 +1,7 @@
+#[path = "support/postgresql.rs"]
+mod postgresql;
+use postgresql::{Database, connection, store};
+
 use agent_access_broker::{build_identity, composition};
 use agent_access_broker_host::BrokerApplication;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -32,8 +36,10 @@ fn serve_locks_reject_second_process_by_shared_state_domain_and_validate_is_offl
     let _guard = state_lock_test_guard();
     let temp = TempDir::new().unwrap();
     private_dir(temp.path());
-    let first = BrokerConfigPaths::new(temp.path(), "first", true, true);
+    let db = Database::new_blocking();
+    let first = BrokerConfigPaths::new(temp.path(), "first", Some(&db), true);
     write_config(&first);
+    first.initialize();
     let first_process = BrokerProcess::start(&first.config_path);
 
     let validate = Command::new(broker_bin())
@@ -63,16 +69,7 @@ fn serve_locks_reject_second_process_by_shared_state_domain_and_validate_is_offl
         "config validate stdout must not be trace JSON"
     );
 
-    let shared_store = BrokerConfigPaths::new(temp.path(), "shared-store", true, true)
-        .with_managed_store_path(first.managed_store_path.clone().unwrap());
-    write_config(&shared_store);
-    let stderr = run_expect_startup_failure(&shared_store.config_path);
-    assert!(
-        stderr.contains("managed_store state lock is held"),
-        "stderr did not identify managed_store lock: {stderr}"
-    );
-
-    let shared_audit = BrokerConfigPaths::new(temp.path(), "shared-audit", false, true)
+    let shared_audit = BrokerConfigPaths::new(temp.path(), "shared-audit", None, true)
         .with_audit_path(first.audit_path.clone().unwrap());
     write_config(&shared_audit);
     let stderr = run_expect_startup_failure(&shared_audit.config_path);
@@ -93,7 +90,7 @@ fn serve_locks_reject_second_process_by_shared_state_domain_and_validate_is_offl
         "stderr did not show the holder's assembly identity: {stderr}"
     );
 
-    let shared_spool = BrokerConfigPaths::new(temp.path(), "shared-spool", false, true)
+    let shared_spool = BrokerConfigPaths::new(temp.path(), "shared-spool", None, true)
         .with_spool_dir(first.spool_dir.clone());
     write_config(&shared_spool);
     // Failing without a broker_listening event, the conflicting broker
@@ -117,7 +114,7 @@ fn audit_verify_needs_a_stopped_broker_and_a_sqlite_audit_database() {
         .join("audit-verify")
         .join("audit")
         .join("audit.sqlite");
-    let paths = BrokerConfigPaths::new(temp.path(), "audit-verify", false, true)
+    let paths = BrokerConfigPaths::new(temp.path(), "audit-verify", None, true)
         .with_audit_path(database.clone());
     write_config(&paths);
     let verify = |config_path: &Path| {
@@ -170,7 +167,7 @@ fn audit_verify_needs_a_stopped_broker_and_a_sqlite_audit_database() {
         ("audit-verify-jsonl", true),
         ("audit-verify-disabled", false),
     ] {
-        let paths = BrokerConfigPaths::new(temp.path(), name, false, audit);
+        let paths = BrokerConfigPaths::new(temp.path(), name, None, audit);
         write_config(&paths);
         let usage = verify(&paths.config_path);
         assert_eq!(usage.status.code(), Some(2), "{name}");
@@ -187,8 +184,10 @@ fn serve_emits_json_startup_events_and_invalid_filter_warning() {
     let _guard = state_lock_test_guard();
     let temp = TempDir::new().unwrap();
     private_dir(temp.path());
-    let paths = BrokerConfigPaths::new(temp.path(), "startup-json", true, true);
+    let db = Database::new_blocking();
+    let paths = BrokerConfigPaths::new(temp.path(), "startup-json", Some(&db), true);
     write_config(&paths);
+    paths.initialize();
 
     let process = BrokerProcess::start_with_env(
         &paths.config_path,
@@ -289,12 +288,12 @@ fn inherited_warning_only_filter_child() {
     assert_eq!(std::env::var("RUST_LOG").as_deref(), Ok("warn"));
     let temp = TempDir::new().unwrap();
     private_dir(temp.path());
-    let first = BrokerConfigPaths::new(temp.path(), "inherited-filter", false, true);
+    let first = BrokerConfigPaths::new(temp.path(), "inherited-filter", None, true);
     write_config(&first);
     let process = BrokerProcess::start(&first.config_path);
     assert_ne!(process.addr().port(), 0);
     // A conflicting broker is still seen failing before it binds.
-    let shared_audit = BrokerConfigPaths::new(temp.path(), "inherited-filter-audit", false, true)
+    let shared_audit = BrokerConfigPaths::new(temp.path(), "inherited-filter-audit", None, true)
         .with_audit_path(first.audit_path.clone().unwrap());
     write_config(&shared_audit);
     let stderr = run_expect_startup_failure(&shared_audit.config_path);
@@ -309,10 +308,14 @@ fn serve_allows_disjoint_state_sets() {
     let _guard = state_lock_test_guard();
     let temp = TempDir::new().unwrap();
     private_dir(temp.path());
-    let first = BrokerConfigPaths::new(temp.path(), "disjoint-a", true, true);
-    let second = BrokerConfigPaths::new(temp.path(), "disjoint-b", true, true);
+    let a = Database::new_blocking();
+    let b = Database::new_blocking();
+    let first = BrokerConfigPaths::new(temp.path(), "disjoint-a", Some(&a), true);
+    let second = BrokerConfigPaths::new(temp.path(), "disjoint-b", Some(&b), true);
     write_config(&first);
     write_config(&second);
+    first.initialize();
+    second.initialize();
 
     let first_process = BrokerProcess::start(&first.config_path);
     let second_process = BrokerProcess::start(&second.config_path);
@@ -321,26 +324,177 @@ fn serve_allows_disjoint_state_sets() {
     drop(first_process);
 }
 
+#[cfg(unix)]
+#[test]
+fn managed_peers_share_postgresql_and_handoff_without_touching_local_locks() {
+    let _guard = state_lock_test_guard();
+    let temp = TempDir::new().unwrap();
+    private_dir(temp.path());
+    let db = Database::new_blocking();
+    let a = BrokerConfigPaths::new(temp.path(), "primary", Some(&db), true);
+    let b = BrokerConfigPaths::new(temp.path(), "standby", Some(&db), true);
+    write_config(&a);
+    write_config(&b);
+    a.initialize();
+    let mut first = BrokerProcess::start(&a.config_path);
+    first.wait_status("/v1/readyz", 200);
+    let mut second = BrokerProcess::start(&b.config_path);
+    second.wait_status("/v1/healthz", 200);
+    second.wait_status("/v1/readyz", 503);
+    first.wait_status("/v1/readyz", 200);
+    let blocked = store(&b.config_path, &["migrate"]);
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("stopped service"));
+    first.terminate();
+    second.wait_status("/v1/readyz", 200);
+    second.terminate();
+    let allowed = store(&b.config_path, &["migrate"]);
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn admission_and_retirement_require_exact_builds_and_a_separate_owner_signal() {
+    use agent_access_core::postgresql::{
+        deployment::{DeploymentApproval, LocalDeployment, ReleaseApproval},
+        driver::Driver,
+        ownership::TestOwner,
+    };
+
+    let _guard = state_lock_test_guard();
+    let temp = TempDir::new().unwrap();
+    private_dir(temp.path());
+    let db = Database::new_blocking();
+    let files = BrokerConfigPaths::new(temp.path(), "releases", Some(&db), true);
+    write_config(&files);
+    let name = |file: &str| temp.path().join(file).to_str().unwrap().to_owned();
+    let old_report = name("original.json");
+    let staged = name("candidate.json");
+    let admit = name("admit.json");
+    let current = name("mixed.json");
+    let retire = name("retire.json");
+    // The test executable and the distribution executable link the same
+    // composition with distinct measured image hashes. Both use real code.
+    let original = BrokerApplication::new(composition().unwrap(), build_identity()).unwrap();
+    let old = |args: &[&str]| {
+        original
+            .run_from(
+                [
+                    "broker",
+                    "--config",
+                    files.config_path.to_str().unwrap(),
+                    "store",
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )
+            .code()
+    };
+    let new = |args: &[&str], expected: i32| {
+        let output = store(&files.config_path, args);
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    assert_eq!(old(&["init"]), 0);
+    assert_eq!(old(&["verify", "--report", &old_report]), 0);
+    let previous: Value = serde_json::from_slice(&fs::read(old_report).unwrap()).unwrap();
+    let prior: LocalDeployment = serde_json::from_value(previous["candidate"].clone()).unwrap();
+    new(&["verify"], 1);
+    new(&["verify", "--candidate", "--report", &staged], 0);
+    new(
+        &[
+            "plan-release",
+            "--expected-approval",
+            &staged,
+            "--action",
+            "admit-bidirectional-patch-v1",
+            "--output",
+            &admit,
+        ],
+        0,
+    );
+    let request: ReleaseApproval = serde_json::from_slice(&fs::read(&admit).unwrap()).unwrap();
+    let id = prior.deployment_id;
+    let driver = Driver::new(db.config());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mixed = runtime.block_on(async {
+        let owner = TestOwner::start(driver.clone(), prior).await.unwrap();
+        let target = owner.term().apply_release(&driver, &request).await.unwrap();
+        assert!(owner.term().apply_release(&driver, &request).await.is_err());
+        owner.shutdown().await.unwrap();
+        target
+    });
+    assert_eq!(mixed.allowed_builds.len(), 2);
+    assert_eq!(old(&["verify"]), 0);
+    new(&["verify", "--report", &current], 0);
+    new(
+        &[
+            "plan-release",
+            "--expected-approval",
+            &current,
+            "--action",
+            "retire-other-build",
+            "--output",
+            &retire,
+        ],
+        0,
+    );
+    let retiring: ReleaseApproval = serde_json::from_slice(&fs::read(&retire).unwrap()).unwrap();
+    let wanted = retiring.target(&request.candidate).unwrap();
+    let mut owner =
+        BrokerProcess::start_with_options(&files.config_path, &[], Some(Path::new(&retire)));
+    owner.wait_status("/v1/readyz", 200);
+    let inspect = || {
+        runtime
+            .block_on(DeploymentApproval::inspect(&driver, id))
+            .unwrap()
+    };
+    assert_eq!(
+        inspect(),
+        mixed,
+        "startup must ignore even a valid release request"
+    );
+    owner.signal("-USR2");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while inspect() != wanted {
+        assert!(Instant::now() < deadline, "owner did not apply retirement");
+        thread::sleep(Duration::from_millis(100));
+    }
+    owner.wait_status("/v1/readyz", 200);
+    owner.terminate();
+    assert_eq!(old(&["verify"]), 1);
+    new(&["verify"], 0);
+    assert_eq!(inspect().allowed_builds, [request.candidate.build]);
+}
+
 #[test]
 fn serve_auto_creates_state_directories_before_locking() {
     let _guard = state_lock_test_guard();
     let temp = TempDir::new().unwrap();
     private_dir(temp.path());
-    let paths = BrokerConfigPaths::new(temp.path(), "fresh", true, true);
+    let db = Database::new_blocking();
+    let paths = BrokerConfigPaths::new(temp.path(), "fresh", Some(&db), true);
     write_config(&paths);
+    paths.initialize();
 
     let process = BrokerProcess::start(&paths.config_path);
 
-    let managed_store = paths.managed_store_path.as_ref().unwrap();
     let audit = paths.audit_path.as_ref().unwrap();
-    assert!(managed_store.parent().unwrap().is_dir());
+    assert!(!paths.config_path.parent().unwrap().join("managed").exists());
     assert!(audit.parent().unwrap().is_dir());
     assert!(paths.spool_dir.is_dir());
-    assert!(
-        managed_store
-            .with_file_name("managed.sqlite3.agent-access.lock")
-            .is_file()
-    );
     assert!(
         audit
             .with_file_name("audit.jsonl.agent-access.lock")
@@ -359,26 +513,30 @@ fn serve_auto_creates_state_directories_before_locking() {
 struct BrokerConfigPaths {
     config_path: PathBuf,
     service_token_path: PathBuf,
-    managed_store_path: Option<PathBuf>,
+    postgresql: Option<String>,
     audit_path: Option<PathBuf>,
     spool_dir: PathBuf,
 }
 
 impl BrokerConfigPaths {
-    fn new(root: &Path, name: &str, managed_store: bool, audit: bool) -> Self {
+    fn new(root: &Path, name: &str, database: Option<&Database>, audit: bool) -> Self {
         let base = root.join(name);
         Self {
             config_path: base.join("broker.toml"),
             service_token_path: base.join("service-token"),
-            managed_store_path: managed_store.then(|| base.join("managed").join("managed.sqlite3")),
+            postgresql: database.map(connection),
             audit_path: audit.then(|| base.join("audit").join("audit.jsonl")),
             spool_dir: base.join("spool"),
         }
     }
 
-    fn with_managed_store_path(mut self, path: PathBuf) -> Self {
-        self.managed_store_path = Some(path);
-        self
+    fn initialize(&self) {
+        let result = store(&self.config_path, &["init"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     fn with_audit_path(mut self, path: PathBuf) -> Self {
@@ -410,7 +568,18 @@ impl BrokerProcess {
     /// event has been written by then. Binding port 0 leaves no window in
     /// which another process could take a port chosen in advance.
     fn start_with_env(config_path: &Path, envs: &[(&str, &str)]) -> Self {
+        Self::start_with_options(config_path, envs, None)
+    }
+
+    fn start_with_options(
+        config_path: &Path,
+        envs: &[(&str, &str)],
+        release: Option<&Path>,
+    ) -> Self {
         let mut command = broker_command(config_path);
+        if let Some(path) = release {
+            command.arg("--release-approval").arg(path);
+        }
         for (name, value) in envs {
             command.env(name, value);
         }
@@ -450,6 +619,65 @@ impl BrokerProcess {
 
     fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    #[cfg(unix)]
+    fn wait_status(&mut self, path: &str, expected: u16) {
+        use std::io::Write;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(self.child.as_mut().unwrap().try_wait().unwrap().is_none());
+            let mut socket =
+                TcpStream::connect_timeout(&self.addr, Duration::from_secs(2)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                socket,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(socket).read_line(&mut line).unwrap();
+            if line.starts_with(&format!("HTTP/1.1 {expected} ")) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{path} expected {expected}, received {line}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal(&mut self, signal: &str) {
+        let child = self.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(
+            Command::new("kill")
+                .arg(signal)
+                .arg(child.id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(unix)]
+    fn terminate(mut self) {
+        self.signal("-TERM");
+        let child = self.child.as_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "clean Broker handoff timed out");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let (output, stderr) = self.stop();
+        assert!(
+            output.status.success(),
+            "clean Broker shutdown failed: {stderr}"
+        );
     }
 
     /// Kills the process and returns its stdout and complete stderr.
@@ -620,17 +848,17 @@ fn write_config(paths: &BrokerConfigPaths) {
     private_dir(paths.config_path.parent().unwrap());
     fs::write(&paths.service_token_path, "service-token").unwrap();
     let managed_store = paths
-        .managed_store_path
+        .postgresql
         .as_ref()
-        .map(|path| {
+        .map(|connection| {
             let key_path = paths.config_path.with_extension("identity-key");
             fs::write(&key_path, URL_SAFE_NO_PAD.encode([19u8; 32])).unwrap();
             format!(
                 r#"
 [managed_store]
-type = "sqlite"
-path = "{path}"
-auto_migrate = true
+type = "postgresql"
+deployment_id = "4fbf3c13-7cef-4845-9478-3884fc9f9dbd"
+{connection}
 [credential_encryption]
 active_key = "fixture"
 [[credential_encryption.keys]]
@@ -638,7 +866,6 @@ id = "fixture"
 provider = "file"
 path = "{key_path}"
 "#,
-                path = path.display(),
                 key_path = key_path.display()
             )
         })

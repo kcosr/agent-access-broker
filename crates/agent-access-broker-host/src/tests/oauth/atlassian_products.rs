@@ -203,20 +203,25 @@ async fn products_fixture(atlassian: &MockServer, token_profile: bool) -> OAuthF
                 attributes: Default::default(),
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
-    fixture.grant_product("alice", "jira", &["issue.view", "comment.list"], "jira-eng");
-    fixture.grant_product(
-        "alice",
-        "confluence",
-        &["page.view", "search"],
-        "confluence-alice",
-    );
+    fixture
+        .grant_product("alice", "jira", &["issue.view", "comment.list"], "jira-eng")
+        .await;
+    fixture
+        .grant_product(
+            "alice",
+            "confluence",
+            &["page.view", "search"],
+            "confluence-alice",
+        )
+        .await;
     fixture
 }
 
 impl OAuthFixture {
-    fn grant_collection(&self, service: &str, action: &str, resource: &str) {
+    async fn grant_collection(&self, service: &str, action: &str, resource: &str) {
         self.runtime
             .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
                 grant_id: None,
@@ -234,10 +239,17 @@ impl OAuthFixture {
                 description: None,
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
 
-    fn grant_product(&self, principal: &str, service: &str, actions: &[&str], resource: &str) {
+    async fn grant_product(
+        &self,
+        principal: &str,
+        service: &str,
+        actions: &[&str],
+        resource: &str,
+    ) {
         self.runtime
             .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
                 grant_id: Some(format!("{principal}-{service}")),
@@ -255,6 +267,7 @@ impl OAuthFixture {
                 description: None,
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
 
@@ -336,7 +349,7 @@ impl OAuthFixture {
         let callback = self.atlassian_connect(intent).await;
         assert_eq!(callback.status(), StatusCode::OK);
         assert_eq!(
-            self.atlassian_connection().status,
+            self.atlassian_connection().await.status,
             OAuthConnectionStatus::Ready
         );
     }
@@ -373,11 +386,12 @@ impl OAuthFixture {
             .await
     }
 
-    fn atlassian_connection(&self) -> agent_access_core::OAuthConnection {
+    async fn atlassian_connection(&self) -> agent_access_core::OAuthConnection {
         self.runtime
             .oauth_manager()
             .unwrap()
             .status("alice", "atlassian")
+            .await
             .unwrap()
     }
 }
@@ -614,8 +628,8 @@ async fn account_view_uses_only_the_authorized_personal_oauth_subject() {
             .invoke_product(product, "account.view", "no-account-grant", json!({}))
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        fixture.grant_account_view(product);
-        let issue = |restricted: bool| {
+        fixture.grant_account_view(product).await;
+        let issue = async |restricted: bool| {
             let mut scopes = json!({
                 "readOnly":true, "allowedExecutionContexts":["default"], "allowedServices":[product],
                 "serviceRestrictions":{(product):{"actions":["account.view"]}}
@@ -639,12 +653,13 @@ async fn account_view_uses_only_the_authorized_personal_oauth_subject() {
                         created_by: "test".into(),
                     },
                 )
+                .await
                 .unwrap()
                 .token
         };
         let (status, denied) = fixture
             .invoke_as(
-                &issue(true),
+                &issue(true).await,
                 product,
                 "account.view",
                 "resource-restricted",
@@ -654,7 +669,7 @@ async fn account_view_uses_only_the_authorized_personal_oauth_subject() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
         let (status, body) = fixture
             .invoke_as(
-                &issue(false),
+                &issue(false).await,
                 product,
                 "account.view",
                 "read-account",
@@ -691,7 +706,9 @@ async fn account_view_uses_only_the_authorized_personal_oauth_subject() {
 async fn jira_project_listing_uses_oauth_refresh_and_filters_the_live_collection() {
     let atlassian = MockServer::start().await;
     let fixture = products_fixture(&atlassian, false).await;
-    fixture.grant_collection("jira", "project.list", "jira-eng");
+    fixture
+        .grant_collection("jira", "project.list", "jira-eng")
+        .await;
     fixture.atlassian_connected(&atlassian, 1, "connect").await;
     let consented = atlassian.received_requests().await.unwrap().len();
     Mock::given(method("POST"))
@@ -754,7 +771,9 @@ async fn jira_project_listing_uses_oauth_refresh_and_filters_the_live_collection
 async fn watcher_search_missing_scope_rejects_both_versions_and_other_jira_reads_recover() {
     let atlassian = MockServer::start().await;
     let fixture = products_fixture(&atlassian, false).await;
-    fixture.grant_collection("jira", "issue.watcher.candidate.search", "jira-eng");
+    fixture
+        .grant_collection("jira", "issue.watcher.candidate.search", "jira-eng")
+        .await;
     fixture.atlassian_connected(&atlassian, 1, "connect").await;
     let consented = atlassian.received_requests().await.unwrap().len();
     for number in 1..=2 {
@@ -854,9 +873,12 @@ async fn jira_project_listing_honors_token_resource_and_action_ceilings() {
             attributes: Default::default(),
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     for resource in ["jira-eng", "jira-ops"] {
-        fixture.grant_collection("jira", "project.list", resource);
+        fixture
+            .grant_collection("jira", "project.list", resource)
+            .await;
     }
     fixture.atlassian_connected(&atlassian, 1, "connect").await;
     let collection = format!("{JIRA_GATEWAY}/project/search");
@@ -872,17 +894,17 @@ async fn jira_project_listing_honors_token_resource_and_action_ceilings() {
         })),
     )
     .await;
-    let issue = |name: &str, actions: Vec<&str>| {
+    let issue = async |name: &str, actions: Vec<&str>| {
         fixture.runtime.managed_store().unwrap().issue_broker_token(
             fixture.runtime.broker_token_hasher().unwrap(),BrokerTokenIssueRequest {
                 principal_id:"alice".into(),name:name.into(),token_class:BrokerTokenClass::AgentInvoke,
                 scopes:json!({"readOnly": false, "allowedExecutionContexts":["default"],"allowedServices":["jira"],"serviceRestrictions":{"jira":{"actions":actions,"resources":{"resourceIds":["jira-eng"]}}}}),
                 expires_at:None,created_by:"test".into(),
             }
-        ).unwrap().token
+        ).await.unwrap().token
     };
-    let narrow = issue("one project", vec!["project.list"]);
-    let search_only = issue("search only", vec!["search"]);
+    let narrow = issue("one project", vec!["project.list"]).await;
+    let search_only = issue("search only", vec!["search"]).await;
     let (status, broad) = fixture
         .invoke_product(
             "jira",
@@ -924,7 +946,9 @@ async fn jira_project_listing_honors_token_resource_and_action_ceilings() {
 async fn confluence_space_listing_uses_oauth_refresh_and_filters_the_live_collection() {
     let atlassian = MockServer::start().await;
     let fixture = products_fixture(&atlassian, false).await;
-    fixture.grant_collection("confluence", "space.list", "confluence-alice");
+    fixture
+        .grant_collection("confluence", "space.list", "confluence-alice")
+        .await;
     fixture.atlassian_connected(&atlassian, 1, "connect").await;
     let consented = atlassian.received_requests().await.unwrap().len();
     Mock::given(method("POST"))
@@ -1002,9 +1026,12 @@ async fn confluence_space_listing_honors_token_resource_and_action_ceilings() {
             attributes: Default::default(),
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     for resource in ["confluence-alice", "confluence-ops"] {
-        fixture.grant_collection("confluence", "space.list", resource);
+        fixture
+            .grant_collection("confluence", "space.list", resource)
+            .await;
     }
     fixture.atlassian_connected(&atlassian, 1, "connect").await;
     let collection = format!("{CONFLUENCE_GATEWAY}/api/v2/spaces");
@@ -1020,17 +1047,17 @@ async fn confluence_space_listing_honors_token_resource_and_action_ceilings() {
         })),
     )
     .await;
-    let issue = |name: &str, actions: Vec<&str>| {
+    let issue = async |name: &str, actions: Vec<&str>| {
         fixture.runtime.managed_store().unwrap().issue_broker_token(
             fixture.runtime.broker_token_hasher().unwrap(),BrokerTokenIssueRequest {
                 principal_id:"alice".into(),name:name.into(),token_class:BrokerTokenClass::AgentInvoke,
                 scopes:json!({"readOnly": false, "allowedExecutionContexts":["default"],"allowedServices":["confluence"],"serviceRestrictions":{"confluence":{"actions":actions,"resources":{"resourceIds":["confluence-alice"]}}}}),
                 expires_at:None,created_by:"test".into(),
             }
-        ).unwrap().token
+        ).await.unwrap().token
     };
-    let narrow = issue("one project", vec!["space.list"]);
-    let search_only = issue("search only", vec!["search"]);
+    let narrow = issue("one project", vec!["space.list"]).await;
+    let search_only = issue("search only", vec!["search"]).await;
     let (status, broad) = fixture
         .invoke_product(
             "confluence",
@@ -1137,7 +1164,7 @@ async fn a_request_in_flight_across_a_refresh_recovers_once_with_the_successor()
     ));
     assert_eq!(requests, expected);
     assert_eq!(
-        fixture.atlassian_connection().status,
+        fixture.atlassian_connection().await.status,
         OAuthConnectionStatus::Ready
     );
 }
@@ -1183,7 +1210,7 @@ async fn a_refresh_response_lost_in_transit_requires_reconnect() {
     }
     assert_eq!(refreshes(&atlassian, consented).await, 1);
     assert!(gateway_requests(&atlassian, consented).await.is_empty());
-    let connection = fixture.atlassian_connection();
+    let connection = fixture.atlassian_connection().await;
     assert_eq!(connection.status, OAuthConnectionStatus::ReconnectRequired);
     assert_eq!(
         connection.reason.as_deref(),
@@ -1232,10 +1259,13 @@ async fn service_accounts_use_their_bearer_token_through_the_gateway_beside_oaut
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    fixture.grant_product("robot", "jira", &["issue.view"], "jira-eng");
+    fixture
+        .grant_product("robot", "jira", &["issue.view"], "jira-eng")
+        .await;
     let hasher = fixture.runtime.broker_token_hasher().unwrap();
-    let issue_token = |principal: &str, token_class: BrokerTokenClass, scopes: Value| {
+    let issue_token = async |principal: &str, token_class: BrokerTokenClass, scopes: Value| {
         store
             .issue_broker_token(
                 hasher,
@@ -1248,15 +1278,17 @@ async fn service_accounts_use_their_bearer_token_through_the_gateway_beside_oaut
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let admin = issue_token("admin", BrokerTokenClass::Admin, json!({}));
+    let admin = issue_token("admin", BrokerTokenClass::Admin, json!({})).await;
     let robot = issue_token(
         "robot",
         BrokerTokenClass::AgentInvoke,
         json!({"readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    )
+    .await;
     let response = authed_json_request(
         fixture.app.clone(),
         Method::PUT,
@@ -1344,7 +1376,7 @@ async fn a_wrong_site_or_a_missing_product_leaves_the_connection_ineligible() {
             body["error"]["message"], "oauth_permission_denied",
             "{body}"
         );
-        assert!(fixture.atlassian_connection().connection_id.is_none());
+        assert!(fixture.atlassian_connection().await.connection_id.is_none());
         for (service, action, inputs) in [
             ("jira", "issue.view", json!({"issue": "ENG-1"})),
             ("confluence", "page.view", json!({"pageId": "123456"})),
@@ -1389,7 +1421,7 @@ async fn a_wrong_site_or_a_missing_product_leaves_the_connection_ineligible() {
     assert!(gateway_requests(&atlassian, 0).await.is_empty());
     // The refreshed site no longer grants Confluence, which the shared
     // profile requires.
-    let connection = fixture.atlassian_connection();
+    let connection = fixture.atlassian_connection().await;
     assert!(
         connection
             .targets
@@ -1398,4 +1430,64 @@ async fn a_wrong_site_or_a_missing_product_leaves_the_connection_ineligible() {
         "{:?}",
         connection.targets
     );
+}
+
+/// One existing consent authorizes both product gateways. Exercise each
+/// service's real multi-step proof path with PostgreSQL unreachable.
+#[tokio::test]
+async fn snapshot_oauth_jira_and_confluence_use_existing_access_during_a_cut() {
+    let atlassian = MockServer::start().await;
+    let fixture = products_fixture(&atlassian, false).await;
+    fixture.atlassian_connected(&atlassian, 1, "connect").await;
+    let consented = atlassian.received_requests().await.unwrap().len();
+    let issue = format!("{JIRA_GATEWAY}/issue/ENG-1");
+    let page = format!("{CONFLUENCE_GATEWAY}/rest/api/content/123456");
+    mount_gateway(&atlassian, &issue, 1, jira_issue()).await;
+    mount_gateway(&atlassian, &page, 1, personal_page()).await;
+    let [page_location, space_location] = mount_personal_page_location(&atlassian, 1).await;
+
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke_product(
+            "jira",
+            "issue.view",
+            "jira-existing-access",
+            json!({"issue": "ENG-1"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["key"], "ENG-1");
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke_product(
+            "confluence",
+            "page.view",
+            "confluence-existing-access",
+            json!({"pageId": "123456"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["space"], "~alice");
+    let bearer = "Bearer atlassian-access-1";
+    assert_eq!(
+        gateway_requests(&atlassian, consented).await,
+        [
+            format!("GET {issue} {bearer}"),
+            format!("GET {issue} {bearer}"),
+            format!("GET {issue} {bearer}"),
+            format!("GET {page_location} {bearer}"),
+            format!("GET {space_location} {bearer}"),
+            format!("GET {page} {bearer}"),
+            format!("GET {page_location} {bearer}"),
+            format!("GET {space_location} {bearer}"),
+        ]
+    );
+    assert_eq!(refreshes(&atlassian, consented).await, 0);
 }

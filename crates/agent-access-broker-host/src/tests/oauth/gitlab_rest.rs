@@ -98,6 +98,7 @@ async fn gitlab_rest_fixture(gitlab: &MockServer) -> OAuthFixture {
             attributes: Default::default(),
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     fixture
         .runtime
@@ -119,6 +120,7 @@ async fn gitlab_rest_fixture(gitlab: &MockServer) -> OAuthFixture {
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     fixture
 }
@@ -283,11 +285,12 @@ impl OAuthFixture {
         (response.status(), response_json(response).await)
     }
 
-    fn gitlab_connection(&self) -> agent_access_core::OAuthConnection {
+    async fn gitlab_connection(&self) -> agent_access_core::OAuthConnection {
         self.runtime
             .oauth_manager()
             .unwrap()
             .status("alice", "gitlab")
+            .await
             .unwrap()
     }
 }
@@ -313,7 +316,7 @@ async fn account_view_reads_the_live_gitlab_identity_only_after_a_separate_grant
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(gitlab_requests(&gitlab, consented).await.is_empty());
 
-    fixture.grant_account_view("gitlab");
+    fixture.grant_account_view("gitlab").await;
     let (status, body) = fixture
         .invoke_gitlab("account.view", "gitlab-account", json!({}))
         .await;
@@ -440,7 +443,7 @@ async fn a_request_in_flight_across_a_refresh_recovers_once_with_the_successor()
         6,
     ));
     assert_eq!(requests, expected);
-    let connection = fixture.gitlab_connection();
+    let connection = fixture.gitlab_connection().await;
     assert_eq!(
         connection.status,
         agent_access_core::OAuthConnectionStatus::Ready
@@ -497,7 +500,7 @@ async fn a_refresh_response_lost_in_transit_requires_reconnect() {
             .iter()
             .all(|request| !request.contains("/api/v4/projects"))
     );
-    let connection = fixture.gitlab_connection();
+    let connection = fixture.gitlab_connection().await;
     assert_eq!(
         connection.status,
         agent_access_core::OAuthConnectionStatus::ReconnectRequired
@@ -679,4 +682,36 @@ fn gitlab_rest_alone_on_a_gitlab_oauth_connection_passes_full_config_validation(
             "token_profile: {token_profile}"
         );
     }
+}
+
+#[tokio::test]
+async fn snapshot_oauth_gitlab_rest_uses_existing_access_during_a_cut() {
+    let gitlab = MockServer::start().await;
+    let fixture = gitlab_rest_fixture(&gitlab).await;
+    mount_consent(&gitlab, 1, 7200).await;
+    fixture.gitlab_rest_consent("connect").await;
+    let consented = gitlab.received_requests().await.unwrap().len();
+    mount_api(&gitlab, PROJECT, 1, project()).await;
+    mount_api(&gitlab, ISSUE, 1, issue()).await;
+    let store = fixture.runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    let (status, body) = store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(fixture.invoke_gitlab("issue.view", "gitlab-existing-access", issue_inputs()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["issue"]["iid"], 7);
+    let bearer = "Bearer gitlab-access-1";
+    assert_eq!(
+        gitlab_requests(&gitlab, consented).await,
+        [
+            format!("GET {PROJECT} {bearer}"),
+            format!("GET {PROJECT} {bearer}"),
+            format!("GET {ISSUE} {bearer}"),
+        ]
+    );
+    assert!(refreshes(&gitlab, consented).await.is_empty());
 }

@@ -25,6 +25,7 @@ export function SystemPage() {
   const config = useConfigStatus();
   const runtime = useRuntimeActions();
   const status = config.data;
+  const ownership = status?.ownership;
   const attempt = status?.lastReloadAttempt;
   return (
     <PortalPage>
@@ -69,6 +70,26 @@ export function SystemPage() {
                   ]}
                 />
               </SettingsSection>
+              {ownership ? (
+                <SettingsSection
+                  title="PostgreSQL ownership"
+                  description="The broker serving this request held the lease when you loaded this page. Refresh to check again."
+                  actions={<StatePill tone="success">Serving</StatePill>}
+                >
+                  <KeyValue
+                    labelWidth={170}
+                    items={[
+                      { label: "Lease generation", value: ownership.generation },
+                      { label: "Last renewal", value: `${formatDurationMs(ownership.lastRenewalAgeMs)} before refresh` },
+                      { label: "Approved revision", value: ownership.approvedConfigurationRevision },
+                      { label: "Applied revision", value: ownership.appliedConfigurationRevision },
+                      { label: "Key set revision", value: ownership.keySetRevision },
+                      { label: "Admission revision", value: ownership.admissionRevision },
+                      { label: "Reconciliation", value: ownership.reconciliation === "complete" ? "Complete" : "Pending" }
+                    ]}
+                  />
+                </SettingsSection>
+              ) : null}
               <SettingsSection
                 title="Last reload"
                 actions={attempt ? <StatePill tone={attempt.decision === "allow" ? "success" : "danger"}>{attempt.decision === "allow" ? "Applied" : "Rejected"}</StatePill> : null}

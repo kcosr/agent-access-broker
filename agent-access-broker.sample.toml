@@ -138,9 +138,8 @@ default_context = "default"
 # status = "active"
 # members = ["alice"]
 
-# Managed broker tokens can be resolved from the managed SQLite store instead
-# of from static config. Broker tokens are hashed in SQLite; raw token values
-# are returned only once by the admin token-issue API.
+# Managed broker tokens are resolved from PostgreSQL using stored hashes.
+# The admin token-issue API returns each raw token only once.
 # Set identity.authority = "managed" before enabling this block.
 #
 # [[identity.sources]]
@@ -150,15 +149,24 @@ default_context = "default"
 # scheme = "Bearer"
 #
 # [managed_store]
-# type = "sqlite"
-# path = "/var/lib/agent-access-broker/managed-store.sqlite3"
+# type = "postgresql"
+# Replace the example UUID with the one returned by store init or store import-sqlite.
+# deployment_id = "f1360199-2eaa-4b21-8918-3ce4748932af"
+# configuration_revision = 1
+# key_set_revision = 1
 # require_registered_principal_for_invocation = true
-# auto_migrate = false
-# `serve` startup and reload admission lock a sibling
-# <database-file>.agent-access.lock file before opening or migrating the
-# managed store.
-# Set auto_migrate = true only during an intentional startup create or schema
-# migration, then return it to false for steady-state operation.
+#
+# [postgresql]
+# host = "db.example.test"
+# port = 5432
+# database = "broker"
+# user = "broker_service"
+# tls = "verify"
+# password_file = "/etc/agent-access-broker/secrets/database-password"
+# Optional on each instance. Use 1s to 1m and restart that instance after changes.
+# request_snapshot_poll_interval = "5s"
+# Optional per-instance ordinary data pool limit (1 to 64; default 8). Restart after changes.
+# max_data_connections = 8
 #
 # Configuring managed_store requires credential_encryption for identity inventory.
 # [credential_encryption]
@@ -1148,8 +1156,8 @@ window = "1m"
 #   never creates or migrates one. With the broker stopped, check it with
 #   `agent-access-broker --config <file> audit verify`.
 # - jsonl: size-rotated JSON Lines files for log shippers; not queryable.
-# path must not be the managed_store database. `serve` startup and reload admission
-# lock a sibling <path>.agent-access.lock file before writing audit records.
+# Keep the audit file local. Startup and reload lock a sibling
+# <path>.agent-access.lock file before writing audit records.
 # Changing type (including adding or removing [audit]) requires a restart.
 [audit]
 type = "sqlite"

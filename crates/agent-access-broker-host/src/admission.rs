@@ -102,7 +102,7 @@ pub(crate) fn identity_work<T: Send + 'static>(
     guard: IdentityWorkGuard,
     future: impl std::future::Future<Output = T> + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    tokio::spawn(
+    crate::state::spawn_with_permit(
         async move {
             let _guard = guard;
             future.await
@@ -187,7 +187,7 @@ pub(crate) async fn admit(
             let failed = context.clone();
             let snapshot = snapshot.clone();
             let (send, receive) = tokio::sync::oneshot::channel();
-            tokio::spawn(
+            crate::state::spawn_with_permit(
                 async move {
                     let _registration = registration;
                     let _permits = permits;
@@ -220,6 +220,9 @@ pub(crate) async fn admit(
     let resolver_service = service.clone();
     let resolver_permits = permits.clone();
     let resolver_registration = registration.clone();
+    // Queue drivers are shared. Each settings read borrows the permit
+    // captured by its own admitted request.
+    let resolver_permit = agent_access_core::postgresql::ownership::Permit::current();
     let request = InvocationAdmissionRequest {
         epoch,
         principal,
@@ -236,14 +239,18 @@ pub(crate) async fn admit(
             let service = resolver_service.clone();
             let permits = resolver_permits.clone();
             let registration = resolver_registration.clone();
+            let permit = resolver_permit.clone();
             Box::pin(async move {
                 let _permits = permits;
                 let _registration = registration;
-                snapshot
+                let work = snapshot
                     .runtime
-                    .effective_invocation_limit(&principal, &service)
-                    .await
-                    .map(|effective| effective.limit())
+                    .effective_invocation_limit(&principal, &service);
+                match permit {
+                    Some(permit) => permit.scope(work).await,
+                    None => work.await,
+                }
+                .map(|effective| effective.limit())
             })
         }),
     };
@@ -252,7 +259,7 @@ pub(crate) async fn admit(
     let failed_context = context.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
     let (accepted, acknowledgement) = tokio::sync::oneshot::channel();
-    tokio::spawn(
+    crate::state::spawn_with_permit(
         async move {
             let _registration = registration;
             let mut context = context;

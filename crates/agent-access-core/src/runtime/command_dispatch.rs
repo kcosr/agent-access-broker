@@ -175,6 +175,7 @@ impl BrokerRuntime {
                     ReasonCode::OperationCancelled,
                     "operation stopped during broker shutdown",
                 ),
+                CommandAcquireError::OwnerUnavailable => CommandPermit::owner_unavailable(),
                 CommandAcquireError::DeadlineExceeded => ProviderError::error(
                     ReasonCode::UpstreamTimeout,
                     "The tool did not start in time.",
@@ -300,14 +301,9 @@ impl BrokerRuntime {
         if !self.imported_mode_available(service, mode) {
             return Err(credential_unavailable());
         }
-        let runtime = self.clone();
-        let (service, mode, identity) = (service.to_owned(), mode.to_owned(), identity.clone());
-        managed_store_blocking(move || {
-            Ok(runtime.execution_credential_check(&service, &mode, &identity))
-        })
-        .await
-        .map_err(provider_error_from_managed_store)?
-        .map_err(|failure| failure.map_or_else(credential_unavailable, |error| *error))
+        self.execution_credential_check(service, mode, identity)
+            .await
+            .map_err(|failure| failure.map_or_else(credential_unavailable, |error| *error))
     }
 
     /// The invocation the command hook receives, built after the permit and
@@ -373,6 +369,11 @@ impl BrokerRuntime {
             network,
         }
         .encode()?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_support::pause_command_dispatch(service).await;
+        // The import fence in execute_prepared_invoke is checked after
+        // this last wait, immediately before the command hook.
+        let permit = permit.authorize_launch(deadline).await?;
         let invocation =
             CommandInvocation::new(action.to_owned(), read_only, encoded, deadline, permit)
                 .with_facts(admitted.facts.clone())
@@ -397,19 +398,16 @@ impl BrokerRuntime {
         if admitted.resources.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let store = self.managed_store.clone().ok_or_else(resource_changed)?;
+        let store = self.managed_store.as_ref().ok_or_else(resource_changed)?;
         let ring = self
             .credential_key_ring
-            .clone()
+            .as_ref()
             .ok_or_else(resource_changed)?;
         let entries = admitted.resources.values().cloned().collect::<Vec<_>>();
-        let context = context.to_owned();
-        let values = managed_store_blocking({
-            let entries = entries.clone();
-            move || store.resolve_command_resources(&entries, &context, &ring)
-        })
-        .await
-        .map_err(resource_store_error)?;
+        let values = store
+            .resolve_command_resources(&entries, context, ring)
+            .await
+            .map_err(resource_store_error)?;
         entries
             .into_iter()
             .zip(values)
@@ -497,9 +495,9 @@ impl BrokerRuntime {
         }
         let store = self
             .managed_store
-            .clone()
+            .as_ref()
             .ok_or_else(credential_unavailable)?;
-        let ring = self.credential_key_ring.clone().ok_or_else(|| {
+        let ring = self.credential_key_ring.as_ref().ok_or_else(|| {
             ProviderError::error(
                 ReasonCode::EncryptionKeyMissing,
                 "credential encryption key ring is not configured",
@@ -510,43 +508,38 @@ impl BrokerRuntime {
                 let version = record
                     .slot_versions
                     .get(&ImportedCredentialPurpose::Execution)
-                    .cloned()
                     .ok_or_else(credential_unavailable)?;
-                let service = service.to_owned();
-                managed_store_blocking(move || {
-                    store.resolve_imported_command_credential(
-                        &service,
+                store
+                    .resolve_imported_command_credential(
+                        service,
                         ImportedCredentialPurpose::Execution,
-                        &version,
-                        &ring,
+                        version,
+                        ring,
                     )
-                })
-                .await
-                .map_err(|error| match error {
-                    ManagedStoreError::VersionConflict => imported_service_changed(),
-                    other => provider_error_from_managed_store(other),
-                })?
+                    .await
+                    .map_err(|error| match error {
+                        ManagedStoreError::VersionConflict => imported_service_changed(),
+                        other => provider_error_from_managed_store(other),
+                    })?
             }
             "per_user" => {
                 let row = self.personal_command_credential(service, identity)?;
                 if !identity.authenticated {
                     return Err(credential_unavailable());
                 }
-                let principal = identity.principal.clone();
-                managed_store_blocking(move || {
-                    store.resolve_user_command_credential(
-                        &ring,
-                        &principal,
+                store
+                    .resolve_user_command_credential(
+                        ring,
+                        &identity.principal,
                         &row.service,
                         &row.name,
                         &row.profiles,
                     )
-                })
-                .await
-                .map_err(|error| match error {
-                    ManagedStoreError::CredentialNotFound => credential_unavailable(),
-                    other => provider_error_from_managed_store(other),
-                })?
+                    .await
+                    .map_err(|error| match error {
+                        ManagedStoreError::CredentialNotFound => credential_unavailable(),
+                        other => provider_error_from_managed_store(other),
+                    })?
             }
             _ => return Err(admission_mismatch()),
         };
@@ -587,7 +580,7 @@ impl BrokerRuntime {
         &self,
         identity: &IdentityContext,
     ) -> Result<CommandCaller, ProviderError> {
-        let store = self.managed_store.clone().ok_or_else(|| {
+        let store = self.managed_store.as_ref().ok_or_else(|| {
             ProviderError::error(
                 ReasonCode::ManagedStoreUnavailable,
                 "managed store is not configured",
@@ -597,14 +590,11 @@ impl BrokerRuntime {
         let token_id = source.and_then(|source| source.token_id.clone());
         let binding_id = source
             .filter(|source| source.kind == "trusted_user")
-            .and_then(|source| source.binding_id.clone());
-        let principal = identity.principal.clone();
-        let record = managed_store_blocking({
-            let token_id = token_id.clone();
-            move || store.command_caller(&principal, token_id.as_deref(), binding_id.as_deref())
-        })
-        .await
-        .map_err(provider_error_from_managed_store)?;
+            .and_then(|source| source.binding_id.as_deref());
+        let record = store
+            .command_caller(&identity.principal, token_id.as_deref(), binding_id)
+            .await
+            .map_err(provider_error_from_managed_store)?;
         // The kind that selected the call's credentials is the kind the
         // command is told; a principal whose stored kind no longer matches
         // the admitted identity's is refused. An identity without a managed
@@ -706,29 +696,25 @@ impl BrokerRuntime {
         self.command_import_fenced(service)?;
         let store = self
             .managed_store
-            .clone()
+            .as_ref()
             .ok_or_else(credential_unavailable)?;
-        let ring = self.credential_key_ring.clone().ok_or_else(|| {
+        let ring = self.credential_key_ring.as_ref().ok_or_else(|| {
             ProviderError::error(
                 ReasonCode::EncryptionKeyMissing,
                 "credential encryption key ring is not configured",
             )
         })?;
-        let credential = managed_store_blocking({
-            let (principal, target) = (owner.principal.clone(), target.clone());
-            move || {
-                store.resolve_user_command_credential_for_verification(
-                    &ring,
-                    &principal,
-                    &row.service,
-                    &row.name,
-                    &row.profiles,
-                    &target,
-                )
-            }
-        })
-        .await
-        .map_err(provider_error_from_managed_store)?;
+        let credential = store
+            .resolve_user_command_credential_for_verification(
+                ring,
+                &owner.principal,
+                &row.service,
+                &row.name,
+                &row.profiles,
+                target,
+            )
+            .await
+            .map_err(provider_error_from_managed_store)?;
         self.run_command_verification(
             service,
             provider,
@@ -776,6 +762,7 @@ impl BrokerRuntime {
         }
         .encode()?;
         let facts = CommandProcessFacts::new();
+        let permit = permit.authorize_launch(deadline).await?;
         let mut verification = CommandVerification::new(request, deadline, permit)
             .with_facts(facts.clone())
             .with_secrets(secrets);

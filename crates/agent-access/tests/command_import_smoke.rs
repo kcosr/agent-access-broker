@@ -6,11 +6,15 @@
 //! reload, an upgrade whose new write records only its declared audit inputs,
 //! personal verification and the HTTP MCP listing. The command runs
 //! under Python 3; a missing interpreter fails the test.
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker, RunningBroker};
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    GroupWriteRequest, ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode,
-    PrincipalAccessPatchRequest, PrincipalRole, PrincipalWriteRequest,
+    GroupWriteRequest, PrincipalAccessPatchRequest, PrincipalRole, PrincipalWriteRequest,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -141,9 +145,7 @@ header = "Authorization"
 scheme = "Bearer"
 
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 require_registered_principal_for_invocation = true
 
 [broker_tokens]
@@ -189,7 +191,6 @@ public_url = {mcp_public_url}
 [limits]
 upload_spool_dir = {spool}
 "#,
-        store = toml_string(directory.join("store.sqlite").display()),
         hash_key = toml_string(format_args!("file:{}", directory.join("hash").display())),
         key = toml_string(directory.join("key").display()),
         command = toml_string(reference_command().display()),
@@ -213,20 +214,10 @@ struct Seeded {
 
 /// Seeds the principals, Avery's `engineering` group and the admin and agent
 /// tokens, before the broker opens and locks the store.
-fn seed(directory: &FixtureDir, hash: &Path) -> Seeded {
+async fn seed(pg: &ManagedFixture, hash: &Path) -> Seeded {
     let issuance_contexts =
         agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: directory.join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: true,
-        },
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = pg.store();
     for (principal, display_name) in [("admin", None), ("avery", Some("Avery Example"))] {
         store
             .create_principal(
@@ -243,6 +234,7 @@ fn seed(directory: &FixtureDir, hash: &Path) -> Seeded {
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
     }
     store
@@ -256,6 +248,7 @@ fn seed(directory: &FixtureDir, hash: &Path) -> Seeded {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     store
         .create_group(
@@ -269,14 +262,18 @@ fn seed(directory: &FixtureDir, hash: &Path) -> Seeded {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
-    store.add_group("avery", "engineering", "admin").unwrap();
+    store
+        .add_group("avery", "engineering", "admin")
+        .await
+        .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash.display()),
         ..Default::default()
     })
     .unwrap();
-    let issue = |principal: &str, class, scopes| {
+    let issue = async |principal: &str, class, scopes| {
         store
             .issue_broker_token(
                 &hasher,
@@ -289,14 +286,18 @@ fn seed(directory: &FixtureDir, hash: &Path) -> Seeded {
                     created_by: "admin".into(),
                 },
             )
+            .await
             .unwrap()
     };
-    let admin = issue("admin", BrokerTokenClass::Admin, json!({})).token;
+    let admin = issue("admin", BrokerTokenClass::Admin, json!({}))
+        .await
+        .token;
     let agent = issue(
         "avery",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedExecutionContexts": ["default"], "readOnly": false}),
-    );
+    )
+    .await;
     Seeded {
         admin,
         agent: agent.token,
@@ -523,14 +524,15 @@ async fn reference_command_imports_invokes_in_both_modes_verifies_and_lists_over
     let hash = directory
         .secret_file("hash", URL_SAFE_NO_PAD.encode([72u8; 32]))
         .unwrap();
-    let seeded = seed(&directory, &hash);
+    let pg = ManagedFixture::new().await;
+    let seeded = seed(&pg, &hash).await;
     let files = directory.path();
     let profile = |name: &str| std::fs::write(files.join("profile"), name).unwrap();
     profile("default");
     let admin = client_config(files, "admin", &base, &seeded.admin);
     let agent = client_config(files, "agent", &base, &seeded.agent);
     let broker = application
-        .config_document(broker_document(&directory, &format!("{base}/mcp")))
+        .managed_document(&pg, broker_document(&directory, &format!("{base}/mcp")))
         .start()
         .await
         .unwrap();

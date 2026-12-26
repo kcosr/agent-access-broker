@@ -1,5 +1,9 @@
-//! The broker application: command parsing, the configuration and audit
-//! commands, and the `serve` process around [`crate::lifecycle`].
+//! Broker command parsing, configuration checks, store administration and
+//! the `serve` process around [`crate::lifecycle`].
+mod reports;
+mod store;
+pub(crate) use reports::read_release_approval;
+
 use crate::BrokerBuildStatus;
 use crate::composition::{BrokerComposition, CompositionError};
 use crate::identity::AssemblyIdentity;
@@ -89,6 +93,7 @@ impl BrokerApplication {
             Command::Audit {
                 command: AuditCommand::Verify,
             } => self.verify_audit(&config_path),
+            Command::Store(args) => self.store(*args, &config_path),
             Command::Serve(args) => match args.into_options(config_path) {
                 Ok(options) => self.serve(options),
                 Err(error) => BrokerExit::failed(error),
@@ -186,7 +191,8 @@ impl BrokerApplication {
         ));
         runtime.shutdown_timeout(shutdown_timeout);
         match result {
-            Ok(_drained) => BrokerExit::status(EXIT_SUCCESS),
+            Ok(report) if report.is_clean() => BrokerExit::status(EXIT_SUCCESS),
+            Ok(_) => BrokerExit::failed(anyhow::anyhow!("broker shutdown did not drain cleanly")),
             Err(error) => BrokerExit::failed(error),
         }
     }
@@ -348,6 +354,8 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Provision and verify managed storage. Use the same listener flags as serve.
+    Store(Box<store::StoreArgs>),
     Serve(Box<ServeArgs>),
 }
 
@@ -371,7 +379,7 @@ enum AuditCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
-struct ServeArgs {
+struct ListenerArgs {
     #[arg(long, default_value = DEFAULT_LISTEN)]
     listen: SocketAddr,
     #[arg(long)]
@@ -383,13 +391,23 @@ struct ServeArgs {
     tls: ListenerTlsArgs,
     #[arg(long)]
     max_http_body_hard_cap_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+struct ServeArgs {
+    #[command(flatten)]
+    listeners: ListenerArgs,
+    /// Private release request to check on SIGUSR2 instead of reloading settings.
+    /// If the file is absent, SIGUSR2 reloads settings normally.
+    #[arg(long)]
+    release_approval: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
     reload_timeout_ms: u64,
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
     shutdown_timeout_ms: u64,
 }
 
-impl Default for ServeArgs {
+impl Default for ListenerArgs {
     fn default() -> Self {
         Self {
             listen: DEFAULT_LISTEN.parse().expect("default listen address"),
@@ -397,6 +415,15 @@ impl Default for ServeArgs {
             local_socket: None,
             tls: ListenerTlsArgs::default(),
             max_http_body_hard_cap_bytes: None,
+        }
+    }
+}
+
+impl Default for ServeArgs {
+    fn default() -> Self {
+        Self {
+            listeners: ListenerArgs::default(),
+            release_approval: None,
             reload_timeout_ms: DEFAULT_TIMEOUT_MS,
             shutdown_timeout_ms: DEFAULT_TIMEOUT_MS,
         }
@@ -481,13 +508,15 @@ impl ListenerTlsArgs {
 
 impl ServeArgs {
     fn into_options(self, config_path: PathBuf) -> anyhow::Result<ServeOptions> {
+        let args = self.listeners;
         Ok(ServeOptions {
             config_path,
-            listen: self.listen,
-            gateway_listen: self.gateway_listen,
-            local_socket: self.local_socket,
-            listener_tls_files: self.tls.into_files()?,
-            body_hard_cap: self.max_http_body_hard_cap_bytes,
+            release_approval: self.release_approval,
+            listen: args.listen,
+            gateway_listen: args.gateway_listen,
+            local_socket: args.local_socket,
+            listener_tls_files: args.tls.into_files()?,
+            body_hard_cap: args.max_http_body_hard_cap_bytes,
             reload_timeout: Duration::from_millis(self.reload_timeout_ms),
             shutdown_timeout: Duration::from_millis(self.shutdown_timeout_ms),
         })

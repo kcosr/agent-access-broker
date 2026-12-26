@@ -1,6 +1,10 @@
 //! Real executable startup, CLI override, reload and local-listener wiring.
 #![cfg(target_os = "linux")]
 
+#[path = "support/postgresql.rs"]
+mod postgresql;
+use postgresql::{Database, connection, store};
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use std::fs;
@@ -12,6 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 struct Fixture {
+    database: Database,
     directory: tempfile::TempDir,
     config: PathBuf,
     socket: PathBuf,
@@ -26,12 +31,22 @@ impl Fixture {
         fs::write(&key, URL_SAFE_NO_PAD.encode([31_u8; 32])).unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         let fixture = Self {
+            database: Database::new_blocking(),
             config: directory.path().join("broker.toml"),
             socket: directory.path().join("override.sock"),
             logs: directory.path().join("broker.log"),
             directory,
         };
         fixture.write_config("configured-first.sock");
+        let provision = store(
+            &fixture.config,
+            &["--local-socket", fixture.socket.to_str().unwrap(), "init"],
+        );
+        assert!(
+            provision.status.success(),
+            "{}",
+            String::from_utf8_lossy(&provision.stderr)
+        );
         fixture
     }
 
@@ -52,9 +67,9 @@ type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
 [managed_store]
-type = "sqlite"
-path = {store:?}
-auto_migrate = true
+type = "postgresql"
+deployment_id = "f191552a-ee59-44d6-81cf-d96be4b20214"
+{database}
 [broker_tokens]
 hash_key_ref = {hash_key:?}
 [credential_encryption]
@@ -75,7 +90,7 @@ upload_spool_dir = {spool:?}
 path = {configured_socket:?}
 operations = ["identity_token"]
 "#,
-                store = path("store.sqlite"),
+                database = connection(&self.database),
                 hash_key = format!("file:{}", path("key")),
                 key = path("key"),
                 audit = path("audit.jsonl"),
@@ -231,10 +246,19 @@ fn stale_socket_startup_error_explains_safe_operator_recovery() {
     let fixture = Fixture::new();
     drop(UnixListener::bind(&fixture.socket).unwrap());
     let inode = fs::metadata(&fixture.socket).unwrap().ino();
-    let output = fixture.command().output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let error = String::from_utf8(output.stderr).unwrap();
+    let stdout = fixture.directory.path().join("stdout");
+    let mut process = Process(
+        fixture
+            .command()
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&fixture.logs).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    await_condition(&fixture.logs, || process.0.try_wait().unwrap().is_some());
+    assert_eq!(process.0.wait().unwrap().code(), Some(1));
+    assert!(fs::read(&stdout).unwrap().is_empty());
+    let error = fs::read_to_string(&fixture.logs).unwrap();
     assert!(error.contains("verify no Broker is using this path"));
     assert!(error.contains("remove any stale socket left by a stopped Broker"));
     assert!(error.contains("never remove a live socket"));

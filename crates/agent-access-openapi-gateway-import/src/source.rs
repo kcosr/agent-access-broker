@@ -95,8 +95,9 @@ pub(crate) async fn read(
             UpstreamCall::new("openapi_gateway.discover").with_authorizations(auth.as_slice()),
         )
         .await
-        .map_err(|error| {
-            ProviderError::error(error.reason_code(), "gateway document request failed")
+        .map_err(|error| match error {
+            agent_access_provider::UpstreamError::Authorization(failure) => *failure,
+            other => ProviderError::error(other.reason_code(), "gateway document request failed"),
         })?;
     let status = response.status().as_u16();
     complete_upstream_trace(&mut response, None);

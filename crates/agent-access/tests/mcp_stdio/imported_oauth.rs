@@ -1,4 +1,6 @@
 //! Personal imported OAuth through real scoped HTTP and stdio MCP connections.
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use super::{McpProcess, isolated_broker, stop};
 use agent_access_broker_host::test_support::{FixtureDir, RunningBroker};
 use agent_access_core::imports::{
@@ -471,7 +473,6 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
         .secret_file("key", URL_SAFE_NO_PAD.encode([75u8; 32]))
         .unwrap();
     let key_ref = format!("file:{}", key.display());
-    let store_path = directory.join("store.sqlite").display().to_string();
     let document = oauth_document(
         &directory,
         &base,
@@ -479,20 +480,11 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
         server_default,
         deadline_case.is_some(),
     );
-    // Seed the managed store before the broker opens and locks it.
+    // Seed the managed store before starting the listener.
     let issuance_contexts =
         agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: store_path,
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let pg = ManagedFixture::new().await;
+    let store = pg.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -508,6 +500,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -520,6 +513,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     store
         .create_principal(
@@ -536,6 +530,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     let definition = ImportedServiceDefinition {
         service: "metrics".into(),
@@ -573,6 +568,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
     );
     let catalog = store
         .create_imported_service(static_definition, "alice", |_| Ok(()))
+        .await
         .unwrap()
         .catalog;
     let record = catalog.service("metrics").unwrap();
@@ -609,10 +605,11 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
             },
             |_| Ok(()),
         )
+        .await
         .unwrap();
     // A second service shares this owner's registration. Its empty target must
     // stay hidden until it has its own setup grant; cleanup is registration-wide.
-    let current = store.imported_catalog().unwrap();
+    let current = store.imported_catalog().await.unwrap();
     let primary = current.service("metrics").unwrap();
     let mut secondary = oauth_definition.clone();
     secondary.service = "metrics_secondary".into();
@@ -627,6 +624,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
         .collect();
     let current = store
         .create_imported_service(secondary, "alice", |_| Ok(()))
+        .await
         .unwrap()
         .catalog;
     let secondary = current.service("metrics_secondary").unwrap();
@@ -644,6 +642,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
             },
             |_| Ok(()),
         )
+        .await
         .unwrap();
     if group_grant {
         store
@@ -658,9 +657,11 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
         store
             .add_group("alice", "metrics-readers", "admin")
+            .await
             .unwrap();
     }
     if !switch_to_legacy {
@@ -677,6 +678,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
     }
     store
@@ -690,6 +692,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
                 actor: "alice".into(),
             },
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: key_ref.clone(),
@@ -698,7 +701,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
     .unwrap();
     let agent = store.issue_broker_token(&hasher,BrokerTokenIssueRequest {
         principal_id:"alice".into(),name:"personal scoped MCP".into(),token_class:BrokerTokenClass::AgentInvoke,scopes:json!({"allowedServices":["metrics"],"allowedExecutionContexts":["default"],"readOnly":false}),expires_at:None,created_by:"alice".into(),
-    }).unwrap().token;
+    }).await.unwrap().token;
     let admin_token = store
         .issue_broker_token(
             &hasher,
@@ -711,10 +714,15 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     drop(store);
-    let broker = application.config_document(document).start().await.unwrap();
+    let broker = application
+        .managed_document(&pg, document)
+        .start()
+        .await
+        .unwrap();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1452,9 +1460,7 @@ type="broker_tokens"
 header="Authorization"
 scheme="Bearer"
 [managed_store]
-type="sqlite"
-path={store:?}
-auto_migrate=true
+type = "postgresql"
 [credential_encryption]
 active_key="test"
 [[credential_encryption.keys]]
@@ -1505,7 +1511,6 @@ target={endpoint:?}
 [limits]
 upload_spool_dir={spool:?}
 {limits_timeouts}"#,
-        store = directory.join("store.sqlite").display().to_string(),
         audit = directory.join("audit.jsonl").display().to_string(),
         key = key.display().to_string(),
         mcp_url = format!("{base}/mcp"),

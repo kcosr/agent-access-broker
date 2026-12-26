@@ -136,6 +136,7 @@ mod tests {
                         base_fake_config(),
                         vec![Arc::new(MismatchProvider)],
                     )
+                    .await
                     .unwrap();
                     let response = runtime
                         .invoke(

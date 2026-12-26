@@ -287,6 +287,36 @@ async fn observations_are_pure_even_when_opportunities_are_due() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lost_limit_update_reloads_the_key_before_waking_a_waiter() {
+    let limiter = Arc::new(InvocationLimiter::new(&BTreeMap::new()));
+    let rate = Arc::new(Mutex::new(limit(1, 10)));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let resolver: InvocationLimitResolver = {
+        let rate = rate.clone();
+        let reads = reads.clone();
+        Arc::new(move || {
+            let current = *rate.lock().unwrap();
+            reads.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(current) })
+        })
+    };
+    let mut initial = request(&limiter, limit(1, 10), 10);
+    initial.resolve_limit = resolver.clone();
+    limiter.admit(initial).await.unwrap();
+    let mut pending = request(&limiter, limit(1, 10), 10);
+    pending.resolve_limit = resolver;
+    let waiter = spawn(&limiter, pending);
+    queued(&limiter, 1).await;
+    let now = Instant::now();
+    let update = limiter.begin_update("alice", "jira");
+    *rate.lock().unwrap() = limit(2, 10);
+    drop(update);
+    assert!(waiter.await.unwrap().is_ok());
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
 async fn successful_key_updates_refresh_only_that_key_and_failed_updates_keep_opportunities() {
     let limiter = Arc::new(InvocationLimiter::new(&BTreeMap::new()));
     let rate = Arc::new(Mutex::new(limit(1, 10)));

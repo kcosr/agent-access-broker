@@ -38,19 +38,19 @@ struct Imports {
 impl Imports {
     /// `command` approved with `timeout` and `max_concurrent`, held while
     /// [`Self::hold`] is on, and an agent token of alice for `services`.
-    fn new(command: &str, services: &[&str], timeout: &str, max_concurrent: u32) -> Self {
-        let mut fixture = CommandFixture::with_script(command, &manifest(), HOLDING_COMMAND);
+    async fn new(command: &str, services: &[&str], timeout: &str, max_concurrent: u32) -> Self {
+        let mut fixture = CommandFixture::with_script(command, &manifest(), HOLDING_COMMAND).await;
         let hold = fixture.path("hold").display().to_string();
         let entry = fixture.config.command_imports.get_mut(command).unwrap();
         entry.timeout = timeout.into();
         entry.max_concurrent = max_concurrent;
         entry.env.insert("HOLD".into(), hold);
-        let admin = fixture.admin_token();
+        let admin = fixture.admin_token().await;
         let agent = fixture.issue(
             "alice",
             BrokerTokenClass::AgentInvoke,
             json!({"allowedServices": services, "readOnly": false, "allowedExecutionContexts": ["default"]}),
-        );
+        ).await;
         Self {
             fixture,
             admin,
@@ -231,7 +231,7 @@ async fn queued_command_calls_take_their_permit_before_the_final_checks() {
     // a permit. The queued calls that must reach their final checks wait
     // out a reload, which a contended host slows far beyond its usual
     // fraction of a second, so they get the most `timeout` accepts.
-    let imports = Imports::new("clock", &["clock"], "10m", 1);
+    let imports = Imports::new("clock", &["clock"], "10m", 1).await;
     let config = imports.config();
     let broker = import_broker(&config).await;
     let app = broker.app();
@@ -262,9 +262,9 @@ async fn queued_command_calls_take_their_permit_before_the_final_checks() {
     );
     assert_eq!(registry.in_use("clock"), 0);
 
-    // An unchanged reload keeps the fence: the queued call passes the final
-    // checks and runs its process, which this command fails, so the write's
-    // outcome is unknown.
+    // An unchanged reload preserves the command's settings but closes
+    // the previous admission generation. A queued call cannot start a
+    // new process under the replacement owner's authority.
     let held = registry.acquire("clock", 1, far()).await.unwrap();
     let queued = tokio::spawn(invoke(
         app.clone(),
@@ -276,6 +276,17 @@ async fn queued_command_calls_take_their_permit_before_the_final_checks() {
     broker.reload_config(&changed).await;
     drop(held);
     let (status, body) = released("the unchanged-reload call", queued).await;
+    assert_not_applied(
+        status,
+        &body,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "managed_store_unavailable",
+    );
+    assert!(imports.started("invoke").is_empty());
+
+    // A fresh call can run the same command. The command fails after
+    // dispatch, so this write's outcome is unknown.
+    let (status, body) = invoke(app.clone(), imports.agent.clone(), "clock", "ticket.create").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["reasonCode"], "operation_failed", "{body}");
     assert_eq!(
@@ -325,7 +336,7 @@ async fn queued_command_calls_take_their_permit_before_the_final_checks() {
 
 #[tokio::test]
 async fn imports_operations_and_generations_of_one_command_share_its_budget() {
-    let imports = Imports::new("slow", &["alpha", "beta"], "30s", 1);
+    let imports = Imports::new("slow", &["alpha", "beta"], "30s", 1).await;
     let config = imports.config();
     let broker = import_broker(&config).await;
     let app = broker.app();
@@ -381,7 +392,7 @@ async fn imports_operations_and_generations_of_one_command_share_its_budget() {
 
 #[tokio::test]
 async fn deadlines_and_shutdown_kill_command_processes_and_a_new_broker_has_full_budgets() {
-    let imports = Imports::new("clock", &["clock"], "1s", 1);
+    let imports = Imports::new("clock", &["clock"], "1s", 1).await;
     let config = imports.config();
     let broker = import_broker(&config).await;
     let app = broker.app();

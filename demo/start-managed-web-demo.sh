@@ -22,6 +22,8 @@ tracked_config="$repo_root/demo/managed-web-demo.broker.toml"
 runtime_config="$base_dir/agent-access-broker.toml"
 runtime_cli_config="$base_dir/agent-access.toml"
 cookie_jar="$base_dir/browser.cookies"
+pg_helper="$repo_root/scripts/local_postgresql.py"
+pg_dir="$base_dir/state/postgresql"
 pid_file="$base_dir/broker.pid"
 log_file="$base_dir/broker.log"
 credentials_file="$base_dir/credentials.env"
@@ -328,10 +330,25 @@ if ! python3 "$process_helper" check-port "$host" "$gateway_port"; then
   exit 1
 fi
 
+if [[ -e "$pg_dir" ]]; then
+  python3 "$pg_helper" stop "$pg_dir"
+fi
 rm -rf "$base_dir"
 mkdir -p "$state_dir" "$spool_dir" "$portal_dir"
 chmod 700 "$base_dir" "$state_dir" "$spool_dir"
 cp -a "$repo_root/apps/portal/dist/." "$portal_dir/"
+python3 "$pg_helper" create "$pg_dir" > "$state_dir/postgresql.toml"
+pid=""
+cleanup_failed_start() {
+  if (( $? != 0 )); then
+    if [[ -n "${pid:-}" ]]; then
+      kill "$pid" 2>/dev/null || true
+      rm -f "$pid_file"
+    fi
+    python3 "$pg_helper" stop "$pg_dir"
+  fi
+}
+trap cleanup_failed_start EXIT
 # Materialize both configurations under the selected base. JSON string escaping
 # is valid for these TOML basic-string paths and URLs, including quotes/spaces.
 AAB_DEMO_MATERIALIZE_BOOTSTRAP="$initial_admin_password" \
@@ -349,6 +366,10 @@ for source, target in [(broker_source, broker_target), (cli_source, cli_target)]
     text = pathlib.Path(source).read_text(encoding="utf-8")
     text = text.replace("/tmp/agent-access-broker-demo", base_literal)
     if source == broker_source:
+        settings = (pathlib.Path(base) / "state/postgresql.toml").read_text(encoding="utf-8")
+        text = (text[:text.index("[managed_store]")] + settings
+                + "require_registered_principal_for_invocation = true\n\n"
+                + text[text.index("[credential_encryption]"):])
         placeholder = 'initial_password = ""'
         if text.count(placeholder) != 1:
             sys.exit("Demo template must have exactly one empty bootstrap password placeholder.")
@@ -426,18 +447,18 @@ chmod 600 "$credentials_file"
 write_credentials
 
 "$broker_bin" --config "$runtime_config" config validate
+"$broker_bin" --config "$runtime_config" store --listen "$host:$port" --gateway-listen "$host:$gateway_port" init
 
 : > "$log_file"
 pid="$(RUST_LOG="${RUST_LOG:-agent_access_broker=info,agent_access_core=info,agent_access_provider=info}" \
   python3 "$process_helper" spawn "$log_file" -- \
   "$broker_bin" --config "$runtime_config" serve \
   --listen "$host:$port" --gateway-listen "$host:$gateway_port")"
-trap 'status=$?; if (( status != 0 )); then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -f "$pid_file"; fi' EXIT
 echo "$pid" > "$pid_file"
 chmod 600 "$pid_file" "$log_file"
 
 for _ in {1..80}; do
-  if curl -fsS -H "X-Agent-Access-Request-Id: demo-health-check" "http://$url_host:$port/v1/healthz" >/dev/null 2>&1; then
+  if curl -fsS -H "X-Agent-Access-Request-Id: demo-health-check" "http://$url_host:$port/v1/readyz" >/dev/null 2>&1; then
     break
   fi
   if ! kill -0 "$pid" 2>/dev/null; then
@@ -448,8 +469,8 @@ for _ in {1..80}; do
   sleep 0.25
 done
 
-if ! curl -fsS -H "X-Agent-Access-Request-Id: demo-health-check-final" "http://$url_host:$port/v1/healthz" >/dev/null; then
-  echo "Broker did not become healthy in time. Log follows:" >&2
+if ! curl -fsS -H "X-Agent-Access-Request-Id: demo-health-check-final" "http://$url_host:$port/v1/readyz" >/dev/null; then
+  echo "Broker did not become ready in time. Log follows:" >&2
   sed -n '1,160p' "$log_file" >&2 || true
   exit 1
 fi
@@ -552,3 +573,4 @@ echo "CLI config: $runtime_cli_config"
 echo "PID: $pid"
 echo "Log: $log_file"
 echo "Stop: kill \$(cat \"$pid_file\")"
+printf 'After Broker exits, stop its database with python3 %q stop %q\n' "$pg_helper" "$pg_dir"

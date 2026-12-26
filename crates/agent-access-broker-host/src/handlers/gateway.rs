@@ -9,10 +9,12 @@ use crate::ingress::guards::source_log_address;
 use crate::ingress::source::auth_source_key;
 use crate::observability;
 use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
+use agent_access_core::postgresql::ownership::Transfer;
 use agent_access_core::{
     BrokerResponse, BrokerRuntime, ExecutionContext, GatewayConfig, GatewayRequestBodyAudit,
-    GovernedOperationContext, IdentityContext, IdentityFailure, OperationContext,
-    PreparedGatewayOperation, REASON_CODE_HEADER, new_broker_request_id,
+    GatewayUpstreamPresentation, GatewayUpstreamRejection, GovernedOperationContext,
+    IdentityContext, IdentityFailure, OperationContext, PreparedGatewayOperation,
+    REASON_CODE_HEADER, new_broker_request_id,
 };
 use agent_access_provider::{
     BROKER_REQUEST_ID_HEADER, ProviderError, REQUEST_ID_HEADER, ReasonCode, ReasonCodeId,
@@ -36,7 +38,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -77,7 +79,7 @@ type GatewayIdentityRecheck =
 type GatewayDispatchRecheck =
     Pin<Box<dyn Future<Output = Result<GatewayDispatchIdentity, ProviderError>> + Send>>;
 
-/// The current authority actually checked by the blocking identity read. Keep
+/// The current authority checked by the identity read. Keep
 /// its snapshot through the await and reject intervening publication before send.
 struct GatewayDispatchIdentity {
     identity: IdentityContext,
@@ -228,10 +230,14 @@ struct GatewayRequestUploadProgress {
     complete: AtomicBool,
     bytes: Arc<AtomicU64>,
     audit: Mutex<GatewayUploadAuditState>,
+    // The HTTP client polls its request body on its own task. Capture the
+    // exact authority used to start this send before handing the body off.
+    transfer: OnceLock<Transfer>,
 }
 
 enum GatewaySendError<E> {
     Inner(E),
+    Interrupted,
     RequestUploadIdleTimeout,
     ResponseHeadersIdleTimeout,
 }
@@ -244,6 +250,7 @@ impl GatewayRequestUploadProgress {
             complete: AtomicBool::new(false),
             bytes: Arc::new(AtomicU64::new(0)),
             audit: Mutex::new(GatewayUploadAuditState::default()),
+            transfer: OnceLock::new(),
         }
     }
 
@@ -554,7 +561,10 @@ pub(crate) async fn gateway_dispatch(
         }
     };
 
-    let context = match gateway_context(
+    // Keep the managed admission, preparation and forwarding futures
+    // separate. Nesting them inline can exhaust a worker's stack when
+    // an in-process caller also drives the router on its current task.
+    let context = match Box::pin(gateway_context(
         &state,
         GatewayIngressContext {
             admission,
@@ -571,7 +581,7 @@ pub(crate) async fn gateway_dispatch(
             action: classified.action.clone(),
             counted: classified.counted,
         },
-    )
+    ))
     .await
     {
         Ok(context) => context,
@@ -587,16 +597,19 @@ pub(crate) async fn gateway_dispatch(
     let (request, unread) = crate::ingress::lingering_close::track(request);
     let permits = context.permits.clone();
     let disposal = GatewayDisposalAudit::default();
-    let response = gateway_dispatch_admitted(
+    let response = Box::pin(gateway_dispatch_admitted(
         &state,
         request,
         matched_gateway,
         classified,
         context,
         disposal.clone(),
-    )
+    ))
     .await;
-    unread.linger_gateway(response, (permits, disposal))
+    // A discarded suffix can outlive both upstream and response bodies.
+    // Hold the registration until its independent audit owner finishes.
+    let owner = agent_access_core::postgresql::ownership::Permit::current();
+    unread.linger_gateway(response, (permits, disposal, owner))
 }
 
 async fn gateway_dispatch_admitted(
@@ -798,13 +811,12 @@ async fn gateway_dispatch_admitted(
         .reloadable
         .wait_gateway_dispatch_barrier(crate::state::GatewayDispatchPhase::BeforePrepare)
         .await;
-    let prepared = match runtime
-        .prepare_gateway_operation(
-            operation_context,
-            classified.resource_scopes,
-            &required_actions,
-        )
-        .await
+    let prepared = match Box::pin(runtime.prepare_gateway_operation(
+        operation_context,
+        classified.resource_scopes,
+        &required_actions,
+    ))
+    .await
     {
         Ok(prepared) => prepared,
         Err(response) => return gateway_runtime_response(*response),
@@ -814,7 +826,7 @@ async fn gateway_dispatch_admitted(
         .reloadable
         .wait_gateway_dispatch_barrier(crate::state::GatewayDispatchPhase::AfterPrepare)
         .await;
-    forward_prepared_gateway(
+    Box::pin(forward_prepared_gateway(
         runtime,
         matched_gateway.config,
         classified.registration,
@@ -828,7 +840,7 @@ async fn gateway_dispatch_admitted(
             #[cfg(test)]
             reloadable: Some(state.reloadable.clone()),
         },
-    )
+    ))
     .await
 }
 
@@ -1142,14 +1154,11 @@ async fn gateway_identity(
         && matched_gateway.config.allow_forwarded_identity
         && headers.contains_key("x-aw-identity-token-sha256")
     {
-        let runtime = snapshot.runtime.clone();
-        let forwarded = admission.clone();
-        let resolved = tokio::task::spawn_blocking(move || {
-            runtime.resolve_forwarded_identity_with_proof(&forwarded)
-        })
-        .await
-        .unwrap_or(Err(IdentityFailure::Unavailable))
-        .map_err(gateway_identity_error)?;
+        let resolved = snapshot
+            .runtime
+            .resolve_forwarded_identity_with_proof(admission)
+            .await
+            .map_err(gateway_identity_error)?;
         let pin = crate::mcp::IdentityPin {
             caller_security_epoch: admission
                 .caller_id()
@@ -1194,49 +1203,40 @@ async fn gateway_identity(
     }
     let token = basic_broker_token(headers, matched_gateway)?;
     let resolve = |token: String| {
-        // Resolution records the token's last use: the blocking worker holds
-        // the snapshot, and with it the state locks, until that write returns.
         let snapshot = Arc::clone(snapshot);
-        let caller_id = admission.caller_id().map(str::to_owned);
+        let admission = admission.clone();
         async move {
-            tokio::task::spawn_blocking(move || {
-                let mut resolved = snapshot
-                    .runtime
-                    .resolve_gateway_basic_broker_token(&token)?;
-                resolved.identity.caller_id = caller_id;
-                Ok(resolved)
-            })
-            .await
-            .unwrap_or(Err(IdentityFailure::Unavailable))
-            .map_err(|failure| gateway_auth_error(failure, "gateway auth is invalid"))
+            snapshot
+                .runtime
+                .resolve_gateway_basic_broker_token(&token, &admission)
+                .await
+                .map_err(|failure| gateway_auth_error(failure, "gateway auth is invalid"))
         }
     };
     let resolved = resolve(token.clone()).await?;
     let recheck = resolve(token.clone());
     let rate_recheck = resolve(token.clone());
     let dispatch_state = state.reloadable.clone();
-    let dispatch_caller = admission.caller_id().map(str::to_owned);
-    let dispatch_epoch = dispatch_caller
-        .as_ref()
+    let dispatch_admission = admission.clone();
+    let dispatch_epoch = admission
+        .caller_id()
         .map(|_| snapshot.caller_security_epoch);
     let dispatch_recheck = async move {
-        let worker_state = dispatch_state.clone();
-        let (current, identity) = tokio::task::spawn_blocking(move || {
-            let check = || {
-                let current = worker_state.current();
-                let mut resolved = current.runtime.resolve_gateway_basic_broker_token(&token)?;
-                resolved.identity.caller_id = dispatch_caller;
-                Ok((current, resolved.identity))
-            };
-            match dispatch_epoch {
-                Some(epoch) => {
-                    worker_state.with_caller_security(epoch, IdentityFailure::Invalid, |_| check())
-                }
-                None => check(),
+        let check = move |current: Arc<RuntimeSnapshot>| async move {
+            let resolved = current
+                .runtime
+                .resolve_gateway_basic_broker_token(&token, &dispatch_admission)
+                .await?;
+            Ok((current, resolved.identity))
+        };
+        let (current, identity) = match dispatch_epoch {
+            Some(epoch) => {
+                dispatch_state
+                    .with_caller_security(epoch, IdentityFailure::Invalid, check)
+                    .await
             }
-        })
-        .await
-        .unwrap_or(Err(IdentityFailure::Unavailable))
+            None => check(dispatch_state.current()).await,
+        }
         .map_err(gateway_identity_error)?;
         Ok(GatewayDispatchIdentity {
             identity,
@@ -1417,6 +1417,7 @@ async fn forward_prepared_gateway(
         builder = agent_access_provider::host::authorize_host_request(builder, authorization);
     }
     let attempt_audit = GatewayAttemptAudit {
+        runtime: &runtime,
         method: &method,
         upstream_url: &upstream_url,
         egress_proxy: &egress_proxy_audit,
@@ -1444,6 +1445,13 @@ async fn forward_prepared_gateway(
             .wait_gateway_dispatch_barrier(crate::state::GatewayDispatchPhase::AfterMaterialRecheck)
             .await;
     }
+    // Acquire ownership before the final identity read. A token can be
+    // revoked without publishing a new snapshot while this check waits.
+    // The transport will recheck the transfer locally before sending.
+    let transfer = match material {
+        Ok(()) => attempt_audit.start_transfer(&prepared, &presentation).await,
+        Err(error) => Err(error),
+    };
     // Generated gateways must keep the original identity and generation through
     // every await above. Never select replacement credentials or remap a proof.
     let dispatch_proof = if runtime
@@ -1486,22 +1494,28 @@ async fn forward_prepared_gateway(
             .wait_gateway_dispatch_barrier(crate::state::GatewayDispatchPhase::AfterIdentityRecheck)
             .await;
     }
-    let validated = material
-        .and_then(|()| prepared.validate_imported_dispatch())
-        .and_then(|()| {
-            if let Some(proof) = &dispatch_proof {
-                proof.validate(&prepared.identity)
-            } else {
-                Ok(())
-            }
-        });
-    if let Err(error) = validated {
-        return gateway_runtime_response(
-            runtime
-                .fail_prepared_gateway_operation(prepared, error.with_audit(attempt_audit.value()))
-                .await,
-        );
-    }
+    // No further waits between checking the final identity/material
+    // proofs and handing this one transfer to the transport.
+    let validated = transfer.and_then(|transfer| {
+        prepared.validate_dispatch()?;
+        if let Some(proof) = &dispatch_proof {
+            proof.validate(&prepared.identity)?;
+        }
+        Ok(transfer)
+    });
+    let transfer = match validated {
+        Ok(transfer) => transfer,
+        Err(error) => {
+            return gateway_runtime_response(
+                runtime
+                    .fail_prepared_gateway_operation(
+                        prepared,
+                        error.with_audit(attempt_audit.value()),
+                    )
+                    .await,
+            );
+        }
+    };
     if let Some(progress) = &upload_progress {
         progress.audit.lock().unwrap().lease = prepared.retain_gateway_request_body();
         if let Some(disposal) = &disposal {
@@ -1510,6 +1524,7 @@ async fn forward_prepared_gateway(
     }
     let started = Instant::now();
     let mut upstream_response = match send_gateway_upstream(
+        transfer,
         builder,
         upload_progress,
         replay_failure.as_deref(),
@@ -1531,11 +1546,13 @@ async fn forward_prepared_gateway(
     if upstream_response.response.status() == reqwest::StatusCode::UNAUTHORIZED
         && presentation.is_delegated()
     {
+        let response_ms = elapsed_millis(started);
         drop(upstream_response);
         let outcome = match discovery_retry {
             Some(retry) => {
                 retry_bodyless_gateway(
                     &prepared,
+                    &presentation,
                     &gateway,
                     retry,
                     limits.idle_timeout,
@@ -1544,13 +1561,15 @@ async fn forward_prepared_gateway(
                 )
                 .await
             }
-            None => Err(prepared
-                .reject_upstream_presentation(
-                    &presentation,
-                    agent_access_core::GatewayUpstreamRejection::NotReplayed,
-                )
-                .with_upstream(Some(401), Some(elapsed_millis(started)))
-                .with_audit(attempt_audit.value())),
+            None => Err(terminal_gateway_rejection(
+                &prepared,
+                &presentation,
+                GatewayUpstreamRejection::NotReplayed,
+                limits.idle_timeout,
+            )
+            .await
+            .with_upstream(Some(401), Some(response_ms))
+            .with_audit(attempt_audit.value())),
         };
         upstream_response = match outcome {
             Ok(response) => response,
@@ -1625,6 +1644,7 @@ async fn forward_prepared_gateway(
         };
     prepared.observe_gateway_response_progress(status, attempt_audit.value());
     let broker_request_id = prepared.correlation.broker_request_id.clone();
+    let transfer = upstream_response.transfer.take();
     let body = if expected_body_bytes == Some(0) {
         // Hyper need not poll HEAD/204/304/zero-length bodies. Complete before
         // giving it an empty body; unread-request disposal retains its permits.
@@ -1657,6 +1677,11 @@ async fn forward_prepared_gateway(
     };
     let mut response =
         gateway_upstream_response(status, &broker_request_id, &response_headers, body);
+    if let Some(transfer) = transfer {
+        // The ingress body owner continues this attempt through final EOF
+        // or cancellation. It must never open a replacement transfer.
+        response.extensions_mut().insert(transfer);
+    }
     if plan.response.preserve_content_length
         && status != 204
         && let Some(length) = headers.get(CONTENT_LENGTH)
@@ -1670,6 +1695,7 @@ async fn forward_prepared_gateway(
 
 /// The facts every gateway audit value of one forwarded request repeats.
 struct GatewayAttemptAudit<'a> {
+    runtime: &'a BrokerRuntime,
     method: &'a Method,
     upstream_url: &'a Url,
     egress_proxy: &'a serde_json::Value,
@@ -1677,6 +1703,16 @@ struct GatewayAttemptAudit<'a> {
 }
 
 impl GatewayAttemptAudit<'_> {
+    async fn start_transfer(
+        &self,
+        prepared: &PreparedGatewayOperation,
+        presentation: &GatewayUpstreamPresentation,
+    ) -> Result<Option<agent_access_core::DispatchTransfer>, ProviderError> {
+        self.runtime
+            .start_gateway_transfer(prepared, presentation.delegated_version())
+            .await
+    }
+
     /// The gateway audit value before any response bytes.
     fn value(&self) -> serde_json::Value {
         gateway_forward_audit(
@@ -1689,7 +1725,15 @@ impl GatewayAttemptAudit<'_> {
     }
 }
 
+async fn gateway_transfer_interrupted(transfer: Option<&Transfer>) {
+    match transfer {
+        Some(transfer) => transfer.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 struct GatewayUpstreamResponse {
+    transfer: Option<Transfer>,
     response: reqwest::Response,
     content_length: Option<u64>,
 }
@@ -1697,6 +1741,7 @@ struct GatewayUpstreamResponse {
 /// Sends one upstream attempt, rejecting ambiguous response framing before
 /// status-driven credential recovery, body completion, or header selection.
 async fn send_gateway_upstream(
+    transfer: Option<agent_access_core::DispatchTransfer>,
     builder: reqwest::RequestBuilder,
     upload_progress: Option<Arc<GatewayRequestUploadProgress>>,
     replay_failure: Option<&AtomicU8>,
@@ -1709,12 +1754,36 @@ async fn send_gateway_upstream(
             .with_upstream(None, Some(elapsed_millis(started)))
             .with_audit(audit.value())
     };
+    let transfer = transfer
+        .map(agent_access_core::DispatchTransfer::into_transfer)
+        .transpose()
+        .map_err(|error| error.with_audit(audit.value()))?;
+    if let Some(progress) = &upload_progress
+        && let Some(transfer) = &transfer
+    {
+        progress
+            .transfer
+            .set(transfer.clone())
+            .map_err(|_| contract_failure())?;
+    }
+    if transfer
+        .as_ref()
+        .is_some_and(|transfer| !transfer.can_dispatch())
+    {
+        return Err(ProviderError::error(
+            ReasonCode::ManagedStoreUnavailable,
+            "gateway dispatch authority unavailable",
+        )
+        .with_audit(audit.value()));
+    }
     if let Some(progress) = &upload_progress {
         progress.audit.lock().unwrap().send = GatewayUploadSendState::Pending;
     }
-    let result =
-        gateway_send_with_upload_watchdog(builder.send(), upload_progress.clone(), idle_timeout)
-            .await;
+    let result = tokio::select! {
+        biased;
+        () = gateway_transfer_interrupted(transfer.as_ref()) => Err(GatewaySendError::Interrupted),
+        result = gateway_send_with_upload_watchdog(builder.send(), upload_progress.clone(), idle_timeout) => result,
+    };
     if let Some(progress) = &upload_progress {
         let known_not_processed = matches!(&result, Err(GatewaySendError::Inner(error)) if error.is_connect())
             && progress.bytes.load(Ordering::Relaxed) == 0;
@@ -1756,6 +1825,7 @@ async fn send_gateway_upstream(
                 );
             }
             Ok(GatewayUpstreamResponse {
+                transfer,
                 response,
                 content_length,
             })
@@ -1775,6 +1845,12 @@ async fn send_gateway_upstream(
             )
             .with_upstream(None, Some(duration_ms)))
         }
+        Err(GatewaySendError::Interrupted) => Err(ProviderError::error(
+            ReasonCode::ManagedStoreUnavailable,
+            "gateway transfer interrupted; upstream execution may be partial or uncertain",
+        )
+        .with_upstream(None, Some(elapsed_millis(started)))
+        .with_audit(audit.value())),
         Err(GatewaySendError::RequestUploadIdleTimeout) => {
             Err(timed_out("gateway upstream request upload timed out"))
         }
@@ -1784,39 +1860,96 @@ async fn send_gateway_upstream(
     }
 }
 
+/// Rejection and recovery share one wait budget. A late success cannot
+/// authorize another upstream request after the caller's deadline.
+async fn gateway_lease_wait<T>(
+    idle_timeout: Duration,
+    work: impl Future<Output = Result<T, ProviderError>>,
+) -> Result<T, ProviderError> {
+    let lifetime = crate::ingress::request_lifetime::RequestLifetime::current();
+    let idle = tokio::time::Instant::now() + idle_timeout;
+    let deadline = lifetime.deadline().map_or(idle, |limit| idle.min(limit.at));
+    let cancellation = lifetime.cancellation();
+    let result = tokio::select! {
+        biased;
+        result = tokio::time::timeout_at(deadline, work) => result.ok(),
+        _ = cancellation.cancelled() => None,
+    };
+    match result {
+        Some(result)
+            if cancellation.reason().is_none() && tokio::time::Instant::now() < deadline =>
+        {
+            result
+        }
+        _ => Err(timeout_error("gateway OAuth access check timed out")),
+    }
+}
+
+async fn terminal_gateway_rejection(
+    prepared: &PreparedGatewayOperation,
+    presentation: &GatewayUpstreamPresentation,
+    rejection: GatewayUpstreamRejection,
+    idle_timeout: Duration,
+) -> ProviderError {
+    // The upstream outcome and the decision against replay are already final.
+    let _ = gateway_lease_wait(
+        idle_timeout,
+        prepared.reject_upstream_presentation(presentation),
+    )
+    .await;
+    prepared.upstream_rejection_error(rejection)
+}
+
 /// Ref discovery's one recovery after the upstream answered its OAuth access
 /// with 401: the access is replaced, reusing a successor another request
 /// already obtained, and the request is sent once more. A second 401 rejects
 /// the replacement too and fails the request.
 async fn retry_bodyless_gateway(
     prepared: &PreparedGatewayOperation,
+    rejected_presentation: &GatewayUpstreamPresentation,
     gateway: &GatewayConfig,
     retry: reqwest::RequestBuilder,
     idle_timeout: Duration,
     audit: &GatewayAttemptAudit<'_>,
     started: Instant,
 ) -> Result<GatewayUpstreamResponse, ProviderError> {
-    let rejected = |error: ProviderError| {
+    let rejected = |error: ProviderError, response_ms| {
         error
-            .with_upstream(Some(401), Some(elapsed_millis(started)))
+            .with_upstream(Some(401), Some(response_ms))
             .with_audit(audit.value())
     };
-    let presentation = prepared
-        .recover_upstream_presentation(gateway)
-        .await
-        .map_err(rejected)?;
+    let response_ms = elapsed_millis(started);
+    let (presentation, transfer) = gateway_lease_wait(idle_timeout, async {
+        let presentation = prepared
+            .recover_upstream_presentation(gateway, rejected_presentation)
+            .await?;
+        // A completed 401 never admits a replay under the first transfer.
+        let transfer = audit.start_transfer(prepared, &presentation).await?;
+        Ok((presentation, transfer))
+    })
+    .await
+    .map_err(|error| rejected(error, response_ms))?;
     let retry = match presentation.authorization() {
         Some(authorization) => {
             agent_access_provider::host::authorize_host_request(retry, authorization)
         }
         None => return Err(contract_failure()),
     };
-    let response = send_gateway_upstream(retry, None, None, idle_timeout, audit, started).await?;
+    let response =
+        send_gateway_upstream(transfer, retry, None, None, idle_timeout, audit, started).await?;
     if response.response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(rejected(prepared.reject_upstream_presentation(
-            &presentation,
-            agent_access_core::GatewayUpstreamRejection::AfterRecovery,
-        )));
+        let response_ms = elapsed_millis(started);
+        drop(response);
+        return Err(rejected(
+            terminal_gateway_rejection(
+                prepared,
+                &presentation,
+                GatewayUpstreamRejection::AfterRecovery,
+                idle_timeout,
+            )
+            .await,
+            response_ms,
+        ));
     }
     Ok(response)
 }

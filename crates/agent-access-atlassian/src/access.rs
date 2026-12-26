@@ -257,13 +257,13 @@ impl AtlassianCredential {
         replay: Option<T>,
         product: &str,
     ) -> Result<T, AtlassianAccessError> {
-        self.mark_rejected(presented, product)?;
+        self.mark_rejected(presented, product).await?;
         self.recover_rejected(replay, product).await
     }
 
     /// Fences the exact rejected access version before consuming a 401 body.
     /// A bounded body read may fail; that must not leave rejected access usable.
-    pub fn mark_rejected(
+    pub async fn mark_rejected(
         &self,
         presented: &PresentedAccess,
         product: &str,
@@ -278,6 +278,7 @@ impl AtlassianCredential {
         };
         credential
             .mark_rejected(version)
+            .await
             .map_err(AtlassianAccessError::Credential)
     }
 
@@ -498,6 +499,22 @@ pub fn account_result(user: &Value) -> Result<Value, ProviderError> {
 pub fn is_delegated_access_failure(error: &ProviderError) -> bool {
     error.reason_code().host_port() == Some(HostPort::DelegatedLease)
         || error.reason_code() == ReasonCode::CredentialInvalid
+}
+
+/// A host refusal at the last send boundary proves the current request
+/// did not reach the upstream. Only the first unapplied write may use this.
+pub fn is_transfer_refusal(error: &ProviderError) -> bool {
+    error.reason_code().host_port() == Some(HostPort::ManagedTransfer)
+}
+
+/// Preserve the host outcome and its origin if the first mutation could
+/// not be dispatched. Later failures keep their existing partial receipts.
+pub fn first_write_access_failure(error: ProviderError) -> ProviderError {
+    if is_transfer_refusal(&error) {
+        error.with_mutation_receipt(MutationReceipt::not_applied())
+    } else {
+        error
+    }
 }
 
 /// Reports the failure of what follows a write the upstream accepted.

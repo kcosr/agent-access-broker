@@ -28,7 +28,7 @@ fn invalid(message: impl Into<String>) -> ManagedStoreError {
 /// types: the discovery then carries the metadata an acceptance stores and
 /// the decision for every changed type, and actions using a type whose
 /// change needs a new type id are unsupported.
-pub(super) fn plan_discovery(
+pub(super) async fn plan_discovery(
     store: &ManagedStore,
     record: &ImportedServiceRecord,
     discovery: &mut ImportedDiscovery,
@@ -38,12 +38,15 @@ pub(super) fn plan_discovery(
         return Ok(());
     };
     let accepted = record.accepted_metadata.as_ref();
-    let usage = store.imported_type_usage(
-        accepted
-            .into_iter()
-            .flat_map(|accepted| &accepted.resource_types)
-            .map(|declared| declared.broker_type.as_str()),
-    )?;
+    let usage = store
+        .imported_type_usage(
+            accepted
+                .into_iter()
+                .flat_map(|accepted| &accepted.resource_types)
+                .map(|declared| declared.broker_type.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .await?;
     let preview = ImportedTypePreview::plan(accepted, proposed, &usage).map_err(invalid)?;
     preview.target.validate().map_err(invalid)?;
     let needs_new_id = preview
@@ -160,7 +163,7 @@ fn sample(ids: impl IntoIterator<Item = String>) -> Vec<String> {
 
 /// The resource type changes of `preview` with the stored resources each
 /// currently depends on; an empty list for a preview that changes none.
-pub(super) fn type_changes(
+pub(super) async fn type_changes(
     store: &ManagedStore,
     runtime: &BrokerRuntime,
     record: &ImportedServiceRecord,
@@ -177,12 +180,15 @@ pub(super) fn type_changes(
     };
     let plan = ImportedTypeAcceptance::plan(record.accepted_metadata.as_ref(), target)
         .map_err(|_| invalid("stored discovery preview is invalid"))?;
-    let usage = store.imported_type_usage(
-        manifest
-            .resource_type_changes
-            .iter()
-            .map(|change| change.broker_type.as_str()),
-    )?;
+    let usage = store
+        .imported_type_usage(
+            manifest
+                .resource_type_changes
+                .iter()
+                .map(|change| change.broker_type.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .await?;
     let violations = plan.violations(&usage);
     let group_violations = plan.group_violations(&usage);
     let deletions = plan

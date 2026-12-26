@@ -26,6 +26,10 @@ static PRODUCTION_REGISTRATION: BackendRegistration = BackendRegistration::new(
 struct LoopbackFixture {}
 
 impl BackendConfig for LoopbackFixture {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }
@@ -75,14 +79,16 @@ fn config(registration: &'static BackendRegistration, environment: &str) -> Brok
     config
 }
 
-#[test]
-fn an_enabled_development_registration_receives_the_loopback_route() {
-    BrokerRuntime::new(config(&DEVELOPMENT_REGISTRATION, "development")).unwrap();
+#[tokio::test]
+async fn an_enabled_development_registration_receives_the_loopback_route() {
+    BrokerRuntime::new(config(&DEVELOPMENT_REGISTRATION, "development"))
+        .await
+        .unwrap();
 }
 
-#[test]
-fn a_production_registration_is_denied_the_loopback_route_whatever_its_label() {
-    let error = match BrokerRuntime::new(config(&PRODUCTION_REGISTRATION, "development")) {
+#[tokio::test]
+async fn a_production_registration_is_denied_the_loopback_route_whatever_its_label() {
+    let error = match BrokerRuntime::new(config(&PRODUCTION_REGISTRATION, "development")).await {
         Ok(_) => panic!("a production registration must not receive the loopback route"),
         Err(error) => error,
     };
@@ -122,10 +128,12 @@ fn records_config(registration: &'static BackendRegistration) -> BrokerConfig {
     config
 }
 
-#[test]
-fn the_records_fixture_gets_its_direct_route_only_as_an_enabled_development_registration() {
-    BrokerRuntime::new(records_config(&agent_access_fake::OAUTH_STUB_BACKEND)).unwrap();
-    let error = match BrokerRuntime::new(records_config(&PRODUCTION_RECORDS)) {
+#[tokio::test]
+async fn the_records_fixture_gets_its_direct_route_only_as_an_enabled_development_registration() {
+    BrokerRuntime::new(records_config(&agent_access_fake::OAUTH_STUB_BACKEND))
+        .await
+        .unwrap();
+    let error = match BrokerRuntime::new(records_config(&PRODUCTION_RECORDS)).await {
         Ok(_) => panic!("only the development registration may route the records API directly"),
         Err(error) => error,
     };

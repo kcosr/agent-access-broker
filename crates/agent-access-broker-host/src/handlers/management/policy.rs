@@ -464,9 +464,9 @@ pub(crate) async fn admin_policy_status(
     };
     let config = context.snapshot.runtime.config();
     if config.policy.authority == "managed" {
-        let result = management_store_call(&context, |store| {
-            let revision = store.policy_revision()?;
-            let grants = store.policy_grants()?;
+        let result = management_store_call(&context, |store| async move {
+            let revision = store.policy_revision().await?;
+            let grants = store.policy_grants().await?;
             Ok((revision, grants))
         })
         .await;
@@ -626,7 +626,9 @@ pub(crate) async fn admin_policy_grants_list(
         }
     };
     let grants = if context.snapshot.runtime.config().policy.authority == "managed" {
-        match management_store_call(&context, |store| store.policy_grants()).await {
+        match management_store_call(&context, |store| async move { store.policy_grants().await })
+            .await
+        {
             Ok(grants) => grants
                 .into_iter()
                 .map(managed_policy_grant_view)
@@ -700,8 +702,10 @@ pub(crate) async fn admin_policy_service_managers_list(
         }
     };
     let service_for_store = service.clone();
-    let assignments = match management_store_call(&context, move |store| {
-        store.service_policy_management_assignments(service_for_store.as_deref())
+    let assignments = match management_store_call(&context, move |store| async move {
+        store
+            .service_policy_management_assignments(service_for_store.as_deref())
+            .await
     })
     .await
     {
@@ -782,8 +786,10 @@ pub(crate) async fn admin_policy_service_manager_grant(
         principal_id,
         created_by: actor,
     };
-    match management_store_call(&context, move |store| {
-        store.put_service_policy_management_assignment(request)
+    match management_store_call(&context, move |store| async move {
+        store
+            .put_service_policy_management_assignment(request)
+            .await
     })
     .await
     {
@@ -845,8 +851,10 @@ pub(crate) async fn admin_policy_service_manager_revoke(
         )
         .await;
     }
-    match management_store_call(&context, move |store| {
-        store.delete_service_policy_management_assignment(&service, &principal_id)
+    match management_store_call(&context, move |store| async move {
+        store
+            .delete_service_policy_management_assignment(&service, &principal_id)
+            .await
     })
     .await
     {
@@ -881,7 +889,12 @@ pub(crate) async fn admin_policy_grants_export(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_authority_unavailable(&context, operation, None).await;
     }
-    match management_store_call(&context, |store| store.load_policy_export()).await {
+    match management_store_call(
+        &context,
+        |store| async move { store.load_policy_export().await },
+    )
+    .await
+    {
         Ok(export) => {
             let response = PolicyExportResponse {
                 policy_authority: "managed".to_string(),
@@ -930,7 +943,11 @@ pub(crate) async fn admin_policy_grants_get(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_grant_not_found(&context, operation, target).await;
     }
-    match management_store_call(&context, move |store| store.policy_grant(&grant_ref)).await {
+    match management_store_call(&context, move |store| async move {
+        store.policy_grant(&grant_ref).await
+    })
+    .await
+    {
         Ok(grant) if policy_management_scope(&context).authorizes_service(&grant.service) => {
             management_success_response(
                 &context,
@@ -1002,9 +1019,10 @@ pub(crate) async fn admin_policy_grants_create(
     };
     match state
         .reloadable
-        .managed_policy_mutation_from_snapshot(context.snapshot.clone(), move |runtime| {
-            runtime.create_managed_policy_grant(request)
-        })
+        .managed_policy_mutation_from_snapshot(
+            context.snapshot.clone(),
+            move |runtime| async move { runtime.create_managed_policy_grant(request).await },
+        )
         .await
     {
         Ok(result) => {
@@ -1075,25 +1093,30 @@ pub(crate) async fn admin_policy_grants_patch(
     let scope = policy_write_scope(&context).clone();
     match state
         .reloadable
-        .managed_policy_mutation_from_snapshot(context.snapshot.clone(), move |runtime| {
-            runtime.patch_managed_policy_grant_authorized(
-                ManagedPolicyGrantPatchRequest {
-                    grant_id,
-                    expected_version,
-                    subjects: body.subjects,
-                    execution_contexts,
-                    service: body.service,
-                    actions: body.actions,
-                    resources: body.resources,
-                    credential_mode: body.credential_mode,
-                    priority: body.priority,
-                    status: body.status,
-                    description: body.description,
-                    updated_by: actor,
-                },
-                &scope,
-            )
-        })
+        .managed_policy_mutation_from_snapshot(
+            context.snapshot.clone(),
+            move |runtime| async move {
+                runtime
+                    .patch_managed_policy_grant_authorized(
+                        ManagedPolicyGrantPatchRequest {
+                            grant_id,
+                            expected_version,
+                            subjects: body.subjects,
+                            execution_contexts,
+                            service: body.service,
+                            actions: body.actions,
+                            resources: body.resources,
+                            credential_mode: body.credential_mode,
+                            priority: body.priority,
+                            status: body.status,
+                            description: body.description,
+                            updated_by: actor,
+                        },
+                        &scope,
+                    )
+                    .await
+            },
+        )
         .await
     {
         Ok(result) => {
@@ -1151,17 +1174,22 @@ pub(crate) async fn admin_policy_grants_subject_add(
     let scope = policy_write_scope(&context).clone();
     match state
         .reloadable
-        .managed_policy_mutation_from_snapshot(context.snapshot.clone(), move |runtime| {
-            runtime.add_managed_policy_grant_subject_authorized(
-                ManagedPolicyGrantSubjectAddRequest {
-                    grant_id,
-                    expected_version,
-                    subject: body.subject,
-                    updated_by: actor,
-                },
-                &scope,
-            )
-        })
+        .managed_policy_mutation_from_snapshot(
+            context.snapshot.clone(),
+            move |runtime| async move {
+                runtime
+                    .add_managed_policy_grant_subject_authorized(
+                        ManagedPolicyGrantSubjectAddRequest {
+                            grant_id,
+                            expected_version,
+                            subject: body.subject,
+                            updated_by: actor,
+                        },
+                        &scope,
+                    )
+                    .await
+            },
+        )
         .await
     {
         Ok(result) => {
@@ -1224,18 +1252,23 @@ pub(crate) async fn admin_policy_grants_subject_remove(
     let scope = policy_write_scope(&context).clone();
     match state
         .reloadable
-        .managed_policy_mutation_from_snapshot(context.snapshot.clone(), move |runtime| {
-            runtime.remove_managed_policy_grant_subject_authorized(
-                ManagedPolicyGrantSubjectRemoveRequest {
-                    grant_id,
-                    expected_version,
-                    subject: body.subject,
-                    last_subject_behavior: body.last_subject_behavior,
-                    updated_by: actor,
-                },
-                &scope,
-            )
-        })
+        .managed_policy_mutation_from_snapshot(
+            context.snapshot.clone(),
+            move |runtime| async move {
+                runtime
+                    .remove_managed_policy_grant_subject_authorized(
+                        ManagedPolicyGrantSubjectRemoveRequest {
+                            grant_id,
+                            expected_version,
+                            subject: body.subject,
+                            last_subject_behavior: body.last_subject_behavior,
+                            updated_by: actor,
+                        },
+                        &scope,
+                    )
+                    .await
+            },
+        )
         .await
     {
         Ok(result) => {
@@ -1320,16 +1353,21 @@ pub(crate) async fn admin_policy_grants_delete(
     let scope = policy_write_scope(&context).clone();
     match state
         .reloadable
-        .managed_policy_mutation_from_snapshot(context.snapshot.clone(), move |runtime| {
-            runtime.delete_managed_policy_grant_authorized(
-                ManagedPolicyGrantStatusRequest {
-                    grant_id,
-                    expected_version,
-                    updated_by: actor,
-                },
-                &scope,
-            )
-        })
+        .managed_policy_mutation_from_snapshot(
+            context.snapshot.clone(),
+            move |runtime| async move {
+                runtime
+                    .delete_managed_policy_grant_authorized(
+                        ManagedPolicyGrantStatusRequest {
+                            grant_id,
+                            expected_version,
+                            updated_by: actor,
+                        },
+                        &scope,
+                    )
+                    .await
+            },
+        )
         .await
     {
         Ok(result) => {
@@ -1400,29 +1438,55 @@ pub(crate) async fn admin_policy_grants_validate(
     let actor = context.identity.principal.clone();
     let runtime = context.snapshot.runtime.clone();
     let scope = policy_management_scope(&context).clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::state::spawn_with_permit(async move {
         if let Some(grant_id) = body.grant_id {
             if let Some(expected_version) = body.expected_version {
-                runtime.validate_managed_policy_grant_patch_authorized(
-                    ManagedPolicyGrantPatchRequest {
-                        grant_id,
-                        expected_version,
-                        subjects: body.subjects,
-                        execution_contexts,
-                        service: body.service,
-                        actions: body.actions,
-                        resources: body.resources,
-                        credential_mode: body.credential_mode,
-                        priority: body.priority,
-                        status: body.status,
-                        description: body.description,
-                        updated_by: actor,
-                    },
-                    &scope,
-                )
+                runtime
+                    .validate_managed_policy_grant_patch_authorized(
+                        ManagedPolicyGrantPatchRequest {
+                            grant_id,
+                            expected_version,
+                            subjects: body.subjects,
+                            execution_contexts,
+                            service: body.service,
+                            actions: body.actions,
+                            resources: body.resources,
+                            credential_mode: body.credential_mode,
+                            priority: body.priority,
+                            status: body.status,
+                            description: body.description,
+                            updated_by: actor,
+                        },
+                        &scope,
+                    )
+                    .await
             } else {
-                runtime.validate_managed_policy_grant_create(ManagedPolicyGrantCreateRequest {
-                    grant_id: Some(grant_id),
+                runtime
+                    .validate_managed_policy_grant_create(ManagedPolicyGrantCreateRequest {
+                        grant_id: Some(grant_id),
+                        subjects: required_validate_field(body.subjects, "subjects")?,
+                        execution_contexts: required_validate_field(
+                            execution_contexts,
+                            "executionContexts",
+                        )?,
+                        service: required_validate_field(body.service, "service")?,
+                        actions: required_validate_field(body.actions, "actions")?,
+                        resources: required_validate_field(body.resources, "resources")?,
+                        credential_mode: required_validate_field(
+                            body.credential_mode,
+                            "credentialMode",
+                        )?,
+                        priority: body.priority.flatten(),
+                        status: body.status,
+                        description: body.description.flatten(),
+                        created_by: actor,
+                    })
+                    .await
+            }
+        } else {
+            runtime
+                .validate_managed_policy_grant_create(ManagedPolicyGrantCreateRequest {
+                    grant_id: None,
                     subjects: required_validate_field(body.subjects, "subjects")?,
                     execution_contexts: required_validate_field(
                         execution_contexts,
@@ -1440,24 +1504,7 @@ pub(crate) async fn admin_policy_grants_validate(
                     description: body.description.flatten(),
                     created_by: actor,
                 })
-            }
-        } else {
-            runtime.validate_managed_policy_grant_create(ManagedPolicyGrantCreateRequest {
-                grant_id: None,
-                subjects: required_validate_field(body.subjects, "subjects")?,
-                execution_contexts: required_validate_field(
-                    execution_contexts,
-                    "executionContexts",
-                )?,
-                service: required_validate_field(body.service, "service")?,
-                actions: required_validate_field(body.actions, "actions")?,
-                resources: required_validate_field(body.resources, "resources")?,
-                credential_mode: required_validate_field(body.credential_mode, "credentialMode")?,
-                priority: body.priority.flatten(),
-                status: body.status,
-                description: body.description.flatten(),
-                created_by: actor,
-            })
+                .await
         }
     })
     .await
@@ -1570,18 +1617,29 @@ async fn policy_grant_status_change(
     let scope = policy_write_scope(&context).clone();
     let result = state
         .reloadable
-        .managed_policy_mutation_from_snapshot(context.snapshot.clone(), move |runtime| {
-            let request = ManagedPolicyGrantStatusRequest {
-                grant_id,
-                expected_version,
-                updated_by: actor,
-            };
-            match change {
-                "enable" => runtime.enable_managed_policy_grant_authorized(request, &scope),
-                "disable" => runtime.disable_managed_policy_grant_authorized(request, &scope),
-                _ => unreachable!("unsupported policy status operation"),
-            }
-        })
+        .managed_policy_mutation_from_snapshot(
+            context.snapshot.clone(),
+            move |runtime| async move {
+                let request = ManagedPolicyGrantStatusRequest {
+                    grant_id,
+                    expected_version,
+                    updated_by: actor,
+                };
+                match change {
+                    "enable" => {
+                        runtime
+                            .enable_managed_policy_grant_authorized(request, &scope)
+                            .await
+                    }
+                    "disable" => {
+                        runtime
+                            .disable_managed_policy_grant_authorized(request, &scope)
+                            .await
+                    }
+                    _ => unreachable!("unsupported policy status operation"),
+                }
+            },
+        )
         .await;
     match result {
         Ok(result) => {
@@ -1651,8 +1709,8 @@ async fn policy_catalog_subjects(
     context: &crate::handlers::management::common::ManagementContext,
 ) -> Result<PolicySubjectCatalogResponse, ManagedStoreError> {
     if context.snapshot.runtime.config().identity.authority == "managed" {
-        let (principals, groups) = management_store_call(context, |store| {
-            Ok((store.list_principals()?, store.list_groups()?))
+        let (principals, groups) = management_store_call(context, |store| async move {
+            Ok((store.list_principals().await?, store.list_groups().await?))
         })
         .await?;
         return Ok(PolicySubjectCatalogResponse {

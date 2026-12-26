@@ -183,6 +183,21 @@ implements `BackendConfig`. `parse_backend_config::<T>` serves any `T` that
 derives `Deserialize`. Reject unknown fields with
 `#[serde(deny_unknown_fields)]`.
 
+Both `BackendConfig` and `GatewayConfig` implement `deployment_settings`.
+Broker compares the result when deciding whether a process may serve a
+managed deployment. Return a JSON object containing the module's shared
+settings after defaults. Destructure the typed configuration exhaustively
+so each added field gets a decision. Use strings, integers, booleans, null,
+arrays and objects. Preserve order where it affects behavior. An empty
+configuration returns an empty object. The host handles egress proxies
+from `egress_proxies` and common gateway fields separately.
+
+Include logical credential bindings and whether optional secrets are
+configured. Never include secret values, hashes of secrets, raw secret
+references or local filenames. Keep this method deterministic and offline.
+Qualify changes to the meaning of these settings before allowing two
+versions to serve the same managed data.
+
 `BackendConfig` methods run offline, at startup, on reload and in
 `config validate`:
 
@@ -1248,6 +1263,14 @@ async fn delegated_authorization(
         })?;
     Ok((access.authorization(), access.version().to_owned()))
 }
+
+/// A 401 applies to the version returned alongside the authorization sent.
+async fn record_rejection(
+    credential: &DelegatedCredential,
+    sent_version: &str,
+) -> Result<(), ProviderError> {
+    credential.mark_rejected(sent_version).await
+}
 ```
 
 A download that follows redirects revalidates the access for each authorized
@@ -1330,10 +1353,18 @@ the other lease methods with `?`. They are host-origin failures; a refresh
 already in progress, for example, reports `concurrency_limited` (HTTP 429), which
 a provider cannot report itself.
 
-An upstream 401 does not license a retry. `mark_rejected(version)` invalidates
-only the rejected access version for later calls, without refreshing or
-replaying. `recover_after_unauthorized()` obtains replacement access once per
-invocation and its clones; a second call fails. Repeating a request after that
+On an upstream 401, use the version sent with that request. Another call
+might already have replaced it. Await `credential.mark_rejected(version)`
+for each rejected attempt, including a failed retry. This invalidates only
+that version for later calls. Before recovery, propagate a lease failure
+unchanged and stop the request. A terminal transport that will never retry
+may preserve its definitive upstream failure and mutation receipt if
+recording fails. Imported MCP and Git pack POSTs follow this rule. Implement
+`DelegatedLease::mark_rejected` as an `async fn` in hosts and test doubles.
+
+Recording a rejection never refreshes access or replays the request.
+`recover_after_unauthorized().await` obtains replacement access once per
+invocation across all clones. A second call fails. Repeating a request after
 recovery is a deliberate, documented provider decision. Gmail repeats a
 subrequest once after a received HTTP 401, never after a transport error, 403,
 429, 5xx or malformed response. Imported MCP never repeats.
@@ -1465,6 +1496,31 @@ and keep the raw responses out of verification metadata and audit.
 ## Network
 
 ### Upstream clients and profiles
+
+A managed host attaches its `TransferAuthority` with
+`host::TransportClient::with_authority`. Use `route()` to inspect the
+selected egress route. Keep the transport intact so the SDK can check
+authority for each send, including retries and redirects.
+`TransferAuthority::start` receives the opaque version from the delegated
+authorization on this attempt or `None` when no delegated header is sent.
+A redirect that omits the header still belongs to the same operation.
+Construct authorizations from the selected access through `authorization`
+or `authorization_as` so the version stays attached. Never log the token.
+Conflicting delegated versions on one attempt fail before dispatch.
+The resulting
+`OutboundTransfer` remains registered while request or response bytes
+are in flight. It can interrupt an active stream when ownership ends.
+
+Provider implementations must propagate `UpstreamError::Authorization`
+with its original host error. A `HostPort::ManagedTransfer` refusal is
+a host decision. It can report that the Broker lost authority, the
+caller's token expired or was paused, identity changed, or the selected
+personal credential expired or was replaced. These checks apply to each
+attempt, including a lookup, redirect or retry. A refusal means the host
+stopped that particular send. Preserve the outcomes of any earlier sends.
+Do not refresh a credential, reconnect to a provider or replay the
+operation in response. An uncertain managed write
+(`managed_store_outcome_unknown`) needs reconciliation before retrying.
 
 Build every upstream client in `BackendConfig::build` through the host's factory:
 
@@ -2543,6 +2599,18 @@ pub struct NotesConfig {
 }
 
 impl BackendConfig for NotesConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            base_url,
+            allowed_upstream_hosts,
+            egress_proxy: _,
+        } = self;
+        serde_json::json!({
+            "base_url": base_url,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         KIND
     }

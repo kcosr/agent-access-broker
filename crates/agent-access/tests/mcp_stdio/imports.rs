@@ -1,10 +1,11 @@
 //! Generic import setup and invocation through the shipped CLI and both MCP surfaces.
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use super::{McpProcess, ServerTask, isolated_broker, stop, toml_string};
 use agent_access_broker_host::test_support::FixtureDir;
 use agent_access_core::{
-    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig, ManagedStore,
-    ManagedStoreConfig, ManagedStoreOpenMode, PrincipalAccessPatchRequest, PrincipalRole,
-    PrincipalWriteRequest,
+    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
+    PrincipalAccessPatchRequest, PrincipalRole, PrincipalWriteRequest,
 };
 use axum::{
     Json, Router,
@@ -125,9 +126,7 @@ header = "Authorization"
 scheme = "Bearer"
 
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 require_registered_principal_for_invocation = true
 
 [broker_tokens]
@@ -160,7 +159,6 @@ public_url = {mcp_public_url}
 [limits]
 upload_spool_dir = {spool}
 "#,
-        store = toml_string(directory.join("store.sqlite").display()),
         hash_key = toml_string(format_args!("file:{}", directory.join("hash").display())),
         key = toml_string(key.display()),
         allowed_kinds = serde_json::to_string(&permissions.allowed_kinds).unwrap(),
@@ -198,21 +196,14 @@ async fn rpc_response(response: reqwest::Response) -> Value {
         .unwrap()
 }
 
-fn seed_import_identities(directory: &FixtureDir, hash: &Path) -> (String, String, String, String) {
-    // Seed the managed store before the broker opens and locks it.
+async fn seed_import_identities(
+    pg: &ManagedFixture,
+    hash: &Path,
+) -> (String, String, String, String) {
+    // Seed the managed store before starting the listener.
     let issuance_contexts =
         agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: directory.join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: true,
-        },
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = pg.store();
     for principal in ["admin", "agent", "personal", "missing"] {
         store
             .create_principal(
@@ -229,6 +220,7 @@ fn seed_import_identities(directory: &FixtureDir, hash: &Path) -> (String, Strin
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
     }
     store
@@ -242,13 +234,14 @@ fn seed_import_identities(directory: &FixtureDir, hash: &Path) -> (String, Strin
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash.display()),
         ..Default::default()
     })
     .unwrap();
-    let issue = |principal: &str, class, scopes| {
+    let issue = async |principal: &str, class, scopes| {
         store
             .issue_broker_token(
                 &hasher,
@@ -261,25 +254,29 @@ fn seed_import_identities(directory: &FixtureDir, hash: &Path) -> (String, Strin
                     created_by: "admin".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let admin = issue("admin", BrokerTokenClass::Admin, json!({}));
+    let admin = issue("admin", BrokerTokenClass::Admin, json!({})).await;
     let agent = issue(
         "agent",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedExecutionContexts":["default"],"readOnly":false}),
-    );
+    )
+    .await;
     let personal = issue(
         "personal",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedExecutionContexts":["default"],"readOnly":false}),
-    );
+    )
+    .await;
     let missing = issue(
         "missing",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedExecutionContexts":["default"],"readOnly":false}),
-    );
+    )
+    .await;
     drop(store);
     (admin, agent, personal, missing)
 }
@@ -387,17 +384,17 @@ async fn exercise_import(openapi: bool) {
         },
     };
 
-    let (admin, agent, personal, missing) = seed_import_identities(&directory, &hash);
+    let pg = ManagedFixture::new().await;
+    let (admin, agent, personal, missing) = seed_import_identities(&pg, &hash).await;
     let personal_config = config_file(directory.path(), "personal", &base, &personal);
     let missing_config = config_file(directory.path(), "missing", &base, &missing);
     let admin_config = config_file(directory.path(), "admin", &base, &admin);
     let agent_config = config_file(directory.path(), "agent", &base, &agent);
     let broker = application
-        .config_document(import_document(
-            &directory,
-            &permissions,
-            &format!("{base}/mcp"),
-        ))
+        .managed_document(
+            &pg,
+            import_document(&directory, &permissions, &format!("{base}/mcp")),
+        )
         .start()
         .await
         .unwrap();
@@ -1010,12 +1007,12 @@ async fn exercise_import(openapi: bool) {
         requests.len()
     };
     let retained = broker.managed_store().unwrap();
-    let retained_grants = retained.policy_grants().unwrap();
+    let retained_grants = retained.policy_grants().await.unwrap();
     assert!(retained_grants.iter().any(
         |grant| grant.service == "imported" && grant.actions.contains(&"item.read".to_owned())
     ));
     let retained_grants = serde_json::to_value(retained_grants).unwrap();
-    let retained_catalog = retained.imported_catalog().unwrap();
+    let retained_catalog = retained.imported_catalog().await.unwrap();
     drop(retained);
     // Each gated broker restarts on this broker's state.
     stop(broker).await;
@@ -1046,11 +1043,10 @@ async fn exercise_import(openapi: bool) {
         let application = isolated_broker().in_directory(directory.clone());
         let gated_base = application.public_url();
         let restarted = application
-            .config_document(import_document(
-                &directory,
-                &gated,
-                &format!("{gated_base}/mcp"),
-            ))
+            .managed_document(
+                &pg,
+                import_document(&directory, &gated, &format!("{gated_base}/mcp")),
+            )
             .start()
             .await
             .unwrap();
@@ -1095,9 +1091,9 @@ async fn exercise_import(openapi: bool) {
             "{gate}: {record}"
         );
         let store = restarted.managed_store().unwrap();
-        assert_eq!(store.imported_catalog().unwrap(), retained_catalog);
+        assert_eq!(store.imported_catalog().await.unwrap(), retained_catalog);
         assert_eq!(
-            serde_json::to_value(store.policy_grants().unwrap()).unwrap(),
+            serde_json::to_value(store.policy_grants().await.unwrap()).unwrap(),
             retained_grants
         );
         assert_eq!(
@@ -1146,7 +1142,7 @@ async fn exercise_import(openapi: bool) {
             "{gate}: scoped transports must not reach the upstream"
         );
         assert_eq!(
-            serde_json::to_value(store.policy_grants().unwrap()).unwrap(),
+            serde_json::to_value(store.policy_grants().await.unwrap()).unwrap(),
             retained_grants
         );
         drop(store);

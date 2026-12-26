@@ -4,8 +4,7 @@ use super::*;
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenIssueRequest, BrokerTokensConfig, BrowserAuthConfig,
     CredentialEncryptionConfig, CredentialEncryptionKeyConfig, LocalPasswordConfig,
-    LocalPasswordWriteRequest, ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode,
-    ManagementConfig, RightGrantRequest,
+    LocalPasswordWriteRequest, ManagementConfig, RightGrantRequest,
 };
 use agent_access_core::{
     ExecutionContext, GovernedOperationContext, InvokeRequest, OperationContext,
@@ -131,12 +130,8 @@ async fn oauth_fixture_with(
         scheme: "Bearer".into(),
         principals: vec![],
     }];
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: dir.path().join("store.sqlite").display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management = ManagementConfig {
         enabled: true,
         ..ManagementConfig::default()
@@ -230,12 +225,7 @@ async fn oauth_fixture_with(
     });
     setup(dir.path(), &mut config);
 
-    let store = ManagedStore::open(
-        config.managed_store.as_ref().unwrap(),
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -251,6 +241,7 @@ async fn oauth_fixture_with(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -263,6 +254,7 @@ async fn oauth_fixture_with(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_principal(
@@ -279,6 +271,7 @@ async fn oauth_fixture_with(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     if let Some(group) = subject.and_then(|value| value.strip_prefix("group:")) {
         store
@@ -293,8 +286,9 @@ async fn oauth_fixture_with(
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
-        store.add_group("alice", group, "test").unwrap();
+        store.add_group("alice", group, "test").await.unwrap();
     }
     let broker = start_oauth_broker(&config, providers).await;
     let runtime = broker.runtime();
@@ -313,6 +307,7 @@ async fn oauth_fixture_with(
                 description: None,
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
     store
@@ -326,6 +321,7 @@ async fn oauth_fixture_with(
                 actor: "test".into(),
             },
         )
+        .await
         .unwrap();
     let agent_token = store
         .issue_broker_token(
@@ -339,6 +335,7 @@ async fn oauth_fixture_with(
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     let app = broker.app();
@@ -433,7 +430,7 @@ impl crate::state::MicrosoftOidcTransport for UnreachableMicrosoft {
 }
 
 impl OAuthFixture {
-    fn grant_account_view(&self, service: &str) {
+    async fn grant_account_view(&self, service: &str) {
         self.runtime
             .create_managed_policy_grant(agent_access_core::ManagedPolicyGrantCreateRequest {
                 grant_id: None,
@@ -448,6 +445,7 @@ impl OAuthFixture {
                 description: None,
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
 
@@ -717,6 +715,7 @@ async fn query_free_callback_is_an_authenticated_neutral_read_without_consent_au
         .oauth_manager()
         .unwrap()
         .status("alice", "stub")
+        .await
         .unwrap();
     let response = f
         .browser(
@@ -733,6 +732,7 @@ async fn query_free_callback_is_an_authenticated_neutral_read_without_consent_au
             .oauth_manager()
             .unwrap()
             .status("alice", "stub")
+            .await
             .unwrap()
             .connection_id,
         status_before.connection_id
@@ -902,6 +902,32 @@ async fn unauthorized_access_is_replaced_once_and_retried() {
 }
 
 #[tokio::test]
+async fn oauth_records_marks_the_second_401_before_the_next_invocation() {
+    let fixture = oauth_fixture().await;
+    fixture.connect("").await;
+    fixture.account("stub-access-1", 401).await;
+    fixture.account("stub-access-2", 401).await;
+    fixture.refreshes().await;
+
+    let (status, _) = fixture
+        .invoke("account.view", "twice-rejected", json!({}))
+        .await;
+    assert!(!status.is_success());
+    let first = fixture.requests_after_consent().await;
+    assert_eq!(
+        first.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+        ["/me", "/oauth/token", "/targets", "/me"]
+    );
+
+    // Neither rejected version is lent to another invocation.
+    let _ = fixture
+        .invoke("account.view", "after-rejection", json!({}))
+        .await;
+    let all = fixture.requests_after_consent().await;
+    assert_eq!(all[first.len()].url.path(), "/oauth/token");
+}
+
+#[tokio::test]
 async fn denied_invocations_never_refresh_the_connection() {
     let fixture = oauth_fixture().await;
     fixture.connect_expiring("", 1).await;
@@ -961,7 +987,7 @@ async fn dispatch_rechecks_access_lent_at_preparation() {
         "Authorization",
         format!("Bearer {}", fixture.agent_token).parse().unwrap(),
     );
-    let identity = fixture.runtime.resolve_identity(&headers).unwrap();
+    let identity = fixture.runtime.resolve_identity(&headers).await.unwrap();
     let Ok(prepared) = fixture
         .runtime
         .begin_invoke(
@@ -1151,6 +1177,7 @@ async fn oauth_connections_refuse_stored_tokens() {
             .managed_store()
             .unwrap()
             .list_credentials(Some("alice"))
+            .await
             .unwrap()
             .is_empty()
     );
@@ -1167,6 +1194,7 @@ async fn oauth_setup_accepts_direct_and_current_group_grants_without_rights() {
                 .oauth_manager()
                 .unwrap()
                 .status("alice", "stub")
+                .await
                 .unwrap()
                 .connection_id
                 .is_some()
@@ -1177,6 +1205,7 @@ async fn oauth_setup_accepts_direct_and_current_group_grants_without_rights() {
                 .managed_store()
                 .unwrap()
                 .remove_group("alice", "readers")
+                .await
                 .unwrap();
             let response = fixture
                 .browser(
@@ -1217,6 +1246,7 @@ async fn oauth_rights_without_personal_grants_do_not_allow_setup_or_expose_empty
                     expires_at: None,
                     reason: None,
                 })
+                .await
                 .unwrap();
         }
         let response = fixture
@@ -1252,6 +1282,7 @@ async fn oauth_setup_does_not_require_matching_resources_or_execution_context() 
             excluded_resource_ids: vec![],
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     fixture
         .runtime
@@ -1271,6 +1302,7 @@ async fn oauth_setup_does_not_require_matching_resources_or_execution_context() 
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     fixture.connect("").await;
     let (status, body) = fixture
@@ -1295,6 +1327,7 @@ async fn oauth_owned_connection_remains_visible_and_disconnectable_after_grant_l
             expected_version: 1,
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
     let response = fixture
         .browser(Method::GET, "/v1/oauth/connections", "cleanup-list", None)
@@ -1394,6 +1427,7 @@ async fn owned_connections_outlive_their_last_selecting_consumer() {
                     expected_version: 1,
                     updated_by: "admin".into(),
                 })
+                .await
                 .unwrap();
             changed.credentials.per_user.remove("oauth_stub");
             changed.credentials.connections.remove("oauth_stub");
@@ -1500,6 +1534,7 @@ async fn owned_connections_without_cached_access_stay_listed_after_their_last_co
             expected_version: 1,
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
     changed.credentials.per_user.remove("oauth_stub");
     changed.credentials.connections.remove("oauth_stub");
@@ -1562,6 +1597,7 @@ async fn oauth_callback_after_grant_loss_is_forbidden_and_does_not_block_new_con
             expected_version: 1,
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
     let response = fixture
         .browser(
@@ -1587,6 +1623,7 @@ async fn oauth_callback_after_grant_loss_is_forbidden_and_does_not_block_new_con
             expected_version: 2,
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
     let response = fixture
         .browser(
@@ -1623,6 +1660,7 @@ async fn oauth_callback_with_insufficient_upstream_scopes_is_a_credential_error(
             .oauth_manager()
             .unwrap()
             .status("alice", "stub")
+            .await
             .unwrap()
             .connection_id
             .is_none()
@@ -1642,6 +1680,7 @@ async fn oauth_disconnect_without_a_connection_preserves_pending_consent() {
             .oauth_manager()
             .unwrap()
             .status("alice", "stub")
+            .await
             .unwrap()
             .connection_id
             .is_none()
@@ -1670,6 +1709,7 @@ async fn oauth_disconnect_without_a_connection_preserves_pending_consent() {
             .oauth_manager()
             .unwrap()
             .status("alice", "stub")
+            .await
             .unwrap()
             .connection_id
             .is_some()

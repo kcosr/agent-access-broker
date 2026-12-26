@@ -168,7 +168,8 @@ async fn exercise_uploaded_document(swagger: bool) {
     let hash = directory
         .secret_file("hash", URL_SAFE_NO_PAD.encode([69u8; 32]))
         .unwrap();
-    let (admin, agent, _, _) = seed_import_identities(&directory, &hash);
+    let pg = ManagedFixture::new().await;
+    let (admin, agent, _, _) = seed_import_identities(&pg, &hash).await;
     let admin_config = config_file(directory.path(), "admin", &base, &admin);
     let agent_config = config_file(directory.path(), "agent", &base, &agent);
     // There is no document listener or document URL. Only the actual API is
@@ -178,11 +179,10 @@ async fn exercise_uploaded_document(swagger: bool) {
         allowed_endpoints: vec![endpoint.clone()],
     };
     let broker = application
-        .config_document(import_document(
-            &directory,
-            &permissions,
-            &format!("{base}/mcp"),
-        ))
+        .managed_document(
+            &pg,
+            import_document(&directory, &permissions, &format!("{base}/mcp")),
+        )
         .start()
         .await
         .unwrap();
@@ -480,11 +480,10 @@ async fn exercise_uploaded_document(swagger: bool) {
     let base = application.public_url();
     let before = requests.len();
     let broker = application
-        .config_document(import_document(
-            &directory,
-            &permissions,
-            &format!("{base}/mcp"),
-        ))
+        .managed_document(
+            &pg,
+            import_document(&directory, &permissions, &format!("{base}/mcp")),
+        )
         .start()
         .await
         .unwrap();

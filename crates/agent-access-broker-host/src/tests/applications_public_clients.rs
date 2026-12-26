@@ -4,7 +4,7 @@ use crate::tests::mcp;
 use agent_access_conformance::{CONFORMANCE_BACKEND, CONFORMANCE_ITEM_RESOURCE, ConformanceConfig};
 use agent_access_core::{ApplicationClientType, BackendRegistry, ConfigError, ProvidersConfig};
 use chrono::SecondsFormat;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 
 #[path = "applications_grant_management.rs"]
 mod grant_management;
@@ -192,8 +192,8 @@ fn token_hash(apps: &Apps, token: &str) -> String {
         .unwrap()
 }
 
-fn store_connection(apps: &Apps) -> Connection {
-    Connection::open(&apps.fixture.store_path).unwrap()
+async fn store_connection(apps: &Apps) -> tokio_postgres::Client {
+    apps.fixture.database.store().pg_client().await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -209,30 +209,32 @@ struct StoredGrant {
     refresh_handle_hash: Option<String>,
 }
 
-fn issued_grant(apps: &Apps, minted: &Value) -> StoredGrant {
-    store_connection(apps)
-        .query_row(
-            "SELECT g.grant_id, g.access_id, g.rotates, g.client_id, g.resource,
+async fn issued_grant(apps: &Apps, minted: &Value) -> StoredGrant {
+    {
+        let row = store_connection(apps)
+            .await
+            .query_one(
+                "SELECT g.grant_id, g.access_id, g.rotates = 1, g.client_id, g.resource,
                     g.created_at, g.last_used_at, g.refresh_token_hash, g.refresh_handle_hash
              FROM application_grants g
              JOIN broker_tokens t ON t.application_grant_id = g.grant_id
-             WHERE t.token_hash = ?1",
-            [token_hash(apps, credential(minted))],
-            |row| {
-                Ok(StoredGrant {
-                    id: row.get(0)?,
-                    access_id: row.get(1)?,
-                    rotates: row.get(2)?,
-                    client_id: row.get(3)?,
-                    resource: row.get(4)?,
-                    created_at: row.get(5)?,
-                    last_used_at: row.get(6)?,
-                    refresh_token_hash: row.get(7)?,
-                    refresh_handle_hash: row.get(8)?,
-                })
-            },
-        )
-        .unwrap()
+             WHERE t.token_hash = $1",
+                &[&token_hash(apps, credential(minted))],
+            )
+            .await
+            .unwrap();
+        StoredGrant {
+            id: row.get(0),
+            access_id: row.get(1),
+            rotates: row.get(2),
+            client_id: row.get(3),
+            resource: row.get(4),
+            created_at: row.get(5),
+            last_used_at: row.get(6),
+            refresh_token_hash: row.get(7),
+            refresh_handle_hash: row.get(8),
+        }
+    }
 }
 
 fn assert_no_redirect(response: &axum::response::Response) {
@@ -325,7 +327,7 @@ async fn listed_address_can_authorize_and_mint_without_a_secret_or_state() {
     assert_eq!(refresh_suffix.len(), 64);
     let refresh_bytes = URL_SAFE_NO_PAD.decode(refresh_suffix).unwrap();
     assert_eq!(refresh_bytes.len(), 48);
-    let grant = issued_grant(&apps, &minted);
+    let grant = issued_grant(&apps, &minted).await;
     assert!(grant.rotates);
     assert_eq!(grant.client_id.as_deref(), Some(CLIENT_ADDRESS));
     assert_eq!(grant.resource, None);
@@ -721,16 +723,13 @@ async fn token_identification_refuses_before_touching_the_code() {
     assert_eq!(apps.invoke(credential(&renewed)).await, StatusCode::OK);
 }
 
-fn reposition_code_clock(apps: &Apps, code: &str, age_seconds: i64, expected_ttl: i64) {
-    let conn = store_connection(apps);
+async fn reposition_code_clock(apps: &Apps, code: &str, age_seconds: i64, expected_ttl: i64) {
+    let conn = store_connection(apps).await;
     let hash = token_hash(apps, code);
-    let (created, expires): (String, String) = conn
-        .query_row(
-            "SELECT created_at, expires_at FROM application_authorization_codes WHERE code_hash = ?1",
-            [&hash],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
+    let (created, expires): (String, String) = {
+        let row = conn.query_one("SELECT created_at, expires_at FROM application_authorization_codes WHERE code_hash = $1", &[&&hash]).await.unwrap();
+        (row.get(0), row.get(1))
+    };
     let parse = |value| chrono::DateTime::parse_from_rfc3339(value).unwrap();
     let ttl = parse(&expires).signed_duration_since(parse(&created));
     assert_eq!(ttl.num_seconds(), expected_ttl);
@@ -739,14 +738,15 @@ fn reposition_code_clock(apps: &Apps, code: &str, age_seconds: i64, expected_ttl
     let expires = created + ttl;
     assert_eq!(
         conn.execute(
-            "UPDATE application_authorization_codes SET created_at = ?2, expires_at = ?3
-             WHERE code_hash = ?1",
-            params![
-                hash,
-                created.to_rfc3339_opts(SecondsFormat::Secs, true),
-                expires.to_rfc3339_opts(SecondsFormat::Secs, true),
-            ],
+            "UPDATE application_authorization_codes SET created_at = $2, expires_at = $3
+             WHERE code_hash = $1",
+            &[
+                &hash,
+                &created.to_rfc3339_opts(SecondsFormat::Secs, true),
+                &expires.to_rfc3339_opts(SecondsFormat::Secs, true)
+            ]
         )
+        .await
         .unwrap(),
         1
     );
@@ -756,7 +756,7 @@ fn reposition_code_clock(apps: &Apps, code: &str, age_seconds: i64, expected_ttl
 async fn installed_codes_bind_the_client_verifier_and_exact_return_address_for_five_minutes() {
     let apps = installed_apps().await;
     let four_minutes = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
-    reposition_code_clock(&apps, &four_minutes, 240, 300);
+    reposition_code_clock(&apps, &four_minutes, 240, 300).await;
     let (status, body) = exchange(
         &apps,
         EDITOR,
@@ -773,13 +773,13 @@ async fn installed_codes_bind_the_client_verifier_and_exact_return_address_for_f
     );
 
     let expired = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
-    reposition_code_clock(&apps, &expired, 301, 300);
+    reposition_code_clock(&apps, &expired, 301, 300).await;
     assert_eq!(
         exchange(&apps, EDITOR, &expired, VERIFIER, &[]).await,
         invalid_grant()
     );
     let confidential = apps.approve().await;
-    reposition_code_clock(&apps, &confidential, 61, 60);
+    reposition_code_clock(&apps, &confidential, 61, 60).await;
     assert_eq!(apps.exchange(&confidential).await, invalid_grant());
 
     let wrong_port = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
@@ -930,9 +930,13 @@ async fn issuer_and_state_are_echoed_within_the_two_clients_limits() {
 async fn server_errors_redirect_with_issuer_for_registered_return_addresses() {
     let apps = installed_apps().await;
     apps.sql(
-        "CREATE TRIGGER refuse_new_authorization BEFORE INSERT ON application_authorization_requests
-         BEGIN SELECT RAISE(ABORT, 'synthetic-request-store-failure'); END;",
-    );
+        "CREATE FUNCTION main.refuse_new_authorization() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            RAISE EXCEPTION 'synthetic-request-store-failure' USING ERRCODE = '58000';
+         END $$;
+         CREATE TRIGGER refuse_new_authorization BEFORE INSERT ON main.application_authorization_requests
+         FOR EACH ROW EXECUTE FUNCTION main.refuse_new_authorization();",
+    ).await;
     for (client_id, callback) in [(EDITOR, PORT_RETURN), (APP, REDIRECT)] {
         let response = apps
             .get(&authorize_uri(
@@ -943,7 +947,7 @@ async fn server_errors_redirect_with_issuer_for_registered_return_addresses() {
             .await;
         assert_returned_error(&response, "server_error", Some("accepted-state"));
     }
-    apps.sql("DROP TRIGGER refuse_new_authorization");
+    apps.sql("DROP TRIGGER refuse_new_authorization ON main.application_authorization_requests; DROP FUNCTION main.refuse_new_authorization();").await;
 }
 
 #[tokio::test]
@@ -1004,7 +1008,7 @@ async fn resources_are_validated_at_both_endpoints_and_the_authorized_address_is
     .await;
     assert_eq!(status, StatusCode::OK, "{minted}");
     assert_eq!(
-        issued_grant(&apps, &minted).resource.as_deref(),
+        issued_grant(&apps, &minted).await.resource.as_deref(),
         Some("https://broker.example.test/mcp/fake")
     );
     for valid_resource in [
@@ -1167,7 +1171,7 @@ async fn installed_grants_for_the_aggregate_and_two_service_addresses_coexist() 
     for (code, stored_resource) in approved {
         let (status, token) = exchange(&apps, EDITOR, &code, VERIFIER, &[]).await;
         assert_eq!(status, StatusCode::OK, "{token}");
-        let grant = issued_grant(&apps, &token);
+        let grant = issued_grant(&apps, &token).await;
         assert!(grant_ids.insert(grant.id.clone()));
         assert_eq!(grant.resource.as_deref(), Some(stored_resource));
         grants.push(grant);
@@ -1201,20 +1205,19 @@ async fn installed_grants_for_the_aggregate_and_two_service_addresses_coexist() 
     }
 }
 
-fn application_grant_ids(apps: &Apps, application_id: &str) -> BTreeSet<String> {
-    let conn = store_connection(apps);
-    let mut statement = conn
-        .prepare(
-            "SELECT g.grant_id FROM application_grants g
-             JOIN application_access a ON a.access_id = g.access_id
-             WHERE a.principal_id = 'alice' AND a.application_id = ?1",
-        )
-        .unwrap();
-    statement
-        .query_map([application_id], |row| row.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+async fn application_grant_ids(apps: &Apps, application_id: &str) -> BTreeSet<String> {
+    let conn = store_connection(apps).await;
+    conn.query(
+        "SELECT g.grant_id FROM application_grants g
+        JOIN application_access a ON a.access_id = g.access_id
+        WHERE a.principal_id = 'alice' AND a.application_id = $1",
+        &[&application_id],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.get(0))
+    .collect()
 }
 
 fn utc_seconds(days_ago: i64) -> String {
@@ -1225,26 +1228,17 @@ fn utc_seconds(days_ago: i64) -> String {
 /// Populate the rest of an access's grant limit without repeatedly exercising
 /// the normal exchange. The evictable grants in the test are actual exchanges
 /// with live Broker tokens.
-fn seed_recent_grants(apps: &Apps, access_id: &str, number: usize) {
+async fn seed_recent_grants(apps: &Apps, access_id: &str, number: usize) {
     let recent = utc_seconds(0);
-    let mut conn = store_connection(apps);
-    let tx = conn.transaction().unwrap();
+    let mut conn = store_connection(apps).await;
+    let tx = conn.transaction().await.unwrap();
     for ordinal in 1..=number {
-        tx.execute(
-            "INSERT INTO application_grants
+        tx.execute("INSERT INTO application_grants
              (grant_id, access_id, rotates, created_at, last_used_at, refresh_token_hash, refresh_handle_hash)
-             VALUES (?1, ?2, 1, ?3, ?3, ?4, ?5)",
-            params![
-                format!("10000000-0000-4000-8000-{ordinal:012x}"),
-                access_id,
-                recent,
-                token_hash(apps, &format!("synthetic-refresh-{ordinal}")),
-                token_hash(apps, &format!("synthetic-handle-{ordinal}")),
-            ],
-        )
+             VALUES ($1, $2, 1, $3, $3, $4, $5)", &[&format!("10000000-0000-4000-8000-{ordinal:012x}"), &access_id, &recent, &token_hash(apps, &format!("synthetic-refresh-{ordinal}")), &token_hash(apps, &format!("synthetic-handle-{ordinal}"))]).await
         .unwrap();
     }
-    tx.commit().unwrap();
+    tx.commit().await.unwrap();
 }
 
 #[tokio::test]
@@ -1255,80 +1249,79 @@ async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_c
     let created_later = sign_in(&apps, EDITOR, None).await;
     let used_later = sign_in(&apps, EDITOR, None).await;
     let recently_created = sign_in(&apps, EDITOR, None).await;
-    let recent_grant = issued_grant(&apps, &recently_created);
+    let recent_grant = issued_grant(&apps, &recently_created).await;
     assert_eq!(recent_grant.created_at, recent_grant.last_used_at);
-    seed_recent_grants(&apps, &recent_grant.access_id, 59);
+    seed_recent_grants(&apps, &recent_grant.access_id, 59).await;
 
     let oldest_id = "00000000-0000-4000-8000-000000000003";
     let least_recent_use = utc_seconds(2);
     let tied_creation = utc_seconds(4);
     let ordering = [
         (
-            issued_grant(&apps, &higher_tied_id),
+            issued_grant(&apps, &higher_tied_id).await,
             "00000000-0000-4000-8000-000000000004",
             tied_creation.clone(),
             least_recent_use.clone(),
         ),
         (
-            issued_grant(&apps, &old_token),
+            issued_grant(&apps, &old_token).await,
             oldest_id,
             tied_creation,
             least_recent_use.clone(),
         ),
         (
-            issued_grant(&apps, &created_later),
+            issued_grant(&apps, &created_later).await,
             "00000000-0000-4000-8000-000000000002",
             utc_seconds(3),
             least_recent_use,
         ),
         (
-            issued_grant(&apps, &used_later),
+            issued_grant(&apps, &used_later).await,
             "00000000-0000-4000-8000-000000000001",
             utc_seconds(5),
             utc_seconds(1),
         ),
     ];
 
-    let mut conn = store_connection(&apps);
-    let fixture = conn.transaction().unwrap();
+    let mut conn = store_connection(&apps).await;
+    let fixture = conn.transaction().await.unwrap();
     // Without the access index, the scan encounters the higher tied ID first.
     // The eviction query must choose the lower ID independently of scan order.
     fixture
-        .execute("DROP INDEX idx_application_grants_access", [])
+        .execute("DROP INDEX idx_application_grants_access", &[])
+        .await
         .unwrap();
     for (grant, id, created_at, last_used_at) in ordering {
         assert_eq!(
             fixture
                 .execute(
                     "UPDATE application_grants
-                     SET grant_id = ?2, created_at = ?3, last_used_at = ?4 WHERE grant_id = ?1",
-                    params![grant.id, id, created_at, last_used_at],
+                     SET grant_id = $2, created_at = $3, last_used_at = $4 WHERE grant_id = $1",
+                    &[&grant.id, &id, &created_at, &last_used_at]
                 )
+                .await
                 .unwrap(),
             1
         );
         // Recreate the issued token row with the fixture's grant ID. Token
         // linkage stays immutable for updates.
         assert_eq!(
-            fixture
-                .execute(
-                    "INSERT OR REPLACE INTO broker_tokens
+            fixture.execute("WITH old_token AS (DELETE FROM broker_tokens WHERE application_grant_id = $1 RETURNING *)
+                     INSERT INTO broker_tokens
                        (token_id, token_hash, principal_id, name, token_class, scopes_json, created_at,
                         expires_at, revoked_at, revoked_by, last_used_at, created_by, paused_at,
                         paused_by, application_access_id, application_grant_id)
                      SELECT token_id, token_hash, principal_id, name, token_class, scopes_json, created_at,
                             expires_at, revoked_at, revoked_by, last_used_at, created_by, paused_at,
-                            paused_by, application_access_id, ?2
-                     FROM broker_tokens WHERE application_grant_id = ?1",
-                    params![grant.id, id],
-                )
+                            paused_by, application_access_id, $2
+                     FROM old_token", &[&grant.id, &id]).await
                 .unwrap(),
             1
         );
     }
-    fixture.commit().unwrap();
+    fixture.commit().await.unwrap();
 
-    let before = application_grant_ids(&apps, EDITOR);
+    let before = application_grant_ids(&apps, EDITOR).await;
     assert_eq!(before.len(), 64);
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 5);
     let saved_code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
@@ -1348,16 +1341,17 @@ async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_c
             json!({"error": "server_error"})
         )
     );
-    assert_eq!(application_grant_ids(&apps, EDITOR), before);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await, before);
     assert!(application_audit(&apps, "applications.token.revoked").is_empty());
     let old_token_unrevoked = conn
-        .query_row(
+        .query_one(
             "SELECT revoked_at IS NULL FROM broker_tokens
-             WHERE token_hash = ?1 AND application_grant_id = ?2",
-            params![token_hash(&apps, credential(&old_token)), oldest_id],
-            |row| row.get::<_, bool>(0),
+             WHERE token_hash = $1 AND application_grant_id = $2",
+            &[&token_hash(&apps, credential(&old_token)), &oldest_id],
         )
-        .unwrap();
+        .await
+        .unwrap()
+        .get::<_, bool>(0);
     assert!(old_token_unrevoked);
     audit
         .execute_batch("DROP TRIGGER fail_new_grant_audit")
@@ -1366,11 +1360,11 @@ async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_c
 
     let (status, minted) = exchange(&apps, EDITOR, &candidate_code, VERIFIER, &[]).await;
     assert_eq!(status, StatusCode::OK, "{minted}");
-    let new_grant = issued_grant(&apps, &minted);
+    let new_grant = issued_grant(&apps, &minted).await;
     let mut after = before;
     assert!(after.remove(oldest_id));
     assert!(after.insert(new_grant.id.clone()));
-    assert_eq!(application_grant_ids(&apps, EDITOR), after);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await, after);
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 5);
     assert_eq!(
         apps.invoke(credential(&old_token)).await,
@@ -1431,7 +1425,7 @@ async fn changing_a_registered_address_strands_its_old_grants_requests_and_codes
     let second = sign_in(&apps, CLIENT_ADDRESS, Some(MCP_RESOURCE)).await;
     let pending = start(&apps, CLIENT_ADDRESS, PORT_RETURN, &[]).await;
     let code = approve(&apps, CLIENT_ADDRESS, PORT_RETURN, &[]).await;
-    let old_grants = application_grant_ids(&apps, ASSISTANT);
+    let old_grants = application_grant_ids(&apps, ASSISTANT).await;
     assert_eq!(old_grants.len(), 2);
 
     const NEW_ADDRESS: &str = "https://assistant.example/oauth/new-client.json";
@@ -1471,7 +1465,7 @@ async fn changing_a_registered_address_strands_its_old_grants_requests_and_codes
         apps.invoke(credential(&second)).await,
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(application_grant_ids(&apps, ASSISTANT), old_grants);
+    assert_eq!(application_grant_ids(&apps, ASSISTANT).await, old_grants);
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 0);
     assert_eq!(
         application_audit(&apps, "applications.tokens.reconciled"),
@@ -1491,7 +1485,7 @@ async fn changing_a_registered_address_strands_its_old_grants_requests_and_codes
 async fn changing_client_type_invalidates_in_flight_approvals_and_reconciles_the_old_grant() {
     let apps = installed_apps().await;
     let original = apps.connect().await;
-    let original_grant = issued_grant(&apps, &original);
+    let original_grant = issued_grant(&apps, &original).await;
     assert!(!original_grant.rotates);
     let pending = apps.start().await;
     let code = apps.approve().await;
@@ -1514,7 +1508,7 @@ async fn changing_client_type_invalidates_in_flight_approvals_and_reconciles_the
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        application_grant_ids(&apps, APP),
+        application_grant_ids(&apps, APP).await,
         BTreeSet::from([original_grant.id])
     );
     assert_eq!(
@@ -1558,7 +1552,7 @@ async fn management_and_principal_changes_apply_to_every_installed_grant() {
             StatusCode::UNAUTHORIZED
         );
     }
-    assert_eq!(application_grant_ids(&apps, EDITOR).len(), 2);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await.len(), 2);
 
     let (third, fourth) = (
         sign_in(&apps, EDITOR, None).await,
@@ -1580,7 +1574,7 @@ async fn management_and_principal_changes_apply_to_every_installed_grant() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 0);
-    assert_eq!(application_grant_ids(&apps, EDITOR).len(), 4);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await.len(), 4);
     for ended in [&third, &fourth] {
         assert_eq!(
             apps.invoke(credential(ended)).await,
@@ -1597,7 +1591,7 @@ async fn management_and_principal_changes_apply_to_every_installed_grant() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(apps.admin_access().await, json!([]));
-    assert!(application_grant_ids(&apps, EDITOR).is_empty());
+    assert!(application_grant_ids(&apps, EDITOR).await.is_empty());
 
     let disconnected_first = sign_in(&apps, EDITOR, None).await;
     let disconnected_second = sign_in(&apps, EDITOR, None).await;
@@ -1617,7 +1611,7 @@ async fn management_and_principal_changes_apply_to_every_installed_grant() {
             StatusCode::UNAUTHORIZED
         );
     }
-    assert!(application_grant_ids(&apps, EDITOR).is_empty());
+    assert!(application_grant_ids(&apps, EDITOR).await.is_empty());
     assert_eq!(
         exchange(&apps, EDITOR, &outstanding, VERIFIER, &[]).await,
         invalid_grant()
@@ -1633,6 +1627,7 @@ async fn management_and_principal_changes_apply_to_every_installed_grant() {
                 email: None,
                 status: Some(status.into()),
             })
+            .await
             .unwrap();
     }
     for ended in [&disabled_first, &disabled_second] {
@@ -1641,7 +1636,7 @@ async fn management_and_principal_changes_apply_to_every_installed_grant() {
             StatusCode::UNAUTHORIZED
         );
     }
-    assert_eq!(application_grant_ids(&apps, EDITOR).len(), 2);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await.len(), 2);
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 0);
 }
 
@@ -1818,9 +1813,6 @@ async fn invalid_installed_registrations_are_refused_at_startup_and_reload() {
         // Attempt a real startup without competing for the running fixture's
         // state locks. A refusal must name the application setting in question.
         candidate.limits = test_limits();
-        candidate.managed_store.as_mut().unwrap().path = temp_path("invalid-install-config-store")
-            .display()
-            .to_string();
         candidate.audit = None;
         let startup = TestBroker::try_start_with(TestBroker::config_builder(&candidate)).await;
         let error = match startup {

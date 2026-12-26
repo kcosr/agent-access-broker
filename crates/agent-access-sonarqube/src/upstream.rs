@@ -353,6 +353,12 @@ fn shared_status_failure(response: &Response) -> Option<ProviderError> {
 
 fn write_request_failure(error: UpstreamError) -> ProviderError {
     let receipt = match &error {
+        UpstreamError::Authorization(error)
+            if error.reason_code().host_port()
+                == Some(agent_access_provider::host::HostPort::ManagedTransfer) =>
+        {
+            MutationReceipt::not_applied()
+        }
         UpstreamError::NotSent { .. } => MutationReceipt::not_applied(),
         UpstreamError::NotAllowed
         | UpstreamError::RequestBudgetExceeded
@@ -738,6 +744,35 @@ mod tests {
             "unknown"
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn managed_transfer_refusal_keeps_host_origin_and_marks_only_a_write_unsent() {
+        use agent_access_provider::host::{HostPort, port_failure};
+
+        let refusal = port_failure(
+            HostPort::ManagedTransfer,
+            ProviderError::error(
+                ReasonCode::ManagedStoreUnavailable,
+                "outbound request owner unavailable",
+            ),
+        );
+        let denied = || UpstreamError::Authorization(Box::new(refusal.clone()));
+        let read = request_failure(denied());
+        assert_eq!(
+            read.reason_code().host_port(),
+            Some(HostPort::ManagedTransfer)
+        );
+        assert_eq!(read, refusal);
+        let write = write_request_failure(denied());
+        assert_eq!(
+            write.reason_code().host_port(),
+            Some(HostPort::ManagedTransfer)
+        );
+        assert_eq!(
+            write,
+            refusal.with_mutation_receipt(MutationReceipt::not_applied())
+        );
     }
 
     #[test]

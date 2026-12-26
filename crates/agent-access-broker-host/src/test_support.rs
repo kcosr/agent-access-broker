@@ -27,10 +27,10 @@ use crate::reload::ConfigOperationResponse;
 use crate::state::ReloadableState;
 use agent_access_core::test_support::ProviderFixtures;
 use agent_access_core::{
-    AuditStoreType, ImportedCatalog, ManagedPolicyGrantRecord, ManagedStore, ManagedStoreError,
-    StateLockSet, parse_broker_config_raw,
+    AuditStoreType, ImportedCatalog, ManagedPolicyGrantRecord, ManagedStore, StateLockSet,
+    parse_broker_config_raw,
 };
-use agent_access_provider::ServiceProvider;
+use agent_access_provider::{ReasonCode, ServiceProvider};
 use anyhow::{Context, anyhow, bail};
 use serde_json::Value;
 use std::fmt;
@@ -230,6 +230,8 @@ enum ConfigSource {
 /// so a configuration can name their addresses, such as `mcp.public_url`.
 #[must_use]
 pub struct IsolatedBroker {
+    initialize_managed: bool,
+    managed_fixture: Option<agent_access_core::postgresql::test_support::ManagedFixture>,
     composition: BrokerComposition,
     identity: AssemblyIdentity,
     directory: FixtureDir,
@@ -246,11 +248,33 @@ pub struct IsolatedBroker {
 }
 
 impl IsolatedBroker {
+    /// Reuse an explicitly preclaimed domain fixture, including its existing
+    /// ownership generation, across isolated in-process test applications.
+    pub fn with_managed_fixture(
+        mut self,
+        fixture: impl Into<Option<agent_access_core::postgresql::test_support::FixtureHandle>>,
+    ) -> Self {
+        self.managed_fixture = fixture
+            .into()
+            .map(agent_access_core::postgresql::test_support::ManagedFixture::from_handle);
+        self
+    }
+
+    /// Provision the isolated application's fresh test PostgreSQL database
+    /// before serving, using its actual settings and measured assembly.
+    /// Leave this off when starting against an already initialized database.
+    pub fn initialize_managed(mut self) -> Self {
+        self.initialize_managed = true;
+        self
+    }
+
     /// An application in a new private [`FixtureDir`] with a bound public
     /// listener, the production default reload and shutdown timeouts and no
     /// gateway listener.
     pub fn new(composition: BrokerComposition, identity: AssemblyIdentity) -> io::Result<Self> {
         Ok(Self {
+            initialize_managed: false,
+            managed_fixture: None,
             composition,
             identity,
             directory: FixtureDir::new()?,
@@ -382,6 +406,8 @@ impl IsolatedBroker {
     /// a held state lock.
     pub async fn start(self) -> anyhow::Result<RunningBroker> {
         let Self {
+            initialize_managed,
+            managed_fixture,
             composition,
             identity,
             directory,
@@ -395,6 +421,9 @@ impl IsolatedBroker {
             #[cfg(test)]
             test_hooks,
         } = self;
+        if initialize_managed && managed_fixture.is_some() {
+            bail!("a preclaimed test fixture is already commissioned");
+        }
         let public_addr = public.local_addr()?;
         let gateway_addr = gateway
             .as_ref()
@@ -418,6 +447,7 @@ impl IsolatedBroker {
             signals: SignalSource::controlled(shutdown_requests, reload_requests),
             logging: LoggingMode::Ambient,
             startup: StartupHooks {
+                managed_fixture,
                 listeners: Some(PreboundListeners { public, gateway }),
                 listening: Some(listening),
                 provider_fixtures,
@@ -430,6 +460,7 @@ impl IsolatedBroker {
             },
         };
         let options = ServeOptions {
+            release_approval: None,
             config_path: config_path.clone(),
             listen: public_addr,
             gateway_listen: gateway_addr,
@@ -439,6 +470,9 @@ impl IsolatedBroker {
             reload_timeout,
             shutdown_timeout,
         };
+        if initialize_managed {
+            lifecycle::initialize_test_service(&composition, &identity, &options).await?;
+        }
         let mut task = tokio::spawn(
             lifecycle::serve(composition, identity, options, control).with_current_subscriber(),
         );
@@ -879,7 +913,8 @@ impl AuditStoreView {
     }
 }
 
-/// Read-only access to an isolated broker's managed store.
+/// Read-only access to an isolated broker's managed store. Errors carry
+/// the public reason code. Database internals stay inside the host.
 #[derive(Clone)]
 pub struct ManagedStoreView {
     store: ManagedStore,
@@ -888,13 +923,19 @@ pub struct ManagedStoreView {
 
 impl ManagedStoreView {
     /// Every managed policy grant.
-    pub fn policy_grants(&self) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
-        self.store.policy_grants()
+    pub async fn policy_grants(&self) -> Result<Vec<ManagedPolicyGrantRecord>, ReasonCode> {
+        self.store
+            .policy_grants()
+            .await
+            .map_err(|error| error.reason_code())
     }
 
     /// The retained imported services and their accepted actions.
-    pub fn imported_catalog(&self) -> Result<ImportedCatalog, ManagedStoreError> {
-        self.store.imported_catalog()
+    pub async fn imported_catalog(&self) -> Result<ImportedCatalog, ReasonCode> {
+        self.store
+            .imported_catalog()
+            .await
+            .map_err(|error| error.reason_code())
     }
 }
 

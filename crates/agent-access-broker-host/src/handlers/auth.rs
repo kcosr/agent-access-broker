@@ -388,7 +388,7 @@ pub(crate) async fn auth_local_login(
     // a first sign-in can allocate a username, and that allocation is
     // recorded only by this sign-in's audit record.
     let lease = state.reloadable.application_owners.register();
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         local_login_owner(LocalLoginOwner {
             state: state.clone(),
             snapshot: snapshot.clone(),
@@ -506,8 +506,10 @@ async fn local_login_complete(
         source: &source,
     };
     let attempt = snapshot
-        .managed_store_call(move |store| {
-            store.verify_local_password_attempt(&password_hasher, request)
+        .managed_store_call(move |store| async move {
+            store
+                .verify_local_password_attempt(&password_hasher, request)
+                .await
         })
         .await;
     #[cfg(test)]
@@ -520,16 +522,18 @@ async fn local_login_complete(
         Ok(attempt) => {
             state
                 .reloadable
-                .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+                .token_store_call_from_snapshot(snapshot.clone(), move |runtime| async move {
                     let store = runtime.managed_store().ok_or_else(|| {
                         ManagedStoreError::Unavailable("managed store is unavailable".into())
                     })?;
-                    store.complete_local_password_session(
-                        &token_hasher,
-                        attempt,
-                        session_ttl_seconds,
-                        issuance_environment.as_ref(),
-                    )
+                    store
+                        .complete_local_password_session(
+                            &token_hasher,
+                            attempt,
+                            session_ttl_seconds,
+                            issuance_environment.as_ref(),
+                        )
+                        .await
                 })
                 .await
         }
@@ -772,26 +776,28 @@ pub(crate) async fn auth_password_change(
         }
     };
     let changed = match snapshot
-        .managed_store_call(move |store| {
+        .managed_store_call(move |store| async move {
             let _work = work;
-            store.change_local_password(
-                &password_hasher,
-                &token_hasher,
-                LocalPasswordChangeRequest {
-                    verification: LocalPasswordVerifyRequest {
-                        principal_id: principal_for_change,
-                        password: current_password,
-                        source: login_source,
-                        max_failed_attempts,
-                        lockout_ttl_seconds,
+            store
+                .change_local_password(
+                    &password_hasher,
+                    &token_hasher,
+                    LocalPasswordChangeRequest {
+                        verification: LocalPasswordVerifyRequest {
+                            principal_id: principal_for_change,
+                            password: current_password,
+                            source: login_source,
+                            max_failed_attempts,
+                            lockout_ttl_seconds,
+                        },
+                        new_password,
+                        min_password_length,
+                        replace_local_session,
+                        session_ttl_seconds,
                     },
-                    new_password,
-                    min_password_length,
-                    replace_local_session,
-                    session_ttl_seconds,
-                },
-                issuance_environment.as_ref(),
-            )
+                    issuance_environment.as_ref(),
+                )
+                .await
         })
         .await
     {
@@ -920,44 +926,41 @@ pub(crate) async fn auth_logout(
         )
         .await;
     }
-    let cookie_identity =
-        match resolve_browser_cookie_identity_detailed_blocking(snapshot.clone(), headers.clone())
-            .await
-        {
-            Ok(Some(cookie_identity)) => cookie_identity,
-            Err(BrowserCookieResolutionError::Store(reason)) => {
-                if let Err(response) = check_auth_source_guard(&state, response_context).await {
-                    return *response;
-                }
-                return auth_error_response(
-                    response_context,
-                    None,
-                    StatusCode::from_u16(reason.http_status())
-                        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-                    reason,
-                    "browser session could not be revoked",
-                )
-                .await;
+    let cookie_identity = match resolve_browser_cookie_identity(&snapshot, &headers).await {
+        Ok(Some(cookie_identity)) => cookie_identity,
+        Err(BrowserCookieResolutionError::Store(reason)) => {
+            if let Err(response) = check_auth_source_guard(&state, response_context).await {
+                return *response;
             }
-            Ok(None) | Err(_) => {
-                if let Err(response) = check_auth_source_guard(&state, response_context).await {
-                    return *response;
-                }
-                let envelope = auth_success_envelope(
-                    &request_id,
-                    &broker_request_id,
-                    operation,
-                    None,
-                    json!({"authenticated": false}),
-                );
-                let identity = IdentityContext::anonymous();
-                let mut response =
-                    auth_audited_response(&snapshot, StatusCode::OK, envelope, &identity, &source)
-                        .await;
-                clear_session_cookie(&snapshot, response.headers_mut());
-                return response;
+            return auth_error_response(
+                response_context,
+                None,
+                StatusCode::from_u16(reason.http_status())
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                reason,
+                "browser session could not be revoked",
+            )
+            .await;
+        }
+        Ok(None) | Err(_) => {
+            if let Err(response) = check_auth_source_guard(&state, response_context).await {
+                return *response;
             }
-        };
+            let envelope = auth_success_envelope(
+                &request_id,
+                &broker_request_id,
+                operation,
+                None,
+                json!({"authenticated": false}),
+            );
+            let identity = IdentityContext::anonymous();
+            let mut response =
+                auth_audited_response(&snapshot, StatusCode::OK, envelope, &identity, &source)
+                    .await;
+            clear_session_cookie(&snapshot, response.headers_mut());
+            return response;
+        }
+    };
     if !csrf_header_valid(&snapshot, &headers, &cookie_identity.token_id) {
         return auth_error_response(
             response_context,
@@ -976,7 +979,9 @@ pub(crate) async fn auth_logout(
     let token_id = cookie_identity.token_id.clone();
     let actor = cookie_identity.identity.principal.clone();
     if let Err(error) = snapshot
-        .managed_store_call(move |store| store.revoke_browser_session(&token_id, &actor))
+        .managed_store_call(move |store| async move {
+            store.revoke_browser_session(&token_id, &actor).await
+        })
         .await
     {
         return auth_error_response(
@@ -1168,23 +1173,12 @@ pub(crate) async fn resolve_browser_cookie_identity_without_renewal(
     snapshot: Arc<RuntimeSnapshot>,
     headers: HeaderMap,
 ) -> Result<Option<BrowserCookieIdentity>, IdentityFailure> {
-    resolve_browser_cookie_identity_detailed_blocking(snapshot, headers)
+    resolve_browser_cookie_identity(&snapshot, &headers)
         .await
         .map_err(|error| match error {
             BrowserCookieResolutionError::Identity(error) => error,
             BrowserCookieResolutionError::Store(_) => IdentityFailure::Unavailable,
         })
-}
-
-async fn resolve_browser_cookie_identity_detailed_blocking(
-    snapshot: Arc<RuntimeSnapshot>,
-    headers: HeaderMap,
-) -> Result<Option<BrowserCookieIdentity>, BrowserCookieResolutionError> {
-    tokio::task::spawn_blocking(move || resolve_browser_cookie_identity(&snapshot, &headers))
-        .await
-        .unwrap_or(Err(BrowserCookieResolutionError::Store(
-            ReasonCode::ManagedStoreUnavailable,
-        )))
 }
 
 pub(crate) fn csrf_header_valid(
@@ -1208,7 +1202,7 @@ pub(crate) fn csrf_header_valid(
     actual == expected
 }
 
-fn resolve_browser_cookie_identity(
+async fn resolve_browser_cookie_identity(
     snapshot: &RuntimeSnapshot,
     headers: &HeaderMap,
 ) -> Result<Option<BrowserCookieIdentity>, BrowserCookieResolutionError> {
@@ -1245,6 +1239,7 @@ fn resolve_browser_cookie_identity(
             ))?;
     let session = store
         .resolve_browser_session(hasher, &raw_token)
+        .await
         .map_err(|error| {
             let reason = error.reason_code();
             if reason.http_status() >= 500 {
@@ -1421,8 +1416,10 @@ async fn session_result(
         let environment = snapshot.runtime.agent_token_issuance_environment();
         Some(
             snapshot
-                .managed_store_call(move |store| {
-                    store.agent_token_issuance_policy(&principal, &environment)
+                .managed_store_call(move |store| async move {
+                    store
+                        .agent_token_issuance_policy(&principal, &environment)
+                        .await
                 })
                 .await?,
         )
@@ -1753,7 +1750,9 @@ async fn attach_session_cookie_or_revoke(
     let token_id = token_id.to_string();
     let actor = actor.to_string();
     let _ = snapshot
-        .managed_store_call(move |store| store.revoke_browser_session(&token_id, &actor))
+        .managed_store_call(move |store| async move {
+            store.revoke_browser_session(&token_id, &actor).await
+        })
         .await;
 }
 

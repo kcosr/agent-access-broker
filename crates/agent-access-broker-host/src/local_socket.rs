@@ -65,7 +65,11 @@ impl Drop for SocketPath {
 }
 
 impl BoundLocalSocket {
-    pub(crate) fn bind(config: LocalSocketConfig) -> Result<Self> {
+    const RECOVERY: &'static str = "cannot bind local socket; verify no Broker is using this path, remove any stale socket left by a stopped Broker, then restart; never remove a live socket";
+
+    /// A standby must not create a socket, but an occupied or unsafe path
+    /// must not qualify it for election. Bind checks again after the claim.
+    pub(crate) fn preflight(config: &LocalSocketConfig) -> Result<u32> {
         anyhow::ensure!(
             config
                 .operations
@@ -84,9 +88,20 @@ impl BoundLocalSocket {
         // SAFETY: geteuid has no preconditions and reads this process's UID.
         let broker_uid = unsafe { libc::geteuid() };
         validate_directory(parent, broker_uid)?;
-        let listener = UnixListener::bind(path).context(
-            "cannot bind local socket; verify no Broker is using this path, remove any stale socket left by a stopped Broker, then restart; never remove a live socket",
-        )?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => anyhow::bail!(Self::RECOVERY),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(broker_uid),
+            Err(error) => Err(error).context(Self::RECOVERY),
+        }
+    }
+
+    pub(crate) fn bind(config: LocalSocketConfig) -> Result<Self> {
+        let broker_uid = Self::preflight(&config)?;
+        let path = config
+            .path
+            .as_ref()
+            .context("local socket path is missing")?;
+        let listener = UnixListener::bind(path).context(Self::RECOVERY)?;
         let meta = std::fs::symlink_metadata(path)?;
         let path = SocketPath {
             path: path.clone(),
@@ -212,8 +227,21 @@ impl BoundLocalSocket {
                 refuse_overload(stream);
                 continue;
             };
+            let snapshot = state.active.load_full();
+            let authority = match snapshot
+                .runtime
+                .managed_store()
+                .map(|store| store.term().admit())
+                .transpose()
+            {
+                Ok(authority) => authority,
+                Err(_) => {
+                    refuse_overload(stream);
+                    continue;
+                }
+            };
             let context = Arc::new(LocalContext {
-                snapshot: state.active.load_full(),
+                snapshot,
                 _lease: state.application_owners.register(),
                 uid,
                 broker_uid: self.broker_uid,
@@ -224,9 +252,15 @@ impl BoundLocalSocket {
                 _permit: permit,
                 user,
             });
+            let connection = serve_connection(stream, context, stop.clone(), force.clone());
             tasks.spawn(
-                serve_connection(stream, context, stop.clone(), force.clone())
-                    .with_current_subscriber(),
+                async move {
+                    match authority {
+                        Some(permit) => permit.scope(connection).await,
+                        None => connection.await,
+                    }
+                }
+                .with_current_subscriber(),
             );
         }
         drop(self.listener);
@@ -426,7 +460,7 @@ impl LocalContext {
     fn own_request(self: Arc<Self>, malformed: bool) -> tokio::task::JoinHandle<Response<Body>> {
         // The context has held its shutdown lease since accept, including
         // header intake. The owner retains it and capacity through final audit.
-        tokio::spawn(
+        crate::state::spawn_with_permit(
             async move {
                 if malformed {
                     // A malformed operation needs no account-database work.
@@ -450,7 +484,9 @@ impl LocalContext {
                 };
                 let lookup = self
                     .snapshot
-                    .managed_store_call(move |store| store.local_identity_token(&name, &ring))
+                    .managed_store_call(move |store| async move {
+                        store.local_identity_token(&name, &ring).await
+                    })
                     .await;
                 let (principal_id, error) = match lookup {
                     Ok(LocalIdentityToken::Found {
@@ -509,7 +545,7 @@ async fn serve_connection(
         );
         return;
     };
-    let response = if context.user.allow_request() {
+    let mut response = if context.user.allow_request() {
         let owner = context.clone().own_request(!valid);
         tokio::select! {
             result = owner => result.unwrap_or_else(|_| refusal("unavailable")),
@@ -518,6 +554,11 @@ async fn serve_connection(
     } else {
         refusal("rate_limited")
     };
+    if agent_access_core::postgresql::ownership::Permit::current()
+        .is_some_and(|p| !p.can_dispatch())
+    {
+        response = refusal("unavailable");
+    }
     // A slow or disconnected reader cannot hold connection capacity forever.
     // An admitted operation has already been audited. Rate refusals deliberately
     // bypass account/store work and operation audit.

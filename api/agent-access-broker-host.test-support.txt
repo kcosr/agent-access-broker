@@ -51,6 +51,7 @@ pub fn agent_access_broker_host::test_support::IsolatedBroker::directory(&self) 
 pub fn agent_access_broker_host::test_support::IsolatedBroker::gateway_addr(&self) -> core::option::Option<core::net::socket_addr::SocketAddr>
 pub fn agent_access_broker_host::test_support::IsolatedBroker::gateway_listener(self) -> core::io::error::Result<Self>
 pub fn agent_access_broker_host::test_support::IsolatedBroker::in_directory(self, agent_access_broker_host::test_support::FixtureDir) -> Self
+pub fn agent_access_broker_host::test_support::IsolatedBroker::initialize_managed(self) -> Self
 pub fn agent_access_broker_host::test_support::IsolatedBroker::new(agent_access_broker_host::BrokerComposition, agent_access_broker_host::AssemblyIdentity) -> core::io::error::Result<Self>
 pub fn agent_access_broker_host::test_support::IsolatedBroker::provider_fixture(self, impl core::convert::Into<alloc::string::String>, agent_access_broker_host::test_support::ProviderFixture) -> Self
 pub fn agent_access_broker_host::test_support::IsolatedBroker::public_addr(&self) -> core::net::socket_addr::SocketAddr
@@ -58,6 +59,7 @@ pub fn agent_access_broker_host::test_support::IsolatedBroker::public_url(&self)
 pub fn agent_access_broker_host::test_support::IsolatedBroker::reload_timeout(self, core::time::Duration) -> Self
 pub fn agent_access_broker_host::test_support::IsolatedBroker::shutdown_timeout(self, core::time::Duration) -> Self
 pub async fn agent_access_broker_host::test_support::IsolatedBroker::start(self) -> anyhow::Result<agent_access_broker_host::test_support::RunningBroker>
+pub fn agent_access_broker_host::test_support::IsolatedBroker::with_managed_fixture(self, impl core::convert::Into<core::option::Option<agent_access_core::postgresql::test_support::fixture::FixtureHandle>>) -> Self
 impl core::marker::Freeze for agent_access_broker_host::test_support::IsolatedBroker
 impl core::marker::Send for agent_access_broker_host::test_support::IsolatedBroker
 impl core::marker::Sync for agent_access_broker_host::test_support::IsolatedBroker
@@ -67,8 +69,8 @@ impl !core::panic::unwind_safe::RefUnwindSafe for agent_access_broker_host::test
 impl !core::panic::unwind_safe::UnwindSafe for agent_access_broker_host::test_support::IsolatedBroker
 pub struct agent_access_broker_host::test_support::ManagedStoreView
 impl agent_access_broker_host::test_support::ManagedStoreView
-pub fn agent_access_broker_host::test_support::ManagedStoreView::imported_catalog(&self) -> core::result::Result<agent_access_core::managed_store::imported_store::ImportedCatalog, agent_access_core::managed_store::ManagedStoreError>
-pub fn agent_access_broker_host::test_support::ManagedStoreView::policy_grants(&self) -> core::result::Result<alloc::vec::Vec<agent_access_core::managed_store::ManagedPolicyGrantRecord>, agent_access_core::managed_store::ManagedStoreError>
+pub async fn agent_access_broker_host::test_support::ManagedStoreView::imported_catalog(&self) -> core::result::Result<agent_access_core::managed_store::imported_store::ImportedCatalog, agent_access_provider::reason::ReasonCode>
+pub async fn agent_access_broker_host::test_support::ManagedStoreView::policy_grants(&self) -> core::result::Result<alloc::vec::Vec<agent_access_core::managed_store::ManagedPolicyGrantRecord>, agent_access_provider::reason::ReasonCode>
 impl core::clone::Clone for agent_access_broker_host::test_support::ManagedStoreView
 pub fn agent_access_broker_host::test_support::ManagedStoreView::clone(&self) -> agent_access_broker_host::test_support::ManagedStoreView
 impl core::fmt::Debug for agent_access_broker_host::test_support::ManagedStoreView
@@ -78,8 +80,8 @@ impl core::marker::Send for agent_access_broker_host::test_support::ManagedStore
 impl core::marker::Sync for agent_access_broker_host::test_support::ManagedStoreView
 impl core::marker::Unpin for agent_access_broker_host::test_support::ManagedStoreView
 impl core::marker::UnsafeUnpin for agent_access_broker_host::test_support::ManagedStoreView
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_broker_host::test_support::ManagedStoreView
-impl core::panic::unwind_safe::UnwindSafe for agent_access_broker_host::test_support::ManagedStoreView
+impl !core::panic::unwind_safe::RefUnwindSafe for agent_access_broker_host::test_support::ManagedStoreView
+impl !core::panic::unwind_safe::UnwindSafe for agent_access_broker_host::test_support::ManagedStoreView
 pub struct agent_access_broker_host::test_support::ProviderFixture
 impl agent_access_broker_host::test_support::ProviderFixture
 pub fn agent_access_broker_host::test_support::ProviderFixture::factory(impl core::ops::function::Fn(&agent_access_core::test_support::ProviderFixtureContext<'_>) -> agent_access_provider::provider::ServiceProvider + core::marker::Send + core::marker::Sync + 'static) -> Self
@@ -1108,205 +1110,6 @@ impl core::marker::UnsafeUnpin for agent_access_core::imports::registration::Imp
 impl !core::panic::unwind_safe::RefUnwindSafe for agent_access_core::imports::registration::ImportedAdapterRegistration
 impl !core::panic::unwind_safe::UnwindSafe for agent_access_core::imports::registration::ImportedAdapterRegistration
 pub mod agent_access_core::managed_store
-pub mod agent_access_core::managed_store::access_keys
-pub mod agent_access_core::managed_store::access_keys::snapshots
-pub enum agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::CapacityExceeded
-pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::DeadlineExceeded
-pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::Incomplete
-pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::Store(agent_access_core::managed_store::ManagedStoreError)
-impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
-impl core::error::Error for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
-impl core::fmt::Debug for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Freeze for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-impl core::marker::Send for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-impl core::marker::Sync for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-impl core::marker::Unpin for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-pub enum agent_access_core::managed_store::access_keys::AccessKeyRefusal
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::AccessKeyTypeNotEligible
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::AccessKeyTypeNotSelfService
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::AccessKeyTypeUnknown
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::AccountUsernameAwaitingConfirmation
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::AccountUsernameReserved
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::GroupLimitExceeded
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::IdentityAccessMissing
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::IdentityAccessPaused
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::LifetimeNotOffered
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::LiveKeyLimitExceeded
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::NoAccountUsername
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::OwnerKind
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::PrincipalDisabled
-pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::SessionRequired
-impl agent_access_core::managed_store::access_keys::AccessKeyRefusal
-pub const fn agent_access_core::managed_store::access_keys::AccessKeyRefusal::as_str(self) -> &'static str
-impl core::clone::Clone for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefusal::clone(&self) -> agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::cmp::Eq for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::cmp::PartialEq for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefusal::eq(&self, &agent_access_core::managed_store::access_keys::AccessKeyRefusal) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefusal::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl serde_core::ser::Serialize for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefusal::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::marker::Send for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::marker::Sync for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::marker::Unpin for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::access_keys::AccessKeyRefusal
-pub struct agent_access_core::managed_store::access_keys::AccessKeyRefused
-pub agent_access_core::managed_store::access_keys::AccessKeyRefused::access_key_type: core::option::Option<alloc::string::String>
-pub agent_access_core::managed_store::access_keys::AccessKeyRefused::refusal: agent_access_core::managed_store::access_keys::AccessKeyRefusal
-impl agent_access_core::managed_store::access_keys::AccessKeyRefused
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefused::audit_details(&self) -> serde_json::value::Value
-pub const fn agent_access_core::managed_store::access_keys::AccessKeyRefused::message(&self) -> &'static str
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefused::new(agent_access_core::managed_store::access_keys::AccessKeyRefusal) -> Self
-impl core::clone::Clone for agent_access_core::managed_store::access_keys::AccessKeyRefused
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefused::clone(&self) -> agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl core::cmp::Eq for agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl core::cmp::PartialEq for agent_access_core::managed_store::access_keys::AccessKeyRefused
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefused::eq(&self, &agent_access_core::managed_store::access_keys::AccessKeyRefused) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::access_keys::AccessKeyRefused
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefused::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl serde_core::ser::Serialize for agent_access_core::managed_store::access_keys::AccessKeyRefused
-pub fn agent_access_core::managed_store::access_keys::AccessKeyRefused::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl core::marker::Send for agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl core::marker::Sync for agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl core::marker::Unpin for agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::access_keys::AccessKeyRefused
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::access_keys::AccessKeyRefused
-pub mod agent_access_core::managed_store::account_usernames
-pub enum agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-pub agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::ConfirmationNotRequired
-pub agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::NameChanged
-pub agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::NameInvalid
-pub agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::NameReserved
-pub agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::NameTaken
-pub agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::NoName
-pub agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::NotHuman
-impl agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-pub const fn agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::as_str(self) -> &'static str
-pub const fn agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::message(self) -> &'static str
-pub const fn agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::reason_code(self) -> agent_access_provider::reason::ReasonCode
-impl core::clone::Clone for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::clone(&self) -> agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::cmp::Eq for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::cmp::PartialEq for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::eq(&self, &agent_access_core::managed_store::account_usernames::AccountUsernameRefusal) -> bool
-impl core::convert::From<agent_access_core::managed_store::account_usernames::AccountUsernameRefusal> for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefused::from(agent_access_core::managed_store::account_usernames::AccountUsernameRefusal) -> Self
-impl core::fmt::Debug for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl serde_core::ser::Serialize for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefusal::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::marker::Send for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::marker::Sync for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::marker::Unpin for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-pub struct agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub agent_access_core::managed_store::account_usernames::AccountUsernameRefused::refusal: agent_access_core::managed_store::account_usernames::AccountUsernameRefusal
-impl agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub const fn agent_access_core::managed_store::account_usernames::AccountUsernameRefused::message(&self) -> &'static str
-impl core::clone::Clone for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefused::clone(&self) -> agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl core::cmp::Eq for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl core::cmp::PartialEq for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefused::eq(&self, &agent_access_core::managed_store::account_usernames::AccountUsernameRefused) -> bool
-impl core::convert::From<agent_access_core::managed_store::account_usernames::AccountUsernameRefusal> for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefused::from(agent_access_core::managed_store::account_usernames::AccountUsernameRefusal) -> Self
-impl core::fmt::Debug for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefused::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl serde_core::ser::Serialize for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub fn agent_access_core::managed_store::account_usernames::AccountUsernameRefused::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl core::marker::Send for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl core::marker::Sync for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl core::marker::Unpin for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::account_usernames::AccountUsernameRefused
-pub mod agent_access_core::managed_store::agent_token_issuance
-#[non_exhaustive] pub enum agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::ContextNotAllowed
-pub agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::Disabled
-pub agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::ReadOnlyRequired
-impl agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::as_str(self) -> &'static str
-impl agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::message(self) -> &'static str
-impl core::clone::Clone for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::clone(&self) -> agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::cmp::Eq for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::cmp::PartialEq for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::eq(&self, &agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::str::traits::FromStr for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub type agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::Err = agent_access_core::managed_store::ManagedStoreError
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::from_str(&str) -> core::result::Result<Self, Self::Err>
-impl serde_core::ser::Serialize for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl<'de> serde_core::de::Deserialize<'de> for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub fn agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
-impl core::marker::Freeze for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::marker::Send for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::marker::Sync for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::marker::Unpin for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub mod agent_access_core::managed_store::application_access
-#[non_exhaustive] pub enum agent_access_core::managed_store::application_access::ApplicationConnectDenial
-pub agent_access_core::managed_store::application_access::ApplicationConnectDenial::AccessDisabled
-pub agent_access_core::managed_store::application_access::ApplicationConnectDenial::AccountDisabled
-pub agent_access_core::managed_store::application_access::ApplicationConnectDenial::ConnectingDisabled
-pub agent_access_core::managed_store::application_access::ApplicationConnectDenial::NotHuman
-impl agent_access_core::managed_store::application_access::ApplicationConnectDenial
-pub const fn agent_access_core::managed_store::application_access::ApplicationConnectDenial::as_str(self) -> &'static str
-impl core::clone::Clone for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-pub fn agent_access_core::managed_store::application_access::ApplicationConnectDenial::clone(&self) -> agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::cmp::Eq for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::cmp::PartialEq for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-pub fn agent_access_core::managed_store::application_access::ApplicationConnectDenial::eq(&self, &agent_access_core::managed_store::application_access::ApplicationConnectDenial) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-pub fn agent_access_core::managed_store::application_access::ApplicationConnectDenial::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl serde_core::ser::Serialize for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-pub fn agent_access_core::managed_store::application_access::ApplicationConnectDenial::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl<'de> serde_core::de::Deserialize<'de> for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-pub fn agent_access_core::managed_store::application_access::ApplicationConnectDenial::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
-impl core::marker::Freeze for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::marker::Send for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::marker::Sync for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::marker::Unpin for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::application_access::ApplicationConnectDenial
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::application_access::ApplicationConnectDenial
 pub mod agent_access_core::managed_store::imported_documents
 #[non_exhaustive] pub struct agent_access_core::managed_store::imported_documents::ImportedDocumentMetadata
 pub agent_access_core::managed_store::imported_documents::ImportedDocumentMetadata::byte_length: u64
@@ -1461,230 +1264,6 @@ impl core::marker::Unpin for agent_access_core::managed_store::imported_store::I
 impl core::marker::UnsafeUnpin for agent_access_core::managed_store::imported_store::ImportedServiceRecord
 impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::imported_store::ImportedServiceRecord
 impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::imported_store::ImportedServiceRecord
-pub mod agent_access_core::managed_store::resources
-pub mod agent_access_core::managed_store::resources::audit
-pub enum agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind::Resource
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind::ResourceGroup
-impl core::clone::Clone for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind::clone(&self) -> agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl core::cmp::Eq for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl core::cmp::PartialEq for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind::eq(&self, &agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl serde_core::ser::Serialize for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl core::marker::Send for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl core::marker::Sync for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl core::marker::Unpin for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-pub struct agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntity::display_name: core::option::Option<alloc::string::String>
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntity::display_name_truncated: bool
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntity::id: alloc::string::String
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntity::kind: agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntity::resource_type: core::option::Option<agent_access_provider::resource::ResourceType>
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntity::selector: core::option::Option<agent_access_provider::resource::ResourceSelector>
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntity::selector_truncated: core::option::Option<bool>
-pub agent_access_core::managed_store::resources::audit::CatalogAuditEntity::version: i64
-impl core::clone::Clone for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntity::clone(&self) -> agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl core::cmp::Eq for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl core::cmp::PartialEq for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntity::eq(&self, &agent_access_core::managed_store::resources::audit::CatalogAuditEntity) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntity::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntity::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl serde_core::ser::Serialize for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-pub fn agent_access_core::managed_store::resources::audit::CatalogAuditEntity::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl core::marker::Send for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl core::marker::Sync for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl core::marker::Unpin for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::resources::audit::CatalogAuditEntity
-pub enum agent_access_core::managed_store::ManagedStoreError
-pub agent_access_core::managed_store::ManagedStoreError::AccessKeyNotFound
-pub agent_access_core::managed_store::ManagedStoreError::AccessKeyRefused(agent_access_core::managed_store::access_keys::AccessKeyRefused)
-pub agent_access_core::managed_store::ManagedStoreError::AccountUsernameRefused(agent_access_core::managed_store::account_usernames::AccountUsernameRefused)
-pub agent_access_core::managed_store::ManagedStoreError::ApplicationAccessDenied(agent_access_core::managed_store::application_access::ApplicationConnectDenial)
-pub agent_access_core::managed_store::ManagedStoreError::ApplicationAccessNotFound
-pub agent_access_core::managed_store::ManagedStoreError::ApplicationAuthorizationCapacity
-pub agent_access_core::managed_store::ManagedStoreError::ApplicationAuthorizationInvalid
-pub agent_access_core::managed_store::ManagedStoreError::AttestedIdentityDenied
-pub agent_access_core::managed_store::ManagedStoreError::BrokerTokenClassDenied
-pub agent_access_core::managed_store::ManagedStoreError::BrokerTokenExpired
-pub agent_access_core::managed_store::ManagedStoreError::BrokerTokenNotFound
-pub agent_access_core::managed_store::ManagedStoreError::BrokerTokenPaused
-pub agent_access_core::managed_store::ManagedStoreError::BrokerTokenRevoked
-pub agent_access_core::managed_store::ManagedStoreError::BrokerTokenStateConflict
-pub agent_access_core::managed_store::ManagedStoreError::CredentialDecryptFailed
-pub agent_access_core::managed_store::ManagedStoreError::CredentialEncryptFailed
-pub agent_access_core::managed_store::ManagedStoreError::CredentialExpired
-pub agent_access_core::managed_store::ManagedStoreError::CredentialInvalid(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::CredentialNotFound
-pub agent_access_core::managed_store::ManagedStoreError::DirectoryGroupOwned(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::DirectoryMembershipChanged
-pub agent_access_core::managed_store::ManagedStoreError::DirectoryPersonOwned(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::EncryptionKeyInvalid(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::EncryptionKeyMissing(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::ExternalGroupBindingConflict
-pub agent_access_core::managed_store::ManagedStoreError::ExternalGroupBindingNotFound
-pub agent_access_core::managed_store::ManagedStoreError::GroupMembershipManagedByMicrosoft
-pub agent_access_core::managed_store::ManagedStoreError::GroupNotFound
-pub agent_access_core::managed_store::ManagedStoreError::IdentityBindingConflict
-pub agent_access_core::managed_store::ManagedStoreError::IdentityBindingNotFound
-pub agent_access_core::managed_store::ManagedStoreError::IdentityVersionConflict
-pub agent_access_core::managed_store::ManagedStoreError::ImportChangeBlocked(alloc::boxed::Box<agent_access_core::managed_store::ImportChangeBlocked>)
-pub agent_access_core::managed_store::ManagedStoreError::InputInvalid(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::LocalLoginFailed
-pub agent_access_core::managed_store::ManagedStoreError::LocalLoginLocked
-pub agent_access_core::managed_store::ManagedStoreError::LocalPasswordAlreadyEnabled
-pub agent_access_core::managed_store::ManagedStoreError::LocalPasswordBusy
-pub agent_access_core::managed_store::ManagedStoreError::LocalPasswordNotEnabled
-pub agent_access_core::managed_store::ManagedStoreError::MicrosoftObjectIdRequired
-pub agent_access_core::managed_store::ManagedStoreError::MigrationRequired
-pub agent_access_core::managed_store::ManagedStoreError::OidcAdmissionDenied
-pub agent_access_core::managed_store::ManagedStoreError::OidcCallbackStale
-pub agent_access_core::managed_store::ManagedStoreError::OidcFlowCapacity
-pub agent_access_core::managed_store::ManagedStoreError::OidcFlowExpired
-pub agent_access_core::managed_store::ManagedStoreError::OidcFlowInvalid
-pub agent_access_core::managed_store::ManagedStoreError::OidcLoginMethodConflict
-pub agent_access_core::managed_store::ManagedStoreError::OidcProviderUnavailable
-pub agent_access_core::managed_store::ManagedStoreError::PolicyAuthorityUnavailable(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::PolicyGrantNotFound
-pub agent_access_core::managed_store::ManagedStoreError::PolicyManagementServiceMoveDenied
-pub agent_access_core::managed_store::ManagedStoreError::PolicyValidationFailed(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::PolicyValidationIssues(alloc::vec::Vec<agent_access_core::managed_store::PolicyValidationIssue>)
-pub agent_access_core::managed_store::ManagedStoreError::PrincipalAlreadyExists
-pub agent_access_core::managed_store::ManagedStoreError::PrincipalBlockedByMicrosoft
-pub agent_access_core::managed_store::ManagedStoreError::PrincipalDisabled
-pub agent_access_core::managed_store::ManagedStoreError::PrincipalNotFound
-pub agent_access_core::managed_store::ManagedStoreError::PrincipalRequired
-pub agent_access_core::managed_store::ManagedStoreError::ReloadInProgress
-pub agent_access_core::managed_store::ManagedStoreError::ResourceConflict(alloc::boxed::Box<agent_access_core::managed_store::resources::audit::CatalogAuditEntity>)
-pub agent_access_core::managed_store::ManagedStoreError::ResourceGroupNotFound
-pub agent_access_core::managed_store::ManagedStoreError::ResourceInUse
-pub agent_access_core::managed_store::ManagedStoreError::ResourceNotFound
-pub agent_access_core::managed_store::ManagedStoreError::RightMissing
-pub agent_access_core::managed_store::ManagedStoreError::SchemaInvalid(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::SelfServiceDisabled
-pub agent_access_core::managed_store::ManagedStoreError::TokenIssuanceDenied
-pub agent_access_core::managed_store::ManagedStoreError::TokenIssuanceDenied::category: agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial
-pub agent_access_core::managed_store::ManagedStoreError::Unavailable(alloc::string::String)
-pub agent_access_core::managed_store::ManagedStoreError::VersionConflict
-impl agent_access_core::managed_store::ManagedStoreError
-pub fn agent_access_core::managed_store::ManagedStoreError::reason_code(&self) -> agent_access_provider::reason::ReasonCode
-impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
-pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
-impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::oauth::OAuthError
-pub fn agent_access_core::oauth::OAuthError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
-impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::runtime::import_control::ImportPreparationError
-pub fn agent_access_core::runtime::import_control::ImportPreparationError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
-impl core::error::Error for agent_access_core::managed_store::ManagedStoreError
-impl core::fmt::Debug for agent_access_core::managed_store::ManagedStoreError
-pub fn agent_access_core::managed_store::ManagedStoreError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for agent_access_core::managed_store::ManagedStoreError
-pub fn agent_access_core::managed_store::ManagedStoreError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Freeze for agent_access_core::managed_store::ManagedStoreError
-impl core::marker::Send for agent_access_core::managed_store::ManagedStoreError
-impl core::marker::Sync for agent_access_core::managed_store::ManagedStoreError
-impl core::marker::Unpin for agent_access_core::managed_store::ManagedStoreError
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::ManagedStoreError
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::ManagedStoreError
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::ManagedStoreError
-#[non_exhaustive] pub struct agent_access_core::managed_store::ImportBlockingGrant
-pub agent_access_core::managed_store::ImportBlockingGrant::id: alloc::string::String
-pub agent_access_core::managed_store::ImportBlockingGrant::reason: alloc::string::String
-pub agent_access_core::managed_store::ImportBlockingGrant::reason_code: alloc::string::String
-impl core::clone::Clone for agent_access_core::managed_store::ImportBlockingGrant
-pub fn agent_access_core::managed_store::ImportBlockingGrant::clone(&self) -> agent_access_core::managed_store::ImportBlockingGrant
-impl core::cmp::Eq for agent_access_core::managed_store::ImportBlockingGrant
-impl core::cmp::PartialEq for agent_access_core::managed_store::ImportBlockingGrant
-pub fn agent_access_core::managed_store::ImportBlockingGrant::eq(&self, &agent_access_core::managed_store::ImportBlockingGrant) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::ImportBlockingGrant
-pub fn agent_access_core::managed_store::ImportBlockingGrant::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::ImportBlockingGrant
-impl serde_core::ser::Serialize for agent_access_core::managed_store::ImportBlockingGrant
-pub fn agent_access_core::managed_store::ImportBlockingGrant::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::ImportBlockingGrant
-impl core::marker::Send for agent_access_core::managed_store::ImportBlockingGrant
-impl core::marker::Sync for agent_access_core::managed_store::ImportBlockingGrant
-impl core::marker::Unpin for agent_access_core::managed_store::ImportBlockingGrant
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::ImportBlockingGrant
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::ImportBlockingGrant
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::ImportBlockingGrant
-#[non_exhaustive] pub struct agent_access_core::managed_store::ImportBlockingResource
-pub agent_access_core::managed_store::ImportBlockingResource::id: alloc::string::String
-pub agent_access_core::managed_store::ImportBlockingResource::resource_type: alloc::string::String
-impl core::clone::Clone for agent_access_core::managed_store::ImportBlockingResource
-pub fn agent_access_core::managed_store::ImportBlockingResource::clone(&self) -> agent_access_core::managed_store::ImportBlockingResource
-impl core::cmp::Eq for agent_access_core::managed_store::ImportBlockingResource
-impl core::cmp::PartialEq for agent_access_core::managed_store::ImportBlockingResource
-pub fn agent_access_core::managed_store::ImportBlockingResource::eq(&self, &agent_access_core::managed_store::ImportBlockingResource) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::ImportBlockingResource
-pub fn agent_access_core::managed_store::ImportBlockingResource::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::ImportBlockingResource
-impl serde_core::ser::Serialize for agent_access_core::managed_store::ImportBlockingResource
-pub fn agent_access_core::managed_store::ImportBlockingResource::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::ImportBlockingResource
-impl core::marker::Send for agent_access_core::managed_store::ImportBlockingResource
-impl core::marker::Sync for agent_access_core::managed_store::ImportBlockingResource
-impl core::marker::Unpin for agent_access_core::managed_store::ImportBlockingResource
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::ImportBlockingResource
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::ImportBlockingResource
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::ImportBlockingResource
-#[non_exhaustive] pub struct agent_access_core::managed_store::ImportBlockingResourceGroup
-pub agent_access_core::managed_store::ImportBlockingResourceGroup::id: alloc::string::String
-pub agent_access_core::managed_store::ImportBlockingResourceGroup::resource_ids: alloc::vec::Vec<alloc::string::String>
-pub agent_access_core::managed_store::ImportBlockingResourceGroup::resource_type: alloc::string::String
-impl core::clone::Clone for agent_access_core::managed_store::ImportBlockingResourceGroup
-pub fn agent_access_core::managed_store::ImportBlockingResourceGroup::clone(&self) -> agent_access_core::managed_store::ImportBlockingResourceGroup
-impl core::cmp::Eq for agent_access_core::managed_store::ImportBlockingResourceGroup
-impl core::cmp::PartialEq for agent_access_core::managed_store::ImportBlockingResourceGroup
-pub fn agent_access_core::managed_store::ImportBlockingResourceGroup::eq(&self, &agent_access_core::managed_store::ImportBlockingResourceGroup) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::ImportBlockingResourceGroup
-pub fn agent_access_core::managed_store::ImportBlockingResourceGroup::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::ImportBlockingResourceGroup
-impl serde_core::ser::Serialize for agent_access_core::managed_store::ImportBlockingResourceGroup
-pub fn agent_access_core::managed_store::ImportBlockingResourceGroup::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::ImportBlockingResourceGroup
-impl core::marker::Send for agent_access_core::managed_store::ImportBlockingResourceGroup
-impl core::marker::Sync for agent_access_core::managed_store::ImportBlockingResourceGroup
-impl core::marker::Unpin for agent_access_core::managed_store::ImportBlockingResourceGroup
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::ImportBlockingResourceGroup
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::ImportBlockingResourceGroup
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::ImportBlockingResourceGroup
-#[non_exhaustive] pub struct agent_access_core::managed_store::ImportChangeBlocked
-pub agent_access_core::managed_store::ImportChangeBlocked::affected_grants: alloc::vec::Vec<agent_access_core::managed_store::ImportBlockingGrant>
-pub agent_access_core::managed_store::ImportChangeBlocked::message: alloc::string::String
-pub agent_access_core::managed_store::ImportChangeBlocked::resource_groups: alloc::vec::Vec<agent_access_core::managed_store::ImportBlockingResourceGroup>
-pub agent_access_core::managed_store::ImportChangeBlocked::resources: alloc::vec::Vec<agent_access_core::managed_store::ImportBlockingResource>
-impl core::clone::Clone for agent_access_core::managed_store::ImportChangeBlocked
-pub fn agent_access_core::managed_store::ImportChangeBlocked::clone(&self) -> agent_access_core::managed_store::ImportChangeBlocked
-impl core::cmp::Eq for agent_access_core::managed_store::ImportChangeBlocked
-impl core::cmp::PartialEq for agent_access_core::managed_store::ImportChangeBlocked
-pub fn agent_access_core::managed_store::ImportChangeBlocked::eq(&self, &agent_access_core::managed_store::ImportChangeBlocked) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::ImportChangeBlocked
-pub fn agent_access_core::managed_store::ImportChangeBlocked::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::ImportChangeBlocked
-impl serde_core::ser::Serialize for agent_access_core::managed_store::ImportChangeBlocked
-pub fn agent_access_core::managed_store::ImportChangeBlocked::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl core::marker::Freeze for agent_access_core::managed_store::ImportChangeBlocked
-impl core::marker::Send for agent_access_core::managed_store::ImportChangeBlocked
-impl core::marker::Sync for agent_access_core::managed_store::ImportChangeBlocked
-impl core::marker::Unpin for agent_access_core::managed_store::ImportChangeBlocked
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::ImportChangeBlocked
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::ImportChangeBlocked
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::ImportChangeBlocked
 pub struct agent_access_core::managed_store::ManagedPolicyGrantRecord
 pub agent_access_core::managed_store::ManagedPolicyGrantRecord::actions: alloc::vec::Vec<alloc::string::String>
 pub agent_access_core::managed_store::ManagedPolicyGrantRecord::created_at: alloc::string::String
@@ -1723,29 +1302,6 @@ impl core::marker::Unpin for agent_access_core::managed_store::ManagedPolicyGran
 impl core::marker::UnsafeUnpin for agent_access_core::managed_store::ManagedPolicyGrantRecord
 impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::ManagedPolicyGrantRecord
 impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::ManagedPolicyGrantRecord
-pub struct agent_access_core::managed_store::PolicyValidationIssue
-pub agent_access_core::managed_store::PolicyValidationIssue::code: alloc::string::String
-pub agent_access_core::managed_store::PolicyValidationIssue::field: alloc::string::String
-pub agent_access_core::managed_store::PolicyValidationIssue::message: alloc::string::String
-impl core::clone::Clone for agent_access_core::managed_store::PolicyValidationIssue
-pub fn agent_access_core::managed_store::PolicyValidationIssue::clone(&self) -> agent_access_core::managed_store::PolicyValidationIssue
-impl core::cmp::Eq for agent_access_core::managed_store::PolicyValidationIssue
-impl core::cmp::PartialEq for agent_access_core::managed_store::PolicyValidationIssue
-pub fn agent_access_core::managed_store::PolicyValidationIssue::eq(&self, &agent_access_core::managed_store::PolicyValidationIssue) -> bool
-impl core::fmt::Debug for agent_access_core::managed_store::PolicyValidationIssue
-pub fn agent_access_core::managed_store::PolicyValidationIssue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::managed_store::PolicyValidationIssue
-impl serde_core::ser::Serialize for agent_access_core::managed_store::PolicyValidationIssue
-pub fn agent_access_core::managed_store::PolicyValidationIssue::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
-impl<'de> serde_core::de::Deserialize<'de> for agent_access_core::managed_store::PolicyValidationIssue
-pub fn agent_access_core::managed_store::PolicyValidationIssue::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
-impl core::marker::Freeze for agent_access_core::managed_store::PolicyValidationIssue
-impl core::marker::Send for agent_access_core::managed_store::PolicyValidationIssue
-impl core::marker::Sync for agent_access_core::managed_store::PolicyValidationIssue
-impl core::marker::Unpin for agent_access_core::managed_store::PolicyValidationIssue
-impl core::marker::UnsafeUnpin for agent_access_core::managed_store::PolicyValidationIssue
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::PolicyValidationIssue
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::PolicyValidationIssue
 pub mod agent_access_core::microsoft_oidc
 pub enum agent_access_core::microsoft_oidc::MicrosoftOidcRuntimeConfigError
 pub agent_access_core::microsoft_oidc::MicrosoftOidcRuntimeConfigError::Incomplete
@@ -1822,58 +1378,17 @@ impl core::marker::Unpin for agent_access_core::microsoft_oidc::MicrosoftOidcVal
 impl core::marker::UnsafeUnpin for agent_access_core::microsoft_oidc::MicrosoftOidcValidationError
 impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::microsoft_oidc::MicrosoftOidcValidationError
 impl core::panic::unwind_safe::UnwindSafe for agent_access_core::microsoft_oidc::MicrosoftOidcValidationError
-pub mod agent_access_core::oauth
-pub enum agent_access_core::oauth::OAuthError
-pub agent_access_core::oauth::OAuthError::ApplicationCredential
-pub agent_access_core::oauth::OAuthError::BeforeSend
-pub agent_access_core::oauth::OAuthError::Configuration
-pub agent_access_core::oauth::OAuthError::ConsentPending
-pub agent_access_core::oauth::OAuthError::FlowLimit
-pub agent_access_core::oauth::OAuthError::IdentityMismatch
-pub agent_access_core::oauth::OAuthError::InvalidFlow
-pub agent_access_core::oauth::OAuthError::InvalidResponse
-pub agent_access_core::oauth::OAuthError::LoginBindingMismatch
-pub agent_access_core::oauth::OAuthError::LoginBindingRequired
-pub agent_access_core::oauth::OAuthError::Permission
-pub agent_access_core::oauth::OAuthError::Principal
-pub agent_access_core::oauth::OAuthError::Provider
-pub agent_access_core::oauth::OAuthError::ReconnectRequired
-pub agent_access_core::oauth::OAuthError::RefreshBusy
-pub agent_access_core::oauth::OAuthError::RefreshPaused
-pub agent_access_core::oauth::OAuthError::RefreshPaused::failure: alloc::boxed::Box<agent_access_core::oauth::OAuthError>
-pub agent_access_core::oauth::OAuthError::RefreshPaused::seconds: u64
-pub agent_access_core::oauth::OAuthError::RefreshUncertain
-pub agent_access_core::oauth::OAuthError::RequestRejected
-pub agent_access_core::oauth::OAuthError::RetryLater(u64)
-pub agent_access_core::oauth::OAuthError::SelfServiceDisabled
-pub agent_access_core::oauth::OAuthError::SetupDenied
-pub agent_access_core::oauth::OAuthError::Stale
-pub agent_access_core::oauth::OAuthError::Storage
-pub agent_access_core::oauth::OAuthError::Throttled
-impl agent_access_core::oauth::OAuthError
-pub fn agent_access_core::oauth::OAuthError::code(&self) -> &'static str
-impl core::clone::Clone for agent_access_core::oauth::OAuthError
-pub fn agent_access_core::oauth::OAuthError::clone(&self) -> agent_access_core::oauth::OAuthError
-impl core::cmp::Eq for agent_access_core::oauth::OAuthError
-impl core::cmp::PartialEq for agent_access_core::oauth::OAuthError
-pub fn agent_access_core::oauth::OAuthError::eq(&self, &agent_access_core::oauth::OAuthError) -> bool
-impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::oauth::OAuthError
-pub fn agent_access_core::oauth::OAuthError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
-impl core::convert::From<agent_access_provider::oauth_dialect::OAuthDialectError> for agent_access_core::oauth::OAuthError
-pub fn agent_access_core::oauth::OAuthError::from(agent_access_provider::oauth_dialect::OAuthDialectError) -> Self
-impl core::error::Error for agent_access_core::oauth::OAuthError
-impl core::fmt::Debug for agent_access_core::oauth::OAuthError
-pub fn agent_access_core::oauth::OAuthError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for agent_access_core::oauth::OAuthError
-pub fn agent_access_core::oauth::OAuthError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::oauth::OAuthError
-impl core::marker::Freeze for agent_access_core::oauth::OAuthError
-impl core::marker::Send for agent_access_core::oauth::OAuthError
-impl core::marker::Sync for agent_access_core::oauth::OAuthError
-impl core::marker::Unpin for agent_access_core::oauth::OAuthError
-impl core::marker::UnsafeUnpin for agent_access_core::oauth::OAuthError
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::oauth::OAuthError
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::oauth::OAuthError
+pub mod agent_access_core::postgresql
+pub mod agent_access_core::postgresql::test_support
+pub mod agent_access_core::postgresql::test_support::fixture
+pub struct agent_access_core::postgresql::test_support::fixture::FixtureHandle(_)
+impl core::marker::Freeze for agent_access_core::postgresql::test_support::fixture::FixtureHandle
+impl core::marker::Send for agent_access_core::postgresql::test_support::fixture::FixtureHandle
+impl core::marker::Sync for agent_access_core::postgresql::test_support::fixture::FixtureHandle
+impl core::marker::Unpin for agent_access_core::postgresql::test_support::fixture::FixtureHandle
+impl core::marker::UnsafeUnpin for agent_access_core::postgresql::test_support::fixture::FixtureHandle
+impl !core::panic::unwind_safe::RefUnwindSafe for agent_access_core::postgresql::test_support::fixture::FixtureHandle
+impl !core::panic::unwind_safe::UnwindSafe for agent_access_core::postgresql::test_support::fixture::FixtureHandle
 pub mod agent_access_core::resource_policy
 pub struct agent_access_core::resource_policy::ResourceSelection
 pub agent_access_core::resource_policy::ResourceSelection::resource_group_ids: alloc::vec::Vec<alloc::string::String>
@@ -1903,50 +1418,6 @@ impl core::marker::UnsafeUnpin for agent_access_core::resource_policy::ResourceS
 impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::resource_policy::ResourceSelection
 impl core::panic::unwind_safe::UnwindSafe for agent_access_core::resource_policy::ResourceSelection
 pub mod agent_access_core::runtime
-pub mod agent_access_core::runtime::import_control
-pub enum agent_access_core::runtime::import_control::ImportDiscoveryError
-pub agent_access_core::runtime::import_control::ImportDiscoveryError::Discovery(agent_access_provider::result::ProviderError)
-pub agent_access_core::runtime::import_control::ImportDiscoveryError::Preparation(agent_access_core::runtime::import_control::ImportPreparationError)
-impl core::clone::Clone for agent_access_core::runtime::import_control::ImportDiscoveryError
-pub fn agent_access_core::runtime::import_control::ImportDiscoveryError::clone(&self) -> agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::cmp::Eq for agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::cmp::PartialEq for agent_access_core::runtime::import_control::ImportDiscoveryError
-pub fn agent_access_core::runtime::import_control::ImportDiscoveryError::eq(&self, &agent_access_core::runtime::import_control::ImportDiscoveryError) -> bool
-impl core::convert::From<agent_access_core::runtime::import_control::ImportPreparationError> for agent_access_core::runtime::import_control::ImportDiscoveryError
-pub fn agent_access_core::runtime::import_control::ImportDiscoveryError::from(agent_access_core::runtime::import_control::ImportPreparationError) -> Self
-impl core::fmt::Debug for agent_access_core::runtime::import_control::ImportDiscoveryError
-pub fn agent_access_core::runtime::import_control::ImportDiscoveryError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::marker::Freeze for agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::marker::Send for agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::marker::Sync for agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::marker::Unpin for agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::marker::UnsafeUnpin for agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::runtime::import_control::ImportDiscoveryError
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::runtime::import_control::ImportDiscoveryError
-pub struct agent_access_core::runtime::import_control::ImportPreparationError
-impl agent_access_core::runtime::import_control::ImportPreparationError
-pub fn agent_access_core::runtime::import_control::ImportPreparationError::message(&self) -> &str
-pub fn agent_access_core::runtime::import_control::ImportPreparationError::reason_code(&self) -> agent_access_provider::reason::ReasonCode
-impl core::clone::Clone for agent_access_core::runtime::import_control::ImportPreparationError
-pub fn agent_access_core::runtime::import_control::ImportPreparationError::clone(&self) -> agent_access_core::runtime::import_control::ImportPreparationError
-impl core::cmp::Eq for agent_access_core::runtime::import_control::ImportPreparationError
-impl core::cmp::PartialEq for agent_access_core::runtime::import_control::ImportPreparationError
-pub fn agent_access_core::runtime::import_control::ImportPreparationError::eq(&self, &agent_access_core::runtime::import_control::ImportPreparationError) -> bool
-impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::runtime::import_control::ImportPreparationError
-pub fn agent_access_core::runtime::import_control::ImportPreparationError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
-impl core::convert::From<agent_access_core::runtime::import_control::ImportPreparationError> for agent_access_core::runtime::import_control::ImportDiscoveryError
-pub fn agent_access_core::runtime::import_control::ImportDiscoveryError::from(agent_access_core::runtime::import_control::ImportPreparationError) -> Self
-impl core::fmt::Debug for agent_access_core::runtime::import_control::ImportPreparationError
-pub fn agent_access_core::runtime::import_control::ImportPreparationError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for agent_access_core::runtime::import_control::ImportPreparationError
-impl core::marker::Freeze for agent_access_core::runtime::import_control::ImportPreparationError
-impl core::marker::Send for agent_access_core::runtime::import_control::ImportPreparationError
-impl core::marker::Sync for agent_access_core::runtime::import_control::ImportPreparationError
-impl core::marker::Unpin for agent_access_core::runtime::import_control::ImportPreparationError
-impl core::marker::UnsafeUnpin for agent_access_core::runtime::import_control::ImportPreparationError
-impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::runtime::import_control::ImportPreparationError
-impl core::panic::unwind_safe::UnwindSafe for agent_access_core::runtime::import_control::ImportPreparationError
 pub enum agent_access_core::runtime::RuntimeError
 pub agent_access_core::runtime::RuntimeError::Audit
 pub agent_access_core::runtime::RuntimeError::Audit::path: alloc::string::String
@@ -2025,21 +1496,12 @@ enum agent_access_core::imports::definition::ImportedCredentialMode: exhaustive
 enum agent_access_core::imports::definition::ImportedCredentialPurpose: exhaustive
 enum agent_access_core::imports::definition::ImportedDiscoveryCredential: exhaustive
 enum agent_access_core::imports::metadata::ImportedCredentialKind: exhaustive
-enum agent_access_core::managed_store::ManagedStoreError: exhaustive
-enum agent_access_core::managed_store::access_keys::AccessKeyRefusal: exhaustive
-enum agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError: exhaustive
-enum agent_access_core::managed_store::account_usernames::AccountUsernameRefusal: exhaustive
-enum agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial: non-exhaustive
-enum agent_access_core::managed_store::application_access::ApplicationConnectDenial: non-exhaustive
 enum agent_access_core::managed_store::imported_store::ImportedActionStatus: exhaustive
 enum agent_access_core::managed_store::imported_store::ImportedServiceStatus: exhaustive
-enum agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind: exhaustive
 enum agent_access_core::microsoft_oidc::MicrosoftOidcRuntimeConfigError: exhaustive
 enum agent_access_core::microsoft_oidc::MicrosoftOidcSecretError: exhaustive
 enum agent_access_core::microsoft_oidc::MicrosoftOidcValidationError: exhaustive
-enum agent_access_core::oauth::OAuthError: exhaustive
 enum agent_access_core::runtime::RuntimeError: exhaustive
-enum agent_access_core::runtime::import_control::ImportDiscoveryError: exhaustive
 struct agent_access_broker_host::AssemblyIdentity: named fields, private fields
 struct agent_access_broker_host::BrokerApplication: named fields, private fields
 struct agent_access_broker_host::BrokerBuildStatus: named fields, private fields
@@ -2070,21 +1532,13 @@ struct agent_access_core::imports::metadata::ImportedResourceAttributeDeclaratio
 struct agent_access_core::imports::metadata::ImportedResourceTypeDeclaration: named fields
 struct agent_access_core::imports::metadata::ImportedServiceMetadata: named fields
 struct agent_access_core::imports::registration::ImportedAdapterRegistration: named fields, private fields
-struct agent_access_core::managed_store::ImportBlockingGrant: named fields, non-exhaustive
-struct agent_access_core::managed_store::ImportBlockingResource: named fields, non-exhaustive
-struct agent_access_core::managed_store::ImportBlockingResourceGroup: named fields, non-exhaustive
-struct agent_access_core::managed_store::ImportChangeBlocked: named fields, non-exhaustive
 struct agent_access_core::managed_store::ManagedPolicyGrantRecord: named fields
-struct agent_access_core::managed_store::PolicyValidationIssue: named fields
-struct agent_access_core::managed_store::access_keys::AccessKeyRefused: named fields
-struct agent_access_core::managed_store::account_usernames::AccountUsernameRefused: named fields
 struct agent_access_core::managed_store::imported_documents::ImportedDocumentMetadata: named fields, non-exhaustive
 struct agent_access_core::managed_store::imported_store::ImportedActionRecord: named fields
 struct agent_access_core::managed_store::imported_store::ImportedCatalog: named fields
 struct agent_access_core::managed_store::imported_store::ImportedServiceRecord: named fields
-struct agent_access_core::managed_store::resources::audit::CatalogAuditEntity: named fields
+struct agent_access_core::postgresql::test_support::fixture::FixtureHandle: tuple fields, private fields
 struct agent_access_core::resource_policy::ResourceSelection: named fields
-struct agent_access_core::runtime::import_control::ImportPreparationError: named fields, private fields
 struct agent_access_core::test_support::ProviderFixtureContext: named fields, private fields
 
 // Public dependency packages (semver-compatible lines)

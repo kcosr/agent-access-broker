@@ -141,8 +141,8 @@ async fn search(
                 .map(|user| (user.id.clone(), user.email()))
                 .collect::<Vec<_>>();
             let tenant = provider.config().tenant_id().to_owned();
-            let owners = match management_store_call(&context, move |store| {
-                store.directory_owners(&tenant, &ids)
+            let owners = match management_store_call(&context, move |store| async move {
+                store.directory_owners(&tenant, &ids).await
             })
             .await
             {
@@ -173,8 +173,8 @@ async fn search(
                 .iter()
                 .map(|group| group.id.clone())
                 .collect::<Vec<_>>();
-            let owners = match management_store_call(&context, move |store| {
-                store.directory_group_owners(&ids)
+            let owners = match management_store_call(&context, move |store| async move {
+                store.directory_group_owners(&ids).await
             })
             .await
             {
@@ -229,15 +229,16 @@ pub(crate) async fn members(
         .map(|user| (user.id.clone(), user.email()))
         .collect::<Vec<_>>();
     let tenant = provider.config().tenant_id().to_owned();
-    let owners =
-        match management_store_call(&context, move |store| store.directory_owners(&tenant, &ids))
-            .await
-        {
-            Ok(owners) => owners,
-            Err(error) => {
-                return management_store_error_response(&context, operation, target, error).await;
-            }
-        };
+    let owners = match management_store_call(&context, move |store| async move {
+        store.directory_owners(&tenant, &ids).await
+    })
+    .await
+    {
+        Ok(owners) => owners,
+        Err(error) => {
+            return management_store_error_response(&context, operation, target, error).await;
+        }
+    };
     let members = rows
         .into_iter()
         .map(|user| {
@@ -291,8 +292,10 @@ pub(super) async fn verify_person(
             .await,
         ));
     };
-    let targets = match management_store_call(context, |store| store.directory_mappings(None, true))
-        .await
+    let targets = match management_store_call(context, |store| async move {
+        store.directory_mappings(None, true).await
+    })
+    .await
     {
         Ok(targets) => targets,
         Err(error) => {
@@ -415,8 +418,8 @@ pub(crate) async fn refresh(
     )
     .await
     {
-        Ok(_) => match management_store_call(&context, move |store| {
-            store.directory_mappings(Some(&group), false)
+        Ok(_) => match management_store_call(&context, move |store| async move {
+            store.directory_mappings(Some(&group), false).await
         })
         .await
         {

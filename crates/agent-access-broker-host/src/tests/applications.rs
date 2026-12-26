@@ -300,10 +300,14 @@ impl Apps {
         body["result"]["access"].clone()
     }
 
-    fn sql(&self, statement: &str) {
-        rusqlite::Connection::open(&self.fixture.store_path)
-            .unwrap()
-            .execute_batch(statement)
+    async fn sql(&self, statement: &str) {
+        self.fixture
+            .database
+            .store()
+            .pg_client()
+            .await
+            .batch_execute(statement)
+            .await
             .unwrap();
     }
 
@@ -748,7 +752,8 @@ async fn expired_requests_and_codes_are_refused() {
     apps.sql(
         "UPDATE application_authorization_requests SET created_at = '2000-01-01T00:00:00Z',
          expires_at = '2000-01-01T00:10:00Z'",
-    );
+    )
+    .await;
     for (status, body) in [
         apps.inspect(&request).await,
         apps.decide(&request, "approve").await,
@@ -762,7 +767,8 @@ async fn expired_requests_and_codes_are_refused() {
     apps.sql(
         "UPDATE application_authorization_codes SET created_at = '2000-01-01T00:00:00Z',
          expires_at = '2000-01-01T00:01:00Z'",
-    );
+    )
+    .await;
     assert_eq!(
         apps.exchange(&code).await,
         (StatusCode::BAD_REQUEST, json!({"error": "invalid_grant"}))
@@ -1108,6 +1114,7 @@ async fn a_person_without_self_service_or_token_issuance_connects_and_manages_th
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let token = apps.fixture.management_token.clone();
     let (status, body) = apps.bearer(Method::GET, &token, "/v1/tokens", None).await;
@@ -1218,7 +1225,10 @@ async fn disabling_the_person_ends_their_application_tokens_at_once() {
         email: None,
         status: Some(status.into()),
     };
-    apps.store().patch_principal(status("disabled")).unwrap();
+    apps.store()
+        .patch_principal(status("disabled"))
+        .await
+        .unwrap();
     assert_ne!(apps.invoke(&access_token).await, StatusCode::OK);
     assert_eq!(
         apps.refresh(&refresh_token).await,
@@ -1226,7 +1236,10 @@ async fn disabling_the_person_ends_their_application_tokens_at_once() {
     );
     // Enabling the person again does not restore the ended token; the
     // application refreshes instead.
-    apps.store().patch_principal(status("active")).unwrap();
+    apps.store()
+        .patch_principal(status("active"))
+        .await
+        .unwrap();
     assert_eq!(apps.invoke(&access_token).await, StatusCode::UNAUTHORIZED);
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 0);
     let (status, refreshed) = apps.refresh(&refresh_token).await;
@@ -1583,7 +1596,8 @@ async fn reload_ends_tokens_the_narrowed_registration_no_longer_mints() {
         runtime
             .managed_store()
             .unwrap()
-            .resolve_broker_token(runtime.broker_token_hasher().unwrap(), &limited),
+            .resolve_broker_token(runtime.broker_token_hasher().unwrap(), &limited)
+            .await,
         Err(agent_access_core::ManagedStoreError::BrokerTokenRevoked)
     ));
     let startup = read_audit_records(&audit_path)
@@ -1742,26 +1756,31 @@ async fn mutation_owners_keep_their_admitted_capacity_after_the_waiter_is_cancel
     .unwrap_or_else(|_| panic!("the client authenticates"));
     assert_eq!(ingress.global_in_flight_requests(), 1);
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let mint_hasher = hasher.clone();
     let mint_refresh = refresh_token.clone();
     let waiter = tokio::spawn(committed_application_mint(
         state.clone(),
         request,
         "refresh_token",
-        move |store, registration, access_key_types| {
+        move |store, registration, access_key_types| async move {
             entered_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            store.mint_application_token(
-                &mint_hasher,
-                APP,
-                registration,
-                access_key_types,
-                ApplicationGrant::RefreshToken {
-                    refresh_token: &mint_refresh,
-                    target: agent_access_core::ApplicationTokenTarget::Broker,
-                },
-            )
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .mint_application_token(
+                    &mint_hasher,
+                    APP,
+                    registration.as_ref(),
+                    &access_key_types,
+                    ApplicationGrant::RefreshToken {
+                        refresh_token: &mint_refresh,
+                        target: agent_access_core::ApplicationTokenTarget::Broker,
+                    },
+                )
+                .await
         },
     ));
     entered_rx.await.unwrap();
@@ -1791,13 +1810,19 @@ async fn mutation_owners_keep_their_admitted_capacity_after_the_waiter_is_cancel
     .await
     .unwrap_or_else(|_| panic!("the client authenticates"));
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let revoked = access_token.clone();
-    let waiter = tokio::spawn(committed_application_revocation(request, move |store| {
-        entered_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        store.revoke_application_token(&hasher, APP, &revoked)
-    }));
+    let waiter = tokio::spawn(committed_application_revocation(
+        request,
+        move |store| async move {
+            entered_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            store.revoke_application_token(&hasher, APP, &revoked).await
+        },
+    ));
     entered_rx.await.unwrap();
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
@@ -1973,7 +1998,7 @@ fn read_only_config(apps: &Apps) -> BrokerConfig {
     config
 }
 
-/// Holds the next reload's reconciliation owner after publication.
+/// Holds the next reload's reconciliation owner before publication.
 fn hold_reconciliation(apps: &Apps) -> Arc<crate::state::McpBlockingBarrier> {
     let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
     *apps
@@ -1998,27 +2023,20 @@ async fn reconciliation_keeps_the_reload_fence_after_the_waiter_is_cancelled() {
     let waiter = tokio::spawn(async move {
         reloading.reload_from_signal().await;
     });
-    // The owner is reached only after the candidate was published.
+    // Approval closes business admission before the candidate is published.
     tokio::time::timeout(Duration::from_secs(10), barrier.reached.notified())
         .await
         .expect("the reconciliation owner starts");
-    assert_eq!(state.current().generation, generation + 1);
+    assert_eq!(state.current().generation, generation);
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     // The owner still holds the fence: no mint, reload or policy mutation
     // starts while the reconciliation is unfinished.
     assert!(state.policy_mutation_lock.try_lock().is_err());
-    let (status, body) = apps
-        .bearer(
-            Method::POST,
-            &apps.fixture.admin_token,
-            "/v1/admin/config/reload",
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["reasonCode"], "reload_in_progress");
-    assert_eq!(apps.invoke(&access_token).await, StatusCode::OK);
+    let competing = state.reload_from_signal().await;
+    assert_eq!(competing.status, StatusCode::CONFLICT);
+    assert_eq!(competing.reason_code(), Some("reload_in_progress"));
+    assert!(apps.fixture.database.store().term().admit().is_err());
     assert!(application_audit(&apps, "applications.tokens.reconciled").is_empty());
     barrier.release();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -2029,6 +2047,7 @@ async fn reconciliation_keeps_the_reload_fence_after_the_waiter_is_cancelled() {
     .await
     .expect("the owner releases the fence when it has finished");
     // The owner finished the work and its audit although nobody waited.
+    assert_eq!(state.current().generation, generation + 1);
     assert_eq!(apps.invoke(&access_token).await, StatusCode::UNAUTHORIZED);
     assert_eq!(
         application_audit(&apps, "applications.tokens.reconciled"),
@@ -2066,17 +2085,20 @@ async fn a_rejected_reload_ends_no_tokens() {
 
     // The candidate is admitted and built, then fails its activation: another
     // writer holds the store for longer than the store waits.
-    let writer = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let writer = apps.fixture.database.store().pg_client().await;
+    writer
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(1094795856, 1)")
+        .await
+        .unwrap();
     let outcome = apps.fixture._broker.running().reload().await.unwrap();
-    writer.execute_batch("ROLLBACK").unwrap();
+    writer.batch_execute("ROLLBACK").await.unwrap();
     assert!(!outcome.is_success(), "{outcome:?}");
     assert_eq!(outcome.reason_code(), Some("config_admission_failed"));
     assert!(
         outcome
             .message()
             .unwrap()
-            .contains("OAuth state reconciliation failed"),
+            .contains("deployment approval refused"),
         "{outcome:?}"
     );
     untouched("activation failure").await;
@@ -2115,35 +2137,35 @@ async fn a_rejected_reload_ends_no_tokens() {
 }
 
 #[tokio::test]
-async fn a_failed_reconciliation_is_reported_audited_and_retried_by_the_next_reload() {
+async fn a_failed_reconciliation_is_reported_audited_and_never_published() {
     let apps = apps_fixture(ApplicationConnectLevel::ReadWrite).await;
     let minted = apps.connect().await;
     let access_token = minted["access_token"].as_str().unwrap().to_string();
     let generation = apps.fixture.state.current().generation;
     let barrier = hold_reconciliation(&apps);
     stage_config(&apps, &read_only_config(&apps));
-    // Once the candidate is published, another writer holds the store for
-    // longer than the store waits, so the reconciliation fails.
-    let writer = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
+    // Once approval is committed, block the reconciliation transaction.
+    let writer = apps.fixture.database.store().pg_client().await;
     let (outcome, ()) = tokio::join!(apps.fixture._broker.running().reload(), async {
         barrier.reached.notified().await;
-        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(1094795856, 1)")
+            .await
+            .unwrap();
         barrier.release();
     });
-    writer.execute_batch("ROLLBACK").unwrap();
+    writer.batch_execute("ROLLBACK").await.unwrap();
     let outcome = outcome.unwrap();
-    // The configuration is active; the failure is not a rejected reload.
-    assert!(outcome.is_success(), "{outcome:?}");
-    assert_eq!(apps.fixture.state.current().generation, generation + 1);
-    assert_eq!(
-        outcome.result()["applicationTokens"],
-        json!({"status": "failed"})
-    );
+    assert!(!outcome.is_success(), "{outcome:?}");
+    assert_eq!(outcome.reason_code(), Some("config_admission_failed"));
+    assert_eq!(apps.fixture.state.current().generation, generation);
+    assert!(apps.fixture.database.store().term().admit().is_err());
     assert!(
-        outcome.result()["lastReloadAttempt"]["message"]
-            .as_str()
+        outcome
+            .message()
             .unwrap()
-            .contains("application token reconciliation failed")
+            .contains("deployment reconciliation pending"),
+        "{outcome:?}"
     );
     let failed = read_audit_records(&apps.fixture.audit_path)
         .into_iter()
@@ -2155,25 +2177,18 @@ async fn a_failed_reconciliation_is_reported_audited_and_retried_by_the_next_rel
         failed[0]["providerAudit"]["application"],
         json!({"trigger": "reload", "reason": "reconciliation_failed"})
     );
-    // Nothing was ended, and the published level already governs new tokens.
-    assert_eq!(apps.invoke(&access_token).await, StatusCode::OK);
-    let (_, refreshed) = apps
-        .refresh(minted["refresh_token"].as_str().unwrap())
-        .await;
-    assert_eq!(refreshed["read_only"], true);
-    // The next reload runs it again.
-    let outcome = apps.fixture._broker.running().reload().await.unwrap();
-    assert!(outcome.is_success(), "{outcome:?}");
-    assert_eq!(
-        outcome.result()["applicationTokens"]["applications"][0]["revokedTokens"],
-        1
-    );
-    assert_eq!(apps.invoke(&access_token).await, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        apps.invoke(refreshed["access_token"].as_str().unwrap())
-            .await,
-        StatusCode::OK
-    );
+    // Only a fresh activation can reconcile pending changes. Neither a
+    // partial token change nor the caller's credential escaped on failure.
+    let count: i64 = writer
+        .query_one(
+            "SELECT count(*) FROM broker_tokens WHERE application_access_id IS NOT NULL AND revoked_at IS NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    assert!(!format!("{outcome:?}").contains(&access_token));
 }
 
 #[tokio::test]
@@ -2181,24 +2196,28 @@ async fn startup_does_not_serve_when_token_reconciliation_fails() {
     let apps = apps_fixture(ApplicationConnectLevel::ReadWrite).await;
     let minted = apps.connect().await;
     let access_token = minted["access_token"].as_str().unwrap().to_string();
-    // A second live token whose row the store will not be able to read.
+    // A second live token whose row another transaction holds for update.
     let (status, _) = apps
         .refresh(minted["refresh_token"].as_str().unwrap())
         .await;
     assert_eq!(status, StatusCode::OK);
-    let live = |store_path: &Path| -> i64 {
-        rusqlite::Connection::open(store_path)
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(1) FROM broker_tokens
+    let live =
+        async |database: &agent_access_core::postgresql::test_support::ManagedFixture| -> i64 {
+            database
+                .store()
+                .pg_client()
+                .await
+                .query_one(
+                    "SELECT COUNT(1) FROM broker_tokens
                  WHERE application_access_id IS NOT NULL AND revoked_at IS NULL",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        };
     // While the Broker is stopped the operator narrows the registration, and
-    // the reconciliation cannot read one of the application's live tokens.
+    // the reconciliation cannot end one of the application's live tokens.
     let Apps {
         fixture,
         mut config,
@@ -2209,26 +2228,21 @@ async fn startup_does_not_serve_when_token_reconciliation_fails() {
         state,
         ingress,
         audit_path,
-        store_path,
+        database,
         ..
     } = fixture;
     drop((app, state, ingress));
     broker.stop().await;
     config.applications.get_mut(APP).unwrap().connect = ApplicationConnectLevel::ReadOnly;
-    let store = rusqlite::Connection::open(&store_path).unwrap();
-    let unreadable: String = store
-        .query_row(
-            "SELECT token_id FROM broker_tokens WHERE application_access_id IS NOT NULL
-             ORDER BY created_at DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let store = database.store().pg_client().await;
+    store.batch_execute("BEGIN").await.unwrap();
     store
-        .execute(
-            "UPDATE broker_tokens SET scopes_json = x'00ff' WHERE token_id = ?1",
-            [&unreadable],
+        .query_one(
+            "SELECT token_id FROM broker_tokens WHERE application_access_id IS NOT NULL
+             ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+            &[],
         )
+        .await
         .unwrap();
     let error = match TestBroker::try_start_with(TestBroker::config_builder(&config)).await {
         Ok(_) => panic!("the Broker served although its write-capable token was not ended"),
@@ -2239,7 +2253,7 @@ async fn startup_does_not_serve_when_token_reconciliation_fails() {
         "{error}"
     );
     assert!(!error.contains(&access_token));
-    assert_eq!(live(&store_path), 2, "no token was ended");
+    assert_eq!(live(&database).await, 2, "no token was ended");
     let failed = read_audit_records(&audit_path)
         .into_iter()
         .rfind(|record| record["action"] == "applications.tokens.reconciled")
@@ -2250,18 +2264,12 @@ async fn startup_does_not_serve_when_token_reconciliation_fails() {
         json!({"trigger": "startup", "reason": "reconciliation_failed"})
     );
 
-    // With the unreadable row out of the way the same configuration starts,
-    // and the write-capable token is ended before anything is served.
-    store
-        .execute(
-            "UPDATE broker_tokens SET revoked_at = '2026-01-01T00:00:00Z', revoked_by = 'admin'
-             WHERE token_id = ?1",
-            [&unreadable],
-        )
-        .unwrap();
+    // With the lock gone the same configuration starts. Reconciliation
+    // must end both write-capable tokens before anything is served.
+    store.batch_execute("ROLLBACK").await.unwrap();
     drop(store);
     let restarted = TestBroker::start_config(&config).await;
-    assert_eq!(live(&store_path), 0);
+    assert_eq!(live(&database).await, 0);
     let response =
         invoke_fake_project_with_token(restarted.app(), "after-restart", &access_token, "TEST")
             .await;
@@ -2291,7 +2299,7 @@ async fn shutdown_drains_a_reconciliation_whose_reload_caller_is_gone() {
         state,
         ingress,
         audit_path,
-        store_path,
+        database,
         ..
     } = fixture;
     drop((app, state, ingress));
@@ -2310,15 +2318,18 @@ async fn shutdown_drains_a_reconciliation_whose_reload_caller_is_gone() {
     assert_eq!(report.unfinished_application_owners(), 0);
     assert!(report.is_clean(), "{report:?}");
     // The owner's store work and its audit record both completed.
-    let live: i64 = rusqlite::Connection::open(&store_path)
-        .unwrap()
-        .query_row(
+    let live: i64 = database
+        .store()
+        .pg_client()
+        .await
+        .query_one(
             "SELECT COUNT(1) FROM broker_tokens
              WHERE application_access_id IS NOT NULL AND revoked_at IS NULL",
-            [],
-            |row| row.get(0),
+            &[],
         )
-        .unwrap();
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(live, 0);
     let reconciled = read_audit_records(&audit_path)
         .into_iter()

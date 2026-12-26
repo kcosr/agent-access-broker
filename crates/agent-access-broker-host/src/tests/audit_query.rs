@@ -44,7 +44,7 @@ pub(super) async fn audit_fixture_with(
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let hash_key_path = temp_path("audit-query-hash-key");
-    let store_path = temp_path("audit-query-store.sqlite");
+
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([43_u8; 32])).unwrap();
     let audit_path = match backend {
         Backend::Sqlite => Some(temp_path("audit-query.audit.sqlite")),
@@ -70,13 +70,8 @@ pub(super) async fn audit_fixture_with(
         }],
         groups: vec![],
     };
-    let managed_store = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management.enabled = true;
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
@@ -95,16 +90,8 @@ pub(super) async fn audit_fixture_with(
     };
     configure(&mut config, audit_path.as_deref());
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(
-            config.execution_context.as_ref(),
-        )
-        .unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    seed_managed_fixture_resources(&store);
+    let store = database.store();
+    seed_managed_fixture_resources(&store).await;
     for principal in ["admin", "alice", "bob", "carol"] {
         store
             .create_principal(
@@ -121,6 +108,7 @@ pub(super) async fn audit_fixture_with(
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
@@ -134,6 +122,7 @@ pub(super) async fn audit_fixture_with(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -146,6 +135,7 @@ pub(super) async fn audit_fixture_with(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .put_service_policy_management_assignment(
@@ -155,10 +145,11 @@ pub(super) async fn audit_fixture_with(
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, token_class: agent_access_core::BrokerTokenClass| {
+    let issue = async |principal: &str, token_class: agent_access_core::BrokerTokenClass| {
         let scopes = if token_class == agent_access_core::BrokerTokenClass::AgentInvoke {
             json!({"readOnly": false, "allowedExecutionContexts": ["default"]})
         } else {
@@ -176,15 +167,16 @@ pub(super) async fn audit_fixture_with(
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
     use agent_access_core::BrokerTokenClass::{Admin, AgentInvoke, UserManage};
-    let admin = issue("admin", Admin);
-    let alice = issue("alice", UserManage);
-    let alice_agent = issue("alice", AgentInvoke);
-    let bob = issue("bob", UserManage);
-    let carol = issue("carol", UserManage);
+    let admin = issue("admin", Admin).await;
+    let alice = issue("alice", UserManage).await;
+    let alice_agent = issue("alice", AgentInvoke).await;
+    let bob = issue("bob", UserManage).await;
+    let carol = issue("carol", UserManage).await;
     drop(store);
 
     let broker = TestBroker::start_config(&config).await;
@@ -548,6 +540,7 @@ async fn visibility_follows_admin_service_manager_and_self_tiers() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     // Real requests: the admin grants alice fake.echo (policy records
     // scoped to fake), alice invokes it with her agent token and issues
@@ -1256,7 +1249,9 @@ async fn cursors_are_bound_to_the_audit_database_across_reloads_and_restarts() {
     }
     // Another database with the same records: the same insertion IDs and
     // timestamps.
-    let creator = BrokerRuntime::new(fake_config(second_db.to_str().unwrap())).unwrap();
+    let creator = BrokerRuntime::new(fake_config(second_db.to_str().unwrap()))
+        .await
+        .unwrap();
     for record in &records {
         creator.append_audit_record(record).await.unwrap();
     }

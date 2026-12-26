@@ -154,8 +154,8 @@ fn manifest() -> Value {
     manifest
 }
 
-fn contract() -> Contract {
-    let mut contract = Contract::new(&manifest());
+async fn contract() -> Contract {
+    let mut contract = Contract::new(&manifest()).await;
     contract.entry("tickets").max_download_bytes = Some(1024);
     contract.respond("invoke", Some(FILE_RESPONSE));
     contract
@@ -182,7 +182,7 @@ fn acceptance(discovered: &Value) -> Value {
     body
 }
 
-fn agent(contract: &Contract, broker: &TestBroker, service: &str) -> String {
+async fn agent(contract: &Contract, broker: &TestBroker, service: &str) -> String {
     broker
         .runtime()
         .create_managed_policy_grant(grant(
@@ -194,12 +194,13 @@ fn agent(contract: &Contract, broker: &TestBroker, service: &str) -> String {
             0,
             ResourceSelection::default(),
         ))
+        .await
         .unwrap();
     contract.fixture.issue(
         "bob",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices":[service], "readOnly": false, "allowedExecutionContexts":["default"]}),
-    )
+    ).await
 }
 
 async fn raw(app: &Router, token: &str, service: &str, id: &str) -> axum::response::Response {
@@ -260,11 +261,11 @@ async fn successful_file(app: &Router, token: &str, id: &str) {
 
 #[tokio::test]
 async fn download_command_failures_keep_json_status_retry_and_process_facts() {
-    let contract = contract();
+    let contract = contract().await;
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     import(&app, &contract.admin, "files", "tickets", &[]).await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     for (code, status, reason, retry) in [
         (
             "resource_forbidden",
@@ -346,7 +347,7 @@ async fn download_command_failures_keep_json_status_retry_and_process_facts() {
 async fn unavailable_download_credentials_are_refused_without_spawning() {
     let mut declaration = manifest();
     declaration["credential"] = json!({"kind":"username_token", "modes":["per_user"]});
-    let mut contract = Contract::new(&declaration);
+    let mut contract = Contract::new(&declaration).await;
     contract.entry("tickets").max_download_bytes = Some(1024);
     contract.respond("invoke", Some(FILE_RESPONSE));
     let config = contract.fixture.config.clone();
@@ -354,7 +355,7 @@ async fn unavailable_download_credentials_are_refused_without_spawning() {
     let app = broker.app();
     import(&app, &contract.admin, "tickets", "tickets", &["per_user"]).await;
     let runtime = broker.runtime();
-    let (token, _) = avery(&runtime, &config, &["tickets"]);
+    let (token, _) = avery(&runtime, &config, &["tickets"]).await;
     runtime
         .create_managed_policy_grant(grant(
             "personal-download",
@@ -365,6 +366,7 @@ async fn unavailable_download_credentials_are_refused_without_spawning() {
             0,
             ResourceSelection::default(),
         ))
+        .await
         .unwrap();
     let response = raw(&app, &token, "tickets", "download-credential-control").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -385,6 +387,7 @@ async fn unavailable_download_credentials_are_refused_without_spawning() {
             "default",
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     json_download_failure(
         raw(&app, &token, "tickets", "download-credential-removed").await,
@@ -402,7 +405,7 @@ async fn unavailable_download_credentials_are_refused_without_spawning() {
 
 #[tokio::test]
 async fn broker_download_rate_exhaustion_is_refused_without_spawning() {
-    let mut contract = contract();
+    let mut contract = contract().await;
     contract.fixture.config.limits.invocations.default =
         Some(agent_access_core::InvocationLimitConfig {
             max_wait: None,
@@ -412,7 +415,7 @@ async fn broker_download_rate_exhaustion_is_refused_without_spawning() {
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     import(&app, &contract.admin, "files", "tickets", &[]).await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     successful_file(&app, &token, "download-rate-control").await;
     let before = contract.started("invoke").len();
     let response = raw(&app, &token, "files", "download-rate-exhausted").await;
@@ -438,11 +441,11 @@ async fn broker_download_rate_exhaustion_is_refused_without_spawning() {
 
 #[tokio::test]
 async fn unavailable_download_audit_is_refused_without_spawning() {
-    let contract = contract();
+    let contract = contract().await;
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     import(&app, &contract.admin, "files", "tickets", &[]).await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     successful_file(&app, &token, "download-audit-control").await;
     wait_until("successful download terminal audit", || {
         contract.audited("download-audit-control").len() == 2
@@ -485,7 +488,7 @@ async fn assert_malformed_download_logs(log_stderr: bool) {
     const PAYLOAD: &str = "private-download-payload-sentinel-8042";
     const STDERR: &str = "operator-stderr-sentinel-6159";
     let encoded = BASE64.encode(PAYLOAD);
-    let mut contract = contract();
+    let mut contract = contract().await;
     contract.entry("tickets").log_stderr = log_stderr;
     let script = CONTRACT_COMMAND.replace("umask 077\n", "umask 077\nif [ -e \"$RESPONSES/$1.stderr\" ]; then cat \"$RESPONSES/$1.stderr\" >&2; fi\n");
     std::fs::write(
@@ -503,7 +506,7 @@ async fn assert_malformed_download_logs(log_stderr: bool) {
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     import(&app, &contract.admin, "files", "tickets", &[]).await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     let capture = install_trace_capture().start();
     let body = json_download_failure(
         capture
@@ -549,11 +552,11 @@ async fn assert_malformed_download_logs(log_stderr: bool) {
 
 #[tokio::test]
 async fn download_projections_agree_and_http_mcp_only_describes_the_action() {
-    let contract = contract();
+    let contract = contract().await;
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     import(&app, &contract.admin, "files", "tickets", &[]).await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     let mut specs = Vec::new();
     for (id, route) in [
         ("download-catalog", "/v1/spec/catalog"),
@@ -658,7 +661,7 @@ async fn download_projections_agree_and_http_mcp_only_describes_the_action() {
 
 #[tokio::test]
 async fn download_enablement_is_rechecked_at_preview_acceptance_load_and_reload() {
-    let mut contract = contract();
+    let mut contract = contract().await;
     contract.entry("tickets").max_download_bytes = None;
     let mut config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -762,7 +765,7 @@ async fn download_enablement_is_rechecked_at_preview_acceptance_load_and_reload(
         enable,
     )
     .await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     let accepted = broker
         .runtime()
         .imported_catalog()
@@ -858,11 +861,11 @@ async fn download_enablement_is_rechecked_at_preview_acceptance_load_and_reload(
 
 #[tokio::test]
 async fn download_refresh_quarantines_semantic_changes_and_preserves_grant_identity() {
-    let contract = contract();
+    let contract = contract().await;
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     import(&app, &contract.admin, "files", "tickets", &[]).await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     let accepted = broker
         .runtime()
         .imported_catalog()
@@ -967,6 +970,7 @@ async fn download_refresh_quarantines_semantic_changes_and_preserves_grant_ident
                 .managed_store()
                 .unwrap()
                 .policy_grants()
+                .await
                 .unwrap()
                 .iter()
                 .any(|grant| grant.grant_id == "files-download"
@@ -994,12 +998,12 @@ async fn download_refresh_quarantines_semantic_changes_and_preserves_grant_ident
 
 #[tokio::test]
 async fn a_download_prepared_before_quarantine_never_spawns() {
-    let contract = contract();
+    let contract = contract().await;
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     let service = "filesfenced";
     import(&app, &contract.admin, service, "tickets", &[]).await;
-    let token = agent(&contract, &broker, service);
+    let token = agent(&contract, &broker, service).await;
     let pause = agent_access_core::test_support::CommandDispatchPause::new(service);
     let call = {
         let (app, token) = (app.clone(), token.clone());
@@ -1026,12 +1030,12 @@ async fn a_download_prepared_before_quarantine_never_spawns() {
 
 #[tokio::test]
 async fn undrained_downloads_release_command_slots_and_cancel_their_transfer_on_drop() {
-    let mut contract = contract();
+    let mut contract = contract().await;
     contract.entry("tickets").max_concurrent = 1;
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     import(&app, &contract.admin, "files", "tickets", &[]).await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     let registry = broker.runtime().command_registry().clone();
     let first = raw(&app, &token, "files", "file-undrained").await;
     assert_eq!(first.status(), StatusCode::OK);
@@ -1080,12 +1084,12 @@ async fn undrained_downloads_release_command_slots_and_cancel_their_transfer_on_
 
 #[tokio::test]
 async fn abandoning_a_download_waiter_preserves_owned_execution_until_completion() {
-    let mut contract = contract();
+    let mut contract = contract().await;
     contract.entry("tickets").timeout = "30s".into();
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
     import(&app, &contract.admin, "files", "tickets", &[]).await;
-    let token = agent(&contract, &broker, "files");
+    let token = agent(&contract, &broker, "files").await;
     let registry = broker.runtime().command_registry().clone();
     contract.hold(true);
     let call = {

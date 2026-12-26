@@ -31,24 +31,27 @@ fn key_registration() -> ApplicationRegistration {
     current
 }
 
-fn key_fixture() -> (TempDir, ManagedStore, ApplicationTokenMint) {
-    let (temp, store) = fixture();
+async fn key_fixture() -> (ManagedStore, ApplicationTokenMint) {
+    let store = fixture().await;
     // Consent and the initial Broker token do not require a username.
-    let connection = connect(&store, "alice");
+    let connection = connect(&store, "alice").await;
     store
         .set_account_username("alice", "alice", "admin")
+        .await
         .unwrap()
         .unwrap();
-    store.set_principal_access_key_types_for_test(
-        "alice",
-        &["inference", "packages", "unlimited"],
-        &[],
-        &types(),
-    );
-    (temp, store, connection)
+    store
+        .set_principal_access_key_types_for_test(
+            "alice",
+            &["inference", "packages", "unlimited"],
+            &[],
+            &types(),
+        )
+        .await;
+    (store, connection)
 }
 
-fn mint_key(
+async fn mint_key(
     store: &ManagedStore,
     registration: Option<&ApplicationRegistration>,
     refresh_token: &str,
@@ -65,6 +68,7 @@ fn mint_key(
                 target: ApplicationTokenTarget::AccessKey { broker_tools },
             },
         )
+        .await
         .unwrap()
         .map(|minted| match minted {
             ApplicationMint::AccessKey(minted) => minted,
@@ -72,17 +76,26 @@ fn mint_key(
         })
 }
 
-fn key(store: &ManagedStore, connection: &ApplicationTokenMint) -> ApplicationAccessKeyMint {
+async fn key(store: &ManagedStore, connection: &ApplicationTokenMint) -> ApplicationAccessKeyMint {
     mint_key(
         store,
         Some(&key_registration()),
         connection.refresh_token.as_deref().unwrap(),
         false,
     )
+    .await
     .unwrap()
 }
 
-fn resolution(
+#[tokio::test]
+async fn key_mint_retention_keeps_existing_broker_tokens_local() {
+    let (store, connection) = key_fixture().await;
+    snapshots::stage_retention(&store).await;
+    key(&store, &connection).await;
+    snapshots::swept(&store, &connection).await;
+}
+
+async fn resolution(
     store: &ManagedStore,
     current: Option<ApplicationRegistration>,
     types: &AccessKeyTypes,
@@ -91,6 +104,7 @@ fn resolution(
 ) -> AccessKeyResolution {
     store
         .resolve_access_key_at(&hasher(), types, &registered(current), key, now)
+        .await
         .unwrap()
 }
 
@@ -108,19 +122,19 @@ fn reason(resolution: AccessKeyResolution) -> AccessKeyInactiveReason {
     }
 }
 
-fn stored_key(store: &ManagedStore, key: &ApplicationAccessKeyMint) -> AccessKeyRecord {
-    access_keys::token_by(
-        &store.connection.lock().unwrap(),
-        "key_id",
-        &key.issued.record.key_id,
-    )
-    .unwrap()
-    .unwrap()
+async fn stored_key(store: &ManagedStore, key: &ApplicationAccessKeyMint) -> AccessKeyRecord {
+    let tx = store.begin(Class::Snapshot).await.unwrap();
+    let record = access_keys::token_by(&tx, "key_id", &key.issued.record.key_id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    record
 }
 
-#[test]
-fn refresh_mints_independent_keys_with_private_optional_fingerprints_and_no_type_links() {
-    let (_temp, store, connection) = key_fixture();
+#[tokio::test]
+async fn refresh_mints_independent_keys_with_private_optional_fingerprints_and_no_type_links() {
+    let (store, connection) = key_fixture().await;
     let mut previous = None;
     for broker_tools in [false, true] {
         let minted = mint_key(
@@ -129,6 +143,7 @@ fn refresh_mints_independent_keys_with_private_optional_fingerprints_and_no_type
             connection.refresh_token.as_deref().unwrap(),
             broker_tools,
         )
+        .await
         .unwrap();
         assert!(is_access_key(&minted.issued.key));
         assert_ne!(previous.as_ref(), Some(&minted.issued.key));
@@ -140,10 +155,19 @@ fn refresh_mints_independent_keys_with_private_optional_fingerprints_and_no_type
         assert!(record.access_key_types.is_empty());
         assert_eq!(minted.expires_in_seconds, 3600);
         assert_eq!(record.last_used_at, None);
-        let (hash, link, fingerprint): (String, String, Option<String>) = store.connection.lock().unwrap().query_row(
-            "SELECT key_hash, application_access_id, broker_tools_fingerprint FROM access_keys WHERE key_id = ?1",
-            [&record.key_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).unwrap();
+        let (hash, link, fingerprint): (String, String, Option<String>) = {
+            let row = store
+                .pg_client()
+                .await
+                .query_one(
+                    "SELECT key_hash, application_access_id, broker_tools_fingerprint
+                 FROM access_keys WHERE key_id = $1",
+                    &[&record.key_id],
+                )
+                .await
+                .unwrap();
+            (row.get(0), row.get(1), row.get(2))
+        };
         assert_eq!(hash, hasher().hash(&minted.issued.key).unwrap());
         assert_eq!(link, connection.access.access_id);
         let expected = format!("sha256:{}", sha256_hex(minted.issued.key.as_bytes()));
@@ -158,26 +182,33 @@ fn refresh_mints_independent_keys_with_private_optional_fingerprints_and_no_type
             assert!(!output.contains(&hash));
         }
         assert!(matches!(
-            store.resolve_broker_token(&hasher(), &minted.issued.key),
+            store
+                .resolve_broker_token(&hasher(), &minted.issued.key)
+                .await,
             Err(ManagedStoreError::BrokerTokenNotFound)
         ));
         assert_eq!(
-            serde_json::to_value(store.resolve_identity_token_fingerprint(&expected).unwrap())
-                .unwrap(),
+            serde_json::to_value(
+                store
+                    .resolve_identity_token_fingerprint(&expected)
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
             json!({"active": false})
         );
     }
     // Expired rows do not enter the display count.
-    key_at(&store, &connection, Utc::now() - Duration::days(1));
+    key_at(&store, &connection, Utc::now() - Duration::days(1), false).await;
     assert_eq!(
-        store.list_application_access("alice").unwrap()[0].live_token_count,
+        store.list_application_access("alice").await.unwrap()[0].live_token_count,
         3
     );
 }
 
-#[test]
-fn key_expiry_uses_only_eligible_maxima_and_the_registration_lifetime() {
-    let (_temp, store, connection) = key_fixture();
+#[tokio::test]
+async fn key_expiry_uses_only_eligible_maxima_and_the_registration_lifetime() {
+    let (store, connection) = key_fixture().await;
     let refresh = connection.refresh_token.as_deref().unwrap();
     for (allowed, configured, ttl, expected) in [
         (
@@ -195,12 +226,16 @@ fn key_expiry_uses_only_eligible_maxima_and_the_registration_lifetime() {
         (vec!["unlimited"], vec!["unlimited"], 8 * 3600, 8 * 3600),
         (vec!["inference"], vec!["inference"], 1800, 1800),
     ] {
-        store.set_principal_access_key_types_for_test("alice", &allowed, &[], &types());
+        store
+            .set_principal_access_key_types_for_test("alice", &allowed, &[], &types())
+            .await;
         let mut registration = key_registration();
         let terms = registration.terms.as_mut().unwrap();
         terms.access_key_types = configured.into_iter().map(str::to_string).collect();
         terms.access_token_ttl_seconds = ttl;
-        let minted = mint_key(&store, Some(&registration), refresh, false).unwrap();
+        let minted = mint_key(&store, Some(&registration), refresh, false)
+            .await
+            .unwrap();
         assert_eq!(minted.expires_in_seconds, expected);
         let parse = |time: &str| DateTime::parse_from_rfc3339(time).unwrap();
         assert_eq!(
@@ -212,85 +247,86 @@ fn key_expiry_uses_only_eligible_maxima_and_the_registration_lifetime() {
     }
 }
 
-#[test]
-fn key_mint_checks_grant_then_types_then_standing_then_eligibility() {
-    let (_temp, store, connection) = key_fixture();
+#[tokio::test]
+async fn key_mint_checks_grant_then_types_then_standing_then_eligibility() {
+    let (store, connection) = key_fixture().await;
     let refresh = connection.refresh_token.as_deref().unwrap();
     let empty = registration(false);
     let current = key_registration();
     assert_eq!(
         mint_key(&store, Some(&empty), "unknown", false)
+            .await
             .unwrap_err()
             .refusal,
         ApplicationGrantRefusal::GrantInvalid
     );
     assert_eq!(
-        mint_key(&store, None, refresh, false).unwrap_err().refusal,
+        mint_key(&store, None, refresh, false)
+            .await
+            .unwrap_err()
+            .refusal,
         ApplicationGrantRefusal::ApplicationUnavailable
     );
-    store.set_principal_enabled("alice", false).unwrap();
+    store.set_principal_enabled("alice", false).await.unwrap();
     assert_eq!(
         mint_key(&store, Some(&empty), refresh, false)
+            .await
             .unwrap_err()
             .refusal,
         ApplicationGrantRefusal::PrincipalUnavailable
     );
-    store.set_principal_enabled("alice", true).unwrap();
-    let version = store.identity_access("alice").unwrap().version;
+    store.set_principal_enabled("alice", true).await.unwrap();
+    let version = store.identity_access("alice").await.unwrap().version;
     store
         .set_identity_access_paused("alice", true, version, "admin")
+        .await
         .unwrap();
     assert_eq!(
         mint_key(&store, Some(&empty), refresh, false)
+            .await
             .unwrap_err()
             .refusal,
         ApplicationGrantRefusal::AccessKeyTypesMissing
     );
     assert_eq!(
         mint_key(&store, Some(&current), refresh, false)
+            .await
             .unwrap_err()
             .refusal,
         ApplicationGrantRefusal::AccessKeyStanding
     );
-    let version = store.identity_access("alice").unwrap().version;
+    let version = store.identity_access("alice").await.unwrap().version;
     store
         .set_identity_access_paused("alice", false, version, "admin")
+        .await
         .unwrap();
-    store.set_principal_access_key_types_for_test("alice", &[], &[], &types());
+    store
+        .set_principal_access_key_types_for_test("alice", &[], &[], &types())
+        .await;
     assert_eq!(
         mint_key(&store, Some(&current), refresh, false)
+            .await
             .unwrap_err()
             .refusal,
         ApplicationGrantRefusal::AccessKeyNotEligible
     );
 }
 
-#[test]
-fn two_key_mints_racing_at_255_serialize_the_cap_and_never_evict() {
-    let (temp, store, connection) = key_fixture();
+#[tokio::test]
+async fn two_key_mints_racing_at_255_serialize_the_cap_and_never_evict() {
+    let (store, connection) = key_fixture().await;
     for _ in 0..255 {
-        key(&store, &connection);
+        key(&store, &connection).await;
     }
-    // Two database connections, so the immediate transaction itself owns
-    // the cap rather than relying on a shared in-process mutex.
-    let other = store_at(&temp.path().join("store.sqlite"), None);
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    let results: Vec<_> = std::thread::scope(|scope| {
-        [store.clone(), other]
-            .into_iter()
-            .map(|store| {
-                let barrier = barrier.clone();
-                let refresh = connection.refresh_token.clone().unwrap();
-                scope.spawn(move || {
-                    barrier.wait();
-                    mint_key(&store, Some(&key_registration()), &refresh, false)
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .collect()
-    });
+    // Independent sessions contend for the final slot under the database guard.
+    let other = store.for_reload();
+    let token = connection.refresh_token.as_deref().unwrap();
+    let current = key_registration();
+    let (a, b) = tokio::join!(
+        mint_key(&store, Some(&current), token, false),
+        mint_key(&other, Some(&current), token, false),
+    );
+    let results = [a, b];
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
     assert_eq!(
         results
@@ -301,16 +337,18 @@ fn two_key_mints_racing_at_255_serialize_the_cap_and_never_evict() {
             .refusal,
         ApplicationGrantRefusal::AccessKeyLimit
     );
-    let count: i64 = store
-        .connection
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM access_keys WHERE revoked_at IS NULL",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let count: i64 = {
+        let row = store
+            .pg_client()
+            .await
+            .query_one(
+                "SELECT count(*) FROM access_keys WHERE revoked_at IS NULL",
+                &[],
+            )
+            .await
+            .unwrap();
+        row.get(0)
+    };
     assert_eq!(count, 256);
     // A full key allowance leaves the independent Broker-token allowance usable.
     assert!(
@@ -319,6 +357,7 @@ fn two_key_mints_racing_at_255_serialize_the_cap_and_never_evict() {
             Some(&registration(false)),
             connection.refresh_token.as_deref().unwrap()
         )
+        .await
         .is_ok()
     );
     assert!(
@@ -334,24 +373,27 @@ fn two_key_mints_racing_at_255_serialize_the_cap_and_never_evict() {
                     created_by: "admin".into(),
                 }
             )
+            .await
             .unwrap()
             .is_ok(),
         "application keys do not consume the account cap"
     );
 }
 
-#[test]
-fn application_resolution_reads_current_eligible_types_and_never_extends_key_expiry() {
-    let (_temp, store, connection) = key_fixture();
-    store.set_principal_access_key_types_for_test("alice", &["inference"], &[], &types());
-    let minted = key(&store, &connection);
+#[tokio::test]
+async fn application_resolution_reads_current_eligible_types_and_never_extends_key_expiry() {
+    let (store, connection) = key_fixture().await;
+    store
+        .set_principal_access_key_types_for_test("alice", &["inference"], &[], &types())
+        .await;
+    let minted = key(&store, &connection).await;
     let created = DateTime::parse_from_rfc3339(&minted.issued.record.created_at)
         .unwrap()
         .with_timezone(&Utc);
-    let lookup = |current, types: &AccessKeyTypes, at| {
-        resolution(&store, current, types, &minted.issued.key, at)
+    let lookup = async |current, types: &AccessKeyTypes, at| {
+        resolution(&store, current, types, &minted.issued.key, at).await
     };
-    let first = active(lookup(Some(key_registration()), &types(), created));
+    let first = active(lookup(Some(key_registration()), &types(), created).await);
     assert_eq!(first.application.as_deref(), Some(APP));
     assert_eq!(first.origin, AccessKeyOrigin::Application);
     assert_eq!(first.subject.id, "alice");
@@ -361,17 +403,17 @@ fn application_resolution_reads_current_eligible_types_and_never_extends_key_exp
         first.access_key_types[0].valid_until,
         minted.issued.record.expires_at
     );
-    store.set_principal_access_key_types_for_test(
-        "alice",
-        &["inference", "packages"],
-        &[],
-        &types(),
+    store
+        .set_principal_access_key_types_for_test("alice", &["inference", "packages"], &[], &types())
+        .await;
+    let gained = active(
+        lookup(
+            Some(key_registration()),
+            &types(),
+            created + Duration::minutes(30),
+        )
+        .await,
     );
-    let gained = active(lookup(
-        Some(key_registration()),
-        &types(),
-        created + Duration::minutes(30),
-    ));
     assert_eq!(gained.expires_at, first.expires_at);
     assert_eq!(gained.access_key_types.len(), 2);
     assert_eq!(
@@ -379,11 +421,14 @@ fn application_resolution_reads_current_eligible_types_and_never_extends_key_exp
         Some(normalized_timestamp(created + Duration::hours(1)))
     );
     assert_eq!(
-        active(lookup(
-            Some(key_registration()),
-            &types(),
-            created + Duration::hours(1)
-        ))
+        active(
+            lookup(
+                Some(key_registration()),
+                &types(),
+                created + Duration::hours(1)
+            )
+            .await
+        )
         .access_key_types
         .len(),
         1
@@ -391,11 +436,7 @@ fn application_resolution_reads_current_eligible_types_and_never_extends_key_exp
     let mut narrowed = key_registration();
     narrowed.terms.as_mut().unwrap().access_key_types = vec!["packages".into()];
     assert_eq!(
-        reason(lookup(
-            Some(narrowed),
-            &types(),
-            created + Duration::hours(1)
-        )),
+        reason(lookup(Some(narrowed), &types(), created + Duration::hours(1)).await),
         AccessKeyInactiveReason::NoAccessKeyType
     );
     let shortened = AccessKeyTypes::for_test([AccessKeyType {
@@ -407,39 +448,55 @@ fn application_resolution_reads_current_eligible_types_and_never_extends_key_exp
         self_service: false,
     }]);
     assert_eq!(
-        reason(lookup(
-            Some(key_registration()),
-            &shortened,
-            created + Duration::minutes(31)
-        )),
+        reason(
+            lookup(
+                Some(key_registration()),
+                &shortened,
+                created + Duration::minutes(31)
+            )
+            .await
+        ),
         AccessKeyInactiveReason::NoAccessKeyType
     );
     assert_eq!(
-        reason(lookup(
-            Some(key_registration()),
-            &types(),
-            created + Duration::hours(4)
-        )),
+        reason(
+            lookup(
+                Some(key_registration()),
+                &types(),
+                created + Duration::hours(4)
+            )
+            .await
+        ),
         AccessKeyInactiveReason::Expired
     );
-    assert_eq!(stored_key(&store, &minted).expires_at, first.expires_at);
+    assert_eq!(
+        stored_key(&store, &minted).await.expires_at,
+        first.expires_at
+    );
 }
 
-#[test]
-fn keys_are_hidden_from_management_but_count_toward_username_changes() {
-    let (_temp, store, connection) = key_fixture();
-    let minted = key(&store, &connection);
+#[tokio::test]
+async fn keys_are_hidden_from_management_but_count_toward_username_changes() {
+    let (store, connection) = key_fixture().await;
+    let minted = key(&store, &connection).await;
     let id = &minted.issued.record.key_id;
     for owner in [None, Some("alice")] {
         assert!(
             store
                 .revoke_access_key(id, owner, "admin")
+                .await
                 .unwrap()
                 .is_none()
         );
     }
-    assert!(store.access_key(id).unwrap().is_none());
-    assert!(store.access_key_resolution(&types(), id).unwrap().is_none());
+    assert!(store.access_key(id).await.unwrap().is_none());
+    assert!(
+        store
+            .access_key_resolution(&types(), id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     for principal in [None, Some("alice".into())] {
         assert!(
             store
@@ -452,31 +509,43 @@ fn keys_are_hidden_from_management_but_count_toward_username_changes() {
                         ..Default::default()
                     }
                 )
+                .await
                 .unwrap()
                 .keys
                 .is_empty()
         );
     }
-    let options = store.portal_access_key_options(&types(), "alice").unwrap();
+    let options = store
+        .portal_access_key_options(&types(), "alice")
+        .await
+        .unwrap();
     assert!(!options.has_keys);
     assert!(options.problem.is_none());
     assert_eq!(
-        store.principal_account_username("alice").unwrap().live_keys,
+        store
+            .principal_account_username("alice")
+            .await
+            .unwrap()
+            .live_keys,
         1
     );
     let change = store
         .set_account_username("alice", "alice.changed", "admin")
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(change.ended_keys, 1);
     assert_eq!(
-        reason(resolution(
-            &store,
-            Some(key_registration()),
-            &types(),
-            &minted.issued.key,
-            Utc::now()
-        )),
+        reason(
+            resolution(
+                &store,
+                Some(key_registration()),
+                &types(),
+                &minted.issued.key,
+                Utc::now()
+            )
+            .await
+        ),
         AccessKeyInactiveReason::UsernameIncarnationChanged
     );
     // Application keys alone do not create the Keys page's problem state.
@@ -488,17 +557,18 @@ fn keys_are_hidden_from_management_but_count_toward_username_changes() {
     assert!(
         store
             .portal_access_key_options(&types(), "alice")
+            .await
             .unwrap()
             .problem
             .is_none()
     );
 }
 
-#[test]
-fn pause_and_principal_disable_are_reversible_without_revoking_keys() {
-    let (_temp, store, connection) = key_fixture();
-    let minted = key(&store, &connection);
-    let lookup = || {
+#[tokio::test]
+async fn pause_and_principal_disable_are_reversible_without_revoking_keys() {
+    let (store, connection) = key_fixture().await;
+    let minted = key(&store, &connection).await;
+    let lookup = async || {
         resolution(
             &store,
             Some(key_registration()),
@@ -506,34 +576,40 @@ fn pause_and_principal_disable_are_reversible_without_revoking_keys() {
             &minted.issued.key,
             Utc::now(),
         )
+        .await
     };
-    let version = store.identity_access("alice").unwrap().version;
+    let version = store.identity_access("alice").await.unwrap().version;
     store
         .set_identity_access_paused("alice", true, version, "admin")
+        .await
         .unwrap();
     assert_eq!(
-        reason(lookup()),
+        reason(lookup().await),
         AccessKeyInactiveReason::IdentityAccessPaused
     );
-    assert!(resolves(&store, &connection.token).is_ok());
-    let version = store.identity_access("alice").unwrap().version;
+    assert!(resolves(&store, &connection.token).await.is_ok());
+    let version = store.identity_access("alice").await.unwrap().version;
     store
         .set_identity_access_paused("alice", false, version, "admin")
+        .await
         .unwrap();
-    assert!(lookup().is_active());
-    store.set_principal_enabled("alice", false).unwrap();
-    assert_eq!(reason(lookup()), AccessKeyInactiveReason::PrincipalDisabled);
-    assert!(stored_key(&store, &minted).revoked_at.is_none());
-    store.set_principal_enabled("alice", true).unwrap();
-    assert!(lookup().is_active());
+    assert!(lookup().await.is_active());
+    store.set_principal_enabled("alice", false).await.unwrap();
+    assert_eq!(
+        reason(lookup().await),
+        AccessKeyInactiveReason::PrincipalDisabled
+    );
+    assert!(stored_key(&store, &minted).await.revoked_at.is_none());
+    store.set_principal_enabled("alice", true).await.unwrap();
+    assert!(lookup().await.is_active());
     assert!(matches!(
-        resolves(&store, &connection.token),
+        resolves(&store, &connection.token).await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
 }
 
-#[test]
-fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_restores_keys() {
+#[tokio::test]
+async fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_restores_keys() {
     for event in [
         "disconnect",
         "reconnect",
@@ -543,17 +619,18 @@ fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_rest
         "registration_removed",
         "connecting_disabled",
     ] {
-        let (_temp, store, connection) = key_fixture();
-        let minted = key(&store, &connection);
+        let (store, connection) = key_fixture().await;
+        let minted = key(&store, &connection).await;
         let access = &connection.access;
         match event {
             "disconnect" => {
                 store
                     .disconnect_application_access("alice", &access.access_id, "alice")
+                    .await
                     .unwrap();
             }
             "reconnect" => {
-                let replacement = connect(&store, "alice");
+                let replacement = connect(&store, "alice").await;
                 assert_ne!(replacement.refresh_token, connection.refresh_token);
             }
             "refresh_revocation" => {
@@ -563,6 +640,7 @@ fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_rest
                         APP,
                         connection.refresh_token.as_deref().unwrap(),
                     )
+                    .await
                     .unwrap();
                 assert!(matches!(
                     result,
@@ -573,11 +651,12 @@ fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_rest
                 ));
             }
             "disable" => {
-                set_settings(&store, access, Some(false), None);
+                set_settings(&store, access, Some(false), None).await;
             }
             "remove" => {
                 store
                     .remove_application_access("alice", &access.access_id, access.version, "admin")
+                    .await
                     .unwrap();
             }
             "registration_removed" | "connecting_disabled" => {
@@ -587,32 +666,45 @@ fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_rest
                 });
                 let result = store
                     .reconcile_application_tokens(&registered(current), &|_| false)
+                    .await
                     .unwrap();
                 assert_eq!(result.len(), 1);
                 assert_eq!(result[0].revoked_tokens, 2);
             }
             _ => unreachable!(),
         }
-        assert!(stored_key(&store, &minted).revoked_at.is_some(), "{event}");
+        assert!(
+            stored_key(&store, &minted).await.revoked_at.is_some(),
+            "{event}"
+        );
         assert!(
             matches!(
-                resolves(&store, &connection.token),
+                resolves(&store, &connection.token).await,
                 Err(ManagedStoreError::BrokerTokenRevoked)
             ),
             "{event}"
         );
         if event == "disable" {
-            set_settings(&store, &only_access(&store, "alice"), Some(true), None);
-        }
-        let replacement = connect(&store, "alice");
-        assert_eq!(
-            reason(resolution(
+            set_settings(
                 &store,
-                Some(key_registration()),
-                &types(),
-                &minted.issued.key,
-                Utc::now()
-            )),
+                &only_access(&store, "alice").await,
+                Some(true),
+                None,
+            )
+            .await;
+        }
+        let replacement = connect(&store, "alice").await;
+        assert_eq!(
+            reason(
+                resolution(
+                    &store,
+                    Some(key_registration()),
+                    &types(),
+                    &minted.issued.key,
+                    Utc::now()
+                )
+                .await
+            ),
             AccessKeyInactiveReason::Revoked,
             "{event}"
         );
@@ -621,21 +713,22 @@ fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_rest
                 &store,
                 Some(key_registration()),
                 &types(),
-                &key(&store, &replacement).issued.key,
+                &key(&store, &replacement).await.issued.key,
                 Utc::now()
             )
+            .await
             .is_active()
         );
     }
 }
 
-#[test]
-fn narrowed_limits_end_broker_tokens_but_leave_keys_in_the_live_count() {
-    let (_temp, store, connection) = key_fixture();
-    let minted = key(&store, &connection);
-    set_settings(&store, &connection.access, None, Some(true));
-    assert_eq!(only_access(&store, "alice").live_token_count, 1);
-    assert!(stored_key(&store, &minted).revoked_at.is_none());
+#[tokio::test]
+async fn narrowed_limits_end_broker_tokens_but_leave_keys_in_the_live_count() {
+    let (store, connection) = key_fixture().await;
+    let minted = key(&store, &connection).await;
+    set_settings(&store, &connection.access, None, Some(true)).await;
+    assert_eq!(only_access(&store, "alice").await.live_token_count, 1);
+    assert!(stored_key(&store, &minted).await.revoked_at.is_none());
     for narrowed in [
         {
             let mut app = key_registration();
@@ -661,6 +754,7 @@ fn narrowed_limits_end_broker_tokens_but_leave_keys_in_the_live_count() {
         assert!(
             store
                 .reconcile_application_tokens(&registered(Some(narrowed.clone())), &|_| false)
+                .await
                 .unwrap()
                 .is_empty()
         );
@@ -672,22 +766,24 @@ fn narrowed_limits_end_broker_tokens_but_leave_keys_in_the_live_count() {
                 &minted.issued.key,
                 Utc::now()
             )
+            .await
             .is_active()
         );
     }
-    assert!(stored_key(&store, &minted).revoked_at.is_none());
+    assert!(stored_key(&store, &minted).await.revoked_at.is_none());
 }
 
-#[test]
-fn reconciliation_ends_confidential_credentials_when_the_client_type_changes() {
-    let (_temp, store, connection) = key_fixture();
-    let minted = identity::tools_key(&store, &connection);
-    assert!(identity::lookup(&store, &minted).is_ok());
+#[tokio::test]
+async fn reconciliation_ends_confidential_credentials_when_the_client_type_changes() {
+    let (store, connection) = key_fixture().await;
+    let minted = identity::tools_key(&store, &connection).await;
+    assert!(identity::lookup(&store, &minted).await.is_ok());
     let mut public = key_registration();
     public.client_type = ApplicationClientType::Public;
     public.terms.as_mut().unwrap().access_key_types.clear();
     let reconciled = store
         .reconcile_application_tokens(&registered(Some(public)), &|_| false)
+        .await
         .unwrap();
     assert_eq!(
         reconciled,
@@ -697,20 +793,21 @@ fn reconciliation_ends_confidential_credentials_when_the_client_type_changes() {
             revoked_tokens: 2,
         }]
     );
-    let access = only_access(&store, "alice");
+    let access = only_access(&store, "alice").await;
     assert!(access.connected);
     assert_eq!(access.live_token_count, 0);
     assert!(matches!(
-        resolves(&store, &connection.token),
+        resolves(&store, &connection.token).await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
-    assert!(stored_key(&store, &minted).revoked_at.is_some());
+    assert!(stored_key(&store, &minted).await.revoked_at.is_some());
 }
 
-#[test]
-fn resolution_refuses_missing_connections_and_unavailable_registrations_without_reconciliation() {
-    let (_temp, store, connection) = key_fixture();
-    let minted = key(&store, &connection);
+#[tokio::test]
+async fn resolution_refuses_missing_connections_and_unavailable_registrations_without_reconciliation()
+ {
+    let (store, connection) = key_fixture().await;
+    let minted = key(&store, &connection).await;
     for current in [
         None,
         Some(ApplicationRegistration {
@@ -719,52 +816,51 @@ fn resolution_refuses_missing_connections_and_unavailable_registrations_without_
         }),
     ] {
         assert_eq!(
-            reason(resolution(
-                &store,
-                current,
-                &types(),
-                &minted.issued.key,
-                Utc::now()
-            )),
+            reason(resolution(&store, current, &types(), &minted.issued.key, Utc::now()).await),
             AccessKeyInactiveReason::NoAccessKeyType
         );
     }
-    assert!(stored_key(&store, &minted).revoked_at.is_none());
+    assert!(stored_key(&store, &minted).await.revoked_at.is_none());
     for statement in [
         "UPDATE application_access SET enabled = 0",
         "UPDATE application_access SET enabled = 1; DELETE FROM application_grants",
         "DELETE FROM application_access",
     ] {
-        sql(&store, statement);
+        sql(&store, statement).await;
         assert_eq!(
-            reason(resolution(
-                &store,
-                Some(key_registration()),
-                &types(),
-                &minted.issued.key,
-                Utc::now()
-            )),
+            reason(
+                resolution(
+                    &store,
+                    Some(key_registration()),
+                    &types(),
+                    &minted.issued.key,
+                    Utc::now()
+                )
+                .await
+            ),
             AccessKeyInactiveReason::Revoked
         );
     }
 }
 
-#[test]
-fn client_revocation_is_scoped_to_the_application_and_is_final() {
-    let (_temp, store, connection) = key_fixture();
-    let minted = key(&store, &connection);
-    let other = key(&store, &connection);
+#[tokio::test]
+async fn client_revocation_is_scoped_to_the_application_and_is_final() {
+    let (store, connection) = key_fixture().await;
+    let minted = key(&store, &connection).await;
+    let other = key(&store, &connection).await;
     assert_eq!(
         store
             .revoke_application_token(&hasher(), "other-runner", &minted.issued.key)
+            .await
             .unwrap(),
         ApplicationRevocation::Unknown
     );
-    assert!(stored_key(&store, &minted).revoked_at.is_none());
+    assert!(stored_key(&store, &minted).await.revoked_at.is_none());
     for _ in 0..2 {
         assert_eq!(
             store
                 .revoke_application_token(&hasher(), APP, &minted.issued.key)
+                .await
                 .unwrap(),
             ApplicationRevocation::AccessKey {
                 principal_id: "alice".into(),
@@ -773,23 +869,141 @@ fn client_revocation_is_scoped_to_the_application_and_is_final() {
             }
         );
     }
-    assert!(stored_key(&store, &minted).revoked_at.is_some());
-    assert!(stored_key(&store, &other).revoked_at.is_none());
-    assert!(resolves(&store, &connection.token).is_ok());
+    assert!(stored_key(&store, &minted).await.revoked_at.is_some());
+    assert!(stored_key(&store, &other).await.revoked_at.is_none());
+    assert!(resolves(&store, &connection.token).await.is_ok());
 }
 
-#[test]
-fn purge_retains_live_keys_and_deletes_ended_application_keys_after_seven_days() {
-    let (_temp, store, connection) = key_fixture();
-    let revoked = key(&store, &connection);
-    let expired = key(&store, &connection);
+#[tokio::test]
+async fn imported_credential_instants_agree_for_counts_revocation_and_retention() {
+    let (store, connection) = key_fixture().await;
+    let original = key(&store, &connection).await;
+    let now = stored_instant("2050-01-01T00:00:00.123456788Z").unwrap();
+    let expires = now + Duration::nanoseconds(1);
+    let access_id = &connection.access.access_id;
+    let tx = store.test_writer().await;
+    // The original key expires long before the test clock. Imported keys
+    // keep immutable timestamps and use different offsets on either side.
+    tx.execute(
+        "INSERT INTO access_keys (key_id,key_hash,principal_id,name,origin,username_incarnation,
+                         created_at,created_by,expires_at,application_access_id,application_grant_id)
+          SELECT id,repeat(mark,43),principal_id,name,origin,username_incarnation,
+                 created_at,created_by,expiry,application_access_id,application_grant_id
+          FROM access_keys CROSS JOIN (VALUES
+             ('ak_live','a','2049-12-31T20:30:00.123456789-03:30'),
+             ('ak_expired','b','2050-01-01T05:45:00.123456788+05:45')
+          ) AS imported(id,mark,expiry) WHERE key_id=$1",
+        bind![original.issued.record.key_id]
+    ).await.unwrap();
+    tx.execute(
+        "UPDATE broker_tokens SET expires_at='2049-12-31T20:30:00.123456789-03:30'
+               WHERE token_id=$1",
+        bind![connection.record.token_id],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let tx = store.test_writer().await;
+    let mut access = access_for_principal(&tx, "alice", access_id, now)
+        .await
+        .unwrap();
+    query::BUSINESS_READS
+        .scope(std::cell::RefCell::default(), async {
+            let key = key_access(&tx, "ak_live").await.unwrap().unwrap();
+            assert_eq!(key.access_id, access.access_id);
+            assert_eq!(key.version, access.version);
+            query::BUSINESS_READS.with(|trace| {
+                let reads = trace.borrow();
+                assert_eq!(reads.len(), 1);
+                assert!(!reads[0].contains("broker_tokens") && !reads[0].contains("COUNT("));
+            });
+        })
+        .await;
+    project_access_grants(&tx, &mut access, now, &BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(access.live_token_count, 2);
+    assert_eq!(access.grants[0].live_token_count, 2);
+    assert!(
+        grant_has_live_broker_token(&tx, &connection.grant_id, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !grant_has_live_broker_token(&tx, &connection.grant_id, expires)
+            .await
+            .unwrap()
+    );
+    let live = live_application_credentials(&tx, now).await.unwrap();
+    assert_eq!(live.len(), 2);
+    assert!(live.iter().any(|c| c.id == "ak_live"));
+    assert!(live.iter().any(|c| c.id == connection.record.token_id));
+    assert!(
+        live_application_credentials(&tx, expires)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        end_grant(&tx, &connection.grant_id, "alice", now)
+            .await
+            .unwrap(),
+        2
+    );
+    let revoked: Vec<String> = tx
+        .fetch_one(
+            "SELECT ARRAY(SELECT key_id FROM access_keys WHERE revoked_at IS NOT NULL)",
+            bind![],
+            |row| row.get(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked, ["ak_live"]);
+    tx.rollback().await.unwrap();
+
+    // Without a grant, a still-live credential retains the access. At
+    // exact expiry only retained token history remains.
+    let tx = store.test_writer().await;
+    tx.execute("DELETE FROM application_grants", bind![])
+        .await
+        .unwrap();
+    let ttls = BTreeMap::new();
+    purge(&tx, now, &ttls).await.unwrap();
+    assert_eq!(count_table(&tx, "application_access").await.unwrap(), 1);
+    purge(&tx, expires, &ttls).await.unwrap();
+    assert_eq!(count_table(&tx, "application_access").await.unwrap(), 0);
+    purge(&tx, now + Duration::days(7), &ttls).await.unwrap();
+    for table in ["access_keys", "broker_tokens"] {
+        assert_eq!(count_table(&tx, table).await.unwrap(), 1);
+    }
+    purge(&tx, expires + Duration::days(7), &ttls)
+        .await
+        .unwrap();
+    for table in ["access_keys", "broker_tokens"] {
+        assert_eq!(count_table(&tx, table).await.unwrap(), 0);
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn purge_retains_live_keys_and_deletes_ended_application_keys_after_seven_days() {
+    let (store, connection) = key_fixture().await;
+    let revoked = key(&store, &connection).await;
+    let expired = key(&store, &connection).await;
     store
         .revoke_application_token(&hasher(), APP, &revoked.issued.key)
+        .await
         .unwrap();
-    let revoked_at =
-        DateTime::parse_from_rfc3339(stored_key(&store, &revoked).revoked_at.as_deref().unwrap())
-            .unwrap()
-            .with_timezone(&Utc);
+    let revoked_at = DateTime::parse_from_rfc3339(
+        stored_key(&store, &revoked)
+            .await
+            .revoked_at
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
     let expires_at =
         DateTime::parse_from_rfc3339(expired.issued.record.expires_at.as_deref().unwrap())
             .unwrap()
@@ -798,12 +1012,13 @@ fn purge_retains_live_keys_and_deletes_ended_application_keys_after_seven_days()
         &store,
         "DELETE FROM application_grants;
         UPDATE broker_tokens SET revoked_at = created_at, revoked_by = 'alice';",
-    );
-    let conn = store.connection.lock().unwrap();
+    )
+    .await;
+    let conn = store.test_writer().await;
     let idle_ttls = BTreeMap::new();
-    purge(&conn, revoked_at, &idle_ttls).unwrap();
+    purge(&conn, revoked_at, &idle_ttls).await.unwrap();
     assert_eq!(
-        count_table(&conn, "application_access").unwrap(),
+        count_table(&conn, "application_access").await.unwrap(),
         1,
         "a live key keeps its disconnected access row"
     );
@@ -812,37 +1027,42 @@ fn purge_retains_live_keys_and_deletes_ended_application_keys_after_seven_days()
         revoked_at + Duration::days(7) - Duration::seconds(1),
         &idle_ttls,
     )
+    .await
     .unwrap();
-    assert_eq!(count_table(&conn, "access_keys").unwrap(), 2);
-    purge(&conn, revoked_at + Duration::days(7), &idle_ttls).unwrap();
-    assert_eq!(count_table(&conn, "access_keys").unwrap(), 1);
-    assert_eq!(count_table(&conn, "application_access").unwrap(), 0);
-    purge(&conn, expires_at + Duration::days(7), &idle_ttls).unwrap();
-    assert_eq!(count_table(&conn, "access_keys").unwrap(), 0);
+    assert_eq!(count_table(&conn, "access_keys").await.unwrap(), 2);
+    purge(&conn, revoked_at + Duration::days(7), &idle_ttls)
+        .await
+        .unwrap();
+    assert_eq!(count_table(&conn, "access_keys").await.unwrap(), 1);
+    assert_eq!(count_table(&conn, "application_access").await.unwrap(), 0);
+    purge(&conn, expires_at + Duration::days(7), &idle_ttls)
+        .await
+        .unwrap();
+    assert_eq!(count_table(&conn, "access_keys").await.unwrap(), 0);
+    conn.commit().await.unwrap();
 }
 
-fn status(
+async fn status(
     store: &ManagedStore,
     current: Option<&ApplicationRegistration>,
     token: &str,
 ) -> ApplicationTokenStatus {
     store
         .introspect_application_token(&hasher(), APP, current, &types(), token)
+        .await
         .unwrap()
 }
 
-fn key_at(
+async fn key_at(
     store: &ManagedStore,
     connection: &ApplicationTokenMint,
     at: DateTime<Utc>,
+    broker_tools: bool,
 ) -> ApplicationAccessKeyMint {
     let policy = store.account_username_policy();
     let configured = types();
     let current = key_registration();
-    let mut conn = store.connection.lock().unwrap();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .unwrap();
+    let tx = store.test_writer().await;
     let minted = mint_tx(
         false,
         &tx,
@@ -857,31 +1077,30 @@ fn key_at(
         },
         ApplicationGrant::RefreshToken {
             refresh_token: connection.refresh_token.as_deref().unwrap(),
-            target: ApplicationTokenTarget::AccessKey {
-                broker_tools: false,
-            },
+            target: ApplicationTokenTarget::AccessKey { broker_tools },
         },
         at,
     )
+    .await
     .unwrap()
     .unwrap();
-    tx.commit().unwrap();
+    tx.commit().await.unwrap();
     match minted {
         ApplicationMint::AccessKey(minted) => minted,
         _ => panic!("expected a key"),
     }
 }
 
-#[test]
-fn token_status_is_client_scoped_and_read_only_for_both_kinds() {
-    let (_temp, store, connection) = key_fixture();
+#[tokio::test]
+async fn token_status_is_client_scoped_and_read_only_for_both_kinds() {
+    let (store, connection) = key_fixture().await;
     let registration = key_registration();
     let mut tokens = vec![(
         connection.token.clone(),
         ApplicationTokenUse::Broker,
         connection.record.expires_at.clone().unwrap(),
     )];
-    let bob = connect(&store, "bob");
+    let bob = connect(&store, "bob").await;
     tokens.push((
         bob.token,
         ApplicationTokenUse::Broker,
@@ -894,6 +1113,7 @@ fn token_status_is_client_scoped_and_read_only_for_both_kinds() {
             connection.refresh_token.as_deref().unwrap(),
             tools,
         )
+        .await
         .unwrap();
         tokens.push((
             minted.issued.key,
@@ -901,13 +1121,27 @@ fn token_status_is_client_scoped_and_read_only_for_both_kinds() {
             minted.issued.record.expires_at.unwrap(),
         ));
     }
-    let before_access = only_access(&store, "alice");
+    let client = store.pg_client().await;
+    // Each managed write installs a fresh transaction receipt, including
+    // updates that assign an unchanged value.
+    let last_write = async || {
+        client
+            .query_one(
+                "SELECT operation_id::text FROM main.broker_mutation WHERE singleton",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0)
+    };
+    let before_write = last_write().await;
+    let before_access = only_access(&store, "alice").await;
     for (token, token_use, expiry) in tokens {
         let expected = ApplicationTokenStatus::Active {
             exp: DateTime::parse_from_rfc3339(&expiry).unwrap().timestamp(),
             token_use,
         };
-        assert_eq!(status(&store, Some(&registration), &token), expected);
+        assert_eq!(status(&store, Some(&registration), &token).await, expected);
         assert!(serde_json::to_vec(&expected).unwrap().len() <= 1024);
         let other = ApplicationRegistration {
             application_id: "other-runner".into(),
@@ -922,30 +1156,35 @@ fn token_status_is_client_scoped_and_read_only_for_both_kinds() {
                     &types(),
                     &token
                 )
+                .await
                 .unwrap(),
             ApplicationTokenStatus::Inactive
         );
         assert_eq!(
-            status(&store, None, &token),
+            status(&store, None, &token).await,
             ApplicationTokenStatus::Inactive
         );
     }
-    assert_eq!(only_access(&store, "alice"), before_access);
+    assert_eq!(only_access(&store, "alice").await, before_access);
     assert_eq!(
         store
             .broker_token(&connection.record.token_id)
+            .await
             .unwrap()
             .last_used_at,
         None
     );
-    let conn = store.connection.lock().unwrap();
-    let used: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM access_keys WHERE last_used_at IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let conn = store.pg_client().await;
+    let used: i64 = {
+        let row = conn
+            .query_one(
+                "SELECT count(*) FROM access_keys WHERE last_used_at IS NOT NULL",
+                &[],
+            )
+            .await
+            .unwrap();
+        row.get(0)
+    };
     assert_eq!(used, 0);
     drop(conn);
     for token in [
@@ -953,18 +1192,19 @@ fn token_status_is_client_scoped_and_read_only_for_both_kinds() {
         "aab_ak_short",
         connection.refresh_token.as_deref().unwrap(),
     ] {
-        let answer = status(&store, Some(&registration), token);
+        let answer = status(&store, Some(&registration), token).await;
         assert_eq!(answer, ApplicationTokenStatus::Inactive);
         assert_eq!(
             serde_json::to_value(answer).unwrap(),
             json!({"active": false})
         );
     }
+    assert_eq!(last_write().await, before_write);
 }
 
-#[test]
-fn broker_status_uses_pause_and_current_registration_terms_without_reconciliation() {
-    let (_temp, store, connection) = key_fixture();
+#[tokio::test]
+async fn broker_status_uses_pause_and_current_registration_terms_without_reconciliation() {
+    let (store, connection) = key_fixture().await;
     let current = key_registration();
     // This is stored token pause state; personal management routes hide
     // application tokens, which applications revoke through their endpoint.
@@ -972,18 +1212,20 @@ fn broker_status_uses_pause_and_current_registration_terms_without_reconciliatio
         &store,
         "UPDATE broker_tokens SET paused_at = created_at, paused_by = 'admin'
         WHERE application_access_id IS NOT NULL",
-    );
+    )
+    .await;
     assert_eq!(
-        status(&store, Some(&current), &connection.token),
+        status(&store, Some(&current), &connection.token).await,
         ApplicationTokenStatus::Inactive
     );
     sql(
         &store,
         "UPDATE broker_tokens SET paused_at = NULL, paused_by = NULL
         WHERE application_access_id IS NOT NULL",
-    );
+    )
+    .await;
     assert!(matches!(
-        status(&store, Some(&current), &connection.token),
+        status(&store, Some(&current), &connection.token).await,
         ApplicationTokenStatus::Active {
             token_use: ApplicationTokenUse::Broker,
             ..
@@ -1011,28 +1253,30 @@ fn broker_status_uses_pause_and_current_registration_terms_without_reconciliatio
         },
     ] {
         assert_eq!(
-            status(&store, Some(&registration), &connection.token),
+            status(&store, Some(&registration), &connection.token).await,
             ApplicationTokenStatus::Inactive
         );
     }
     assert!(
         store
             .broker_token(&connection.record.token_id)
+            .await
             .unwrap()
             .revoked_at
             .is_none()
     );
     store
         .revoke_application_token(&hasher(), APP, &connection.token)
+        .await
         .unwrap();
     assert_eq!(
-        status(&store, Some(&current), &connection.token),
+        status(&store, Some(&current), &connection.token).await,
         ApplicationTokenStatus::Inactive
     );
 }
 
-#[test]
-fn key_status_uses_the_full_resolution_test_without_recording_use() {
+#[tokio::test]
+async fn key_status_uses_the_full_resolution_test_without_recording_use() {
     for stopped_by in [
         "paused",
         "disabled",
@@ -1045,7 +1289,7 @@ fn key_status_uses_the_full_resolution_test_without_recording_use() {
         "type_deadline",
         "expired",
     ] {
-        let (_temp, store, connection) = key_fixture();
+        let (store, connection) = key_fixture().await;
         let minted = key_at(
             &store,
             &connection,
@@ -1055,36 +1299,44 @@ fn key_status_uses_the_full_resolution_test_without_recording_use() {
                 } else {
                     Duration::minutes(2)
                 },
-        );
+            false,
+        )
+        .await;
         let mut current = Some(key_registration());
         let mut configured = types();
         match stopped_by {
             "paused" => {
-                let version = store.identity_access("alice").unwrap().version;
+                let version = store.identity_access("alice").await.unwrap().version;
                 store
                     .set_identity_access_paused("alice", true, version, "admin")
+                    .await
                     .unwrap();
             }
             "disabled" => {
-                store.set_principal_enabled("alice", false).unwrap();
+                store.set_principal_enabled("alice", false).await.unwrap();
             }
             "username" => {
                 store
                     .set_account_username("alice", "alice.changed", "admin")
+                    .await
                     .unwrap()
                     .unwrap();
             }
             "eligibility" => {
-                store.set_principal_access_key_types_for_test("alice", &[], &[], &configured)
+                store
+                    .set_principal_access_key_types_for_test("alice", &[], &[], &configured)
+                    .await
             }
             "revoked" => {
                 store
                     .revoke_application_token(&hasher(), APP, &minted.issued.key)
+                    .await
                     .unwrap();
             }
             "disconnected" => {
                 store
                     .disconnect_application_access("alice", &connection.access.access_id, "alice")
+                    .await
                     .unwrap();
             }
             "no_registration" => current = None,
@@ -1109,11 +1361,14 @@ fn key_status_uses_the_full_resolution_test_without_recording_use() {
                 &configured,
                 &minted.issued.key,
             )
+            .await
             .unwrap();
         assert_eq!(answer, ApplicationTokenStatus::Inactive, "{stopped_by}");
         assert!(
-            !resolution(&store, current, &configured, &minted.issued.key, Utc::now()).is_active()
+            !resolution(&store, current, &configured, &minted.issued.key, Utc::now())
+                .await
+                .is_active()
         );
-        assert!(stored_key(&store, &minted).last_used_at.is_none());
+        assert!(stored_key(&store, &minted).await.last_used_at.is_none());
     }
 }

@@ -204,10 +204,11 @@ async fn me_account(
         .runtime
         .microsoft_oidc()
         .is_some_and(|config| config.membership_renewal());
-    tokio::task::spawn_blocking(move || {
+    crate::state::spawn_with_permit(async move {
         let microsoft_membership =
             store
-                .microsoft_membership(&principal)?
+                .microsoft_membership(&principal)
+                .await?
                 .map(|membership| MeMicrosoftMembership {
                     directory: store.microsoft_directory_enabled(),
                     renewal_enabled,
@@ -220,10 +221,10 @@ async fn me_account(
                 });
         Ok(MeAccount {
             system_attention: Some(
-                management_enabled && store.active_admin_principal_count()? == 0,
+                management_enabled && store.active_admin_principal_count().await? == 0,
             ),
             microsoft_membership,
-            account_username_notice: store.account_username_notice(&principal)?,
+            account_username_notice: store.account_username_notice(&principal).await?,
         })
     })
     .await
@@ -396,15 +397,19 @@ pub(crate) async fn capabilities(
     .await
     {
         Ok(context) => {
-            discovery_blocking(request_id.clone(), move || {
+            discovery_response(request_id.clone(), async move {
                 let _permits = context._permits;
-                let body = context.snapshot.runtime.capabilities(
-                    &context.identity,
-                    context
-                        .execution_context
-                        .as_ref()
-                        .expect("governed discovery resolves an execution context"),
-                );
+                let body = context
+                    .snapshot
+                    .runtime
+                    .capabilities(
+                        &context.identity,
+                        context
+                            .execution_context
+                            .as_ref()
+                            .expect("governed discovery resolves an execution context"),
+                    )
+                    .await;
                 (StatusCode::OK, Json(body)).into_response()
             })
             .await
@@ -436,18 +441,22 @@ pub(crate) async fn services(
     .await
     {
         Ok(context) => {
-            discovery_blocking(request_id.clone(), move || {
+            discovery_response(request_id.clone(), async move {
                 let _permits = context._permits;
                 (
                     StatusCode::OK,
                     Json(
-                        context.snapshot.runtime.visible_services(
-                            &context.identity,
-                            context
-                                .execution_context
-                                .as_ref()
-                                .expect("governed discovery resolves an execution context"),
-                        ),
+                        context
+                            .snapshot
+                            .runtime
+                            .visible_services(
+                                &context.identity,
+                                context
+                                    .execution_context
+                                    .as_ref()
+                                    .expect("governed discovery resolves an execution context"),
+                            )
+                            .await,
                     ),
                 )
                     .into_response()
@@ -536,7 +545,7 @@ async fn service_detail_response(
     let context_request_id = request_id.clone();
     let context_service = service.clone();
     let span = tracing::Span::current();
-    let context = tokio::spawn(tracing::Instrument::instrument(
+    let context = crate::state::spawn_with_permit(tracing::Instrument::instrument(
         async move {
             renewal
                 .scope(lifetime.scope(REQUEST_PERMIT.scope(
@@ -589,25 +598,28 @@ async fn service_detail_response(
     // The worker owns a permit reference even when the deadline or request
     // cancels its JoinHandle. It returns the admitted context with static data.
     let permits = context._permits.clone();
-    let static_detail = tokio::task::spawn_blocking(move || {
-        let capabilities = context.snapshot.runtime.service_capabilities(
-            &context.identity,
-            context
-                .execution_context
-                .as_ref()
-                .expect("governed discovery resolves an execution context"),
-            &service,
-        );
+    let static_detail = crate::state::spawn_with_permit(async move {
+        let capabilities = context
+            .snapshot
+            .runtime
+            .service_capabilities(
+                &context.identity,
+                context
+                    .execution_context
+                    .as_ref()
+                    .expect("governed discovery resolves an execution context"),
+                &service,
+            )
+            .await;
         (context, service, capabilities)
     })
     .await;
     let response = match static_detail {
         Ok((context, service, Some(capabilities))) => {
             let state = state.clone();
-            // Managed limit reads also contain a noncancelable store worker.
             // Keep the admitted context alive until that read finishes if the
             // enclosing route deadline or client drops this result receiver.
-            let live_detail = tokio::spawn(async move {
+            let live_detail = crate::state::spawn_with_permit(async move {
                 let _permits = context._permits;
                 super::discovery_limits::service_detail(
                     &state,
@@ -743,7 +755,7 @@ async fn service_discovery_response(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    discovery_blocking(request_id.clone(), move || {
+    discovery_response(request_id.clone(), async move {
         let _permits = context._permits;
         let invalid = |message: &str| {
             envelope_response(input_error_envelope(
@@ -759,9 +771,13 @@ async fn service_discovery_response(
             .as_ref()
             .expect("discovery context");
         let discovery = if resource_access {
-            runtime.service_discovery(&context.identity, execution_context, &service)
+            runtime
+                .service_discovery(&context.identity, execution_context, &service)
+                .await
         } else {
-            runtime.agent_service_discovery(&context.identity, execution_context, &service)
+            runtime
+                .agent_service_discovery(&context.identity, execution_context, &service)
+                .await
         };
         let Some(discovery) = discovery else {
             return envelope_response(not_found_envelope(
@@ -860,15 +876,16 @@ fn bounded_resource_access_response(
     }
 }
 
-/// File reads and credential decryption must not block async HTTP workers. The
-/// closure owns request permits until all local discovery work has completed.
-async fn discovery_blocking(
+/// Keep the request permits until the admitted discovery work finishes.
+async fn discovery_response(
     request_id: String,
-    work: impl FnOnce() -> axum::response::Response + Send + 'static,
+    work: impl Future<Output = axum::response::Response> + Send + 'static,
 ) -> axum::response::Response {
-    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
-        envelope_response(discovery_unavailable_envelope(request_id)).into_response()
-    })
+    crate::state::spawn_with_permit(work)
+        .await
+        .unwrap_or_else(|_| {
+            envelope_response(discovery_unavailable_envelope(request_id)).into_response()
+        })
 }
 
 fn discovery_query_fields(
@@ -1660,10 +1677,7 @@ async fn invoke_admitted(
                 .await;
                 return raw_result_response(response, permits, exports_secrets).await;
             }
-            snapshot
-                .runtime
-                .invoke_required_stream(context, request)
-                .await
+            Box::pin(snapshot.runtime.invoke_required_stream(context, request)).await
         }
         ParsedInvokeRequest::Json(request) => {
             let response = invoke_admitted_json(
@@ -1677,10 +1691,13 @@ async fn invoke_admitted(
                 agent_access_core::InvocationControl::default(),
             )
             .await;
-            return json_invoke_response(response, exports_secrets);
+            return completed_invocation(response, action_descriptor.as_ref());
         }
         ParsedInvokeRequest::Multipart(request) => {
-            invoke_multipart_after_metadata(state, &snapshot, context, request).await
+            Box::pin(invoke_multipart_after_metadata(
+                state, &snapshot, context, request,
+            ))
+            .await
         }
     };
     if raw_result_requested {
@@ -1689,7 +1706,26 @@ async fn invoke_admitted(
             .into_response();
     }
     let _permits = permits;
-    json_invoke_response(response, exports_secrets)
+    completed_invocation(response, action_descriptor.as_ref())
+}
+
+/// Only a finalized, fully serialized invocation with a known non-secret
+/// descriptor may finish delivery after its admission is lost. A size
+/// hint, response status or MIME type is not evidence of completion.
+#[derive(Clone, Copy)]
+pub(crate) struct CompletedInvocation;
+
+fn completed_invocation(
+    result: agent_access_core::BrokerResponse<Value>,
+    descriptor: Option<&agent_access_provider::ActionDescriptor>,
+) -> axum::response::Response {
+    let exports_secrets = action_exports_secrets(descriptor);
+    let completed = descriptor.is_some() && !exports_secrets && result.stream.is_none();
+    let mut response = json_invoke_response(result, exports_secrets);
+    if completed {
+        response.extensions_mut().insert(CompletedInvocation);
+    }
+    response
 }
 
 /// Responses from actions that deliberately export secrets are never cached.

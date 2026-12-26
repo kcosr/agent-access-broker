@@ -14,7 +14,9 @@ use super::common::{
     management_store_error_response, management_success_response, management_write_audit_preflight,
 };
 use crate::state::AppState;
-use agent_access_core::{InvocationLimit, InvocationLimitError, PrincipalServiceLimitWriteRequest};
+use agent_access_core::{
+    InvocationLimit, InvocationLimitError, ManagedStoreError, PrincipalServiceLimitWriteRequest,
+};
 use agent_access_provider::{ReasonCode, is_service_name};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
@@ -25,6 +27,14 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 
 const MANAGED_IDENTITY_REQUIRED: &str = "principal service limits require identity.authority = managed; TOML deployments configure limits.invocations.principal_overrides";
+
+/// The prior limit is usable only after a confirmed refusal or rollback.
+fn invalidate_limit<T>(outcome: &Result<T, ManagedStoreError>) -> bool {
+    matches!(
+        outcome,
+        Ok(_) | Err(ManagedStoreError::OutcomeUnknown | ManagedStoreError::StaleOwner)
+    )
+}
 
 /// `PUT` body: exactly `{"requests":N,"windowSeconds":S}`.
 #[derive(Debug, Deserialize)]
@@ -63,8 +73,8 @@ pub(crate) async fn list(
         return *response;
     }
     let principal_for_store = principal.clone();
-    if let Err(error) = management_store_call(&context, move |store| {
-        store.principal(&principal_for_store).map(|_| ())
+    if let Err(error) = management_store_call(&context, move |store| async move {
+        store.principal(&principal_for_store).await.map(|_| ())
     })
     .await
     {
@@ -179,12 +189,12 @@ pub(crate) async fn set(
         .reloadable
         .shared_invocations
         .begin_update(&request.principal_id, &service);
-    match management_store_call(&context, move |store| {
-        // The blocking store owner keeps the fence and notification even when
+    match management_store_call(&context, move |store| async move {
+        // The store owner keeps the fence and notification even when
         // its HTTP response waiter has disappeared.
         let _owner = owner;
-        let result = store.upsert_principal_service_limit(request);
-        update.finish(result.is_ok());
+        let result = store.upsert_principal_service_limit(request).await;
+        update.finish(invalidate_limit(&result));
         result
     })
     .await
@@ -257,12 +267,17 @@ pub(crate) async fn clear(
         .reloadable
         .shared_invocations
         .begin_update(&principal, &service);
-    match management_store_call(&context, move |store| {
+    match management_store_call(&context, move |store| async move {
         let _owner = owner;
-        let result = store.principal(&principal_for_store).and_then(|_| {
-            store.delete_principal_service_limit(&principal_for_store, &service_for_store)
-        });
-        update.finish(result.is_ok());
+        let result = match store.principal(&principal_for_store).await {
+            Ok(_) => {
+                store
+                    .delete_principal_service_limit(&principal_for_store, &service_for_store)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        update.finish(invalidate_limit(&result));
         result
     })
     .await
@@ -341,4 +356,21 @@ async fn input_invalid(
         target,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uncertain_or_displaced_limit_writes_invalidate_cached_settings() {
+        assert!(invalidate_limit(&Ok(())));
+        assert!(invalidate_limit::<()>(&Err(
+            ManagedStoreError::OutcomeUnknown
+        )));
+        assert!(invalidate_limit::<()>(&Err(ManagedStoreError::StaleOwner)));
+        assert!(!invalidate_limit::<()>(&Err(
+            ManagedStoreError::VersionConflict
+        )));
+    }
 }

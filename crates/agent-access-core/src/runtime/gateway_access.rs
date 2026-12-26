@@ -43,10 +43,13 @@ use serde_json::{Value, json};
 const PORTAL_RECONNECT: &str = "under My access > Credentials in the Agent Access Broker portal";
 
 /// The credential a prepared gateway request presents upstream.
+type Dispatch = Option<std::sync::Arc<super::dispatch::RequestDispatch>>;
+
 pub(super) enum GatewayAccess {
-    None,
-    Static(ExecutionCredential),
+    None(Dispatch),
+    Static(ExecutionCredential, Dispatch),
     ImportedStatic {
+        dispatch: Dispatch,
         credential: ExecutionCredential,
         placement: agent_access_provider::CredentialPlacement,
         personal_fence: Option<
@@ -60,6 +63,17 @@ pub(super) enum GatewayAccess {
 }
 
 impl GatewayAccess {
+    pub(super) fn dispatch(&self) -> Option<&std::sync::Arc<super::dispatch::RequestDispatch>> {
+        match self {
+            Self::Static(_, proof)
+            | Self::None(proof)
+            | Self::ImportedStatic {
+                dispatch: proof, ..
+            } => proof.as_ref(),
+            Self::Delegated(access) => access.dispatch.as_ref(),
+        }
+    }
+
     async fn recheck_imported_material(&self) -> Result<(), ProviderError> {
         if let Self::ImportedStatic {
             personal_fence: Some(material),
@@ -67,9 +81,15 @@ impl GatewayAccess {
         } = self
         {
             let (store, fence) = material.as_ref().clone();
-            super::managed_store_blocking(move || store.validate_credential_material_fence(&fence))
-                .await
-                .map_err(super::provider_error_from_managed_store)?;
+            if !store
+                .snapshot_fence_current(&fence)
+                .map_err(super::provider_error_from_managed_store)?
+            {
+                store
+                    .validate_credential_material_fence(&fence)
+                    .await
+                    .map_err(super::provider_error_from_managed_store)?;
+            }
         }
         Ok(())
     }
@@ -77,6 +97,7 @@ impl GatewayAccess {
 
 /// The caller's OAuth lease for one gateway request.
 pub(super) struct GatewayDelegatedAccess {
+    dispatch: Dispatch,
     credential: DelegatedCredential,
     /// The audience of the OAuth permission profile the connection selects.
     audience: String,
@@ -94,6 +115,11 @@ pub struct GatewayUpstreamPresentation {
 }
 
 impl GatewayUpstreamPresentation {
+    /// The exact OAuth access version this attempt will send.
+    pub fn delegated_version(&self) -> Option<&str> {
+        self.delegated_version.as_deref()
+    }
+
     /// Host-only: attach with the SDK's host-only
     /// [`authorize_host_request`](agent_access_provider::host::authorize_host_request).
     pub fn authorization(&self) -> Option<&UpstreamAuthorization> {
@@ -138,7 +164,11 @@ impl BrokerRuntime {
             use agent_access_provider::CredentialPlacement;
             let binding = self.imported_gateway_execution_binding(service, credential_mode)?;
             let delivery = match binding {
-                super::GatewayExecutionBinding::Anonymous => return Ok(GatewayAccess::None),
+                super::GatewayExecutionBinding::Anonymous => {
+                    return Ok(GatewayAccess::None(
+                        self.anonymous_dispatch(service, identity),
+                    ));
+                }
                 super::GatewayExecutionBinding::Static(delivery) => delivery,
             };
             let placement = match delivery {
@@ -161,7 +191,11 @@ impl BrokerRuntime {
             };
             let (credential, personal_fence) = if credential_mode == "per_user" {
                 let (credential, fence) = self
-                    .resolve_gateway_connection_token(service, identity)
+                    .select_request_credential(
+                        service,
+                        identity,
+                        self.resolve_gateway_connection_token(service, identity),
+                    )
                     .await?;
                 let store = self.managed_store.clone().ok_or_else(|| {
                     ProviderError::error(
@@ -178,6 +212,12 @@ impl BrokerRuntime {
                 )
             };
             return Ok(GatewayAccess::ImportedStatic {
+                dispatch: self.selected_dispatch(
+                    service,
+                    identity,
+                    credential_mode,
+                    personal_fence.as_ref().map(|m| m.1.clone()),
+                ),
                 credential,
                 placement,
                 personal_fence,
@@ -201,7 +241,7 @@ impl BrokerRuntime {
                 )),
                 _ => None,
             });
-        let access = self
+        let (access, material) = self
             .resolve_execution_credential_after_policy(
                 descriptor,
                 service,
@@ -220,11 +260,16 @@ impl BrokerRuntime {
             (ExecutionAccess::None, _)
                 if descriptor.is_some_and(|descriptor| !descriptor.execution_required) =>
             {
-                Ok(GatewayAccess::None)
+                Ok(GatewayAccess::None(
+                    self.anonymous_dispatch(service, identity),
+                ))
             }
             (ExecutionAccess::Static(credential), _) => {
                 self.check_gateway_presentable(&credential)?;
-                Ok(GatewayAccess::Static(credential))
+                Ok(GatewayAccess::Static(
+                    credential,
+                    self.selected_dispatch(service, identity, credential_mode, material),
+                ))
             }
             (ExecutionAccess::Delegated(credential), Some((oauth, connection))) => {
                 let audience = self
@@ -241,6 +286,7 @@ impl BrokerRuntime {
                         )
                     })?;
                 Ok(GatewayAccess::Delegated(GatewayDelegatedAccess {
+                    dispatch: self.delegated_dispatch(service, identity, &credential),
                     credential,
                     audience,
                     connection,
@@ -288,7 +334,10 @@ impl BrokerRuntime {
 impl PreparedGatewayOperation {
     /// Host-only final check against the captured publication and personal
     /// material proofs. This performs no locking or database work.
-    pub fn validate_imported_dispatch(&self) -> Result<(), ProviderError> {
+    pub fn validate_dispatch(&self) -> Result<(), ProviderError> {
+        if let Some(proof) = self.access.dispatch() {
+            proof.check_selected()?;
+        }
         if let Some(fence) = &self.imported_fence {
             fence.validate()?;
         }
@@ -322,13 +371,13 @@ impl PreparedGatewayOperation {
         &self,
         gateway: &GatewayConfig,
     ) -> Result<GatewayUpstreamPresentation, ProviderError> {
-        self.validate_imported_dispatch()?;
+        self.validate_dispatch()?;
         match &self.access {
-            GatewayAccess::None => Ok(GatewayUpstreamPresentation {
+            GatewayAccess::None(_) => Ok(GatewayUpstreamPresentation {
                 authorization: None,
                 delegated_version: None,
             }),
-            GatewayAccess::Static(credential) => Ok(GatewayUpstreamPresentation {
+            GatewayAccess::Static(credential, _) => Ok(GatewayUpstreamPresentation {
                 authorization: Some(gateway_upstream_authorization(
                     &gateway.upstream_token_auth,
                     credential,
@@ -352,13 +401,30 @@ impl PreparedGatewayOperation {
         }
     }
 
-    /// Host-only: after the upstream answered ref discovery's OAuth access
-    /// with 401, replaces that access once, reusing a successor another
-    /// request already obtained, and presents the replacement. The request's
-    /// lease recovers at most once.
+    /// Record the exact version sent upstream. A newer version installed by
+    /// another request is unaffected. A failed write must stop recovery.
+    pub async fn reject_upstream_presentation(
+        &self,
+        presentation: &GatewayUpstreamPresentation,
+    ) -> Result<(), ProviderError> {
+        let (GatewayAccess::Delegated(delegated), Some(version)) =
+            (&self.access, presentation.delegated_version.as_deref())
+        else {
+            return Err(ProviderError::deny(
+                ReasonCode::CredentialInvalid,
+                "the upstream rejected the gateway credential",
+            ));
+        };
+        delegated.credential.mark_rejected(version).await
+    }
+
+    /// Ref discovery only. Record the rejection before replacing the access,
+    /// reusing a successor another request already obtained when possible.
+    /// The request's lease recovers at most once.
     pub async fn recover_upstream_presentation(
         &self,
         gateway: &GatewayConfig,
+        presentation: &GatewayUpstreamPresentation,
     ) -> Result<GatewayUpstreamPresentation, ProviderError> {
         let GatewayAccess::Delegated(delegated) = &self.access else {
             return Err(ProviderError::deny(
@@ -366,6 +432,7 @@ impl PreparedGatewayOperation {
                 "a static gateway credential is not recovered",
             ));
         };
+        self.reject_upstream_presentation(presentation).await?;
         delegated
             .credential
             .recover_after_unauthorized()
@@ -374,27 +441,15 @@ impl PreparedGatewayOperation {
         delegated.present(gateway).await
     }
 
-    /// Host-only: the failure for an upstream 401 to `presentation`, after
-    /// rejecting the OAuth access version it presented so later requests
-    /// renew it. Rejecting a version another request already replaced
-    /// changes nothing. The failure is `credential_invalid` (HTTP 403) and
-    /// names the portal reconnect.
-    pub fn reject_upstream_presentation(
-        &self,
-        presentation: &GatewayUpstreamPresentation,
-        rejection: GatewayUpstreamRejection,
-    ) -> ProviderError {
+    /// A definitive 401 remains a terminal denial even when recording the
+    /// rejected version fails. Keep Git from prompting for another token.
+    pub fn upstream_rejection_error(&self, rejection: GatewayUpstreamRejection) -> ProviderError {
         let GatewayAccess::Delegated(delegated) = &self.access else {
             return ProviderError::deny(
                 ReasonCode::CredentialInvalid,
                 "the upstream rejected the gateway credential",
             );
         };
-        if let Some(version) = &presentation.delegated_version {
-            // A failure to record the rejection leaves the access in place
-            // until it expires; the request fails either way.
-            let _ = delegated.credential.mark_rejected(version);
-        }
         let connection = &delegated.connection;
         ProviderError::deny(
             ReasonCode::CredentialInvalid,
@@ -417,8 +472,8 @@ impl PreparedGatewayOperation {
             && let Some(gateway) = audit.get_mut("gateway").and_then(Value::as_object_mut)
         {
             let method = match self.access {
-                GatewayAccess::None => "none",
-                GatewayAccess::Static(_) | GatewayAccess::ImportedStatic { .. } => "token",
+                GatewayAccess::None(_) => "none",
+                GatewayAccess::Static(..) | GatewayAccess::ImportedStatic { .. } => "token",
                 GatewayAccess::Delegated(_) => "oauth",
             };
             gateway.insert("credentialMethod".to_string(), json!(method));
@@ -512,7 +567,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn imported_material_recheck_keeps_tokio_timers_live_while_store_is_locked() {
         use base64::Engine;
-        use std::sync::mpsc;
         use std::time::Duration;
         let temp = tempfile::TempDir::new().unwrap();
         #[cfg(unix)]
@@ -521,17 +575,9 @@ mod tests {
             std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let registry = crate::ConfiguredExecutionContexts::from_config(None).unwrap();
-        let store = crate::ManagedStore::open(
-            &crate::ManagedStoreConfig {
-                kind: "sqlite".into(),
-                path: temp.path().join("store.sqlite").display().to_string(),
-                auto_migrate: true,
-                require_registered_principal_for_invocation: false,
-            },
-            &registry,
-            crate::ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         store
             .create_principal(
                 crate::PrincipalWriteRequest {
@@ -547,6 +593,7 @@ mod tests {
                 },
                 &registry,
             )
+            .await
             .unwrap();
         let key_path = temp.path().join("key");
         std::fs::write(
@@ -579,6 +626,7 @@ mod tests {
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let (credential, fence) = store
             .resolve_user_credential_with_material_fence(
@@ -589,25 +637,19 @@ mod tests {
                 &["token".into()],
                 None,
             )
+            .await
             .unwrap();
         let access = GatewayAccess::ImportedStatic {
+            dispatch: None,
             credential,
             placement: agent_access_provider::CredentialPlacement::bearer(),
             personal_fence: Some(Box::new((store.clone(), fence.clone()))),
         };
-        let (locked, ready) = tokio::sync::oneshot::channel();
-        let (release, released) = mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let mut released_normally = false;
-            store.with_credential_test_connection_lock(|| {
-                locked.send(()).unwrap();
-                // Watchdog bounds a regression that mistakenly blocks the sole
-                // Tokio worker; it does not establish the expected test ordering.
-                released_normally = released.recv_timeout(Duration::from_secs(5)).is_ok();
-            });
-            released_normally
-        });
-        ready.await.unwrap();
+        let mut blocker = store.pg_client().await;
+        let tx = blocker.transaction().await.unwrap();
+        tx.batch_execute("LOCK TABLE credentials IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
         fence.validate_current().unwrap();
         let recheck = access.recheck_imported_material();
         tokio::pin!(recheck);
@@ -616,12 +658,8 @@ mod tests {
             result = &mut recheck => panic!("locked store check completed before its release: {result:?}"),
             _ = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
-        release.send(()).unwrap();
+        tx.rollback().await.unwrap();
         recheck.await.unwrap();
-        assert!(
-            holder.join().unwrap(),
-            "store watchdog fired before Tokio's timer"
-        );
     }
 
     #[test]

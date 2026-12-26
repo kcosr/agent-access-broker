@@ -7,8 +7,8 @@ async fn application_key_git_limits_apply_to_fetch_push_and_unread_pack_bodies()
         managed_git_push_fixture_with(|config| application::configure(config, &["gitlab_git"]))
             .await;
     let runtime = f.broker.as_ref().unwrap().runtime();
-    let connection = application::connect(&runtime, "alice");
-    let key = application::mint(&runtime, &connection, true);
+    let connection = application::connect(&runtime, "alice").await;
+    let key = application::mint(&runtime, &connection, true).await;
     let hash = application::fingerprint(&key.issued.key);
     for uri in [UPLOAD_PACK_REFS, RECEIVE_PACK_REFS] {
         assert_reaches_upstream(
@@ -24,7 +24,7 @@ async fn application_key_git_limits_apply_to_fetch_push_and_unread_pack_bodies()
             uri,
         );
     }
-    application::set_read_only(&runtime, &connection, true);
+    application::set_read_only(&runtime, &connection, true).await;
     assert_reaches_upstream(
         &git_request_as(
             &f,
@@ -66,7 +66,7 @@ async fn application_key_git_limits_apply_to_fetch_push_and_unread_pack_bodies()
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(!polled.load(Ordering::SeqCst));
-    application::set_read_only(&runtime, &connection, false);
+    application::set_read_only(&runtime, &connection, false).await;
     let mut config = runtime.config().clone();
     for (limit, expected) in [
         ("contexts", "execution_context_denied"),
@@ -137,8 +137,8 @@ async fn queued_git_keys_revalidate_after_waits_and_unchanged_fetch_and_push_con
         })
         .await;
         let runtime = f.broker.as_ref().unwrap().runtime();
-        let connection = application::connect(&runtime, "alice");
-        let key = application::mint(&runtime, &connection, true);
+        let connection = application::connect(&runtime, "alice").await;
+        let key = application::mint(&runtime, &connection, true).await;
         let hash = application::fingerprint(&key.issued.key);
         let seed = git_request_as(
             &f,
@@ -199,7 +199,7 @@ async fn queued_git_keys_revalidate_after_waits_and_unchanged_fetch_and_push_con
         let mut config = runtime.config().clone();
         match change {
             "unchanged_fetch" | "unchanged_push" => {}
-            "read_only" => application::set_read_only(&runtime, &connection, true),
+            "read_only" => application::set_read_only(&runtime, &connection, true).await,
             "services" => {
                 config
                     .applications
@@ -225,6 +225,7 @@ async fn queued_git_keys_revalidate_after_waits_and_unchanged_fetch_and_push_con
                         application::APP,
                         &key.issued.key,
                     )
+                    .await
                     .unwrap();
             }
             "username" => {
@@ -232,6 +233,7 @@ async fn queued_git_keys_revalidate_after_waits_and_unchanged_fetch_and_push_con
                     .managed_store()
                     .unwrap()
                     .set_account_username("alice", "alice.changed", "admin")
+                    .await
                     .unwrap()
                     .unwrap();
             }

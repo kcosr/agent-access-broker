@@ -167,14 +167,14 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
     let other = sign_in(&apps, CLIENT_ADDRESS, None).await;
     let shared = sign_in(&apps, SHARED_CLIENT, None).await;
     let confidential = apps.connect().await;
-    let listed_grant = issued_grant(&apps, &listed).id;
+    let listed_grant = issued_grant(&apps, &listed).await.id;
     let Apps { config, fixture } = apps;
     let BrowserRateFixture {
         _broker,
         app,
         state,
         audit_path,
-        store_path,
+        database,
         agent_tokens,
         ..
     } = fixture;
@@ -259,11 +259,8 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
     // Isolate presentation from the normal reload revocation. A live fixture
     // token with a recorded application that is absent from the runtime
     // gets the ordinary defaults and is still admitted as a Broker token.
-    let conn = rusqlite::Connection::open(store_path).unwrap();
-    assert_eq!(conn.execute(
-        "UPDATE broker_tokens SET revoked_at = NULL, revoked_by = NULL WHERE application_grant_id = ?1",
-        [&listed_grant],
-    ).unwrap(), 1);
+    let conn = database.store().pg_client().await;
+    assert_eq!(conn.execute("UPDATE broker_tokens SET revoked_at = NULL, revoked_by = NULL WHERE application_grant_id = $1", &[&&listed_grant]).await.unwrap(), 1);
     let session = session(&broker, listed).await;
     assert_presentation(&broker, listed, &session, "", (true, true, "text")).await;
     assert_presentation(
@@ -286,4 +283,68 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
             .iter()
             .all(|record| record["identitySource"].get("applicationId").is_none())
     );
+}
+
+#[tokio::test]
+async fn snapshot_mcp_defaults_follow_the_issuing_application_during_a_database_cut() {
+    let apps = installed_apps_with(|config| {
+        config.mcp.output_schemas = OutputSchemas::On;
+        config.applications.get_mut(EDITOR).unwrap().mcp = Some(app_defaults(
+            OutputSchemas::Off,
+            false,
+            OutputContentFormat::Markdown,
+        ));
+    })
+    .await;
+    let issued = sign_in(&apps, EDITOR, None).await;
+    let Apps { config, fixture } = apps;
+    let BrowserRateFixture {
+        _broker,
+        app,
+        state,
+        agent_tokens,
+        ..
+    } = fixture;
+    drop(app);
+    drop(state);
+    _broker.stop().await;
+    let broker =
+        TestBroker::start_with_providers(&config, [Arc::new(mcp::ContentProvider::default())])
+            .await;
+    let tokens = [credential(&issued), agent_tokens[0].as_str()];
+    let sessions = [
+        session(&broker, tokens[0]).await,
+        session(&broker, tokens[1]).await,
+    ];
+    let runtime = broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    for (index, query, schemas) in [
+        (0, "", false),
+        (1, "", true),
+        (0, "?outputSchemas=on", true),
+    ] {
+        let listed = store
+            .term()
+            .admit()
+            .unwrap()
+            .scope(send(
+                &broker,
+                &format!("/mcp{query}"),
+                tokens[index],
+                Some(&sessions[index]),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            ))
+            .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = mcp::rpc_body(listed).await;
+        let echo = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "fake_echo")
+            .unwrap();
+        assert_eq!(echo.get("outputSchema").is_some(), schemas, "{echo}");
+    }
 }

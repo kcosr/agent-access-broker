@@ -105,7 +105,7 @@ async fn principal_creation_and_access_receipts_survive_cancellation_and_capture
         let expected = serde_json::to_value(&setting).unwrap();
         let context = context(&fixture, operation, "policy-owner-cancelled").await;
         let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let waiter = tokio::spawn(committed_principal_mutation(
             AppState {
                 reloadable: fixture.state.clone(),
@@ -113,22 +113,24 @@ async fn principal_creation_and_access_receipts_survive_cancellation_and_capture
             context,
             operation,
             None,
-            move |store, environment| {
+            move |store, environment| async move {
                 let principal = if create {
-                    store.create_principal(
-                        PrincipalWriteRequest {
-                            principal_id: principal_id.into(),
-                            kind: "user".into(),
-                            display_name: None,
-                            email: None,
-                            external_subject: None,
-                            role: Default::default(),
-                            self_service_enabled: None,
-                            agent_token_issuance: setting,
-                            created_by: "admin".into(),
-                        },
-                        environment.contexts(),
-                    )?
+                    store
+                        .create_principal(
+                            PrincipalWriteRequest {
+                                principal_id: principal_id.into(),
+                                kind: "user".into(),
+                                display_name: None,
+                                email: None,
+                                external_subject: None,
+                                role: Default::default(),
+                                self_service_enabled: None,
+                                agent_token_issuance: setting,
+                                created_by: "admin".into(),
+                            },
+                            environment.contexts(),
+                        )
+                        .await?
                 } else {
                     store
                         .patch_principal_access(
@@ -140,12 +142,16 @@ async fn principal_creation_and_access_receipts_survive_cancellation_and_capture
                                 actor: "admin".into(),
                             },
                             environment.contexts(),
-                        )?
+                        )
+                        .await?
                         .principal
                 };
                 let receipt = json!({"principal":principal.principal_id, "agentTokenIssuance":principal.agent_token_issuance});
                 committed_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), release_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 Ok((principal, receipt))
             },
         ));
@@ -173,6 +179,7 @@ async fn principal_creation_and_access_receipts_survive_cancellation_and_capture
                 },
                 runtime.execution_context_registry(),
             )
+            .await
             .unwrap();
         release_tx.send(()).unwrap();
         let receipt = completion(&fixture, "policy-owner-cancelled").await;
@@ -236,6 +243,7 @@ async fn actual_principal_routes_capture_creation_defaults_and_keep_commits_afte
                         .managed_store()
                         .unwrap()
                         .principal(principal_id)
+                        .await
                         .unwrap()
                         .agent_token_issuance
                 )
@@ -288,7 +296,7 @@ async fn group_mutation_holds_registry_fence_through_commit_and_retirement_requi
     fixture.broker.reload_config(&config).await;
     let context = context(&fixture, "admin.groups.create", "group-registry-fence").await;
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let waiter = tokio::spawn(committed_group_mutation(
         AppState {
             reloadable: fixture.state.clone(),
@@ -296,24 +304,29 @@ async fn group_mutation_holds_registry_fence_through_commit_and_retirement_requi
         context,
         "admin.groups.create",
         None,
-        move |store, environment| {
-            let result = store.create_group_with_effect(
-                GroupWriteRequest {
-                    group_id: "retirement-blocker".into(),
-                    display_name: None,
-                    description: None,
-                    auto_enroll_new_microsoft_users: false,
-                    agent_token_issuance: GroupAgentTokenIssuanceSetting::new(
-                        agent_access_core::AgentTokenIssuanceMode::ReadOnly,
-                        vec!["retired".into()],
-                    )
-                    .unwrap(),
-                    created_by: "admin".into(),
-                },
-                environment.contexts(),
-            )?;
+        move |store, environment| async move {
+            let result = store
+                .create_group_with_effect(
+                    GroupWriteRequest {
+                        group_id: "retirement-blocker".into(),
+                        display_name: None,
+                        description: None,
+                        auto_enroll_new_microsoft_users: false,
+                        agent_token_issuance: GroupAgentTokenIssuanceSetting::new(
+                            agent_access_core::AgentTokenIssuanceMode::ReadOnly,
+                            vec!["retired".into()],
+                        )
+                        .unwrap(),
+                        created_by: "admin".into(),
+                    },
+                    environment.contexts(),
+                )
+                .await?;
             committed_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
             Ok(result)
         },
     ));
@@ -396,17 +409,17 @@ async fn policy_writers_reject_old_snapshot_after_actual_registry_reload() {
             reloadable: fixture.state.clone(),
         };
         let response = if group {
-            committed_group_mutation(state, context, operation, None, |_, _| {
+            committed_group_mutation(state, context, operation, None, |_, _| async move {
                 panic!("stale group write entered store")
             })
             .await
         } else {
-            committed_principal_mutation::<_, serde_json::Value>(
+            committed_principal_mutation::<_, serde_json::Value, _>(
                 state,
                 context,
                 operation,
                 None,
-                |_, _| panic!("stale principal write entered store"),
+                |_, _| async move { panic!("stale principal write entered store") },
             )
             .await
         };

@@ -135,6 +135,10 @@ fn contract(
     )
 }
 impl BackendConfig for Fixture {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }
@@ -583,14 +587,14 @@ fn reason(result: Result<ContainmentAdmission, ProviderError>) -> ReasonCodeId {
     }
 }
 
-#[test]
-fn ordinary_selection_uses_complete_operation_rank_and_priority_without_specificity() {
+#[tokio::test]
+async fn ordinary_selection_uses_complete_operation_rank_and_priority_without_specificity() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("group:agents", "update", "per_user", 100, &["folder-a"]),
         grant("user:person", "update", "service", 0, &["eng"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let admission =
         admit(&runtime, "update", point(1, 10), None).unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(admission.policy.credential_mode, "service");
@@ -608,14 +612,14 @@ fn ordinary_selection_uses_complete_operation_rank_and_priority_without_specific
     );
 }
 
-#[test]
-fn equal_rank_group_modes_are_ambiguous_only_for_matching_complete_requests() {
+#[tokio::test]
+async fn equal_rank_group_modes_are_ambiguous_only_for_matching_complete_requests() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("group:agents", "update", "service", 0, &["eng"]),
         grant("group:other", "update", "per_user", 0, &["folder-a"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert_eq!(
         reason(admit(&runtime, "update", point(1, 10), None)),
         ReasonCodeId::from(ReasonCode::ServiceActionDenied)
@@ -629,8 +633,9 @@ fn equal_rank_group_modes_are_ambiguous_only_for_matching_complete_requests() {
     );
 }
 
-#[test]
-fn publication_rejects_proven_mixed_modes_and_preserves_conditional_and_lookup_universe_rules() {
+#[tokio::test]
+async fn publication_rejects_proven_mixed_modes_and_preserves_conditional_and_lookup_universe_rules()
+ {
     for (action, left, right, accepted) in [
         ("update", "eng", "folder-a", true),
         ("update", "document-one", "document-subtree", false),
@@ -645,7 +650,7 @@ fn publication_rejects_proven_mixed_modes_and_preserves_conditional_and_lookup_u
             grant("user:person", action, "service", 0, &[left]),
             grant("user:person", action, "per_user", 0, &[right]),
         ];
-        let result = BrokerRuntime::new(config);
+        let result = BrokerRuntime::new(config).await;
         assert_eq!(result.is_ok(), accepted, "{action}: {left} / {right}");
         if let Err(error) = result {
             assert!(
@@ -697,8 +702,8 @@ fn large_disjoint_exact_selections(
     (selections[0].clone(), selections[1].clone())
 }
 
-#[test]
-fn large_decidable_late_overlap_still_rejects_mixed_mode_publication() {
+#[tokio::test]
+async fn large_decidable_late_overlap_still_rejects_mixed_mode_publication() {
     for content_roots in [false, true] {
         for reversed in [false, true] {
             let (mut config, _) = fixture();
@@ -730,7 +735,7 @@ fn large_decidable_late_overlap_still_rejects_mixed_mode_publication() {
                     grant.resources.resource_ids.reverse();
                 }
             }
-            let error = match BrokerRuntime::new(config) {
+            let error = match BrokerRuntime::new(config).await {
                 Ok(_) => panic!(
                     "decidable overlap published: content_roots={content_roots}, reversed={reversed}"
                 ),
@@ -752,7 +757,7 @@ async fn large_decidable_disjoint_token_collection_denies_before_provider_work()
         let mut selected = grant("group:agents", "search", "service", 0, &[]);
         selected.resources = allowed;
         config.policy.grants.push(selected);
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let ceiling = token(limited, "search");
         let snapshot = runtime.policy_snapshot();
         let error = match runtime.admit_containment_collection(
@@ -808,14 +813,14 @@ async fn large_decidable_disjoint_token_collection_denies_before_provider_work()
     }
 }
 
-#[test]
-fn conditional_same_subject_space_and_content_modes_publish_then_deny_current_overlap() {
+#[tokio::test]
+async fn conditional_same_subject_space_and_content_modes_publish_then_deny_current_overlap() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("user:person", "update", "service", 0, &["eng"]),
         grant("user:person", "update", "per_user", 0, &["document-one"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let error = match admit(&runtime, "update", point(1, 10), None) {
         Ok(_) => panic!("current ENG placement must be ambiguous"),
         Err(error) => error,
@@ -842,12 +847,12 @@ fn conditional_same_subject_space_and_content_modes_publish_then_deny_current_ov
     );
 }
 
-#[test]
-fn stable_content_identity_follows_current_space_but_space_and_token_boundaries_do_not() {
+#[tokio::test]
+async fn stable_content_identity_follows_current_space_but_space_and_token_boundaries_do_not() {
     for authored in ["document-one", "folder-a"] {
         let (mut config, _) = fixture();
         config.policy.grants = vec![grant("group:agents", "view", "service", 0, &[authored])];
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let initial = admit(&runtime, "view", point(1, 10), None).unwrap();
         let moved = admit(&runtime, "view", point_in(1, 10, "OTHER"), None).unwrap();
         assert_eq!(initial.scopes, moved.scopes);
@@ -879,7 +884,7 @@ fn stable_content_identity_follows_current_space_but_space_and_token_boundaries_
     }
     let (mut config, _) = fixture();
     config.policy.grants = vec![grant("group:agents", "view", "service", 0, &["eng"])];
-    let only_space = BrokerRuntime::new(config.clone()).unwrap();
+    let only_space = BrokerRuntime::new(config.clone()).await.unwrap();
     let content_token = token(selection(&["document-one"], &[]), "view");
     assert!(admit(&only_space, "view", point(1, 10), Some(&content_token)).is_ok());
     assert!(
@@ -898,7 +903,7 @@ fn stable_content_identity_follows_current_space_but_space_and_token_boundaries_
         0,
         &["document-one"],
     ));
-    let additive = BrokerRuntime::new(config).unwrap();
+    let additive = BrokerRuntime::new(config).await.unwrap();
     assert!(
         admit(
             &additive,
@@ -910,8 +915,8 @@ fn stable_content_identity_follows_current_space_but_space_and_token_boundaries_
     );
 }
 
-#[test]
-fn content_exclusions_follow_relocated_roots_and_token_exclusions_remain_independent() {
+#[tokio::test]
+async fn content_exclusions_follow_relocated_roots_and_token_exclusions_remain_independent() {
     for excluded_id in ["document-one", "folder-a"] {
         let (mut config, _) = fixture();
         config
@@ -930,7 +935,7 @@ fn content_exclusions_follow_relocated_roots_and_token_exclusions_remain_indepen
         let mut filtered = grant("group:agents", "view", "service", 0, &[]);
         filtered.resources = selection(&[], &["filtered"]);
         config.policy.grants.push(filtered);
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         for current_area in ["ENG", "OTHER"] {
             assert!(admit(&runtime, "view", point_in(1, 10, current_area), None).is_err());
             assert!(admit(&runtime, "view", point_in(2, 20, current_area), None).is_ok());
@@ -951,7 +956,7 @@ fn content_exclusions_follow_relocated_roots_and_token_exclusions_remain_indepen
             0,
             &["document-one"],
         ));
-        let restored = BrokerRuntime::new(config).unwrap();
+        let restored = BrokerRuntime::new(config).await.unwrap();
         let ceiling = token(selection(&[], &["filtered"]), "view");
         assert!(admit(&restored, "view", point_in(1, 10, "OTHER"), None).is_ok());
         assert!(admit(&restored, "view", point_in(1, 10, "OTHER"), Some(&ceiling)).is_err());
@@ -970,7 +975,7 @@ async fn pure_personal_content_grants_follow_relocation_without_shared_lookup_ma
         0,
         &["document-one"],
     )];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     for current_area in ["ENG", "OTHER"] {
         fixture.state.lock().unwrap().evidence = Some(point_in(1, 10, current_area));
         let response = runtime
@@ -991,8 +996,8 @@ async fn pure_personal_content_grants_follow_relocation_without_shared_lookup_ma
     assert_eq!(fixture.invoke_calls.load(Ordering::SeqCst), 2);
 }
 
-#[test]
-fn disabled_exclusions_remain_local_and_tokens_cannot_be_restored_by_another_grant() {
+#[tokio::test]
+async fn disabled_exclusions_remain_local_and_tokens_cannot_be_restored_by_another_grant() {
     let (mut config, _) = fixture();
     let excluded = config
         .policy
@@ -1014,7 +1019,7 @@ fn disabled_exclusions_remain_local_and_tokens_cannot_be_restored_by_another_gra
         .resource_group_ids
         .push("filtered".into());
     config.policy.grants.push(filtered);
-    let denied = BrokerRuntime::new(config.clone()).unwrap();
+    let denied = BrokerRuntime::new(config.clone()).await.unwrap();
     assert_eq!(
         reason(admit(&denied, "view", point(1, 10), None)),
         ReasonCodeId::from(ReasonCode::ServiceActionDenied)
@@ -1026,7 +1031,7 @@ fn disabled_exclusions_remain_local_and_tokens_cannot_be_restored_by_another_gra
         0,
         &["document-one"],
     ));
-    let restored = BrokerRuntime::new(config).unwrap();
+    let restored = BrokerRuntime::new(config).await.unwrap();
     assert!(admit(&restored, "view", point(1, 10), None).is_ok());
     let ceiling = token(selection(&["document-one"], &["filtered"]), "view");
     assert_eq!(
@@ -1043,8 +1048,8 @@ fn disabled_exclusions_remain_local_and_tokens_cannot_be_restored_by_another_gra
     );
 }
 
-#[test]
-fn exact_parent_does_not_admit_creation_and_separate_grants_do_not_stitch_moves() {
+#[tokio::test]
+async fn exact_parent_does_not_admit_creation_and_separate_grants_do_not_stitch_moves() {
     let (mut config, _) = fixture();
     config.policy.grants.push(grant(
         "group:agents",
@@ -1053,7 +1058,7 @@ fn exact_parent_does_not_admit_creation_and_separate_grants_do_not_stitch_moves(
         0,
         &["document-one"],
     ));
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let create = ContainmentEvidence::new(
         "document_destination",
         ORIGIN,
@@ -1068,7 +1073,7 @@ fn exact_parent_does_not_admit_creation_and_separate_grants_do_not_stitch_moves(
         ReasonCodeId::from(ReasonCode::ServiceActionDenied)
     );
     config.policy.grants[0].resources = selection(&["document-subtree"], &[]);
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     assert!(admit(&runtime, "create", create, None).is_ok());
     let current = location("document", 1, vec![content("directory", 10)]);
     let proposed = location("document", 1, vec![content("directory", 20)])
@@ -1086,7 +1091,7 @@ fn exact_parent_does_not_admit_creation_and_separate_grants_do_not_stitch_moves(
         grant("group:agents", "move", "service", 0, &["folder-a"]),
         grant("group:other", "move", "service", 0, &["folder-b"]),
     ];
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     assert_eq!(
         reason(admit(&runtime, "move", moved.clone(), None)),
         ReasonCodeId::from(ReasonCode::ServiceActionDenied)
@@ -1098,12 +1103,12 @@ fn exact_parent_does_not_admit_creation_and_separate_grants_do_not_stitch_moves(
         0,
         &["folder-a", "folder-b"],
     )];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert!(admit(&runtime, "move", moved, None).is_ok());
 }
 
-#[test]
-fn lookup_planning_uses_viable_domains_and_never_a_conditional_universe() {
+#[tokio::test]
+async fn lookup_planning_uses_viable_domains_and_never_a_conditional_universe() {
     for (personal, shared, priority, expected) in [
         (
             "folder-a",
@@ -1138,7 +1143,7 @@ fn lookup_planning_uses_viable_domains_and_never_a_conditional_universe() {
                 .grants
                 .push(grant("group:agents", "view", "service", 0, &[shared]));
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         assert_eq!(
             runtime.plan_pre_scope_lookup(
                 &runtime.policy_snapshot(),
@@ -1158,7 +1163,7 @@ fn lookup_planning_uses_viable_domains_and_never_a_conditional_universe() {
         0,
         &["journal-one"],
     )];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert_eq!(
         runtime.plan_pre_scope_lookup(
             &runtime.policy_snapshot(),
@@ -1171,14 +1176,14 @@ fn lookup_planning_uses_viable_domains_and_never_a_conditional_universe() {
     );
 }
 
-#[test]
-fn collection_combines_direct_subtree_and_group_all_and_retains_the_authored_audit() {
+#[tokio::test]
+async fn collection_combines_direct_subtree_and_group_all_and_retains_the_authored_audit() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("group:agents", "search", "per_user", 0, &["all"]),
         grant("user:person", "search", "per_user", 0, &["folder-a"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let snapshot = runtime.policy_snapshot();
     let narrowed = token(selection(&["folder-b"], &[]), "search");
     for ceiling in [None, Some(&narrowed)] {
@@ -1242,8 +1247,8 @@ fn collection_combines_direct_subtree_and_group_all_and_retains_the_authored_aud
     }
 }
 
-#[test]
-fn collection_removes_covered_exact_page_and_keeps_subtrees_with_unknown_overlap() {
+#[tokio::test]
+async fn collection_removes_covered_exact_page_and_keeps_subtrees_with_unknown_overlap() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("user:person", "search", "per_user", 0, &["document-one"]),
@@ -1256,7 +1261,7 @@ fn collection_removes_covered_exact_page_and_keeps_subtrees_with_unknown_overlap
         ),
         grant("group:agents", "search", "per_user", 0, &["folder-a"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let admitted = runtime
         .admit_containment_collection(
             &runtime.policy_snapshot(),
@@ -1287,8 +1292,8 @@ fn collection_removes_covered_exact_page_and_keeps_subtrees_with_unknown_overlap
     );
 }
 
-#[test]
-fn collection_retains_large_grant_clauses_unless_all_spaces_covers_them() {
+#[tokio::test]
+async fn collection_retains_large_grant_clauses_unless_all_spaces_covers_them() {
     let (mut config, _) = fixture();
     let (mut many, _) = large_disjoint_exact_selections(&mut config, true);
     many.resource_ids.truncate(63);
@@ -1310,7 +1315,7 @@ fn collection_retains_large_grant_clauses_unless_all_spaces_covers_them() {
                 .grants
                 .push(grant("group:agents", "search", "per_user", 0, &["all"]));
         }
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         let admitted = runtime
             .admit_containment_collection(
                 &runtime.policy_snapshot(),
@@ -1359,8 +1364,8 @@ fn collection_retains_large_grant_clauses_unless_all_spaces_covers_them() {
     }
 }
 
-#[test]
-fn collection_discovery_reports_one_all_selector_with_effective_token_restrictions() {
+#[tokio::test]
+async fn collection_discovery_reports_one_all_selector_with_effective_token_restrictions() {
     let (mut config, _) = fixture();
     config.policy.resource_groups.push(ResourceGroupDefinition {
         id: "except-b".into(),
@@ -1376,7 +1381,7 @@ fn collection_discovery_reports_one_all_selector_with_effective_token_restrictio
             direct,
             grant("group:agents", "search", "per_user", 0, &["all"]),
         ];
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         for token in [None, Some(&ceiling)] {
             let coverage = runtime.containment_coverage(
                 &runtime.policy_snapshot(),
@@ -1443,8 +1448,8 @@ fn collection_discovery_reports_one_all_selector_with_effective_token_restrictio
     }
 }
 
-#[test]
-fn collection_discovery_keeps_full_narrow_coverage_under_restricted_broad_roots() {
+#[tokio::test]
+async fn collection_discovery_keeps_full_narrow_coverage_under_restricted_broad_roots() {
     let eng = ResourceSelector::Exact {
         value: "ENG".into(),
     };
@@ -1479,7 +1484,7 @@ fn collection_discovery_keeps_full_narrow_coverage_under_restricted_broad_roots(
             grant("user:person", "search", "per_user", 0, &[narrow]),
             broad_grant,
         ];
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let coverage = runtime.containment_coverage(
             &runtime.policy_snapshot(),
             &identity(),
@@ -1505,8 +1510,8 @@ fn collection_discovery_keeps_full_narrow_coverage_under_restricted_broad_roots(
     }
 }
 
-#[test]
-fn collection_keeps_grant_exclusions_local_and_token_exclusions_binding() {
+#[tokio::test]
+async fn collection_keeps_grant_exclusions_local_and_token_exclusions_binding() {
     let (mut config, _) = fixture();
     config.policy.resource_groups.push(ResourceGroupDefinition {
         id: "except-b".into(),
@@ -1520,7 +1525,7 @@ fn collection_keeps_grant_exclusions_local_and_token_exclusions_binding() {
         direct,
         grant("group:agents", "search", "service", 0, &["document-two"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let ceiling = token(selection(&[], &["except-b"]), "search");
     for token in [None, Some(&ceiling)] {
         let admitted = runtime
@@ -1551,8 +1556,8 @@ fn collection_keeps_grant_exclusions_local_and_token_exclusions_binding() {
     }
 }
 
-#[test]
-fn requested_space_proof_retains_content_grant_token_and_requested_space_conjunction() {
+#[tokio::test]
+async fn requested_space_proof_retains_content_grant_token_and_requested_space_conjunction() {
     for (grant_id, token_id, requested, expected) in [
         (
             "document-one",
@@ -1582,7 +1587,7 @@ fn requested_space_proof_retains_content_grant_token_and_requested_space_conjunc
     ] {
         let (mut config, _) = fixture();
         config.policy.grants = vec![grant("group:agents", "search", "service", 0, &[grant_id])];
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let ceiling = token_id.map(|id| token(selection(&[id], &[]), "search"));
         let admitted = runtime
             .admit_containment_collection(
@@ -1626,7 +1631,7 @@ fn requested_space_proof_retains_content_grant_token_and_requested_space_conjunc
         included_resource_ids: vec!["all".into()],
         excluded_resource_ids: vec!["eng".into()],
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let ceiling = token(selection(&[], &["token-without-eng"]), "search");
     let admitted = runtime
         .admit_containment_collection(
@@ -1675,7 +1680,7 @@ async fn invocation_keeps_admitted_projection_on_final_errors_and_conceals_initi
         crate::AuditStoreType::Jsonl,
         audit_path.display().to_string(),
     ));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let success = runtime
         .invoke(operation("view"), InvokeRequest::new(json!({})))
         .await;
@@ -1742,7 +1747,7 @@ async fn local_locator_errors_precede_missing_personal_credentials_and_strip_det
         "{\"credentials\":[]}",
     )
     .unwrap();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let denied = runtime
         .invoke(operation("handle"), InvokeRequest::new(json!({})))
         .await;
@@ -1776,7 +1781,7 @@ async fn missing_state_and_unsigned_provisional_evidence_are_contract_failures()
         } else {
             fixture.state.lock().unwrap().omit_state = true;
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let denied = runtime
             .invoke(operation("view"), InvokeRequest::new(json!({})))
             .await;
@@ -1798,7 +1803,7 @@ async fn personal_only_content_lookup_works_without_shared_configuration_and_nev
         .push(grant("group:agents", "view", "per_user", 0, &["folder-a"]));
     config.credentials.lookup.clear();
     let personal_store = config.credentials.per_user[SERVICE].path.clone().unwrap();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let success = runtime
         .invoke(operation("view"), InvokeRequest::new(json!({})))
         .await;
@@ -1841,7 +1846,7 @@ async fn proof_level_comes_from_all_candidates_and_less_evidence_is_a_contract_f
         ORIGIN,
         vec![ContainmentObligation::Content(container_only)],
     ));
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     assert_eq!(
         runtime
             .invoke(operation("view"), InvokeRequest::new(json!({})))
@@ -1858,7 +1863,7 @@ async fn proof_level_comes_from_all_candidates_and_less_evidence_is_a_contract_f
         .policy
         .grants
         .push(grant("group:agents", "view", "service", 0, &["folder-a"]));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let denied = runtime
         .invoke(operation("view"), InvokeRequest::new(json!({})))
         .await;
@@ -1873,14 +1878,14 @@ async fn proof_level_comes_from_all_candidates_and_less_evidence_is_a_contract_f
     );
 }
 
-#[test]
-fn collection_mixed_modes_deny_globally_even_when_their_registered_roots_are_disjoint() {
+#[tokio::test]
+async fn collection_mixed_modes_deny_globally_even_when_their_registered_roots_are_disjoint() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("user:person", "search", "service", 0, &["document-one"]),
         grant("user:person", "search", "per_user", 0, &["document-two"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let error = runtime
         .admit_containment_collection(
             &runtime.policy_snapshot(),
@@ -1916,7 +1921,7 @@ async fn unavailable_winning_personal_material_does_not_expose_the_shadowed_serv
         "{\"credentials\":[]}",
     )
     .unwrap();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let response = runtime
         .invoke(operation("view"), InvokeRequest::new(json!({})))
         .await;
@@ -1926,6 +1931,7 @@ async fn unavailable_winning_personal_material_does_not_expose_the_shadowed_serv
     let execution_context = context();
     let discovery = runtime
         .service_discovery(&caller, &execution_context, SERVICE)
+        .await
         .unwrap();
     assert!(
         discovery
@@ -1943,8 +1949,8 @@ async fn unavailable_winning_personal_material_does_not_expose_the_shadowed_serv
     assert!(!serialized.contains(&locator("document", 1)));
 }
 
-#[test]
-fn token_intersection_uses_lower_collection_grants_only_above_the_mode_cutoff() {
+#[tokio::test]
+async fn token_intersection_uses_lower_collection_grants_only_above_the_mode_cutoff() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("user:person", "search", "per_user", 0, &["document-one"]),
@@ -1958,7 +1964,7 @@ fn token_intersection_uses_lower_collection_grants_only_above_the_mode_cutoff() 
                 .grants
                 .push(grant("group:agents", "search", "service", 5, &["eng"]));
         }
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         let snapshot = runtime.policy_snapshot();
         let admitted = runtime.admit_containment_collection(
             &snapshot,
@@ -1984,8 +1990,8 @@ fn token_intersection_uses_lower_collection_grants_only_above_the_mode_cutoff() 
     }
 }
 
-#[test]
-fn foreign_roots_stay_dormant() {
+#[tokio::test]
+async fn foreign_roots_stay_dormant() {
     let (mut config, _) = fixture();
     let mut foreign = resource("foreign", content_type(), subtree("directory", 10));
     foreign.selector = ResourceSelector::Subtree {
@@ -1993,7 +1999,7 @@ fn foreign_roots_stay_dormant() {
     };
     config.policy.resources.push(foreign);
     config.policy.grants = vec![grant("group:agents", "view", "service", 0, &["foreign"])];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert!(
         runtime
             .policy_candidates_for_action(
@@ -2007,8 +2013,8 @@ fn foreign_roots_stay_dormant() {
     );
 }
 
-#[test]
-fn detailed_projections_keep_conditions_while_agent_discovery_withholds_exclusions() {
+#[tokio::test]
+async fn detailed_projections_keep_conditions_while_agent_discovery_withholds_exclusions() {
     let (mut config, _) = fixture();
     config.policy.resource_groups.push(ResourceGroupDefinition {
         id: "filtered".into(),
@@ -2022,7 +2028,7 @@ fn detailed_projections_keep_conditions_while_agent_discovery_withholds_exclusio
         wide,
         grant("group:agents", "view", "per_user", 5, &["folder-a"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let snapshot = runtime.policy_snapshot();
     let detailed = runtime
         .containment_access_projection(&snapshot, &identity(), &context(), SERVICE, "view", None)
@@ -2033,6 +2039,7 @@ fn detailed_projections_keep_conditions_while_agent_discovery_withholds_exclusio
     let execution_context = context();
     let view = runtime
         .service_discovery(&caller, &execution_context, SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
@@ -2057,8 +2064,8 @@ fn detailed_projections_keep_conditions_while_agent_discovery_withholds_exclusio
     assert!(value.get("resourceType").is_none());
 }
 
-#[test]
-fn projection_budgets_do_not_change_streaming_availability_or_actual_admission() {
+#[tokio::test]
+async fn projection_budgets_do_not_change_streaming_availability_or_actual_admission() {
     for (count, complete) in [(512usize, true), (513, false)] {
         let (mut config, _) = fixture();
         config.policy.resources = (1..=count)
@@ -2075,7 +2082,7 @@ fn projection_budgets_do_not_change_streaming_availability_or_actual_admission()
                 )
             })
             .collect();
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let snapshot = runtime.policy_snapshot();
         let projected = runtime
             .containment_access_projection(
@@ -2130,8 +2137,8 @@ fn projection_budgets_do_not_change_streaming_availability_or_actual_admission()
     }
 }
 
-#[test]
-fn projection_preflights_selector_reference_and_byte_limits() {
+#[tokio::test]
+async fn projection_preflights_selector_reference_and_byte_limits() {
     let (mut config, _) = fixture();
     config.policy.resources = (1..=181)
         .map(|id| {
@@ -2153,7 +2160,7 @@ fn projection_preflights_selector_reference_and_byte_limits() {
             )
         })
         .collect();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut plan = runtime
         .containment_plan(
             &runtime.policy_snapshot(),
@@ -2211,7 +2218,7 @@ async fn optional_containment_hints_use_same_mode_and_complete_evidence() {
         .into_iter()
         .map(|action| grant("group:agents", action, "service", 0, &["all"]))
         .collect();
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let companion = runtime
         .invoke(operation("with.companion"), InvokeRequest::new(json!({})))
         .await;
@@ -2252,7 +2259,7 @@ async fn optional_containment_hints_use_same_mode_and_complete_evidence() {
         0,
         &["folder-b"],
     ));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let companion = runtime
         .invoke(operation("with.companion"), InvokeRequest::new(json!({})))
         .await;
@@ -2282,7 +2289,7 @@ async fn unresolved_move_roots_keep_bounded_provenance_in_protected_audit_and_of
         crate::AuditStoreType::Jsonl,
         audit_path.display().to_string(),
     ));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let preview = runtime
         .preview_policy_resources(
             SERVICE,
@@ -2396,14 +2403,14 @@ async fn unresolved_move_roots_keep_bounded_provenance_in_protected_audit_and_of
     assert!(success_summary.get("_rootVisibilityProvenance").is_none());
 }
 
-#[test]
-fn projection_byte_preflight_borrows_long_selectors_and_matches_the_published_shape() {
+#[tokio::test]
+async fn projection_byte_preflight_borrows_long_selectors_and_matches_the_published_shape() {
     let (mut config, _) = fixture();
     config
         .policy
         .grants
         .push(grant("group:agents", "view", "service", 0, &["eng"]));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut plan = runtime
         .containment_plan(
             &runtime.policy_snapshot(),
@@ -2493,8 +2500,8 @@ fn projection_byte_preflight_borrows_long_selectors_and_matches_the_published_sh
     ));
 }
 
-#[test]
-fn move_root_provenance_is_bounded_and_includes_token_exclusions_only_from_selected_groups() {
+#[tokio::test]
+async fn move_root_provenance_is_bounded_and_includes_token_exclusions_only_from_selected_groups() {
     let (mut config, _) = fixture();
     let mut selected = grant("group:agents", "move", "service", 0, &[]);
     for index in 0..33 {
@@ -2530,7 +2537,7 @@ fn move_root_provenance_is_bounded_and_includes_token_exclusions_only_from_selec
         .unwrap();
     excluded.enabled = false;
     excluded.allowed_execution_contexts = vec!["external".into()];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let ceiling = token(selection(&[], &["token-boundary"]), "move");
     let snapshot = runtime.policy_snapshot();
     let (_, roots) = runtime.containment_lookup_requirements(
@@ -2591,8 +2598,9 @@ fn move_root_provenance_is_bounded_and_includes_token_exclusions_only_from_selec
     assert!(root_visibility_diagnostic(Some(&json!({"locationProof":{"finalCheck":"unresolved", "diagnostic":"confluence_move_relation_unresolved", "category":"private-value"}})), Some(&provenance), snapshot.generation()).is_none());
 }
 
-#[test]
-fn failed_root_ordinals_identify_only_the_issued_root_and_preserve_exact_subtree_provenance() {
+#[tokio::test]
+async fn failed_root_ordinals_identify_only_the_issued_root_and_preserve_exact_subtree_provenance()
+{
     let (mut config, _) = fixture();
     let mut selected = grant("group:agents", "move", "service", 0, &[]);
     for index in 0..20 {
@@ -2627,7 +2635,7 @@ fn failed_root_ordinals_identify_only_the_issued_root_and_preserve_exact_subtree
         .resource_group_ids
         .push("same-root-group".into());
     config.policy.grants.push(selected);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let snapshot = runtime.policy_snapshot();
     let (_, roots) = runtime.containment_lookup_requirements(
         &snapshot,
@@ -2741,8 +2749,8 @@ fn failed_root_ordinals_identify_only_the_issued_root_and_preserve_exact_subtree
     assert!(root_visibility_diagnostic(Some(&known_budget), None, snapshot.generation()).is_none());
 }
 
-#[test]
-fn empty_location_selections_disappear_from_previews_and_token_options() {
+#[tokio::test]
+async fn empty_location_selections_disappear_from_previews_and_token_options() {
     let (mut config, _) = fixture();
     for (id, disabled, external) in [("disabled", true, false), ("external", false, true)] {
         let mut entry = resource(
@@ -2769,7 +2777,7 @@ fn empty_location_selections_disappear_from_previews_and_token_options() {
         grant("group:other", "search", "per_user", 0, &["document-two"]),
         grant("group:agents", "update", "service", 0, &["eng"]),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     for ids in [
         &[][..],
         &["disabled"],
@@ -2808,8 +2816,8 @@ fn empty_location_selections_disappear_from_previews_and_token_options() {
     );
 }
 
-#[test]
-fn token_options_drop_only_empty_location_contexts() {
+#[tokio::test]
+async fn token_options_drop_only_empty_location_contexts() {
     let (mut config, _) = fixture();
     config
         .policy
@@ -2821,7 +2829,7 @@ fn token_options_drop_only_empty_location_contexts() {
     let mut access = grant("group:agents", "view", "service", 0, &["folder-a"]);
     access.execution_contexts = Some(vec!["default".into(), "external".into()]);
     config.policy.grants.push(access);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let options = runtime.agent_token_options_for_identity(&identity());
     let action = &options
         .services
@@ -2849,8 +2857,8 @@ fn token_options_drop_only_empty_location_contexts() {
     );
 }
 
-#[test]
-fn token_picker_offers_unauthored_location_groups_with_visible_enabled_members() {
+#[tokio::test]
+async fn token_picker_offers_unauthored_location_groups_with_visible_enabled_members() {
     let (mut config, _) = fixture();
     config
         .policy
@@ -2884,7 +2892,7 @@ fn token_picker_offers_unauthored_location_groups_with_visible_enabled_members()
             excluded_resource_ids: vec![],
         });
     }
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let options = runtime.agent_token_options_for_identity(&identity());
     assert_eq!(
         options
@@ -2906,8 +2914,9 @@ fn token_picker_offers_unauthored_location_groups_with_visible_enabled_members()
     );
 }
 
-#[test]
-fn finite_space_authority_keeps_conditional_access_without_enumerating_unpinned_catalog_roots() {
+#[tokio::test]
+async fn finite_space_authority_keeps_conditional_access_without_enumerating_unpinned_catalog_roots()
+ {
     let (mut config, fixture) = fixture();
     config
         .policy
@@ -2919,7 +2928,7 @@ fn finite_space_authority_keeps_conditional_access_without_enumerating_unpinned_
         included_resource_ids: vec!["folder-a".into()],
         excluded_resource_ids: vec!["document-two".into()],
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let options = runtime.agent_token_options_for_identity(&identity());
     assert!(
         !options
@@ -2961,8 +2970,8 @@ fn finite_space_authority_keeps_conditional_access_without_enumerating_unpinned_
     assert_eq!(fixture.invoke_calls.load(Ordering::SeqCst), 0);
 }
 
-#[test]
-fn caller_coverage_includes_its_narrow_token_roots_without_exclusions_or_disjoint_roots() {
+#[tokio::test]
+async fn caller_coverage_includes_its_narrow_token_roots_without_exclusions_or_disjoint_roots() {
     let (mut config, _) = fixture();
     config
         .policy
@@ -2974,7 +2983,7 @@ fn caller_coverage_includes_its_narrow_token_roots_without_exclusions_or_disjoin
         included_resource_ids: vec!["folder-a".into(), "other-area".into()],
         excluded_resource_ids: vec!["document-two".into()],
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let ceiling = token(selection(&[], &["token-folder"]), "view");
     let coverage = runtime.containment_coverage(
         &runtime.policy_snapshot(),
@@ -3018,7 +3027,7 @@ async fn space_only_child_placement_uses_container_evidence_until_a_subtree_pred
             ContainmentEvidenceLevel::ContainerOnly,
         ))],
     ));
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let admitted = runtime
         .invoke(operation("create"), InvokeRequest::new(json!({})))
         .await;
@@ -3045,7 +3054,7 @@ async fn space_only_child_placement_uses_container_evidence_until_a_subtree_pred
         .policy
         .grants
         .push(grant("group:other", "create", "service", -1, &["folder-a"]));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert_eq!(
         runtime
             .containment_lookup_requirements(
@@ -3132,7 +3141,7 @@ async fn move_root_requirements_reach_provider_before_its_relevant_container_lim
                 .collect(),
         ),
     );
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let admitted = runtime
         .invoke(operation("move"), InvokeRequest::new(json!({})))
         .await;
@@ -3141,14 +3150,14 @@ async fn move_root_requirements_reach_provider_before_its_relevant_container_lim
     assert_eq!(fixture.scope_calls.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn collection_digest_tracks_canonical_authority_and_survives_unrelated_publications() {
+#[tokio::test]
+async fn collection_digest_tracks_canonical_authority_and_survives_unrelated_publications() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("group:agents", "search", "service", 0, &["folder-a"]),
         grant("user:person", "search", "service", 0, &["folder-b"]),
     ];
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let snapshot = runtime.policy_snapshot();
     let digest = |snapshot: &PolicySnapshot,
                   ceiling: Option<&ParsedAgentInvokeTokenCaveats<'_>>| {
@@ -3208,11 +3217,11 @@ fn collection_digest_tracks_canonical_authority_and_survives_unrelated_publicati
     );
 }
 
-#[test]
-fn collection_digest_and_scope_identity_survive_external_root_relocation() {
+#[tokio::test]
+async fn collection_digest_and_scope_identity_survive_external_root_relocation() {
     let (mut config, fixture) = fixture();
     config.policy.grants = vec![grant("group:agents", "search", "service", 0, &["folder-a"])];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut digests = Vec::new();
     let mut scopes = Vec::new();
     for area in ["ENG", "OTHER"] {
@@ -3267,8 +3276,8 @@ fn collection_digest_and_scope_identity_survive_external_root_relocation() {
     );
 }
 
-#[test]
-fn confluence_collection_summary_retains_space_and_existing_content_scope_keys() {
+#[tokio::test]
+async fn confluence_collection_summary_retains_space_and_existing_content_scope_keys() {
     let (mut config, _) = fixture();
     config.providers = ProvidersConfig::new(crate::tests::test_backend_registry()).with(
         serde_json::from_value::<agent_access_confluence::ConfluenceProviderConfig>(json!({
@@ -3319,7 +3328,7 @@ fn confluence_collection_summary_retains_space_and_existing_content_scope_keys()
         access.service = "confluence".into();
         config.policy.grants.push(access);
     }
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let snapshot = runtime.policy_snapshot();
     for (action, key, root) in [
         ("search", "page_location", page),
@@ -3366,7 +3375,7 @@ fn confluence_collection_summary_retains_space_and_existing_content_scope_keys()
         );
     }
     config.policy.grants[0].resources = selection(&["all"], &[]);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let admitted = runtime
         .admit_containment_collection(
             &runtime.policy_snapshot(),

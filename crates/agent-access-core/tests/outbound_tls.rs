@@ -138,7 +138,11 @@ async fn cloudbees_and_gateway_retain_and_reload_roots(
     server_b: &HttpsServer,
 ) {
     let config = cloudbees_config(temp.path(), bundle, &server_b.url());
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
+    let reload = async || {
+        let inputs = runtime.runtime_inputs().reload(&config)?;
+        BrokerRuntime::new_for_reload(config.clone(), &runtime, &inputs).await
+    };
     let list = runtime
         .invoke(
             context("build.artifact.list"),
@@ -174,15 +178,15 @@ async fn cloudbees_and_gateway_retain_and_reload_roots(
     };
     assert_eq!(bytes, ARTIFACT);
     assert!(gateway_get(&runtime, server_b).await);
-    assert!(BrokerRuntime::new_for_reload(config.clone(), &runtime).is_err());
+    assert!(reload().await.is_err());
     std::fs::write(bundle, "invalid PEM").unwrap();
-    assert!(BrokerRuntime::new_for_reload(config.clone(), &runtime).is_err());
+    assert!(reload().await.is_err());
     assert!(gateway_get(&runtime, server_b).await);
 
     // Same TOML/path, different bundle contents: the new runtime trusts A and
     // rejects B, while requests retained by the old runtime continue using B.
     std::fs::write(bundle, CA_A).unwrap();
-    let replacement = BrokerRuntime::new_for_reload(config, &runtime).unwrap();
+    let replacement = reload().await.unwrap();
     assert!(gateway_get(&replacement, server_a).await);
     assert!(!gateway_get(&replacement, server_b).await);
     assert!(gateway_get(&runtime, server_b).await);

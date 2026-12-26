@@ -1,10 +1,11 @@
 use super::*;
 use crate::ApplicationAccessTerms;
 use serde_json::json;
-use tempfile::TempDir;
 
 #[path = "application_access_key_tests.rs"]
 mod keys;
+#[path = "application_snapshot_tests.rs"]
+mod snapshots;
 
 const APP: &str = "example-runner";
 const REDIRECT: &str = "https://runner.example.test/auth/broker/callback";
@@ -16,48 +17,7 @@ fn hasher() -> BrokerTokenHasher {
     }
 }
 
-fn config_at(path: &Path) -> ManagedStoreConfig {
-    ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: path.display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: false,
-    }
-}
-
-fn temp() -> TempDir {
-    let temp = TempDir::new().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    temp
-}
-
-fn store_at(path: &Path, through: Option<&str>) -> ManagedStore {
-    let catalog = match through {
-        Some(version) => {
-            let end = MANAGED_STORE_MIGRATIONS
-                .iter()
-                .position(|migration| migration.version == version)
-                .unwrap();
-            ManagedStoreMigrationCatalog {
-                migrations: &MANAGED_STORE_MIGRATIONS[..=end],
-            }
-        }
-        None => production_migration_catalog(),
-    };
-    ManagedStore::open_with_catalog(
-        &config_at(path),
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-        catalog,
-    )
-    .unwrap()
-}
-
-fn principal(store: &ManagedStore, id: &str, kind: &str) {
+async fn principal(store: &ManagedStore, id: &str, kind: &str) {
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -75,31 +35,17 @@ fn principal(store: &ManagedStore, id: &str, kind: &str) {
             },
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
 }
 
-fn historical_user(store: &ManagedStore, id: &str) {
-    // Current principal creation reads membership columns introduced in 045.
+async fn fixture() -> ManagedStore {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    principal(&store, "alice", "user").await;
+    principal(&store, "bob", "user").await;
     store
-        .connection
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO principals
-             (principal_id, kind, display_name, status, created_at, updated_at, created_by, role,
-              self_service_enabled, agent_token_issuance)
-             VALUES (?1, 'user', ?2, 'active', ?3, ?3, 'admin', 'user', 0, 'disabled')",
-            params![id, (id == "alice").then_some("Alex Example"), now_string()],
-        )
-        .unwrap();
-}
-
-fn fixture() -> (TempDir, ManagedStore) {
-    let temp = temp();
-    let store = store_at(&temp.path().join("store.sqlite"), None);
-    principal(&store, "alice", "user");
-    principal(&store, "bob", "user");
-    (temp, store)
 }
 
 fn terms(read_only: bool) -> ApplicationAccessTerms {
@@ -144,17 +90,18 @@ fn parameters() -> ApplicationAuthorizationParameters {
     }
 }
 
-fn request(store: &ManagedStore) -> String {
+async fn request(store: &ManagedStore) -> String {
     store
         .create_application_authorization_request(&hasher(), &registration(false), &parameters())
+        .await
         .unwrap()
 }
 
-fn approve(store: &ManagedStore, who: &str) -> ApplicationAuthorizationDecision {
-    approve_as(store, who, &registration(false), &parameters())
+async fn approve(store: &ManagedStore, who: &str) -> ApplicationAuthorizationDecision {
+    approve_as(store, who, &registration(false), &parameters()).await
 }
 
-fn approve_as(
+async fn approve_as(
     store: &ManagedStore,
     who: &str,
     registration: &ApplicationRegistration,
@@ -162,6 +109,7 @@ fn approve_as(
 ) -> ApplicationAuthorizationDecision {
     let request = store
         .create_application_authorization_request(&hasher(), registration, parameters)
+        .await
         .unwrap();
     store
         .decide_application_authorization(
@@ -171,6 +119,7 @@ fn approve_as(
             &|client_id| (client_id == registration.client_id()).then(|| registration.clone()),
             true,
         )
+        .await
         .unwrap()
 }
 
@@ -182,47 +131,166 @@ fn code_grant(code: &str) -> ApplicationGrant<'_> {
     }
 }
 
-#[test]
-fn public_exchanges_keep_each_grant_and_store_only_keyed_rotation_material() {
+#[tokio::test]
+async fn application_sql_orders_the_same_instants_as_chrono() {
+    let store = fixture().await;
+    let client = store.pg_client().await;
+    let samples = [
+        "0000-02-29T00:00:00Z",
+        "0001-01-01T00:00:00Z",
+        "2016-12-31T23:59:59.999999999Z",
+        "2016-12-31T23:59:60Z",
+        "2017-01-01T05:44:60.999999999+05:45",
+        "2017-01-01T00:00:00Z",
+        "2017-01-01T00:00:00.000000001Z",
+        "2016-12-31T20:30:00.000000001-03:30",
+        "2016-12-31T20:30:00.000000001\u{2212}03:30",
+        "2017-01-01t00:00:00.1z",
+        "2017-01-01T00:00:00.100000000+00:00",
+        "2017-01-01 00:00:00.1000000009Z",
+        "2017-01-01T23:59:00.100000001+23:59",
+    ];
+    let instants = samples.map(|s| stored_instant(s).unwrap());
+    let sql = format!(
+        "WITH times AS (SELECT * FROM unnest($1::text[]) WITH ORDINALITY AS t(stamp, i))
+         SELECT a.i, b.i, {} < {} FROM times a CROSS JOIN times b",
+        instant_sql("a.stamp"),
+        instant_sql("b.stamp")
+    );
+    let rows = client.query(&sql, &[&samples.as_slice()]).await.unwrap();
+    assert_eq!(rows.len(), samples.len() * samples.len());
+    for row in rows {
+        let a = row.get::<_, i64>(0) as usize - 1;
+        let b = row.get::<_, i64>(1) as usize - 1;
+        assert_eq!(
+            row.get::<_, bool>(2),
+            instants[a] < instants[b],
+            "{} vs {}",
+            samples[a],
+            samples[b]
+        );
+    }
+    let sql = format!(
+        "SELECT {} > {} FROM (VALUES ($1::text, $2::text)) AS t(a,b)",
+        instant_sql("a"),
+        instant_sql("b")
+    );
+    for invalid in [
+        "infinity",
+        "2045-02-29T12:00:00Z",
+        "2017-01-01T24:00:00Z",
+        "2017-01-01T00:00:61Z",
+        "2017-01-01T00:00:00+01:90",
+        "2017-01-01T00:00:00",
+    ] {
+        assert!(stored_instant(invalid).is_err());
+        let error = client
+            .query_one(&sql, &[&invalid, &samples[0]])
+            .await
+            .unwrap_err();
+        assert!(error.as_db_error().unwrap().code().code().starts_with("22"));
+    }
+}
+
+#[tokio::test]
+async fn imported_request_and_code_expire_at_the_exact_instant() {
+    let store = fixture().await;
+    let code = approve(&store, "alice").await.code.unwrap();
+    let request_id = request(&store).await;
+    let deadline = stored_instant("2050-01-01T00:00:00.123456789Z").unwrap();
+    let before = deadline - Duration::nanoseconds(1);
+    sql(&store,
+        "UPDATE application_authorization_requests SET expires_at = '2049-12-31T20:30:00.123456789-03:30';
+         UPDATE application_authorization_codes SET expires_at = '2050-01-01T05:45:00.123456789+05:45'").await;
+    let tx = store.test_writer().await;
+    purge(&tx, before, &BTreeMap::new()).await.unwrap();
+    let request = pending_request(&tx, &hasher(), &request_id, before)
+        .await
+        .unwrap();
+    assert_eq!(request.expires_at, "2049-12-31T20:30:00.123456789-03:30");
+    assert!(matches!(
+        pending_request(&tx, &hasher(), &request_id, deadline).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    let hash = hasher().hash(&code).unwrap();
+    assert!(
+        consume_code(&tx, &hash, &registration(false), deadline)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        consume_code(&tx, &hash, &registration(false), before)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    purge(&tx, deadline, &BTreeMap::new()).await.unwrap();
+    for table in [
+        "application_authorization_requests",
+        "application_authorization_codes",
+    ] {
+        assert_eq!(count_table(&tx, table).await.unwrap(), 0);
+    }
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn public_exchanges_keep_each_grant_and_store_only_keyed_rotation_material() {
     const CLIENT_ADDRESS: &str = "https://assistant.example/oauth/client.json";
     const RESOURCE: &str = "https://broker.example.test/mcp";
-    let (_temp, store) = fixture();
+    let store = fixture().await;
     let public = ApplicationRegistration {
         client_type: ApplicationClientType::Public,
         client_id: Some(CLIENT_ADDRESS.into()),
         ..registration(false)
     };
-    let codes = [(); 2].map(|()| {
-        approve_as(
-            &store,
-            "alice",
-            &public,
-            &ApplicationAuthorizationParameters {
-                state: None,
-                resource: Some(RESOURCE.into()),
-                ..parameters()
-            },
-        )
-        .code
-        .unwrap()
-    });
-    let tokens = codes.map(|code| {
-        mint(
-            &store,
-            Some(&public),
-            ApplicationGrant::AuthorizationCode {
-                code: &code,
-                redirect_uri: None,
-                code_verifier: VERIFIER,
-            },
-        )
-        .unwrap()
-    });
+    let mut codes = Vec::new();
+    for _ in 0..2 {
+        codes.push(
+            approve_as(
+                &store,
+                "alice",
+                &public,
+                &ApplicationAuthorizationParameters {
+                    state: None,
+                    resource: Some(RESOURCE.into()),
+                    ..parameters()
+                },
+            )
+            .await
+            .code
+            .unwrap(),
+        );
+    }
+    let mut tokens = Vec::new();
+    for code in codes {
+        tokens.push(
+            mint(
+                &store,
+                Some(&public),
+                ApplicationGrant::AuthorizationCode {
+                    code: &code,
+                    redirect_uri: None,
+                    code_verifier: VERIFIER,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
     assert_ne!(tokens[0].grant_id, tokens[1].grant_id);
     assert_eq!(tokens[0].access.access_id, tokens[1].access.access_id);
     assert_eq!(tokens[1].access.live_token_count, 2);
+    store.refresh_request_snapshot().await.unwrap();
     for token in &tokens {
-        assert!(resolves(&store, &token.token).is_ok());
+        let live = resolves(&store, &token.token).await.unwrap();
+        let (projected, admission) = store
+            .resolve_broker_token_for_request(&hasher(), &token.token)
+            .await
+            .unwrap();
+        assert!(admission.is_some());
+        assert_eq!(projected, live);
         assert_eq!(token.replaced_tokens, 0);
         assert!(token.evicted_grant.is_none());
         let refresh = token.refresh_token.as_deref().unwrap();
@@ -230,46 +298,55 @@ fn public_exchanges_keep_each_grant_and_store_only_keyed_rotation_material() {
         assert_eq!(encoded.len(), 64);
         let bytes = URL_SAFE_NO_PAD.decode(encoded).unwrap();
         assert_eq!(bytes.len(), 48);
-        let conn = store.connection.lock().unwrap();
-        let matches: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM application_grants
-                   WHERE grant_id = ?1 AND access_id = ?2 AND rotates = 1
-                     AND client_id = ?3 AND resource = ?4 AND last_used_at = created_at
-                     AND refresh_token_hash = ?5 AND refresh_handle_hash = ?6)",
-                params![
-                    token.grant_id,
-                    token.access.access_id,
-                    CLIENT_ADDRESS,
-                    RESOURCE,
-                    hasher().hash(refresh).unwrap(),
-                    hasher()
-                        .hmac_base64url(REFRESH_HANDLE_KEY_CONTEXT, &bytes[..REFRESH_HANDLE_BYTES])
-                        .unwrap(),
-                ],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let conn = store.pg_client().await;
+        let matches: bool = {
+            let row = conn
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM application_grants
+                   WHERE grant_id = $1 AND access_id = $2 AND rotates = 1
+                     AND client_id = $3 AND resource = $4 AND last_used_at = created_at
+                     AND refresh_token_hash = $5 AND refresh_handle_hash = $6)",
+                    &[
+                        &token.grant_id,
+                        &token.access.access_id,
+                        &CLIENT_ADDRESS,
+                        &RESOURCE,
+                        &hasher().hash(refresh).unwrap(),
+                        &hasher()
+                            .hmac_base64url(
+                                REFRESH_HANDLE_KEY_CONTEXT,
+                                &bytes[..REFRESH_HANDLE_BYTES],
+                            )
+                            .unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+            row.get(0)
+        };
         assert!(matches);
         assert!(!format!("{token:?}").contains(refresh));
     }
 }
 
-#[test]
-fn changing_client_type_counts_old_grants_at_the_cap_and_replaces_them_on_confidential_exchange() {
-    let (_temp, store) = fixture();
-    let initial = connect(&store, "alice");
+#[tokio::test]
+async fn changing_client_type_counts_old_grants_at_the_cap_and_replaces_them_on_confidential_exchange()
+ {
+    let store = fixture().await;
+    let initial = connect(&store, "alice").await;
     sql(
         &store,
         "UPDATE application_grants
          SET created_at = '2000-01-01T00:00:00Z', last_used_at = '2000-01-01T00:00:00Z'",
-    );
+    )
+    .await;
     let installed = ApplicationRegistration {
         client_type: ApplicationClientType::Public,
         ..registration(false)
     };
     let changes = store
         .reconcile_application_tokens(&registered(Some(installed.clone())), &|_| false)
+        .await
         .unwrap();
     assert_eq!(
         changes[0].reason,
@@ -277,60 +354,61 @@ fn changing_client_type_counts_old_grants_at_the_cap_and_replaces_them_on_confid
     );
     assert_eq!(changes[0].revoked_tokens, 1);
 
-    let grant_count = || {
-        store
-            .connection
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM application_grants WHERE access_id = ?1",
-                [&initial.access.access_id],
-                |row| row.get::<_, i64>(0),
+    let grant_count = async || {
+        let row = store
+            .pg_client()
+            .await
+            .query_one(
+                "SELECT COUNT(*) FROM application_grants WHERE access_id = $1",
+                &[&initial.access.access_id],
             )
-            .unwrap()
+            .await
+            .unwrap();
+        row.get::<_, i64>(0)
     };
-    assert_eq!(grant_count(), 1);
-    let sign_in = || {
-        let decision = approve_as(&store, "alice", &installed, &parameters());
+    assert_eq!(grant_count().await, 1);
+    let sign_in = async || {
+        let decision = approve_as(&store, "alice", &installed, &parameters()).await;
         mint(
             &store,
             Some(&installed),
             code_grant(decision.code.as_deref().unwrap()),
         )
+        .await
         .unwrap()
     };
-    let earliest_public = sign_in();
+    let earliest_public = sign_in().await;
     for _ in 2..APPLICATION_ACCESS_MAX_GRANTS {
-        assert!(sign_in().evicted_grant.is_none());
+        assert!(sign_in().await.evicted_grant.is_none());
     }
-    assert_eq!(grant_count(), APPLICATION_ACCESS_MAX_GRANTS);
-    let latest_public = sign_in();
+    assert_eq!(grant_count().await, APPLICATION_ACCESS_MAX_GRANTS);
+    let latest_public = sign_in().await;
     assert_eq!(
         latest_public.evicted_grant.unwrap().grant_id,
         initial.grant_id
     );
-    assert_eq!(grant_count(), APPLICATION_ACCESS_MAX_GRANTS);
-    assert!(resolves(&store, &earliest_public.token).is_ok());
+    assert_eq!(grant_count().await, APPLICATION_ACCESS_MAX_GRANTS);
+    assert!(resolves(&store, &earliest_public.token).await.is_ok());
 
     // The exchange itself revokes live credentials even if reconciliation
     // has yet to run after the registration changes.
-    let replacement = connect(&store, "alice");
+    let replacement = connect(&store, "alice").await;
     assert_eq!(replacement.access.access_id, initial.access.access_id);
     assert_eq!(
         replacement.replaced_tokens,
         APPLICATION_ACCESS_MAX_GRANTS as u64
     );
     assert_eq!(replacement.access.live_token_count, 1);
-    assert_eq!(grant_count(), 1);
+    assert_eq!(grant_count().await, 1);
     for token in [earliest_public.token, latest_public.token] {
         assert!(matches!(
-            resolves(&store, &token),
+            resolves(&store, &token).await,
             Err(ManagedStoreError::BrokerTokenRevoked)
         ));
     }
 }
 
-fn mint(
+async fn mint(
     store: &ManagedStore,
     registration: Option<&ApplicationRegistration>,
     grant: ApplicationGrant<'_>,
@@ -343,6 +421,7 @@ fn mint(
             &AccessKeyTypes::default(),
             grant,
         )
+        .await
         .unwrap()
         .map(|minted| match minted {
             ApplicationMint::Broker(minted) => minted,
@@ -351,17 +430,18 @@ fn mint(
 }
 
 /// Connects `who` and returns the first mint, which carries the refresh token.
-fn connect(store: &ManagedStore, who: &str) -> ApplicationTokenMint {
-    let decision = approve(store, who);
+async fn connect(store: &ManagedStore, who: &str) -> ApplicationTokenMint {
+    let decision = approve(store, who).await;
     mint(
         store,
         Some(&registration(false)),
         code_grant(decision.code.as_deref().unwrap()),
     )
+    .await
     .unwrap()
 }
 
-fn refresh(
+async fn refresh(
     store: &ManagedStore,
     registration: Option<&ApplicationRegistration>,
     refresh_token: &str,
@@ -374,27 +454,30 @@ fn refresh(
             target: ApplicationTokenTarget::Broker,
         },
     )
+    .await
 }
 
-fn assert_retry_seal_uses_broker_key(
+async fn assert_retry_seal_uses_broker_key(
     store: &ManagedStore,
     grant_id: &str,
     previous: &[u8],
     current: &str,
 ) {
     const RETRY_CONTEXT: &[u8] = b"agent-access/application-refresh/retry/v1";
-    let (nonce, ciphertext, current_hash): (Vec<u8>, Vec<u8>, String) = store
-        .connection
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT r.retry_secret_nonce, r.retry_secret_ciphertext, g.refresh_token_hash
+    let (nonce, ciphertext, current_hash): (Vec<u8>, Vec<u8>, String) = {
+        let row = store
+            .pg_client()
+            .await
+            .query_one(
+                "SELECT r.retry_secret_nonce, r.retry_secret_ciphertext, g.refresh_token_hash
              FROM application_grant_retired_tokens r JOIN application_grants g USING (grant_id)
-             WHERE r.grant_id = ?1",
-            [grant_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
+             WHERE r.grant_id = $1",
+                &[&grant_id],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    };
     let open = |key: &[u8]| {
         Aes256Gcm::new_from_slice(key).unwrap().decrypt(
             Nonce::from_slice(&nonce),
@@ -421,27 +504,80 @@ fn assert_retry_seal_uses_broker_key(
     assert!(secret.as_slice() == &current[REFRESH_HANDLE_BYTES..]);
 }
 
-#[test]
-fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
-    let (_temp, store) = fixture();
+#[tokio::test]
+async fn installed_refresh_evicts_the_actual_oldest_live_broker_token() {
+    let store = fixture().await;
     let public = ApplicationRegistration {
         client_type: ApplicationClientType::Public,
         ..registration(false)
     };
-    let approval = approve_as(&store, "alice", &public, &parameters());
+    let approval = approve_as(&store, "alice", &public, &parameters()).await;
     let first = mint(
         &store,
         Some(&public),
         code_grant(approval.code.as_deref().unwrap()),
     )
+    .await
+    .unwrap();
+    // The first token plus fifteen additional live tokens fills the cap.
+    // Keep an expired token older than every live one. IDs 2 and 3 tie.
+    sql(&store,
+        "INSERT INTO broker_tokens (token_id, token_hash, principal_id, name, token_class,
+                scopes_json,created_at,expires_at,created_by,application_access_id,application_grant_id)
+         SELECT 'test-'||i,'hash-'||i,principal_id,name,token_class,scopes_json,
+           CASE i WHEN 0 THEN '1990-01-01T00:00:00Z'
+                  WHEN 1 THEN '1999-12-31T20:30:00.000000002-03:30'
+                  WHEN 2 THEN '2000-01-01T05:45:00.000000001+05:45'
+                  WHEN 3 THEN '2000-01-01T00:00:00.000000001Z'
+                  ELSE '2000-01-02T00:00:00Z' END,
+           CASE WHEN i = 0 THEN '2000-01-01T00:00:00Z' ELSE expires_at END,
+           created_by,application_access_id,application_grant_id
+         FROM broker_tokens CROSS JOIN generate_series(0,15) AS g(i)
+         WHERE application_grant_id IS NOT NULL").await;
+    let renewed = mint(
+        &store,
+        Some(&public),
+        ApplicationGrant::RotatingRefreshToken {
+            refresh_token: first.refresh_token.as_deref().unwrap(),
+            resource_valid: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(renewed.ended_oldest_broker_token);
+    assert_eq!(renewed.access.live_token_count, 16);
+    let tx = store.begin(Class::Snapshot).await.unwrap();
+    let revoked: Vec<String> = tx
+        .fetch_one(
+            "SELECT ARRAY(SELECT token_id FROM broker_tokens WHERE revoked_at IS NOT NULL)",
+            bind![],
+            |row| row.get(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked, ["test-2"]);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
+    let store = fixture().await;
+    let public = ApplicationRegistration {
+        client_type: ApplicationClientType::Public,
+        ..registration(false)
+    };
+    let approval = approve_as(&store, "alice", &public, &parameters()).await;
+    let first = mint(
+        &store,
+        Some(&public),
+        code_grant(approval.code.as_deref().unwrap()),
+    )
+    .await
     .unwrap();
     let previous = first.refresh_token.as_deref().unwrap();
     let usernames = store.account_username_policy();
-    let renew_at = |now, refresh_token| {
-        let mut conn = store.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
+    let renew_at = async |now, refresh_token| {
+        let tx = store.test_writer().await;
         let outcome = mint_tx(
             false,
             &tx,
@@ -460,13 +596,14 @@ fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
             },
             now,
         )
+        .await
         .unwrap();
-        tx.commit().unwrap();
+        tx.commit().await.unwrap();
         outcome
     };
 
     let rotation_time = Utc::now();
-    let ApplicationMint::Broker(current) = renew_at(rotation_time, previous).unwrap() else {
+    let ApplicationMint::Broker(current) = renew_at(rotation_time, previous).await.unwrap() else {
         panic!("expected a Broker token");
     };
     let previous_bytes = URL_SAFE_NO_PAD
@@ -477,10 +614,33 @@ fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
         &first.grant_id,
         &previous_bytes,
         current.refresh_token.as_deref().unwrap(),
-    );
+    )
+    .await;
 
     let deadline = rotation_time + Duration::seconds(60);
-    let ApplicationMint::Broker(retry) = renew_at(deadline, previous).unwrap() else {
+    // A previous installation can have written the same instant with
+    // another offset. Retention must preserve the inclusive retry.
+    let imported = rotation_time
+        .with_timezone(&chrono::FixedOffset::west_opt(3 * 3600 + 1800).unwrap())
+        .to_rfc3339();
+    let tx = store.test_writer().await;
+    tx.execute(
+        "UPDATE application_grant_retired_tokens SET retired_at = $1",
+        bind![imported],
+    )
+    .await
+    .unwrap();
+    application_refresh::purge_retired_tokens(&tx, deadline)
+        .await
+        .unwrap();
+    assert_eq!(
+        count_table(&tx, "application_grant_retired_tokens")
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    let ApplicationMint::Broker(retry) = renew_at(deadline, previous).await.unwrap() else {
         panic!("expected a Broker token");
     };
     assert_ne!(current.record.token_id, retry.record.token_id);
@@ -493,7 +653,20 @@ fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
     assert!(!debug.contains(retry.refresh_token.as_deref().unwrap()));
     assert!(!debug.contains(&retry.token));
 
-    let refused = renew_at(deadline + Duration::nanoseconds(1), previous).unwrap_err();
+    let after = deadline + Duration::nanoseconds(1);
+    let tx = store.test_writer().await;
+    application_refresh::purge_retired_tokens(&tx, after)
+        .await
+        .unwrap();
+    assert_eq!(
+        count_table(&tx, "application_grant_retired_tokens")
+            .await
+            .unwrap(),
+        0
+    );
+    // Keep the original late-presentation case with the expired row present.
+    tx.rollback().await.unwrap();
+    let refused = renew_at(after, previous).await.unwrap_err();
     assert_eq!(refused.refusal, ApplicationGrantRefusal::RefreshTokenReuse);
     let ended = refused.ended_grant.unwrap();
     assert_eq!(ended.grant_id, first.grant_id);
@@ -506,103 +679,36 @@ fn refusal<T: std::fmt::Debug>(
     result.unwrap_err().refusal
 }
 
-fn sql(store: &ManagedStore, statement: &str) {
+async fn sql(store: &ManagedStore, statement: &str) {
     store
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch(statement)
+        .pg_client()
+        .await
+        .batch_execute(statement)
+        .await
         .unwrap();
 }
 
-fn resolves(store: &ManagedStore, token: &str) -> Result<BrokerTokenIdentity, ManagedStoreError> {
-    store.resolve_broker_token(&hasher(), token)
+async fn resolves(
+    store: &ManagedStore,
+    token: &str,
+) -> Result<BrokerTokenIdentity, ManagedStoreError> {
+    store.resolve_broker_token(&hasher(), token).await
 }
 
-#[test]
-fn application_key_migration_preserves_keys_and_enforces_immutable_private_links() {
-    let temp = temp();
-    let path = temp.path().join("store.sqlite");
-    let old = store_at(&path, Some(MANAGED_STORE_ACCESS_KEYS_VERSION));
-    historical_user(&old, "alice");
-    sql(
-        &old,
-        "INSERT INTO access_keys
-        (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at, created_by)
-        VALUES ('ak_portal', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'alice', 'Personal',
-          'portal', 'incarnation', '2026-01-01T00:00:00Z', 'alice');
-        INSERT INTO access_key_type_links VALUES ('ak_portal', 'inference', 0);",
-    );
-    let before = old.access_key("ak_portal").unwrap().unwrap();
-    drop(old);
-    let store = store_at(&path, Some(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
-    assert!(store.migration_applied_this_open(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
-    assert_eq!(store.access_key("ak_portal").unwrap().unwrap(), before);
-    let fingerprint = format!("sha256:{}", "a".repeat(64));
-    {
-        let conn = store.connection.lock().unwrap();
-        conn.execute(
-            "INSERT INTO access_keys
-            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
-             created_by, application_access_id, broker_tools_fingerprint)
-            VALUES ('ak_application', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'alice',
-              'example-runner', 'application', 'incarnation', '2026-01-01T00:00:00Z',
-              'alice', 'removed-access', ?1)",
-            [&fingerprint],
-        )
-        .unwrap();
-        // No foreign key, and application keys carry no stored types.
-        super::super::access_keys::check_rows(&conn).unwrap();
-        for statement in [
-            "UPDATE access_keys SET application_access_id = NULL WHERE key_id = 'ak_application'",
-            "UPDATE access_keys SET application_access_id = 'replacement' WHERE key_id = 'ak_application'",
-            "UPDATE access_keys SET broker_tools_fingerprint = NULL WHERE key_id = 'ak_application'",
-            "UPDATE access_keys SET broker_tools_fingerprint = 'changed' WHERE key_id = 'ak_application'",
-        ] {
-            assert!(conn.execute(statement, []).is_err(), "{statement}");
-        }
-        assert!(
-            conn.execute(
-                "INSERT INTO access_keys
-            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
-             created_by, broker_tools_fingerprint)
-            SELECT 'ak_duplicate', 'ccccccccccccccccccccccccccccccccccccccccccc', principal_id,
-              name, origin, username_incarnation, created_at, created_by, broker_tools_fingerprint
-            FROM access_keys WHERE key_id = 'ak_application'",
-                []
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO access_keys
-            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
-             created_by, broker_tools_fingerprint)
-            SELECT 'ak_forbidden', 'ddddddddddddddddddddddddddddddddddddddddddd', principal_id,
-              name, 'administrator', username_incarnation, created_at, created_by, 'fingerprint'
-            FROM access_keys WHERE key_id = 'ak_application'",
-                []
-            )
-            .is_err()
-        );
-    }
-    drop(store);
-    let reopened = store_at(&path, Some(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
-    assert!(!reopened.migration_applied_this_open(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
-}
-
-#[test]
-fn code_exchange_and_refresh_mint_independent_agent_tokens_hidden_from_token_lists() {
-    let (_temp, store) = fixture();
-    let request_id = request(&store);
+#[tokio::test]
+async fn code_exchange_and_refresh_mint_independent_agent_tokens_hidden_from_token_lists() {
+    let store = fixture().await;
+    let request_id = request(&store).await;
     let pending = store
         .application_authorization_request(&hasher(), &request_id)
+        .await
         .unwrap();
     assert_eq!(pending.application_id, APP);
     assert_eq!(pending.parameters, parameters());
     assert_eq!(
         store
             .application_connect_denial("alice", APP, true)
+            .await
             .unwrap(),
         None
     );
@@ -614,6 +720,7 @@ fn code_exchange_and_refresh_mint_independent_agent_tokens_hidden_from_token_lis
             &registered(Some(registration(false))),
             true,
         )
+        .await
         .unwrap();
     let code = decision.code.clone().unwrap();
     assert!(code.starts_with("aac_") && !code.starts_with("aab_"));
@@ -622,11 +729,15 @@ fn code_exchange_and_refresh_mint_independent_agent_tokens_hidden_from_token_lis
     assert_eq!((access.version, access.live_token_count), (1, 0));
     // The request is one use.
     assert!(matches!(
-        store.application_authorization_request(&hasher(), &request_id),
+        store
+            .application_authorization_request(&hasher(), &request_id)
+            .await,
         Err(ManagedStoreError::ApplicationAuthorizationInvalid)
     ));
 
-    let first = mint(&store, Some(&registration(false)), code_grant(&code)).unwrap();
+    let first = mint(&store, Some(&registration(false)), code_grant(&code))
+        .await
+        .unwrap();
     let refresh_token = first.refresh_token.clone().unwrap();
     assert!(refresh_token.starts_with("aar_"));
     assert!(first.token.starts_with("aab_ai_"));
@@ -639,25 +750,27 @@ fn code_exchange_and_refresh_mint_independent_agent_tokens_hidden_from_token_lis
         first.record.scopes,
         json!({"readOnly": false, "allowedExecutionContexts": ["default"], "allowedServices": ["jira"]})
     );
-    let identity = resolves(&store, &first.token).unwrap();
+    let identity = resolves(&store, &first.token).await.unwrap();
     assert_eq!(identity.principal_id, "alice");
     assert_eq!(identity.token_class, BrokerTokenClass::AgentInvoke);
 
-    let second = refresh(&store, Some(&registration(false)), &refresh_token).unwrap();
+    let second = refresh(&store, Some(&registration(false)), &refresh_token)
+        .await
+        .unwrap();
     assert!(
         second.refresh_token.is_none(),
         "the refresh token does not rotate"
     );
     assert_ne!(second.token, first.token);
-    assert!(resolves(&store, &first.token).is_ok());
-    assert!(resolves(&store, &second.token).is_ok());
+    assert!(resolves(&store, &first.token).await.is_ok());
+    assert!(resolves(&store, &second.token).await.is_ok());
     assert_eq!(second.access.live_token_count, 2);
     assert!(second.access.last_used_at.is_some());
 
     // Neither a code nor a refresh token is a caller token.
     for secret in [code.as_str(), refresh_token.as_str()] {
         assert!(matches!(
-            resolves(&store, secret),
+            resolves(&store, secret).await,
             Err(ManagedStoreError::BrokerTokenNotFound)
         ));
     }
@@ -665,30 +778,38 @@ fn code_exchange_and_refresh_mint_independent_agent_tokens_hidden_from_token_lis
     assert!(
         store
             .list_self_agent_tokens("alice", true, true)
+            .await
             .unwrap()
             .is_empty()
     );
     assert!(
         store
             .list_broker_tokens_for_principal("alice")
+            .await
             .unwrap()
             .is_empty()
     );
-    assert!(store.list_broker_tokens().unwrap().is_empty());
-    let listed = store.list_application_access("alice").unwrap();
+    assert!(store.list_broker_tokens().await.unwrap().is_empty());
+    let listed = store.list_application_access("alice").await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].live_token_count, 2);
-    assert!(store.list_application_access("bob").unwrap().is_empty());
+    assert!(
+        store
+            .list_application_access("bob")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
-#[test]
-fn a_code_is_consumed_by_its_owning_clients_first_presentation() {
-    let (_temp, store) = fixture();
+#[tokio::test]
+async fn a_code_is_consumed_by_its_owning_clients_first_presentation() {
+    let store = fixture().await;
     for (redirect_uri, code_verifier) in [
         (REDIRECT, "wrong-verifier-wrong-verifier-wrong-verifier-01"),
         ("https://runner.example.test/other", VERIFIER),
     ] {
-        let decision = approve(&store, "alice");
+        let decision = approve(&store, "alice").await;
         let code = decision.code.unwrap();
         let wrong = mint(
             &store,
@@ -698,37 +819,38 @@ fn a_code_is_consumed_by_its_owning_clients_first_presentation() {
                 redirect_uri: Some(redirect_uri),
                 code_verifier,
             },
-        );
+        )
+        .await;
         assert_eq!(refusal(wrong), ApplicationGrantRefusal::GrantInvalid);
         // The correct presentation no longer works either.
         assert_eq!(
-            refusal(mint(&store, Some(&registration(false)), code_grant(&code))),
+            refusal(mint(&store, Some(&registration(false)), code_grant(&code)).await),
             ApplicationGrantRefusal::GrantInvalid
         );
     }
-    let decision = approve(&store, "alice");
+    let decision = approve(&store, "alice").await;
     let code = decision.code.unwrap();
-    assert!(mint(&store, Some(&registration(false)), code_grant(&code)).is_ok());
+    assert!(
+        mint(&store, Some(&registration(false)), code_grant(&code))
+            .await
+            .is_ok()
+    );
     assert_eq!(
-        refusal(mint(&store, Some(&registration(false)), code_grant(&code))),
+        refusal(mint(&store, Some(&registration(false)), code_grant(&code)).await),
         ApplicationGrantRefusal::GrantInvalid,
         "a replayed code mints nothing"
     );
     for malformed in ["", "aac_short", "aab_ai_notacode", &"x".repeat(47)] {
         assert_eq!(
-            refusal(mint(
-                &store,
-                Some(&registration(false)),
-                code_grant(malformed)
-            )),
+            refusal(mint(&store, Some(&registration(false)), code_grant(malformed)).await),
             ApplicationGrantRefusal::GrantInvalid
         );
     }
 }
 
-#[test]
-fn another_client_cannot_spend_a_code_or_reveal_its_owner() {
-    let (_temp, store) = fixture();
+#[tokio::test]
+async fn another_client_cannot_spend_a_code_or_reveal_its_owner() {
+    let store = fixture().await;
     let confidential = registration(false);
     let installed = ApplicationRegistration {
         client_type: ApplicationClientType::Public,
@@ -748,7 +870,7 @@ fn another_client_cannot_spend_a_code_or_reveal_its_owner() {
         (&confidential, &installed),
         (&with_address, &installed),
     ] {
-        let decision = approve_as(&store, "alice", owner, &parameters());
+        let decision = approve_as(&store, "alice", owner, &parameters()).await;
         let code = code_grant(decision.code.as_deref().unwrap());
         let refused = store
             .mint_application_token(
@@ -758,6 +880,7 @@ fn another_client_cannot_spend_a_code_or_reveal_its_owner() {
                 &AccessKeyTypes::default(),
                 code,
             )
+            .await
             .unwrap()
             .unwrap_err();
         assert_eq!(
@@ -769,85 +892,187 @@ fn another_client_cannot_spend_a_code_or_reveal_its_owner() {
                 ended_grant: None,
             }
         );
-        assert!(mint(&store, Some(owner), code).is_ok());
+        assert!(mint(&store, Some(owner), code).await.is_ok());
     }
 }
 
-#[test]
-fn expired_requests_and_codes_are_refused() {
-    let (_temp, store) = fixture();
-    let request_id = request(&store);
+#[tokio::test]
+async fn expired_requests_and_codes_are_refused() {
+    let store = fixture().await;
+    let request_id = request(&store).await;
     sql(
         &store,
         "UPDATE application_authorization_requests SET created_at = '2000-01-01T00:00:00Z',
          expires_at = '2000-01-01T00:10:00Z'",
-    );
+    )
+    .await;
     assert!(matches!(
-        store.application_authorization_request(&hasher(), &request_id),
+        store
+            .application_authorization_request(&hasher(), &request_id)
+            .await,
         Err(ManagedStoreError::ApplicationAuthorizationInvalid)
     ));
     assert!(matches!(
-        store.decide_application_authorization(
-            &hasher(),
-            &request_id,
-            "alice",
-            &registered(Some(registration(false))),
-            true
-        ),
+        store
+            .decide_application_authorization(
+                &hasher(),
+                &request_id,
+                "alice",
+                &registered(Some(registration(false))),
+                true
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAuthorizationInvalid)
     ));
     assert!(matches!(
-        store.application_authorization_request(&hasher(), "not-a-request"),
+        store
+            .application_authorization_request(&hasher(), "not-a-request")
+            .await,
         Err(ManagedStoreError::ApplicationAuthorizationInvalid)
     ));
 
-    let code = approve(&store, "alice").code.unwrap();
+    let code = approve(&store, "alice").await.code.unwrap();
     sql(
         &store,
         "UPDATE application_authorization_codes SET created_at = '2000-01-01T00:00:00Z',
          expires_at = '2000-01-01T00:01:00Z'",
-    );
+    )
+    .await;
     assert_eq!(
-        refusal(mint(&store, Some(&registration(false)), code_grant(&code))),
+        refusal(mint(&store, Some(&registration(false)), code_grant(&code)).await),
         ApplicationGrantRefusal::GrantInvalid
     );
 }
 
-#[test]
-fn a_person_who_may_not_connect_is_refused_and_can_still_return() {
-    let (_temp, store) = fixture();
-    principal(&store, "robot", "service_account");
-    let request_id = request(&store);
+#[tokio::test]
+async fn authorization_refusals_rollback_consumption_and_reuse_the_backend() {
+    let store = fixture().await;
+    let request_id = request(&store).await;
+    let state = async || {
+        let tx = store.begin(Class::Read).await.unwrap();
+        let row = tx
+            .fetch_one(
+                "SELECT pg_backend_pid(), consumed_at IS NULL,
+                    (SELECT COUNT(*) FROM application_authorization_codes),
+                    (SELECT COUNT(*) FROM application_access)
+             FROM application_authorization_requests WHERE request_hash=$1",
+                bind![request_hash(&request_id)],
+                |row| {
+                    Ok((
+                        row.get::<i32>(0)?,
+                        row.get::<bool>(1)?,
+                        row.get::<u64>(2)?,
+                        row.get::<u64>(3)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        row
+    };
+    let before = state().await;
+    assert_eq!(before, (before.0, true, 0, 0));
+    let decide = async |id: &str, current: Option<ApplicationRegistration>, approve: bool| {
+        store
+            .decide_application_authorization(&hasher(), id, "alice", &registered(current), approve)
+            .await
+    };
+    let active = Some(registration(false));
+    assert!(matches!(
+        decide("invalid", active.clone(), true).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    assert_eq!(state().await, before);
+    assert!(matches!(
+        decide(&request_id, None, true).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    assert_eq!(state().await, before);
+
+    // Exercise a lost conditional update after reading a valid request.
+    sql(
+        &store,
+        "CREATE FUNCTION main.skip_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RETURN NULL; END; $$;
+         CREATE TRIGGER skip_claim BEFORE UPDATE OF consumed_at
+           ON main.application_authorization_requests
+           FOR EACH ROW EXECUTE FUNCTION main.skip_claim()",
+    )
+    .await;
+    assert!(matches!(
+        decide(&request_id, active.clone(), true).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    sql(
+        &store,
+        "DROP TRIGGER skip_claim ON main.application_authorization_requests;
+         DROP FUNCTION main.skip_claim()",
+    )
+    .await;
+    assert_eq!(state().await, before);
+
+    let disabled = Some(ApplicationRegistration {
+        terms: None,
+        ..registration(false)
+    });
+    assert!(matches!(
+        decide(&request_id, disabled, true).await,
+        Err(ManagedStoreError::ApplicationAccessDenied(
+            ApplicationConnectDenial::ConnectingDisabled
+        ))
+    ));
+    assert_eq!(state().await, before);
+    let cancelled = decide(&request_id, active.clone(), false).await.unwrap();
+    assert!(cancelled.code.is_none());
+    assert_eq!(state().await, (before.0, false, 0, 0));
+    assert!(matches!(
+        decide(&request_id, active, true).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    assert_eq!(state().await, (before.0, false, 0, 0));
+}
+
+#[tokio::test]
+async fn a_person_who_may_not_connect_is_refused_and_can_still_return() {
+    let store = fixture().await;
+    principal(&store, "robot", "service_account").await;
+    let request_id = request(&store).await;
     // Level `none`: there are no terms.
     assert_eq!(
         store
             .application_connect_denial("alice", APP, false)
+            .await
             .unwrap(),
         Some(ApplicationConnectDenial::ConnectingDisabled)
     );
     assert!(matches!(
-        store.decide_application_authorization(
-            &hasher(),
-            &request_id,
-            "alice",
-            &registered(Some(ApplicationRegistration {
-                terms: None,
-                ..registration(false)
-            })),
-            true
-        ),
+        store
+            .decide_application_authorization(
+                &hasher(),
+                &request_id,
+                "alice",
+                &registered(Some(ApplicationRegistration {
+                    terms: None,
+                    ..registration(false)
+                })),
+                true
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAccessDenied(
             ApplicationConnectDenial::ConnectingDisabled
         ))
     ));
     assert!(matches!(
-        store.decide_application_authorization(
-            &hasher(),
-            &request_id,
-            "robot",
-            &registered(Some(registration(false))),
-            true
-        ),
+        store
+            .decide_application_authorization(
+                &hasher(),
+                &request_id,
+                "robot",
+                &registered(Some(registration(false))),
+                true
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAccessDenied(
             ApplicationConnectDenial::NotHuman
         ))
@@ -858,16 +1083,24 @@ fn a_person_who_may_not_connect_is_refused_and_can_still_return() {
         ..registration(false)
     };
     assert!(matches!(
-        store.decide_application_authorization(
-            &hasher(),
-            &request_id,
-            "alice",
-            &|_| Some(other.clone()),
-            true
-        ),
+        store
+            .decide_application_authorization(
+                &hasher(),
+                &request_id,
+                "alice",
+                &|_| Some(other.clone()),
+                true
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAuthorizationInvalid)
     ));
-    assert!(store.list_application_access("alice").unwrap().is_empty());
+    assert!(
+        store
+            .list_application_access("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // A refused approval leaves the request for the return to the application.
     let cancelled = store
         .decide_application_authorization(
@@ -880,22 +1113,25 @@ fn a_person_who_may_not_connect_is_refused_and_can_still_return() {
             })),
             false,
         )
+        .await
         .unwrap();
     assert!(cancelled.code.is_none() && cancelled.access.is_none());
     assert_eq!(cancelled.parameters, parameters());
     assert!(matches!(
-        store.decide_application_authorization(
-            &hasher(),
-            &request_id,
-            "alice",
-            &registered(Some(registration(false))),
-            false
-        ),
+        store
+            .decide_application_authorization(
+                &hasher(),
+                &request_id,
+                "alice",
+                &registered(Some(registration(false))),
+                false
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAuthorizationInvalid)
     ));
 
     // An access an administrator disabled cannot be reconnected.
-    let minted = connect(&store, "alice");
+    let minted = connect(&store, "alice").await;
     store
         .update_application_access(
             "alice",
@@ -907,134 +1143,172 @@ fn a_person_who_may_not_connect_is_refused_and_can_still_return() {
             1,
             "admin",
         )
+        .await
         .unwrap();
     assert_eq!(
         store
             .application_connect_denial("alice", APP, true)
+            .await
             .unwrap(),
         Some(ApplicationConnectDenial::AccessDisabled)
     );
     assert!(matches!(
-        store.decide_application_authorization(
-            &hasher(),
-            &request(&store),
-            "alice",
-            &registered(Some(registration(false))),
-            true
-        ),
+        store
+            .decide_application_authorization(
+                &hasher(),
+                &request(&store).await,
+                "alice",
+                &registered(Some(registration(false))),
+                true
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAccessDenied(
             ApplicationConnectDenial::AccessDisabled
         ))
     ));
 }
 
-#[test]
-fn settings_changes_advance_the_version_once_and_end_live_tokens() {
-    let (_temp, store) = fixture();
-    let minted = connect(&store, "alice");
+#[tokio::test]
+async fn settings_changes_advance_the_version_once_and_end_live_tokens() {
+    let store = fixture().await;
+    let minted = connect(&store, "alice").await;
     let refresh_token = minted.refresh_token.clone().unwrap();
     let access_id = minted.access.access_id.clone();
-    let update = |enabled, read_only, version| {
-        store.update_application_access(
-            "alice",
-            &access_id,
-            ApplicationAccessUpdate { enabled, read_only },
-            version,
-            "admin",
-        )
+    let update = async |enabled, read_only, version| {
+        store
+            .update_application_access(
+                "alice",
+                &access_id,
+                ApplicationAccessUpdate { enabled, read_only },
+                version,
+                "admin",
+            )
+            .await
     };
     // A no-op writes nothing and ends nothing.
-    let (before, after) = update(Some(true), Some(false), 1).unwrap();
+    let (before, after) = update(Some(true), Some(false), 1).await.unwrap();
     assert_eq!(before, after);
-    assert!(resolves(&store, &minted.token).is_ok());
+    assert!(resolves(&store, &minted.token).await.is_ok());
     assert!(matches!(
-        update(Some(false), None, 2),
+        update(Some(false), None, 2).await,
         Err(ManagedStoreError::VersionConflict)
     ));
     assert!(matches!(
-        store.update_application_access(
-            "bob",
-            &access_id,
-            ApplicationAccessUpdate {
-                enabled: Some(false),
-                read_only: None
-            },
-            1,
-            "admin"
-        ),
+        store
+            .update_application_access(
+                "bob",
+                &access_id,
+                ApplicationAccessUpdate {
+                    enabled: Some(false),
+                    read_only: None
+                },
+                1,
+                "admin"
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAccessNotFound)
     ));
 
     // Read-only: the live token ends, and the next one carries the ceiling
     // although the application's level is read and write.
-    let (_, after) = update(None, Some(true), 1).unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    let (projected, admission) = store
+        .resolve_broker_token_for_request(&hasher(), &minted.token)
+        .await
+        .unwrap();
+    assert!(admission.is_some());
+    assert_eq!(projected.scopes, minted.record.scopes);
+    let (_, after) = update(None, Some(true), 1).await.unwrap();
     assert_eq!(
         (after.version, after.read_only, after.live_token_count),
         (2, true, 0)
     );
     assert_eq!(after.updated_by, "admin");
     assert!(matches!(
-        resolves(&store, &minted.token),
+        store
+            .resolve_broker_token_for_request(&hasher(), &minted.token)
+            .await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
-    let narrowed = refresh(&store, Some(&registration(false)), &refresh_token).unwrap();
+    assert!(matches!(
+        resolves(&store, &minted.token).await,
+        Err(ManagedStoreError::BrokerTokenRevoked)
+    ));
+    let narrowed = refresh(&store, Some(&registration(false)), &refresh_token)
+        .await
+        .unwrap();
     assert!(narrowed.read_only);
     assert_eq!(narrowed.record.scopes["readOnly"], true);
 
     // Disabled: the token ends and the same refresh token mints nothing
     // until an administrator enables the access again.
-    let (_, after) = update(Some(false), None, 2).unwrap();
+    let (_, after) = update(Some(false), None, 2).await.unwrap();
     assert_eq!((after.version, after.enabled), (3, false));
-    assert!(resolves(&store, &narrowed.token).is_err());
+    assert!(resolves(&store, &narrowed.token).await.is_err());
     assert_eq!(
-        refusal(refresh(&store, Some(&registration(false)), &refresh_token)),
+        refusal(refresh(&store, Some(&registration(false)), &refresh_token).await),
         ApplicationGrantRefusal::AccessDisabled
     );
-    update(Some(true), Some(false), 3).unwrap();
-    let restored = refresh(&store, Some(&registration(false)), &refresh_token).unwrap();
+    update(Some(true), Some(false), 3).await.unwrap();
+    let restored = refresh(&store, Some(&registration(false)), &refresh_token)
+        .await
+        .unwrap();
     assert!(!restored.read_only);
     // The application's own level also narrows.
     assert!(
         refresh(&store, Some(&registration(true)), &refresh_token)
+            .await
             .unwrap()
             .read_only
     );
 }
 
-#[test]
-fn removal_reconnect_and_revocation_end_the_access_tokens() {
-    let (_temp, store) = fixture();
-    let first = connect(&store, "alice");
+#[tokio::test]
+async fn removal_reconnect_and_revocation_end_the_access_tokens() {
+    let store = fixture().await;
+    let first = connect(&store, "alice").await;
     let old_refresh = first.refresh_token.clone().unwrap();
 
     // Approving again changes nothing until its code is redeemed: an
     // approval the application never exchanges leaves the consent working.
-    let unredeemed = approve(&store, "alice");
-    let decision = approve(&store, "alice");
+    let unredeemed = approve(&store, "alice").await;
+    let decision = approve(&store, "alice").await;
     assert_eq!(
         decision.access.as_ref().unwrap().access_id,
         first.access.access_id
     );
     assert!(decision.access.as_ref().unwrap().connected);
     assert_eq!(decision.access.as_ref().unwrap().live_token_count, 1);
-    assert!(resolves(&store, &first.token).is_ok());
-    let still = refresh(&store, Some(&registration(false)), &old_refresh).unwrap();
+    assert!(resolves(&store, &first.token).await.is_ok());
+    let still = refresh(&store, Some(&registration(false)), &old_refresh)
+        .await
+        .unwrap();
     // A failed exchange consumes its code and still changes nothing.
-    let failed = approve(&store, "alice");
+    let failed = approve(&store, "alice").await;
     assert_eq!(
-        refusal(mint(
-            &store,
-            Some(&registration(false)),
-            ApplicationGrant::AuthorizationCode {
-                code: failed.code.as_deref().unwrap(),
-                redirect_uri: Some(REDIRECT),
-                code_verifier: "wrong-verifier-wrong-verifier-wrong-verifier-01",
-            }
-        )),
+        refusal(
+            mint(
+                &store,
+                Some(&registration(false)),
+                ApplicationGrant::AuthorizationCode {
+                    code: failed.code.as_deref().unwrap(),
+                    redirect_uri: Some(REDIRECT),
+                    code_verifier: "wrong-verifier-wrong-verifier-wrong-verifier-01",
+                }
+            )
+            .await
+        ),
         ApplicationGrantRefusal::GrantInvalid
     );
-    assert!(resolves(&store, &first.token).is_ok() && resolves(&store, &still.token).is_ok());
-    assert!(refresh(&store, Some(&registration(false)), &old_refresh).is_ok());
+    assert!(
+        resolves(&store, &first.token).await.is_ok()
+            && resolves(&store, &still.token).await.is_ok()
+    );
+    assert!(
+        refresh(&store, Some(&registration(false)), &old_refresh)
+            .await
+            .is_ok()
+    );
 
     // The exchange installs the new grant and, in the same transaction, ends
     // the previous refresh token, its tokens and every other pending code.
@@ -1043,21 +1317,28 @@ fn removal_reconnect_and_revocation_end_the_access_tokens() {
         Some(&registration(false)),
         code_grant(decision.code.as_deref().unwrap()),
     )
+    .await
     .unwrap();
     assert_eq!(second.replaced_tokens, 3);
     assert_eq!(second.access.access_id, first.access.access_id);
     assert_eq!(second.access.live_token_count, 1);
-    assert!(resolves(&store, &first.token).is_err() && resolves(&store, &still.token).is_err());
+    assert!(
+        resolves(&store, &first.token).await.is_err()
+            && resolves(&store, &still.token).await.is_err()
+    );
     assert_eq!(
-        refusal(refresh(&store, Some(&registration(false)), &old_refresh)),
+        refusal(refresh(&store, Some(&registration(false)), &old_refresh).await),
         ApplicationGrantRefusal::GrantInvalid
     );
     assert_eq!(
-        refusal(mint(
-            &store,
-            Some(&registration(false)),
-            code_grant(unredeemed.code.as_deref().unwrap())
-        )),
+        refusal(
+            mint(
+                &store,
+                Some(&registration(false)),
+                code_grant(unredeemed.code.as_deref().unwrap())
+            )
+            .await
+        ),
         ApplicationGrantRefusal::GrantInvalid,
         "an older approval's code ended with the exchange"
     );
@@ -1068,6 +1349,7 @@ fn removal_reconnect_and_revocation_end_the_access_tokens() {
         assert_eq!(
             store
                 .revoke_application_token(&hasher(), "another-application", token)
+                .await
                 .unwrap(),
             ApplicationRevocation::Unknown
         );
@@ -1075,74 +1357,101 @@ fn removal_reconnect_and_revocation_end_the_access_tokens() {
     assert_eq!(
         store
             .revoke_application_token(&hasher(), APP, "unknown-token")
+            .await
             .unwrap(),
         ApplicationRevocation::Unknown
     );
     // An access token: only that token ends.
-    let third = refresh(&store, Some(&registration(false)), &refresh_token).unwrap();
+    let third = refresh(&store, Some(&registration(false)), &refresh_token)
+        .await
+        .unwrap();
     assert!(matches!(
         store
             .revoke_application_token(&hasher(), APP, &second.token)
+            .await
             .unwrap(),
         ApplicationRevocation::AccessToken { .. }
     ));
     assert!(matches!(
-        resolves(&store, &second.token),
+        resolves(&store, &second.token).await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
-    assert!(resolves(&store, &third.token).is_ok());
+    assert!(resolves(&store, &third.token).await.is_ok());
     // The refresh token: the access goes with every live token.
     let ApplicationRevocation::Access { revoked_tokens, .. } = store
         .revoke_application_token(&hasher(), APP, &refresh_token)
+        .await
         .unwrap()
     else {
         panic!("the refresh token names the access");
     };
     assert_eq!(revoked_tokens, 1);
-    assert!(resolves(&store, &third.token).is_err());
-    assert!(store.list_application_access("alice").unwrap().is_empty());
+    assert!(resolves(&store, &third.token).await.is_err());
+    assert!(
+        store
+            .list_application_access("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        refusal(refresh(&store, Some(&registration(false)), &refresh_token)),
+        refusal(refresh(&store, Some(&registration(false)), &refresh_token).await),
         ApplicationGrantRefusal::GrantInvalid
     );
     // Ended tokens of a removed access stay out of token lists.
     assert!(
         store
             .list_self_agent_tokens("alice", true, true)
+            .await
             .unwrap()
             .is_empty()
     );
 
     // Removal by the person or a version-checked administrator.
-    let again = connect(&store, "alice");
+    let again = connect(&store, "alice").await;
     assert!(matches!(
-        store.remove_application_access("alice", &again.access.access_id, 7, "admin"),
+        store
+            .remove_application_access("alice", &again.access.access_id, 7, "admin")
+            .await,
         Err(ManagedStoreError::VersionConflict)
     ));
     assert!(matches!(
-        store.disconnect_application_access("bob", &again.access.access_id, "bob"),
+        store
+            .disconnect_application_access("bob", &again.access.access_id, "bob")
+            .await,
         Err(ManagedStoreError::ApplicationAccessNotFound)
     ));
     let (_, row_removed) = store
         .disconnect_application_access("alice", &again.access.access_id, "alice")
+        .await
         .unwrap();
     assert!(row_removed, "an unrestricted access leaves no row");
-    assert!(resolves(&store, &again.token).is_err());
-    assert!(store.list_application_access("alice").unwrap().is_empty());
+    assert!(resolves(&store, &again.token).await.is_err());
+    assert!(
+        store
+            .list_application_access("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
-#[test]
-fn mint_rechecks_the_application_the_person_idleness_and_the_live_bound() {
-    let (_temp, store) = fixture();
-    let minted = connect(&store, "alice");
+#[tokio::test]
+async fn mint_rechecks_the_application_the_person_idleness_and_the_live_bound() {
+    let store = fixture().await;
+    let minted = connect(&store, "alice").await;
     let refresh_token = minted.refresh_token.clone().unwrap();
     // The application was removed, or its level became `none`.
     assert_eq!(
-        refusal(refresh(&store, None, &refresh_token)),
+        refusal(refresh(&store, None, &refresh_token).await),
         ApplicationGrantRefusal::ApplicationUnavailable
     );
     // The same refresh token works again once the application returns.
-    assert!(refresh(&store, Some(&registration(false)), &refresh_token).is_ok());
+    assert!(
+        refresh(&store, Some(&registration(false)), &refresh_token)
+            .await
+            .is_ok()
+    );
 
     // Disabling the person ends the tokens at once; re-enabling does not
     // restore them, and the refresh token works again.
@@ -1153,9 +1462,10 @@ fn mint_rechecks_the_application_the_person_idleness_and_the_live_bound() {
             email: None,
             status: Some("disabled".into()),
         })
+        .await
         .unwrap();
     assert_eq!(
-        refusal(refresh(&store, Some(&registration(false)), &refresh_token)),
+        refusal(refresh(&store, Some(&registration(false)), &refresh_token).await),
         ApplicationGrantRefusal::PrincipalUnavailable
     );
     store
@@ -1165,60 +1475,83 @@ fn mint_rechecks_the_application_the_person_idleness_and_the_live_bound() {
             email: None,
             status: Some("active".into()),
         })
+        .await
         .unwrap();
     assert!(matches!(
-        resolves(&store, &minted.token),
+        resolves(&store, &minted.token).await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
     assert_eq!(
-        store.list_application_access("alice").unwrap()[0].live_token_count,
+        store.list_application_access("alice").await.unwrap()[0].live_token_count,
         0
     );
-    assert!(refresh(&store, Some(&registration(false)), &refresh_token).is_ok());
+    assert!(
+        refresh(&store, Some(&registration(false)), &refresh_token)
+            .await
+            .is_ok()
+    );
 
     // Idle expiry counts from the last use.
     sql(
         &store,
         "UPDATE application_grants SET last_used_at = '2000-01-01T00:00:00Z'",
-    );
+    )
+    .await;
     assert_eq!(
-        refusal(refresh(&store, Some(&registration(false)), &refresh_token)),
+        refusal(refresh(&store, Some(&registration(false)), &refresh_token).await),
         ApplicationGrantRefusal::RefreshTokenIdle
     );
     sql(
         &store,
         "UPDATE application_grants SET last_used_at = created_at",
+    )
+    .await;
+    assert!(
+        refresh(&store, Some(&registration(false)), &refresh_token)
+            .await
+            .is_ok()
     );
-    assert!(refresh(&store, Some(&registration(false)), &refresh_token).is_ok());
 
     // The live-token bound.
-    let live = store.list_application_access("alice").unwrap()[0].live_token_count;
+    let live = store.list_application_access("alice").await.unwrap()[0].live_token_count;
     for _ in live..APPLICATION_ACCESS_MAX_LIVE_TOKENS {
-        assert!(refresh(&store, Some(&registration(false)), &refresh_token).is_ok());
+        assert!(
+            refresh(&store, Some(&registration(false)), &refresh_token)
+                .await
+                .is_ok()
+        );
     }
-    let limited = refresh(&store, Some(&registration(false)), &refresh_token).unwrap_err();
+    let limited = refresh(&store, Some(&registration(false)), &refresh_token)
+        .await
+        .unwrap_err();
     assert_eq!(limited.refusal, ApplicationGrantRefusal::TokenLimit);
     assert_eq!(limited.principal_id.as_deref(), Some("alice"));
 }
 
-#[test]
-fn ended_tokens_are_deleted_after_the_retention_time() {
-    let (_temp, store) = fixture();
-    let minted = connect(&store, "alice");
+#[tokio::test]
+async fn ended_tokens_are_deleted_after_the_retention_time() {
+    let store = fixture().await;
+    let minted = connect(&store, "alice").await;
     let refresh_token = minted.refresh_token.clone().unwrap();
-    let kept = refresh(&store, Some(&registration(false)), &refresh_token).unwrap();
-    let recent = refresh(&store, Some(&registration(false)), &refresh_token).unwrap();
-    let count = |store: &ManagedStore| -> i64 {
-        store
-            .connection
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
+    let kept = refresh(&store, Some(&registration(false)), &refresh_token)
+        .await
+        .unwrap();
+    let recent = refresh(&store, Some(&registration(false)), &refresh_token)
+        .await
+        .unwrap();
+    let count = async |store: &ManagedStore| -> i64 {
+        {
+            let row = store
+                .pg_client()
+                .await
+                .query_one(
+                    "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id IS NOT NULL",
+                    &[],
+                )
+                .await
+                .unwrap();
+            row.get(0)
+        }
     };
     sql(
         &store,
@@ -1232,20 +1565,24 @@ fn ended_tokens_are_deleted_after_the_retention_time() {
             now_string(),
             recent.record.token_id
         ),
-    );
-    assert_eq!(count(&store), 3);
+    ).await;
+    assert_eq!(count(&store).await, 3);
     // The next token request runs retention; a recently ended token stays.
-    assert!(refresh(&store, Some(&registration(false)), &refresh_token).is_ok());
-    assert_eq!(count(&store), 2);
-    assert!(store.broker_token(&recent.record.token_id).is_ok());
+    assert!(
+        refresh(&store, Some(&registration(false)), &refresh_token)
+            .await
+            .is_ok()
+    );
+    assert_eq!(count(&store).await, 2);
+    assert!(store.broker_token(&recent.record.token_id).await.is_ok());
     assert!(matches!(
-        store.broker_token(&minted.record.token_id),
+        store.broker_token(&minted.record.token_id).await,
         Err(ManagedStoreError::BrokerTokenNotFound)
     ));
 }
 
-#[test]
-fn the_principal_name_is_never_empty_and_is_bounded() {
+#[tokio::test]
+async fn the_principal_name_is_never_empty_and_is_bounded() {
     assert_eq!(
         application_principal_name(Some(" Alex Example "), "alice"),
         "Alex Example"
@@ -1261,19 +1598,20 @@ fn the_principal_name_is_never_empty_and_is_bounded() {
         256
     );
     // A person without a display name is named by their principal ID.
-    let (_temp, store) = fixture();
-    let minted = connect(&store, "bob");
+    let store = fixture().await;
+    let minted = connect(&store, "bob").await;
     assert_eq!(minted.principal_name, "bob");
     let refreshed = refresh(
         &store,
         Some(&registration(false)),
         minted.refresh_token.as_deref().unwrap(),
     )
+    .await
     .unwrap();
     assert_eq!(refreshed.principal_name, "bob");
 }
 
-fn set_settings(
+async fn set_settings(
     store: &ManagedStore,
     access: &ApplicationAccessRecord,
     enabled: Option<bool>,
@@ -1287,37 +1625,39 @@ fn set_settings(
             access.version,
             "admin",
         )
+        .await
         .unwrap()
         .1
 }
 
-fn only_access(store: &ManagedStore, who: &str) -> ApplicationAccessRecord {
-    let mut listed = store.list_application_access(who).unwrap();
+async fn only_access(store: &ManagedStore, who: &str) -> ApplicationAccessRecord {
+    let mut listed = store.list_application_access(who).await.unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
     listed.remove(0)
 }
 
-#[test]
-fn removing_the_last_counting_grant_also_ends_hidden_grants_and_pending_codes() {
-    let (_temp, store) = fixture();
+#[tokio::test]
+async fn removing_the_last_counting_grant_also_ends_hidden_grants_and_pending_codes() {
+    let store = fixture().await;
     let store = store.with_application_idle_ttls(BTreeMap::from([(APP.into(), 3600)]));
     let public = ApplicationRegistration {
         client_type: ApplicationClientType::Public,
         ..registration(false)
     };
-    let sign_in = || {
-        let approved = approve_as(&store, "alice", &public, &parameters());
+    let sign_in = async || {
+        let approved = approve_as(&store, "alice", &public, &parameters()).await;
         mint(
             &store,
             Some(&public),
             code_grant(approved.code.as_deref().unwrap()),
         )
+        .await
         .unwrap()
     };
-    let hidden = sign_in();
-    let current = sign_in();
-    let restricted = set_settings(&store, &current.access, None, Some(true));
-    let outstanding = approve_as(&store, "alice", &public, &parameters());
+    let hidden = sign_in().await;
+    let current = sign_in().await;
+    let restricted = set_settings(&store, &current.access, None, Some(true)).await;
+    let outstanding = approve_as(&store, "alice", &public, &parameters()).await;
     let current = mint(
         &store,
         Some(&public),
@@ -1326,92 +1666,110 @@ fn removing_the_last_counting_grant_also_ends_hidden_grants_and_pending_codes() 
             resource_valid: true,
         },
     )
+    .await
     .unwrap();
     store
-        .connection
-        .lock()
-        .unwrap()
+        .pg_client()
+        .await
         .execute(
             "UPDATE application_grants SET created_at = '2000-01-01T00:00:00Z',
-         last_used_at = '2000-01-01T00:00:00Z' WHERE grant_id = ?1",
-            [&hidden.grant_id],
+         last_used_at = '2000-01-01T00:00:00Z' WHERE grant_id = $1",
+            &[&hidden.grant_id],
         )
+        .await
         .unwrap();
 
-    let before = only_access(&store, "alice");
+    let before = only_access(&store, "alice").await;
     let [visible] = before.grants.as_slice() else {
         panic!("expected only the counting grant");
     };
     assert_eq!(visible.grant_id, current.grant_id);
     let removed = store
         .remove_application_grant("alice", &before.access_id, &current.grant_id, "alice")
+        .await
         .unwrap();
     assert_eq!(removed.access, before);
     assert!(removed.disconnected && !removed.row_removed);
     assert_eq!(removed.revoked_tokens, 1);
     assert!(matches!(
-        resolves(&store, &current.token),
+        resolves(&store, &current.token).await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
 
-    let remaining = only_access(&store, "alice");
+    let remaining = only_access(&store, "alice").await;
     assert_eq!(remaining.access_id, restricted.access_id);
     assert_eq!(remaining.version, restricted.version);
     assert!(remaining.read_only && !remaining.connected && remaining.grants.is_empty());
     let pending_rows = {
-        let conn = store.connection.lock().unwrap();
-        ["application_grants", "application_authorization_codes"]
-            .map(|table| count_table(&conn, table).unwrap())
+        let tx = store.begin(Class::Snapshot).await.unwrap();
+        let counts = [
+            count_table(&tx, "application_grants").await.unwrap(),
+            count_table(&tx, "application_authorization_codes")
+                .await
+                .unwrap(),
+        ];
+        tx.commit().await.unwrap();
+        counts
     };
     assert_eq!(pending_rows, [0, 0]);
     assert_eq!(
-        refusal(mint(
-            &store,
-            Some(&public),
-            code_grant(outstanding.code.as_deref().unwrap()),
-        )),
+        refusal(
+            mint(
+                &store,
+                Some(&public),
+                code_grant(outstanding.code.as_deref().unwrap()),
+            )
+            .await
+        ),
         ApplicationGrantRefusal::GrantInvalid
     );
 }
 
-#[test]
-fn disconnecting_never_lifts_an_administrator_restriction() {
-    let (_temp, store) = fixture();
+#[tokio::test]
+async fn disconnecting_never_lifts_an_administrator_restriction() {
+    let store = fixture().await;
     // Read-only: the person removes their access and approves again.
-    let minted = connect(&store, "alice");
-    let restricted = set_settings(&store, &minted.access, None, Some(true));
+    let minted = connect(&store, "alice").await;
+    let restricted = set_settings(&store, &minted.access, None, Some(true)).await;
     assert_eq!((restricted.version, restricted.read_only), (2, true));
     let token = refresh(
         &store,
         Some(&registration(false)),
         minted.refresh_token.as_deref().unwrap(),
     )
+    .await
     .unwrap();
     let (before, row_removed) = store
         .disconnect_application_access("alice", &restricted.access_id, "alice")
+        .await
         .unwrap();
     assert!(before.connected && !row_removed);
-    let kept = only_access(&store, "alice");
+    let kept = only_access(&store, "alice").await;
     assert_eq!(kept.access_id, restricted.access_id);
     assert!(!kept.connected && kept.read_only && kept.enabled);
     assert_eq!(kept.version, 2, "a disconnect is not a settings change");
     assert_eq!(kept.live_token_count, 0);
-    assert!(resolves(&store, &token.token).is_err());
+    assert!(resolves(&store, &token.token).await.is_err());
     assert_eq!(
-        refusal(refresh(
-            &store,
-            Some(&registration(false)),
-            minted.refresh_token.as_deref().unwrap()
-        )),
+        refusal(
+            refresh(
+                &store,
+                Some(&registration(false)),
+                minted.refresh_token.as_deref().unwrap()
+            )
+            .await
+        ),
         ApplicationGrantRefusal::GrantInvalid
     );
     // A disconnected access is not the person's to remove again.
     assert!(matches!(
-        store.disconnect_application_access("alice", &kept.access_id, "alice"),
+        store
+            .disconnect_application_access("alice", &kept.access_id, "alice")
+            .await,
         Err(ManagedStoreError::ApplicationAccessNotFound)
     ));
     // Approving again reuses the row and its restriction.
-    let again = connect(&store, "alice");
+    let again = connect(&store, "alice").await;
     assert_eq!(again.access.access_id, restricted.access_id);
     assert!(again.read_only && again.access.read_only);
     assert_eq!(again.access.version, 2);
@@ -1424,49 +1782,55 @@ fn disconnecting_never_lifts_an_administrator_restriction() {
         ..
     } = store
         .revoke_application_token(&hasher(), APP, again.refresh_token.as_deref().unwrap())
+        .await
         .unwrap()
     else {
         panic!("the refresh token names the access");
     };
     assert!(!row_removed);
     assert_eq!(revoked_tokens, 1);
-    let kept = only_access(&store, "alice");
+    let kept = only_access(&store, "alice").await;
     assert!(!kept.connected && kept.read_only);
-    assert!(connect(&store, "alice").read_only);
+    assert!(connect(&store, "alice").await.read_only);
 
     // Disabled: neither removal nor revocation lets the person back in.
     let disabled = set_settings(
         &store,
-        &only_access(&store, "alice"),
+        &only_access(&store, "alice").await,
         Some(false),
         Some(false),
-    );
+    )
+    .await;
     assert!(!disabled.enabled && disabled.connected);
     let (_, row_removed) = store
         .disconnect_application_access("alice", &disabled.access_id, "alice")
+        .await
         .unwrap();
     assert!(!row_removed);
     assert_eq!(
         store
             .application_connect_denial("alice", APP, true)
+            .await
             .unwrap(),
         Some(ApplicationConnectDenial::AccessDisabled)
     );
     assert!(matches!(
-        store.decide_application_authorization(
-            &hasher(),
-            &request(&store),
-            "alice",
-            &registered(Some(registration(false))),
-            true
-        ),
+        store
+            .decide_application_authorization(
+                &hasher(),
+                &request(&store).await,
+                "alice",
+                &registered(Some(registration(false))),
+                true
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAccessDenied(
             ApplicationConnectDenial::AccessDisabled
         ))
     ));
     // Retention keeps a restricted row and its settings.
-    request(&store);
-    let kept = only_access(&store, "alice");
+    request(&store).await;
+    let kept = only_access(&store, "alice").await;
     assert_eq!(
         (kept.enabled, kept.connected, kept.version),
         (false, false, 3)
@@ -1474,82 +1838,108 @@ fn disconnecting_never_lifts_an_administrator_restriction() {
 
     // An administrator's edit made with the version read before a disconnect
     // still applies, and only an administrator's removal deletes the row.
-    let enabled = set_settings(&store, &disabled, Some(true), None);
+    let enabled = set_settings(&store, &disabled, Some(true), None).await;
     assert_eq!(enabled.version, 4);
-    let reconnected = connect(&store, "alice");
-    let narrowed = set_settings(&store, &reconnected.access, None, Some(true));
+    let reconnected = connect(&store, "alice").await;
+    let narrowed = set_settings(&store, &reconnected.access, None, Some(true)).await;
     store
         .disconnect_application_access("alice", &narrowed.access_id, "alice")
+        .await
         .unwrap();
     assert!(matches!(
-        store.remove_application_access(
-            "alice",
-            &narrowed.access_id,
-            narrowed.version - 1,
-            "admin"
-        ),
+        store
+            .remove_application_access("alice", &narrowed.access_id, narrowed.version - 1, "admin")
+            .await,
         Err(ManagedStoreError::VersionConflict)
     ));
     store
         .remove_application_access("alice", &narrowed.access_id, narrowed.version, "admin")
+        .await
         .unwrap();
-    assert!(store.list_application_access("alice").unwrap().is_empty());
+    assert!(
+        store
+            .list_application_access("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // With the row gone the person connects afresh.
-    let fresh = connect(&store, "alice");
+    let fresh = connect(&store, "alice").await;
     assert!(!fresh.read_only);
     assert_ne!(fresh.access.access_id, narrowed.access_id);
 }
 
-#[test]
-fn an_abandoned_approval_leaves_no_access() {
-    let (_temp, store) = fixture();
-    let decision = approve(&store, "alice");
-    let pending = only_access(&store, "alice");
+#[tokio::test]
+async fn an_abandoned_approval_leaves_no_access() {
+    let store = fixture().await;
+    let decision = approve(&store, "alice").await;
+    let pending = only_access(&store, "alice").await;
     assert!(!pending.connected);
     // The code can still be exchanged while it is valid.
-    request(&store);
-    assert_eq!(only_access(&store, "alice").access_id, pending.access_id);
+    request(&store).await;
+    assert_eq!(
+        only_access(&store, "alice").await.access_id,
+        pending.access_id
+    );
     sql(
         &store,
         "UPDATE application_authorization_codes SET created_at = '2000-01-01T00:00:00Z',
          expires_at = '2000-01-01T00:01:00Z'",
+    )
+    .await;
+    request(&store).await;
+    assert!(
+        store
+            .list_application_access("alice")
+            .await
+            .unwrap()
+            .is_empty()
     );
-    request(&store);
-    assert!(store.list_application_access("alice").unwrap().is_empty());
     assert_eq!(
-        refusal(mint(
-            &store,
-            Some(&registration(false)),
-            code_grant(decision.code.as_deref().unwrap())
-        )),
+        refusal(
+            mint(
+                &store,
+                Some(&registration(false)),
+                code_grant(decision.code.as_deref().unwrap())
+            )
+            .await
+        ),
         ApplicationGrantRefusal::GrantInvalid
     );
 }
 
-#[test]
-fn a_redirect_uri_removed_from_the_registration_is_never_used() {
-    let (_temp, store) = fixture();
+#[tokio::test]
+async fn a_redirect_uri_removed_from_the_registration_is_never_used() {
+    let store = fixture().await;
     let moved = ApplicationRegistration {
         redirect_uris: Some(vec!["https://runner.example.test/new-callback".into()]),
         ..registration(false)
     };
     // A pending request for the removed address is invalid for either decision.
-    let request_id = request(&store);
+    let request_id = request(&store).await;
     for approve in [true, false] {
         for lookup in [registered(Some(moved.clone())), registered(None)] {
             assert!(matches!(
-                store.decide_application_authorization(
-                    &hasher(),
-                    &request_id,
-                    "alice",
-                    &lookup,
-                    approve
-                ),
+                store
+                    .decide_application_authorization(
+                        &hasher(),
+                        &request_id,
+                        "alice",
+                        &lookup,
+                        approve
+                    )
+                    .await,
                 Err(ManagedStoreError::ApplicationAuthorizationInvalid)
             ));
         }
     }
-    assert!(store.list_application_access("alice").unwrap().is_empty());
+    assert!(
+        store
+            .list_application_access("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // The request itself was not consumed by the refusals.
     let decision = store
         .decide_application_authorization(
@@ -1559,27 +1949,32 @@ fn a_redirect_uri_removed_from_the_registration_is_never_used() {
             &registered(Some(registration(false))),
             true,
         )
+        .await
         .unwrap();
     // A code approved before the address was removed is refused at exchange.
     assert_eq!(
-        refusal(mint(
-            &store,
-            Some(&moved),
-            code_grant(decision.code.as_deref().unwrap())
-        )),
+        refusal(
+            mint(
+                &store,
+                Some(&moved),
+                code_grant(decision.code.as_deref().unwrap())
+            )
+            .await
+        ),
         ApplicationGrantRefusal::GrantInvalid
     );
 }
 
-#[test]
-fn reconciliation_ends_tokens_the_current_registration_would_not_mint() {
-    let (_temp, store) = fixture();
-    let alice = connect(&store, "alice");
-    let bob = connect(&store, "bob");
+#[tokio::test]
+async fn reconciliation_ends_tokens_the_current_registration_would_not_mint() {
+    let store = fixture().await;
+    let alice = connect(&store, "alice").await;
+    let bob = connect(&store, "bob").await;
     let alice_refresh = alice.refresh_token.clone().unwrap();
-    let reconcile = |registration: Option<ApplicationRegistration>| {
+    let reconcile = async |registration: Option<ApplicationRegistration>| {
         store
             .reconcile_application_tokens(&registered(registration), &|_| false)
+            .await
             .unwrap()
     };
     let ended = |reason, revoked_tokens| {
@@ -1591,44 +1986,47 @@ fn reconciliation_ends_tokens_the_current_registration_would_not_mint() {
     };
     // Nothing changes while the registration still mints the same tokens,
     // whatever the order of its lists.
-    assert_eq!(reconcile(Some(registration(false))), vec![]);
+    assert_eq!(reconcile(Some(registration(false))).await, vec![]);
     let mut wider = registration(false);
     wider.terms.as_mut().unwrap().access_token_ttl_seconds = 60;
-    assert_eq!(reconcile(Some(wider)), vec![]);
-    assert!(resolves(&store, &alice.token).is_ok());
+    assert_eq!(reconcile(Some(wider)).await, vec![]);
+    assert!(resolves(&store, &alice.token).await.is_ok());
 
     // Read-only for everyone: write-capable tokens end, and tokens that were
     // already read-only, here by an administrator's setting, stay.
-    let narrowed = set_settings(&store, &bob.access, None, Some(true));
+    let narrowed = set_settings(&store, &bob.access, None, Some(true)).await;
     let bob_read_only = refresh(
         &store,
         Some(&registration(false)),
         bob.refresh_token.as_deref().unwrap(),
     )
+    .await
     .unwrap();
     assert!(bob_read_only.read_only && narrowed.read_only);
     assert_eq!(
-        reconcile(Some(registration(true))),
+        reconcile(Some(registration(true))).await,
         ended(
             ApplicationTokenReconciliationReason::RegistrationNarrowed,
             1
         )
     );
     assert!(matches!(
-        resolves(&store, &alice.token),
+        resolves(&store, &alice.token).await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
-    assert!(resolves(&store, &bob_read_only.token).is_ok());
+    assert!(resolves(&store, &bob_read_only.token).await.is_ok());
     assert_eq!(
-        reconcile(Some(registration(true))),
+        reconcile(Some(registration(true))).await,
         vec![],
         "it is idempotent"
     );
     // The refresh token is unaffected: the next request mints under the new level.
-    let alice_read_only = refresh(&store, Some(&registration(true)), &alice_refresh).unwrap();
+    let alice_read_only = refresh(&store, Some(&registration(true)), &alice_refresh)
+        .await
+        .unwrap();
     assert!(alice_read_only.read_only);
     // Widening again ends nothing.
-    assert_eq!(reconcile(Some(registration(false))), vec![]);
+    assert_eq!(reconcile(Some(registration(false))).await, vec![]);
 
     // Changed contexts or services end every token minted with the old ones.
     for change in [
@@ -1640,84 +2038,119 @@ fn reconciliation_ends_tokens_the_current_registration_would_not_mint() {
             terms.allowed_services = Some(vec!["jira".into(), "gitlab".into()])
         },
     ] {
-        let token = refresh(&store, Some(&registration(false)), &alice_refresh).unwrap();
+        let token = refresh(&store, Some(&registration(false)), &alice_refresh)
+            .await
+            .unwrap();
         let mut changed = registration(false);
         change(changed.terms.as_mut().unwrap());
-        let report = reconcile(Some(changed));
+        let report = reconcile(Some(changed)).await;
         assert_eq!(report.len(), 1);
         assert_eq!(
             report[0].reason,
             ApplicationTokenReconciliationReason::RegistrationNarrowed
         );
-        assert!(resolves(&store, &token.token).is_err());
+        assert!(resolves(&store, &token.token).await.is_err());
     }
 
     // Level none, then a removed registration: every live token ends.
-    let first = refresh(&store, Some(&registration(false)), &alice_refresh).unwrap();
-    let second = refresh(&store, Some(&registration(false)), &alice_refresh).unwrap();
+    let first = refresh(&store, Some(&registration(false)), &alice_refresh)
+        .await
+        .unwrap();
+    let second = refresh(&store, Some(&registration(false)), &alice_refresh)
+        .await
+        .unwrap();
     assert_eq!(
         reconcile(Some(ApplicationRegistration {
             terms: None,
             ..registration(false)
-        })),
+        }))
+        .await,
         ended(ApplicationTokenReconciliationReason::ConnectingDisabled, 2)
     );
-    assert!(resolves(&store, &first.token).is_err() && resolves(&store, &second.token).is_err());
-    let third = refresh(&store, Some(&registration(false)), &alice_refresh).unwrap();
+    assert!(
+        resolves(&store, &first.token).await.is_err()
+            && resolves(&store, &second.token).await.is_err()
+    );
+    let third = refresh(&store, Some(&registration(false)), &alice_refresh)
+        .await
+        .unwrap();
     assert_eq!(
-        reconcile(None),
+        reconcile(None).await,
         ended(ApplicationTokenReconciliationReason::RegistrationRemoved, 1)
     );
-    assert!(resolves(&store, &third.token).is_err());
+    assert!(resolves(&store, &third.token).await.is_err());
     // Ordinary tokens and the access rows are untouched, and registering the
     // application again makes the same refresh token work.
-    assert_eq!(store.list_application_access("alice").unwrap().len(), 1);
-    assert!(refresh(&store, Some(&registration(false)), &alice_refresh).is_ok());
+    assert_eq!(
+        store.list_application_access("alice").await.unwrap().len(),
+        1
+    );
+    assert!(
+        refresh(&store, Some(&registration(false)), &alice_refresh)
+            .await
+            .is_ok()
+    );
 }
 
-#[test]
-fn pending_requests_are_bounded() {
-    let (_temp, store) = fixture();
-    request(&store);
+#[tokio::test]
+async fn pending_requests_are_bounded() {
+    let store = fixture().await;
+    request(&store).await;
     {
-        let conn = store.connection.lock().unwrap();
-        for index in 1..APPLICATION_AUTHORIZATION_MAX_PENDING {
-            let mut hash = [0_u8; 32];
-            hash[..8].copy_from_slice(&index.to_be_bytes());
-            conn.execute(
+        let conn = store.pg_client().await;
+        // One extra expired request exercises committed housekeeping on a
+        // capacity refusal. The remaining unexpired requests fill the cap.
+        let additional = APPLICATION_AUTHORIZATION_MAX_PENDING;
+        let inserted = conn
+            .execute(
                 "INSERT INTO application_authorization_requests
                  (request_hash, application_id, client_id, client_type, encrypted_payload,
                   encryption_nonce, created_at, expires_at)
-                 VALUES (?1, ?2, ?2, 'confidential', x'00', x'000000000000000000000000',
-                  '2000-01-01T00:00:00Z', '2999-01-01T00:00:00Z')",
-                params![hash.as_slice(), APP],
+             SELECT sha256(convert_to(i::text,'UTF8')), $1, $1, 'confidential',
+                    decode(repeat('00', 16), 'hex'), decode(repeat('00', 12), 'hex'),
+                    '2000-01-01T00:00:00Z',
+                    CASE WHEN i = 1 THEN '2000-01-01T00:00:01Z' ELSE '2999-01-01T00:00:00Z' END
+             FROM generate_series(1, $2::bigint) AS n(i)",
+                &[&APP, &i64::try_from(additional).unwrap()],
             )
+            .await
             .unwrap();
-        }
+        assert_eq!(inserted, additional);
     }
     assert!(matches!(
-        store.create_application_authorization_request(
-            &hasher(),
-            &registration(false),
-            &parameters()
-        ),
+        store
+            .create_application_authorization_request(
+                &hasher(),
+                &registration(false),
+                &parameters()
+            )
+            .await,
         Err(ManagedStoreError::ApplicationAuthorizationCapacity)
     ));
+    let tx = store.begin(Class::Snapshot).await.unwrap();
+    assert_eq!(
+        count_table(&tx, "application_authorization_requests")
+            .await
+            .unwrap(),
+        APPLICATION_AUTHORIZATION_MAX_PENDING
+    );
+    tx.commit().await.unwrap();
     // Expired requests make room.
     sql(
         &store,
         "UPDATE application_authorization_requests SET created_at = '2000-01-01T00:00:00Z',
-         expires_at = '2000-01-01T00:10:00Z' WHERE encrypted_payload = x'00'",
-    );
-    request(&store);
+         expires_at = '2000-01-01T00:10:00Z' WHERE encrypted_payload = decode(repeat('00', 16), 'hex')",
+    ).await;
+    request(&store).await;
 }
 
-#[test]
-fn secrets_stay_out_of_debug_output_and_the_database() {
-    let (temp, store) = fixture();
-    let request_id = request(&store);
+#[tokio::test]
+async fn secrets_stay_out_of_debug_output_and_the_database() {
+    let store = fixture().await;
+    let request_id = request(&store).await;
     let pending = store
         .application_authorization_request(&hasher(), &request_id)
+        .await
         .unwrap();
     let decision = store
         .decide_application_authorization(
@@ -1727,9 +2160,12 @@ fn secrets_stay_out_of_debug_output_and_the_database() {
             &registered(Some(registration(false))),
             true,
         )
+        .await
         .unwrap();
     let code = decision.code.clone().unwrap();
-    let minted = mint(&store, Some(&registration(false)), code_grant(&code)).unwrap();
+    let minted = mint(&store, Some(&registration(false)), code_grant(&code))
+        .await
+        .unwrap();
     let refresh_token = minted.refresh_token.clone().unwrap();
     let debug = format!(
         "{pending:?} {decision:?} {minted:?} {:?}",
@@ -1743,130 +2179,88 @@ fn secrets_stay_out_of_debug_output_and_the_database() {
         "client-state",
         &parameters().code_challenge,
     ] {
-        assert!(!debug.contains(secret), "{debug}");
+        assert!(!debug.contains(secret), "secret in Debug output");
     }
-    drop(store);
-    let mut stored = fs::read(temp.path().join("store.sqlite")).unwrap();
-    if let Ok(bytes) = fs::read(temp.path().join("store.sqlite-wal")) {
-        stored.extend(bytes);
-    }
-    let contains = |needle: &str| stored.windows(needle.len()).any(|w| w == needle.as_bytes());
-    for secret in [
+    let secrets = [
         request_id.as_str(),
         code.as_str(),
         refresh_token.as_str(),
         minted.token.as_str(),
         "client-state",
-    ] {
-        assert!(!contains(secret), "a raw secret reached the database");
-    }
-}
-
-#[test]
-fn migration_037_adds_application_access_and_preserves_existing_tokens() {
-    let temp = temp();
-    let path = temp.path().join("store.sqlite");
-    let old = store_at(&path, Some(MANAGED_STORE_MICROSOFT_ENROLLMENTS_VERSION));
-    historical_user(&old, "alice");
-    // The historical schema has no resource rows. Supply its empty catalog
-    // explicitly so this fixture does not invoke the current resource reader.
-    let issued = old
-        .issue_broker_token_with_catalog(
-            &hasher(),
-            BrokerTokenIssueRequest {
-                principal_id: "alice".into(),
-                name: "existing".into(),
-                token_class: BrokerTokenClass::AgentInvoke,
-                scopes: json!({"readOnly": true, "allowedExecutionContexts": ["default"]}),
-                expires_at: None,
-                created_by: "admin".into(),
-            },
-            Some(&ManagedResourceCatalog::default()),
+        VERIFIER,
+    ];
+    let forbidden = regex::bytes::Regex::new(
+        &secrets
+            .iter()
+            .map(|s| regex::escape(s))
+            .collect::<Vec<_>>()
+            .join("|"),
+    )
+    .unwrap();
+    let client = store.pg_client().await;
+    let db = client
+        .query_one(
+            "SELECT oid::bigint FROM pg_database WHERE datname = current_database()",
+            &[],
         )
-        .unwrap();
-    drop(old);
-    // Exercise this migration's own structural contract even after later
-    // migrations change shared tables such as the resource selector catalog.
-    let store = store_at(&path, Some(MANAGED_STORE_APPLICATION_ACCESS_VERSION));
-    assert_eq!(
-        store.schema_version,
-        MANAGED_STORE_APPLICATION_ACCESS_VERSION
-    );
-    let kept = store.broker_token(&issued.record.token_id).unwrap();
-    assert_eq!(kept, issued.record);
-    assert_eq!(
-        store
-            .list_self_agent_tokens("alice", true, true)
-            .unwrap()
-            .len(),
-        1
-    );
-    // Keep the original token for a resolution check after the full upgrade.
-    sql(&store, "BEGIN");
-    // Seed this historical schema directly: current mint/retention operations
-    // also require the application-key table introduced by later migrations.
-    sql(
-        &store,
-        "INSERT INTO application_access
-        (access_id, principal_id, application_id, enabled, read_only, version,
-         created_at, connected_at, updated_at, updated_by)
-        VALUES ('00000000-0000-4000-8000-000000000002', 'alice', 'example-runner', 1, 0, 1,
-         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'admin');
-        UPDATE broker_tokens SET application_access_id = '00000000-0000-4000-8000-000000000002';
-        INSERT INTO application_authorization_codes
-        (code_hash, access_id, application_id, redirect_uri, code_challenge, created_at, expires_at)
-        VALUES ('code-hash', '00000000-0000-4000-8000-000000000002', 'example-runner',
-         'https://runner.example.test/callback', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-         '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z');",
-    );
-    {
-        let conn = store.connection.lock().unwrap();
-        validate_structure(&conn).unwrap();
-        // Only humans hold application access.
-        principal_insert_robot(&conn);
-        assert!(
-            conn.execute(
-                "INSERT INTO application_access (access_id, principal_id, application_id, enabled,
-                 read_only, version, created_at, connected_at, updated_at, updated_by)
-                 VALUES ('00000000-0000-4000-8000-000000000001', 'robot', 'example-runner', 1, 0, 1,
-                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'admin')",
-                [],
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute("UPDATE application_access SET application_id = 'other'", [])
-                .is_err()
-        );
-    }
-    // Deleting the person removes the access, its codes and its tokens.
-    sql(
-        &store,
-        "DELETE FROM principals WHERE principal_id = 'alice'",
-    );
-    let conn = store.connection.lock().unwrap();
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    // Check current rows too. Recently committed heap pages can still be dirty.
     for table in [
-        "application_access",
+        "application_authorization_requests",
         "application_authorization_codes",
+        "application_access",
+        "application_grants",
         "broker_tokens",
     ] {
-        assert_eq!(count_table(&conn, table).unwrap(), 0, "{table}");
+        for row in client
+            .query(
+                &format!("SELECT row_to_json(r)::text FROM main.{table} r"),
+                &[],
+            )
+            .await
+            .unwrap()
+        {
+            assert!(!forbidden.is_match(row.get::<_, &str>(0).as_bytes()));
+        }
     }
-    validate_structure(&conn).unwrap();
-    conn.execute_batch("ROLLBACK").unwrap();
-    drop(conn);
-    drop(store);
-    // Resolution reads membership columns that were added after this migration.
-    assert!(resolves(&store_at(&path, None), &issued.token).is_ok());
-}
-
-fn principal_insert_robot(conn: &Connection) {
-    conn.execute(
-        "INSERT INTO principals (principal_id, kind, status, created_at, updated_at, created_by,
-         role, self_service_enabled, agent_token_issuance)
-         VALUES ('robot', 'service_account', 'active', '2026-01-01T00:00:00Z',
-         '2026-01-01T00:00:00Z', 'admin', 'user', 0, 'disabled')",
-        [],
-    )
+    let root = store.fixture().data_directory();
+    let overlap = secrets.iter().map(|s| s.len()).max().unwrap() - 1;
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        // Inspect the private database's files and WAL for consumed values as
+        // well as live ones. Include secrets spanning a read boundary.
+        let marker = regex::bytes::Regex::new(APP).unwrap();
+        let mut seen_marker = false;
+        let mut buffer = vec![0; 65536 + overlap];
+        for dir in [root.join("base").join(db.to_string()), root.join("pg_wal")] {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if !entry.file_type().unwrap().is_file() {
+                    continue;
+                }
+                let mut file = std::fs::File::open(entry.path()).unwrap();
+                let mut offset = 0;
+                loop {
+                    let size = file.read(&mut buffer[offset..]).unwrap();
+                    if size == 0 {
+                        break;
+                    }
+                    let end = offset + size;
+                    let bytes = &buffer[..end];
+                    assert!(
+                        !forbidden.is_match(bytes),
+                        "a raw secret reached the database"
+                    );
+                    seen_marker |= marker.is_match(bytes);
+                    offset = overlap.min(end);
+                    buffer.copy_within(end - offset..end, 0);
+                }
+            }
+        }
+        assert!(seen_marker, "application rows must be visible to the scan");
+    })
+    .await
     .unwrap();
 }

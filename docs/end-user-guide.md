@@ -674,7 +674,9 @@ agent-access --config ~/.config/agent-access/setup.toml audit events list \
 agent-access --config ~/.config/agent-access/setup.toml audit requests inspect "<broker-request-id>"
 ```
 
-JSONL audit is not queryable through the portal/CLI. When asking for support,
+After a handoff, the current host can show a different set of records.
+Your operator can check the previous host's audit history. JSONL audit is
+not queryable through the portal or CLI. When asking for support,
 include the reason code, `agentRequestId`, `brokerRequestId`, service/action, and
 time. Keep tokens, cookies, upstream credentials, and private payloads out of the
 report.

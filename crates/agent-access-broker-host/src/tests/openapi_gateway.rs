@@ -205,7 +205,7 @@ async fn openapi_gateway_parameter_body_identity_and_read_only_denials_never_dis
             .status(),
         StatusCode::BAD_REQUEST
     );
-    let read_only = fixture.issue_agent(true);
+    let read_only = fixture.issue_agent(true).await;
     let response = fixture
         .gateway_as(&read_only, Method::POST, "/items/alpha", "read-only-write")
         .header(CONTENT_TYPE, "application/json")

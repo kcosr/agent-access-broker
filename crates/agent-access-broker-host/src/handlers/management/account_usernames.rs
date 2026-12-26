@@ -125,8 +125,8 @@ pub(crate) async fn admin_get(
         return *response;
     }
     let target = Some(json!({"principal": principal}));
-    match management_store_call(&context, move |store| {
-        store.principal_account_username(&principal)
+    match management_store_call(&context, move |store| async move {
+        store.principal_account_username(&principal).await
     })
     .await
     {
@@ -153,7 +153,11 @@ pub(crate) async fn admin_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    match management_store_call(&context, |store| store.list_principal_account_usernames()).await {
+    match management_store_call(&context, |store| async move {
+        store.list_principal_account_usernames().await
+    })
+    .await
+    {
         Ok(names) => {
             management_success_response(
                 &context,
@@ -206,9 +210,10 @@ pub(crate) async fn admin_set(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
         let change = store
-            .set_account_username_setting(&principal, &setting, &actor)?
+            .set_account_username_setting(&principal, &setting, &actor)
+            .await?
             .map_err(refused)?;
         let completion = change.audit_details();
         let outcome = change.outcome();
@@ -259,9 +264,10 @@ pub(crate) async fn admin_confirm(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
         let change = store
-            .confirm_account_username(&principal, &account_username, &actor)?
+            .confirm_account_username(&principal, &account_username, &actor)
+            .await?
             .map_err(refused)?;
         let completion = change.audit_details();
         Ok((json!(change.view), completion))
@@ -297,15 +303,22 @@ pub(crate) fn fill_missing_after_publication(
     {
         return;
     }
-    let lease = state.application_owners.register();
+    let Ok(Some(permit)) = snapshot.runtime.admit_managed() else {
+        return;
+    };
+    let Some(lease) = state.application_owners.try_register() else {
+        return;
+    };
     let state = state.clone();
     tokio::spawn(
-        async move {
-            let _lease = lease;
-            fill_missing(&state, snapshot, trigger).await;
-        }
-        .in_current_span()
-        .with_current_subscriber(),
+        permit.scope(
+            async move {
+                let _lease = lease;
+                fill_missing(&state, snapshot, trigger).await;
+            }
+            .in_current_span()
+            .with_current_subscriber(),
+        ),
     );
 }
 
@@ -341,13 +354,14 @@ async fn fill_missing(
         let batch = {
             let (after, actor) = (after.clone(), actor.clone());
             state
-                .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+                .token_store_call_from_snapshot(snapshot.clone(), move |runtime| async move {
                     runtime
                         .managed_store()
                         .ok_or_else(|| {
                             ManagedStoreError::Unavailable("managed store is unavailable".into())
                         })?
                         .fill_missing_account_usernames(after.as_deref(), batch_size, &actor)
+                        .await
                 })
                 .await
         };

@@ -497,6 +497,7 @@ impl CloudbeesCiProvider {
                         "CloudBees CI artifact request failed",
                     )
                 }
+                UpstreamError::Authorization(failure) => *failure,
                 UpstreamError::NotAllowed | UpstreamError::Redirect => protocol_error(),
                 other => ProviderError::error(
                     other.reason_code(),
@@ -1251,6 +1252,10 @@ fn upstream_not_found(message: &'static str) -> ProviderError {
 /// and any other failure may have reached the controller.
 fn send_failure(error: UpstreamError, mutation: Option<&Value>) -> ProviderError {
     match (error, mutation) {
+        (UpstreamError::Authorization(failure), Some(_)) => {
+            failure.with_mutation_receipt(MutationReceipt::not_applied())
+        }
+        (UpstreamError::Authorization(failure), None) => *failure,
         (UpstreamError::NotAllowed, _) => escaped_base(),
         (UpstreamError::Timeout | UpstreamError::Transport(_), Some(locators)) => {
             trigger_unverified(locators)
@@ -1334,7 +1339,7 @@ pub struct CloudbeesCiProviderConfig {
     pub allowed_upstream_hosts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudbeesCiControllerConfig {
     pub base_url: String,
@@ -1367,6 +1372,22 @@ pub static CLOUDBEES_CI_BACKEND: BackendRegistration = BackendRegistration::new(
 ]);
 
 impl BackendConfig for CloudbeesCiProviderConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            listing,
+            max_log_scan_bytes,
+            controllers,
+            egress_proxy: _,
+            allowed_upstream_hosts,
+        } = self;
+        serde_json::json!({
+            "listing": listing,
+            "max_log_scan_bytes": max_log_scan_bytes,
+            "controllers": controllers,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         "cloudbees_ci"
     }
@@ -3207,6 +3228,35 @@ mod tests {
             .unwrap_err();
         assert_trigger_unverified(&error);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn managed_transfer_refusal_keeps_host_origin_and_marks_only_a_write_unsent() {
+        use agent_access_provider::host::{HostPort, port_failure};
+
+        let refusal = port_failure(
+            HostPort::ManagedTransfer,
+            ProviderError::error(
+                ReasonCode::ManagedStoreUnavailable,
+                "outbound request owner unavailable",
+            ),
+        );
+        let denied = || UpstreamError::Authorization(Box::new(refusal.clone()));
+        let read = send_failure(denied(), None);
+        assert_eq!(
+            read.reason_code().host_port(),
+            Some(HostPort::ManagedTransfer)
+        );
+        assert_eq!(read, refusal);
+        let write = send_failure(denied(), Some(&json!({})));
+        assert_eq!(
+            write.reason_code().host_port(),
+            Some(HostPort::ManagedTransfer)
+        );
+        assert_eq!(
+            write,
+            refusal.with_mutation_receipt(MutationReceipt::not_applied())
+        );
     }
 
     #[tokio::test]

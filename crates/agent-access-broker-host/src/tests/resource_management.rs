@@ -705,14 +705,8 @@ async fn resource_attribute_fixture(fail_audit: bool) -> ResourceAttributeFixtur
         resource_groups: vec![],
         grants: vec![],
     };
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: temp_path("resource-attribute-store.sqlite")
-            .display()
-            .to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key.display()),
         ..Default::default()
@@ -752,6 +746,7 @@ async fn resource_attribute_fixture(fail_audit: bool) -> ResourceAttributeFixtur
                 actor: "admin".into(),
             },
         )
+        .await
         .unwrap();
     store
         .create_principal(
@@ -768,8 +763,9 @@ async fn resource_attribute_fixture(fail_audit: bool) -> ResourceAttributeFixtur
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    let issue = |principal: &str, class| {
+    let issue = async |principal: &str, class| {
         store
             .issue_broker_token(
                 runtime.broker_token_hasher().unwrap(),
@@ -782,11 +778,12 @@ async fn resource_attribute_fixture(fail_audit: bool) -> ResourceAttributeFixtur
                     created_by: "admin".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let admin_token = issue("admin", agent_access_core::BrokerTokenClass::Admin);
-    let user_token = issue("alice", agent_access_core::BrokerTokenClass::UserManage);
+    let admin_token = issue("admin", agent_access_core::BrokerTokenClass::Admin).await;
+    let user_token = issue("alice", agent_access_core::BrokerTokenClass::UserManage).await;
     // Startup setup stays local and does not exercise the webhook.
     runtime
         .create_managed_resource(agent_access_core::CreateResourceRequest {
@@ -805,6 +802,7 @@ async fn resource_attribute_fixture(fail_audit: bool) -> ResourceAttributeFixtur
             )])),
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     if fail_audit {
         // Startup refuses an unwritable audit store, so audit writes start
@@ -922,7 +920,7 @@ async fn resource_attribute_admin_reveal_replace_and_redacted_reads() {
                 .contains(WEBHOOK_SECRET)
         );
     }
-    assert_eq!(fixture.store.resource("release").unwrap().version, 2);
+    assert_eq!(fixture.store.resource("release").await.unwrap().version, 2);
     let audit = std::fs::read_to_string(&fixture.audit_path).unwrap();
     assert!(audit.contains("admin.policy.resources.attribute.reveal"));
     assert!(audit.contains("\"phase\":\"preflight\""));
@@ -1026,9 +1024,15 @@ async fn resource_attribute_browser_reveal_requires_csrf_and_audit_before_decryp
     }
     let fixture = resource_attribute_fixture(true).await;
     // If decryption were reached, this would return a ciphertext error instead.
-    rusqlite::Connection::open(fixture.store.path())
-        .unwrap()
-        .execute("UPDATE resource_secret_material SET nonce=zeroblob(12)", [])
+    fixture
+        .store
+        .pg_client()
+        .await
+        .execute(
+            "UPDATE resource_secret_material SET nonce=decode(repeat('00', 12), 'hex')",
+            &[],
+        )
+        .await
         .unwrap();
     let response = catalog_request(
         &fixture.app,
@@ -1460,20 +1464,21 @@ async fn resource_catalog_preflight_is_required_but_completion_failure_preserves
         if failing_phase == "preflight" {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response["reasonCode"], "audit_unavailable");
-            assert!(store.resource("new-repo").is_err());
-            assert_eq!(store.policy_revision().unwrap().generation, 0);
+            assert!(store.resource("new-repo").await.is_err());
+            assert_eq!(store.policy_revision().await.unwrap().generation, 0);
         } else {
             assert_eq!(status, StatusCode::OK, "{response}");
             assert_eq!(
                 store
                     .resource("new-repo")
+                    .await
                     .unwrap()
                     .definition
                     .display_name
                     .as_deref(),
                 Some("New repository")
             );
-            assert_eq!(store.policy_revision().unwrap().generation, 1);
+            assert_eq!(store.policy_revision().await.unwrap().generation, 1);
             let events = catalog_management_events(&fixture.audit_path, "audit-phase-failure");
             assert_eq!(events.len(), 1);
             assert_eq!(
@@ -1517,15 +1522,15 @@ async fn resource_catalog_mutation_owner_completes_audit_after_waiter_cancellati
         .await
         .unwrap();
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let waiter = tokio::spawn(committed_catalog_mutation(
         fixture.state.clone(),
         context,
         operation,
         None,
-        move |runtime| {
-            let result =
-                runtime.create_managed_resource(agent_access_core::CreateResourceRequest {
+        move |runtime| async move {
+            let result = runtime
+                .create_managed_resource(agent_access_core::CreateResourceRequest {
                     id: Some("cancelled-repo".into()),
                     browser_url: None,
                     display_name: Some("Committed after cancellation".into()),
@@ -1537,9 +1542,13 @@ async fn resource_catalog_mutation_owner_completes_audit_after_waiter_cancellati
                     enabled: true,
                     attributes: agent_access_provider::ResourceAttributes::default(),
                     created_by: "admin".into(),
-                })?;
+                })
+                .await?;
             committed_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
             Ok(result)
         },
     ));
@@ -1572,6 +1581,7 @@ async fn resource_catalog_mutation_owner_completes_audit_after_waiter_cancellati
             .managed_store()
             .unwrap()
             .resource("cancelled-repo")
+            .await
             .is_ok()
     );
 }
@@ -1755,19 +1765,17 @@ async fn legacy_content_rows_are_rejected_on_reload_and_startup_even_disabled_an
     let runtime = fixture._broker.runtime();
     let config = runtime.config().clone();
     let store = runtime.managed_store().unwrap();
-    let connection = rusqlite::Connection::open(store.path()).unwrap();
+    let connection = store.pg_client().await;
     let legacy = "https://dormant.example.test/wiki/spaces/ENG/pages/123";
-    connection.execute(
-        "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ('legacy-content','confluence_content','exact',?1,NULL,'[\"default\"]',0,1,'2026-01-01','test','2026-01-01','test')",
-        [legacy],
-    ).unwrap();
+    connection.execute("INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ('legacy-content','confluence_content','exact',$1,NULL,'[\"default\"]',0,1,'2026-01-01','test','2026-01-01','test')", &[&legacy]).await.unwrap();
     let generation = fixture._broker.state().current().generation;
     for enabled in [false, true] {
         connection
             .execute(
-                "UPDATE resources SET enabled = ?1 WHERE resource_id = 'legacy-content'",
-                [enabled],
+                "UPDATE resources SET enabled = $1 WHERE resource_id = 'legacy-content'",
+                &[&i64::from(enabled)],
             )
+            .await
             .unwrap();
         let outcome = fixture._broker.running().reload().await.unwrap();
         assert!(!outcome.is_success(), "{outcome:?}");
@@ -1778,19 +1786,21 @@ async fn legacy_content_rows_are_rejected_on_reload_and_startup_even_disabled_an
         );
         assert_eq!(fixture._broker.state().current().generation, generation);
         let value: String = connection
-            .query_row(
+            .query_one(
                 "SELECT selector_value FROM resources WHERE resource_id = 'legacy-content'",
-                [],
-                |row| row.get(0),
+                &[],
             )
-            .unwrap();
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(value, legacy, "rejected interim rows must not be rewritten");
     }
     connection
         .execute(
             "UPDATE resources SET enabled = 0 WHERE resource_id = 'legacy-content'",
-            [],
+            &[],
         )
+        .await
         .unwrap();
     drop((runtime, connection));
     let ManagedPolicyAdminFixture {

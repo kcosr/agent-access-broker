@@ -192,8 +192,10 @@ mod tests {
         }
     }
 
-    fn runtime() -> BrokerRuntime {
-        let mut runtime = BrokerRuntime::new(crate::runtime::tests::base_fake_config()).unwrap();
+    async fn runtime() -> BrokerRuntime {
+        let mut runtime = BrokerRuntime::new(crate::runtime::tests::base_fake_config())
+            .await
+            .unwrap();
         let mut config = (*runtime.config).clone();
         config.providers = crate::ProvidersConfig::new(Arc::new(
             Arc::try_unwrap(crate::tests::test_backend_registry())
@@ -246,9 +248,9 @@ mod tests {
         runtime
     }
 
-    #[test]
-    fn document_preparation_is_source_and_operator_gated_and_redacts_context_bytes() {
-        let mut runtime = runtime();
+    #[tokio::test]
+    async fn document_preparation_is_source_and_operator_gated_and_redacts_context_bytes() {
+        let mut runtime = runtime().await;
         let bytes = b"{ \"private-document-content\": true }\n".to_vec();
         let prepared = runtime
             .prepare_imported_document_upload("inventory", None, bytes.clone())
@@ -275,7 +277,7 @@ mod tests {
                 .prepare_imported_document_upload("inventory", None, bytes.clone())
                 .is_err()
         );
-        let mut runtime = self::runtime();
+        let mut runtime = self::runtime().await;
         Arc::make_mut(&mut runtime.config)
             .imports
             .allowed_endpoints
@@ -287,9 +289,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn document_receipt_must_match_prepared_provider_publication() {
-        let runtime = runtime();
+    #[tokio::test]
+    async fn document_receipt_must_match_prepared_provider_publication() {
+        let runtime = runtime().await;
         let source = runtime
             .prepare_imported_document_upload("inventory", Some("api.json".into()), b"{}".to_vec())
             .unwrap();
@@ -297,6 +299,7 @@ mod tests {
         candidate.document = Some(source.metadata().clone());
         let providers = runtime
             .prepare_imported_service_change(&candidate, None)
+            .await
             .unwrap();
         let mut mismatched = candidate.clone();
         mismatched.document = None;
@@ -313,6 +316,7 @@ mod tests {
         );
         let providers = runtime
             .prepare_imported_service_change(&candidate, None)
+            .await
             .unwrap();
         let published = runtime
             .with_imported_catalog(

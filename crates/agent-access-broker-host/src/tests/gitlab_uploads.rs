@@ -183,13 +183,8 @@ async fn project_upload_token_repository_denial_precedes_upload_and_file_validat
         }],
         groups: vec![],
     };
-    let store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: temp.path().join("store.sqlite").display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key.display()),
         ..Default::default()
@@ -241,12 +236,7 @@ async fn project_upload_token_repository_denial_precedes_upload_and_file_validat
         credential_mode: "service".to_string(),
         priority: None,
     }];
-    let store = agent_access_core::ManagedStore::open(
-        &store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -262,6 +252,7 @@ async fn project_upload_token_repository_denial_precedes_upload_and_file_validat
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
@@ -271,14 +262,14 @@ async fn project_upload_token_repository_denial_precedes_upload_and_file_validat
         scopes: json!({"allowedServices": ["gitlab"], "readOnly": false, "allowedExecutionContexts": ["default"],
             "serviceRestrictions": {"gitlab": {"actions": ["project.upload"], "resources":{"resourceIds":["repository-other-project"],"resourceGroupIds":[]}}}}),
         expires_at: None, created_by: "test".to_string(),
-    }, Some(&agent_access_core::ManagedResourceCatalog { attribute_bindings: Vec::new(), resource_fences: Default::default(), resources: config.policy.resources.clone(), resource_groups: config.policy.resource_groups.clone() })).unwrap();
+    }, Some(&agent_access_core::ManagedResourceCatalog { attribute_bindings: Vec::new(), resource_fences: Default::default(), resources: config.policy.resources.clone(), resource_groups: config.policy.resource_groups.clone() })).await.unwrap();
     let allowed = store.issue_broker_token_with_catalog(&hasher, agent_access_core::BrokerTokenIssueRequest {
         principal_id: "upload-user".to_string(), name: "allowed upload".to_string(),
         token_class: agent_access_core::BrokerTokenClass::AgentInvoke,
         scopes: json!({"allowedServices": ["gitlab"], "readOnly": false, "allowedExecutionContexts": ["default"],
             "serviceRestrictions": {"gitlab": {"actions": ["project.upload"], "resources":{"resourceIds":["repository-sip-service"],"resourceGroupIds":[]}}}}),
         expires_at: None, created_by: "test".to_string(),
-    }, Some(&agent_access_core::ManagedResourceCatalog { attribute_bindings: Vec::new(), resource_fences: Default::default(), resources: config.policy.resources.clone(), resource_groups: config.policy.resource_groups.clone() })).unwrap();
+    }, Some(&agent_access_core::ManagedResourceCatalog { attribute_bindings: Vec::new(), resource_fences: Default::default(), resources: config.policy.resources.clone(), resource_groups: config.policy.resource_groups.clone() })).await.unwrap();
     drop(store);
     let broker = TestBroker::start_config(&config).await;
     let app = broker.app();
