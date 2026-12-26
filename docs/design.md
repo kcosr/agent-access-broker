@@ -1582,8 +1582,10 @@ identity headers and cookies. Blocking account-database lookups run off async
 workers under a small concurrency cap. UID 0, the Broker’s own UID and configured
 refused accounts cannot use it. A UID-to-name-to-UID round trip must agree before
 an exact stored username can select a human. Account standing is checked before
-reading the existing encrypted token; no token is created or replaced. Every
-outcome is audited without the token, and audit success precedes delivery.
+reading the existing encrypted token. No token is created or replaced. A
+configured audit destination is required for release. The Broker submits
+admitted outcomes without token material. An authorized release proceeds
+even if delivery fails.
 `agent-access identity-token` provides the bounded local credential-helper
 interface, with credential-only stdout and plain failure messages on stderr.
 

@@ -1549,10 +1549,10 @@ records.
   it; SQLite is never allowed to create it. Every connection opens it without
   following symlinks, so a symlinked `audit.path` is rejected.
 - The database and its `-wal`/`-shm` sidecars must stay `0600`, owned by the
-  broker process user, with a single hard link. The writer's health probe
-  checks this before every supervised invocation and on readiness. Drift fails
-  readiness; the next recovery attempt restores owner-only modes, while wrong
-  ownership or extra hard links need operator repair.
+  broker process user, with a single hard link. The writer checks the files
+  before appending a batch. Drift can interrupt delivery without affecting
+  readiness. Recovery attempts restore owner-only modes. Wrong ownership
+  or extra hard links need operator repair.
 - Opening, reload admission, and recovery check and restore these modes by path
   and never open the database or a sidecar. On Unix, closing any descriptor for
   them would release the SQLite locks of the open writer and reader connections,

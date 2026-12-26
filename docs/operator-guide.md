@@ -1218,7 +1218,9 @@ Both backends run retention at most once an hour on the writer thread.
   file's last write, so records stay until their file has rotated and then aged
   past `retention_days`. Only names that rotation produces are deleted, never
   the `.agent-access.lock` file or other files sharing the prefix. Monitor
-  delivery failures and free space when pruning fails.
+  delivery failures and free space when pruning fails. After a crash, a file
+  can end in a partial line. The writer rotates that file before appending
+  a new record. Have the log shipper flag incomplete lines for review.
 - **SQLite** deletes rows older than `retention_days` in transactions of at most
   2,000 rows, then runs optional compaction: full-text index merges, incremental
   vacuum when more than 25% of pages are free, `PRAGMA optimize`, and a passive
