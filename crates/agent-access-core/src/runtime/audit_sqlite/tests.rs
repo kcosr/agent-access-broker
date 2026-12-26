@@ -2233,7 +2233,8 @@ async fn timed_out_reveal_never_dispatches_behind_a_stalled_writer() {
 async fn refusal_flood_protects_privileged_and_completion_capacity() {
     let path = temp_path("flood.audit.sqlite");
     let sink = sink(&AuditConfig {
-        queue_capacity: 1,
+        // The probe used to park the writer holds one ordinary slot.
+        queue_capacity: 2,
         ..sqlite_config(&path)
     });
     let (release, probe) = park_writer(&sink);
@@ -2258,13 +2259,21 @@ async fn refusal_flood_protects_privileged_and_completion_capacity() {
     }
     sink.terminal().send(record_with("completion", 0));
     let writer = sink.writer.as_ref().unwrap();
-    assert_eq!(writer.delivery.status(true)["droppedRefusals"], 149);
+    assert_eq!(writer.delivery.status(true)["droppedRefusals"], 148);
     assert_eq!(writer.delivery.status(true)["droppedPrivileged"], 0);
-    assert_eq!(writer.delivery.status(true)["pending"], 5);
+    // Two refusals, one unverified attempt, two privileged and one completion.
+    assert_eq!(writer.delivery.status(true)["pending"], 6);
     drop(release);
     probe.await.unwrap().unwrap();
     shutdown(&sink).await;
     let db = reader(&path);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_events WHERE broker_request_id='unverified'"
+        ),
+        1
+    );
     assert_eq!(
         count(
             &db,
