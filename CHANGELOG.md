@@ -37,6 +37,7 @@ All notable changes to this project are documented in this file.
   at the next configuration revision. Replace readiness-based alerts with
   [delivery monitoring](docs/operator-guide.md#audit-operations) and review
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  ([#173](https://github.com/kcosr/agent-access-broker/pull/173))
 
 - **Review Jira `issue.view` access before upgrading.** Every view now returns
   nullable time totals that can include restricted worklogs. All views use
