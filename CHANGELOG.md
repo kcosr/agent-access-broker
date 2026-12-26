@@ -6,6 +6,18 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+### Added
+
+### Changed
+
+### Fixed
+
+### Removed
+
+## [0.3.0] - 2026-12-26
+
+### Breaking Changes
+
 - **Audit delivery is now deferred and best effort.** Ordinary operations can
   succeed without a stored record, including sign-in, credential issuance and
   local token release. Only the two administrative plaintext reveals require
@@ -1406,8 +1418,6 @@ All notable changes to this project are documented in this file.
   `target`. Gateway continuations and draft handles issued under such a value
   before the upgrade are refused once.
   ([#53](https://github.com/kcosr/agent-access-broker/pull/53))
-
-### Removed
 
 ## [0.2.0] - 2026-10-21
 
