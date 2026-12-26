@@ -2926,9 +2926,12 @@ with an event during batch preparation, writes and retries. In particular,
 a flood of refusals cannot consume completion, privileged or reveal capacity.
 Only broker code handling admitted actions or verified changes can submit
 privileged records. A submitted username or requested service name cannot
-select this class. Public sign-in and token attempts use ordinary capacity
-until verified. A refused exchange that revokes an existing grant still
-gets privileged capacity for that change. Reveal confirmations run separately,
+select this class. Personal attempts awaiting proof of ownership or a password,
+public sign-in and token attempts use ordinary capacity until verified.
+Scoped grant writes use the resolved service and the actor's write scope.
+An error that records a failed credential verification and a refused
+exchange that revokes an existing grant still
+get privileged capacity for those changes. Reveal confirmations run separately,
 with a maximum of 16 consecutive attempts when ordinary work is waiting.
 A SQLite retention failure remains visible in status and allows new inserts.
 `audit.queue_capacity` bounds ordinary work. `audit.terminal_queue_capacity`

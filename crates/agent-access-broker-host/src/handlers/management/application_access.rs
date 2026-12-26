@@ -289,7 +289,7 @@ pub(crate) async fn authorization_decide(
         return hasher_unavailable(&context, operation).await;
     };
     let target = Some(json!({"decision": decision}));
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    management_pending_audit_preflight(&context, operation, target.clone()).await;
     // The reload fence keeps these registrations current for the decision,
     // which the store checks the request's application and redirect URI
     // against before it approves or returns anything.
@@ -433,7 +433,7 @@ pub(crate) async fn remove_own(
     };
     let principal = context.identity.principal.clone();
     let target = Some(json!({"principal": principal, "accessId": access}));
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    management_pending_audit_preflight(&context, operation, target.clone()).await;
     committed_identity_mutation(state, context, operation, target, move |store| async move {
         // The person ends their consent. A row an administrator restricted
         // stays, disconnected, so removing it cannot lift the restriction.
@@ -682,7 +682,11 @@ async fn remove_grant(
         target["principal"] = json!(principal);
     }
     let target = Some(target);
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    if operation == APPLICATIONS_GRANTS_REMOVE {
+        management_pending_audit_preflight(&context, operation, target.clone()).await;
+    } else {
+        management_write_audit_preflight(&context, operation, target.clone()).await;
+    }
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| async move {
         let removed = store

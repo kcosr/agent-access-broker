@@ -1141,6 +1141,69 @@ async fn busy_and_slow_audit_queries_fail_as_documented_and_are_audited() {
 }
 
 #[tokio::test]
+async fn scoped_grant_refusals_leave_privileged_audit_capacity_for_authorized_writes() {
+    let fixture = audit_fixture(Backend::Jsonl).await;
+    let snapshot = fixture.state.current();
+    let runtime = &snapshot.runtime;
+    runtime.flush_audit_for_tests().await;
+    let path = fixture.audit_path.as_deref().unwrap();
+    if path.is_file() {
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::create_dir(path).unwrap();
+    let grants = "/v1/admin/policy/grants";
+    let grant = json!({
+        "subjects": ["user:bob"], "executionContexts": ["default"],
+        "service": "fake", "actions": ["echo"], "credentialMode": "service",
+        "resources": {"resourceIds": ["project-test"], "resourceGroupIds": []}
+    });
+    let (status, own) = fixture
+        .request(
+            Method::POST,
+            &fixture.bob,
+            grants,
+            Some(&grant.to_string()),
+            "grant-own",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    let id = own["result"]["grant"]["grantId"].as_str().unwrap();
+    runtime.flush_audit_for_tests().await;
+    let before = runtime.audit_delivery_status();
+    assert_eq!(before["droppedPrivileged"], 1, "{before}");
+
+    let mut other = grant;
+    other["service"] = json!("gitlab_git");
+    let (status, body) = fixture
+        .request(
+            Method::POST,
+            &fixture.bob,
+            grants,
+            Some(&other.to_string()),
+            "grant-other",
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = fixture
+        .request(
+            Method::PATCH,
+            &fixture.bob,
+            &format!("{grants}/{id}"),
+            Some(r#"{"expectedVersion":1,"service":"gitlab_git"}"#),
+            "move-grant",
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    runtime.flush_audit_for_tests().await;
+    let after = runtime.audit_delivery_status();
+    assert_eq!(after["droppedRefusals"], 2, "{after}");
+    assert_eq!(
+        after["droppedPrivileged"], before["droppedPrivileged"],
+        "{after}"
+    );
+}
+
+#[tokio::test]
 async fn audit_queries_work_while_audit_writes_fail() {
     let fixture = audit_fixture(Backend::Sqlite).await;
     let id = uuid::Uuid::new_v4().to_string();

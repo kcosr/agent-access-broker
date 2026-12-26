@@ -1969,7 +1969,11 @@ fn submit_auth_audit(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "auth": auth_audit })),
     };
-    if identity.authenticated && record.decision == Decision::Allow {
+    // The password attempt precedes proof of the current password. Its
+    // committed change has a separate, protected success event.
+    let pending_password =
+        envelope.operation == AUTH_LOCAL_PASSWORD_CHANGE && detail.phase == Some("preflight");
+    if identity.authenticated && record.decision == Decision::Allow && !pending_password {
         snapshot.runtime.submit_privileged_audit_record(&record);
     } else {
         snapshot.runtime.submit_audit_record(&record);

@@ -616,7 +616,11 @@ async fn revoke(
         .await;
     }
     let target = Some(json!({"keyId": token}));
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    if owner.is_some() {
+        management_pending_audit_preflight(&context, operation, target.clone()).await;
+    } else {
+        management_write_audit_preflight(&context, operation, target.clone()).await;
+    }
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| async move {
         let revocation = store
