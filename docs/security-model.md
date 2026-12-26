@@ -323,11 +323,12 @@ broker by calling raw upstream APIs; without the egress block, an agent could
 route around broker policy entirely. The same dependence applies to the host: the
 upstream credentials, token-hash key, and password pepper are protected only as
 well as the broker host that holds them. Every managed host needs equivalent protection,
-including a standby. One Broker at a time holds the PostgreSQL lease. Each
-host has separate audit and spool files, protected by local state locks.
-Rate counters, concurrency limits and HTTP MCP sessions are process-local.
-A takeover can reset those counters. Collect each host's audit history
-to investigate activity across a handoff. See [availability](availability.md).
+including a standby. One Broker at a time holds the PostgreSQL lease.
+Each host protects its private upload spool and any local audit files
+with state locks. Rate counters, concurrency limits and HTTP MCP sessions are
+process-local. A takeover can reset those counters. Collect each host's
+diagnostics and review local files or shared audit history across a
+handoff. See [availability](availability.md).
 
 ## How brokered access compares
 
@@ -389,8 +390,8 @@ surface is both easier for agents to use correctly and smaller to reason about.
 A managed deployment has one serving Broker and can have additional
 standbys. Every candidate uses the same writable PostgreSQL endpoint.
 A trusted ingress selects the owner with `GET /v1/readyz`. Liveness alone
-cannot select it. Every host protects its own audit store (SQLite or JSONL)
-and upload spool. Serve the public listener with native HTTPS or behind
+cannot select it. Every host protects its upload spool, local audit
+files and any audit credentials. Serve the public listener with native HTTPS or behind
 controlled TLS ingress. TLS protects the transport; named trusted callers independently
 authenticate permitted identity and execution-context assertions. That listener carries the agent invoke API,
 discovery, browser authentication, the same-origin portal, self-service
@@ -416,7 +417,7 @@ flowchart LR
 
     Broker --> BrokerRuntime
     BrokerRuntime --> Store[(PostgreSQL managed store)]
-    BrokerRuntime --> Audit[(Redacted audit store: SQLite or JSONL)]
+    BrokerRuntime --> Audit[(Redacted audit store: PostgreSQL, SQLite or JSONL)]
     BrokerRuntime --> Policy[Config policy and provider config]
     BrokerRuntime --> Upstream[Jira / Confluence / GitLab REST / CloudBees CI / Git upstreams]
 
@@ -941,7 +942,7 @@ Agent Access Broker applies these controls in the request path:
   The entire wait is limited to one second. An attempt may become visible
   after timeout and alone proves no release. Without auditing, these reads
   still enforce authorization and CSRF.
-- **Audit visibility**: with a SQLite audit store, audit records can be read
+- **Audit visibility.** PostgreSQL and SQLite history can be read
   through `/v1/admin/audit/*`, `/v1/audit/*`, the matching CLI commands, and the
   portal. Records contain principal IDs, groups, source addresses, grant
   details, and resource identifiers, and every reader sees complete records;
@@ -969,15 +970,20 @@ Agent Access Broker applies these controls in the request path:
   reads submit events like other management errors. Delivery gaps can hide
   probing. Cursors carry the caller's own filters (including any search text)
   and a position, and no scope or secrets. They
-  are bound to the caller, the route, and the audit database, visibility is
-  re-resolved on every page, and cursors are not recorded in audit.
-- **Audit store integrity**: the SQLite audit database has the same guarantees
-  as the JSONL file: a broker-owned owner-only directory, owner-only (`0600`)
-  database and `-wal`/`-shm` files created by the broker, no symlink following,
-  and a single-owner state lock. The broker never resets or deletes audit data
-  outside configured retention, and `agent-access-broker audit verify` checks
-  integrity offline. Records are not tamper-evident: a host administrator can
-  still alter them.
+  are bound to the caller, route, backend and audit database. Visibility
+  is resolved again on every page. Cursors are never recorded in audit.
+- **Local audit files.** SQLite and JSONL use a broker-owned private directory,
+  owner-only files, symlink protection and a single-owner state lock. For
+  SQLite, `agent-access-broker audit verify` checks integrity offline.
+  A host administrator can alter local records.
+- **PostgreSQL audit history.** Use [separate credentials](postgresql-audit.md)
+  for managed access, schema ownership, audit serving and pruning. Direct
+  database access bypasses the Broker's visibility rules. The serving login
+  can read and insert events, but cannot update, delete or change the schema.
+  The retention login can read and delete records. Protect it independently.
+  Each transaction checks store identity, schema and privileges. A compromised
+  writer can fabricate records, and database administrators can alter history.
+  Neither verification nor event IDs provide tamper evidence.
 - **GitLab review identity and mutation proof**: draft ownership is GitLab
   credential ownership. Per-user mode isolates a human's pending review;
   service mode deliberately exposes one bot-owned draft set to every granted

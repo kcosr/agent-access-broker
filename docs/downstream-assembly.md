@@ -73,8 +73,9 @@ validating it.
 [assembly identity](#identity) against the composition. `run_from_env()`, or
 `run_from(args)` for an explicit argument list, then runs the command line and
 returns a `BrokerExit`, which `main` returns. The application owns command
-parsing, logging, the Tokio runtime, `config validate`, `audit verify` and
-`serve`. Serving covers the public and gateway listeners, state locks,
+parsing, logging, the Tokio runtime, `config validate`,
+[managed store commands](postgresql-commands.md), [audit commands](postgresql-audit.md)
+and `serve`. Serving covers the public and gateway listeners, state locks,
 readiness, reload on `SIGUSR2` or the administrative reload, and bounded
 shutdown on `SIGTERM` or `SIGINT`. Library code never exits the process itself.
 
@@ -91,7 +92,7 @@ flowchart TD
     Identity["build_identity(): AssemblyIdentity"] --> Application
     Application --> Run["run_from_env() or run_from(args)"]
     Run --> Validate["config validate"]
-    Run --> Verify["audit verify"]
+    Run --> Verify["audit or store command"]
     Run --> Serve["serve: validate the configuration, acquire state locks"]
     Serve --> Generation["Build a runtime generation: BackendConfig::build for each configured provider"]
     Generation --> Bind["Bind the listeners once"]
@@ -107,7 +108,7 @@ flowchart TD
 | Exit status | Meaning |
 | --- | --- |
 | `0` | Success, including `--help`. |
-| `1` | A failed `audit verify` check, or a startup or runtime failure. |
+| `1` | A failed store or audit operation, or a startup or runtime failure. |
 | `2` | Invalid arguments, or a command that does not apply to the configuration. |
 | `3` | An invalid composition, assembly identity or configuration. |
 

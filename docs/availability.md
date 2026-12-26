@@ -22,8 +22,9 @@ without a managed store has no database election.
    approved build, encryption keys and token hash key. Verify with the exact
    executable and effective listener settings that will serve. Startup
    cannot initialize, migrate or approve an unknown target.
-3. Give the process private writable audit and upload-spool paths. On Linux
-   choose a distinct local socket path if enabled. Set a useful diagnostic
+3. Give the process a private upload spool. Use private paths for SQLite
+   or JSONL, or [verify a shared PostgreSQL audit store](postgresql-audit.md).
+   On Linux choose a distinct local socket path if enabled. Set a useful diagnostic
    `deployment.node_id`. The database grants ownership to a fresh random
    process identity and increasing generation. Reusing a name never grants
    ownership.
@@ -149,7 +150,7 @@ reload only snapshot domains whose database counter advanced and preserve the
 original full-read lifetime ceiling. Debug logging adds per-ownership-term
 lookup counters (separating initial identity admissions from internal rechecks,
 per-reason fallbacks, live identity-source lookups, and dirty-key state) on
-`broker_request_snapshot_checked`. Monitor [audit delivery](#local-audit-delivery)
+`broker_request_snapshot_checked`. Monitor [audit delivery](#audit-delivery)
 separately. Investigate
 `broker_request_snapshot_unavailable` (which also reports dirty-key count and
 age during repeated failures or sustained publication conflicts) and
@@ -170,10 +171,12 @@ individual operations. Both sources can have gaps. Usage reporting does
 not advance the snapshot
 revision or change the expiry and rotation rules for application grants.
 
-### Local audit delivery
+### Audit delivery
 
-Each host has a private SQLite or JSONL destination. Startup still validates
-local state, schema and locks. Once admitted, audit delivery is independent
+With SQLite or JSONL, startup validates private files, schema where applicable
+and locks. For shared PostgreSQL history, run `audit verify` on each candidate
+with its service login. The type and store UUID are approved together.
+Endpoint and credential files can differ. Delivery is independent
 of activation, configuration publication, snapshot use, lease renewal and
 readiness. A delivery fault alone cannot cause a handoff. Ordinary operations
 continue during an outage. With auditing enabled, two administrative
@@ -182,11 +185,17 @@ plaintext reveals require a confirmed attempt before decryption. See
 
 Use the serving host's `config.status` to monitor `result.audit.delivery`
 separately from `result.ownership`. Collect diagnostics on every host.
-The old owner can finish its bounded local writer drain after releasing the
-lease. Its queue, loss counters and history do not move to the new owner.
-A crash can lose pending events. Compare node IDs, timestamps and request
-IDs across the hosts involved in an incident. Restart a SQLite search on
-the new host if its database rejects a cursor from the previous one.
+The old owner can finish a bounded writer drain after releasing the lease.
+Its queue and counters stay with that process. A crash can lose pending
+events. Compare node IDs, timestamps and request IDs across a handoff.
+
+- For local files, collect each host's history separately. Restart a SQLite
+  search on the new host if its database rejects a previous cursor.
+- With PostgreSQL, the new owner can read the same committed history.
+  A draining writer can add events that sort before the current page.
+  Refresh without a cursor to check for late commits. Separate pools isolate
+  readers and writers from managed traffic, but a shared database host or
+  network outage can still affect both services.
 
 ## Route and monitor traffic
 
@@ -381,7 +390,7 @@ resumption and keep saved process images out of the deployment.
   and apply increasing delays on repeated refusals. Another attempt
   through the proxy or on a previous owner may still have executed.
 * For an uncertain write, keep request IDs, inspect durable state and check
-  available audit records on the original host and the upstream result.
+  shared history or records on the original host and the upstream result.
   Missing records leave the outcome unknown. Use a supported
   idempotency mechanism or establish the outcome before trying again.
   A proxy error or a lost response alone cannot prove that nothing ran.
@@ -397,7 +406,7 @@ For the default 30-second Broker budget allow more than 60 seconds.
 Keep a planned stop stopped until the successor is ready. Restarting an
 unready standby in a loop removes recovery capacity.
 
-**Kubernetes.** Keep every candidate's audit storage, spool, socket and
+**Kubernetes.** Keep every candidate's local audit files, spool, socket and
 identity separate. Run the Broker as the process that receives termination
 signals. Allow enough [termination grace](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination)
 for the same shutdown budget plus any hooks. Point
@@ -435,7 +444,7 @@ ordinary platform probes cannot establish the serving route.
   frequent elections, pending approval, stale or absent summaries,
   `broker_ownership_ineligible`, `broker_renewal_retry`, `broker_renewal_failed`,
   `broker_readiness_check_failed` and `broker_ownership_drain_incomplete`.
-  Collect each host's audit separately. Rate counters and process-local
+  Collect each host's delivery diagnostics. Rate counters and process-local
   sessions do not transfer between hosts.
 * If no backend is ready, check primary reachability, role, TLS,
   credentials, schema and deployment approval with the exact staged

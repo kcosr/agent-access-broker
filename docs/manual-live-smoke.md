@@ -455,7 +455,7 @@ Search must retain its ordinary JSON metadata and no description bodies. Selecti
 must not add a Jira request. Repeat the issue read with `--output-content-format
 adf` and compare the parsed native document. All outputs remain JSON.
 
-Inspect the corresponding audit record (with a SQLite audit store,
+Inspect the corresponding audit record (with a SQLite or PostgreSQL audit store,
 `agent-access admin audit requests inspect <brokerRequestId>`) and structured
 service logs. They may record requested/effective format names, byte counts,
 and conversion outcome, but must not contain native ADF, rendered text,

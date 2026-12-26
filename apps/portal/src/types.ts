@@ -250,7 +250,7 @@ export type Session = {
   csrfHeader?: string;
   csrfToken?: string;
   tokenIssuancePolicy?: TokenIssuancePolicy;
-  /** Audit uses SQLite and management is enabled: the audit views work. */
+  /** Management is enabled and the configured audit destination supports queries. */
   auditQueryable?: boolean;
   returnTo?: string;
   loginOptions?: {
@@ -708,7 +708,7 @@ export type OwnershipStatus = {
 export type ConfigStatusResult = {
   ownership: OwnershipStatus | null;
   audit: {
-    type: "sqlite" | "jsonl";
+    type: "sqlite" | "jsonl" | "postgresql";
     delivery: {
       healthy: boolean;
       pending: number;

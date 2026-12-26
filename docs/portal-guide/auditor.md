@@ -7,9 +7,11 @@ entries, and runtime status. The auditor role permits administrative reads;
 it does not permit administrative changes, secret reveals, credential
 verification, or import discovery. See the [role reference](../roles.md).
 
-Audit queries cover the serving host's local history. After a
-[handoff](../availability.md), ask the operator for records from the
-previous host when you need to review both sides of an event.
+After a [handoff](../availability.md), shared PostgreSQL history can show
+events from both hosts. Restart the search from the first page to include
+late writes. With SQLite the portal shows the current host's records.
+Ask the operator for history from the previous host when investigating
+an event across a handoff.
 
 The illustrated reviewer account has self-service disabled. It still signs in
 and opens **Admin**, but has no **My access** space. Account and password settings
@@ -162,7 +164,8 @@ verify credentials, reveal identity tokens or secrets, or accept changes.
 | Symptom | Next step |
 | --- | --- |
 | **Admin** is absent | Ask an administrator to check the account's actual role; invocation access does not grant audit authority. |
-| **Audit** is absent | Ask the operator whether the configured audit store supports portal queries. SQLite does; JSONL is intended for shipping logs. |
+| **Audit** is absent | Ask the operator whether the destination supports portal queries. PostgreSQL and SQLite do. JSONL is for shipping logs. |
+| **Audit history is temporarily unavailable** | Try again when the store recovers. A failed read leaves the results unknown. |
 | The list is empty | Widen the time range and remove principal/service/action filters. Use the exact stable ID from the record or client receipt. |
 | Suggestions are unavailable | Enter the known filter identifiers manually; suggestions do not determine authorization or query availability. |
 | A query or timeline fails | Use the displayed retry control and preserve the request ID; follow [audit operations](../operator-guide.md#audit-operations) if the failure persists. |

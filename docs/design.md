@@ -159,7 +159,8 @@ also includes a same-origin browser portal frontend:
   and reads no process environment.
 - **`agent-access-core`** — the library: the request runtime
   (`runtime.rs`), the audit writer and its storage backends
-  (`runtime/audit_jsonl.rs`, `runtime/audit_sqlite/`), audit queries
+  (`runtime/audit_jsonl.rs`, `runtime/audit_sqlite/`, `runtime/audit_postgresql/`),
+  the PostgreSQL audit schema and roles (`postgresql/audit.rs`), audit queries
   (`audit_query.rs`), the backend registry (`backends.rs`), the managed
   credential store (`managed_store.rs`), config parsing and validation, host
   secret-reference resolution (`config_error.rs`), host network construction
@@ -299,7 +300,7 @@ flowchart LR
     Core --> HttpSvc[Reviewed imported MCP/OpenAPI adapters]
     Broker --> Gateway[Git HTTP gateway dispatch]
     Core --> Store[Managed store]
-    Core --> Audit[Audit store: SQLite or JSONL]
+    Core --> Audit[Audit store: PostgreSQL, SQLite or JSONL]
     Jira --> Upstream1[Jira API]
     Confluence --> Upstream2[Confluence API]
     HttpSvc --> Upstream3[Operator-approved upstream]
@@ -314,7 +315,7 @@ selections together and produces an immutable registry that every command and
 runtime generation shares; nothing rebuilds it later. `BrokerApplication::new`
 checks the assembly's [identity](#assembly-identity) against the composition
 and derives the build status. `run_from_env` then owns command parsing,
-logging, the Tokio runtime, `config validate`, `audit verify` and `serve`, and
+logging, the Tokio runtime, `config validate`, `audit`, `store` and `serve`, and
 returns an exit status instead of exiting: `3` for an invalid composition,
 identity or configuration.
 
@@ -1580,8 +1581,10 @@ identity headers and cookies. Blocking account-database lookups run off async
 workers under a small concurrency cap. UID 0, the Broker’s own UID and configured
 refused accounts cannot use it. A UID-to-name-to-UID round trip must agree before
 an exact stored username can select a human. Account standing is checked before
-reading the existing encrypted token; no token is created or replaced. Every
-outcome is audited without the token, and audit success precedes delivery.
+reading the existing encrypted token. No token is created or replaced. A
+configured audit destination is required for release. The Broker submits
+admitted outcomes without token material. An authorized release proceeds
+even if delivery fails.
 `agent-access identity-token` provides the bounded local credential-helper
 interface, with credential-only stdout and plain failure messages on stderr.
 
@@ -2773,12 +2776,11 @@ and resume preserve them exactly, and revocation remains terminal. There is no
 boundary patch operation: issue a replacement token when its service, action,
 resource, context, or expiry ceiling must change.
 
-The managed store is not the audit log. Invocation, management, and reload audit
-records are written through the audit store configured by `[audit]` (`type` and
-`path`): a standalone SQLite audit database or size-rotated JSONL files. The
-managed store has no audit log. Each host owns its `audit.path`. Audit retention applies only to the audit store, while
-the managed store keeps only operational state needed for identity, token
-admission, management rights, and managed credentials.
+Invocation, management and reload events go to the destination in `[audit]`.
+Choose shared PostgreSQL history, a standalone SQLite database or size-rotated
+JSONL files. Each host owns its local files. Audit retention applies only to
+history. The managed store keeps operational state needed for identity, token
+admission, management rights and managed credentials.
 
 ## Audit and redaction model
 
@@ -2816,8 +2818,8 @@ appear in audit or ordinary traces.
 **Record identity.** Each audit submission gets a stable UUIDv7 `auditId`
 and the effective `nodeId` (`deployment.node_id`, defaulting to the host name).
 Storage retries preserve the ID. Separate phases of one operation share
-`brokerRequestId` and have distinct audit IDs. The SQLite row and JSONL line
-use the same record JSON.
+`brokerRequestId` and have distinct audit IDs. Every backend stores the
+same record JSON.
 
 `auditInputs` lists the supplied values of the inputs an invocation's action
 opts into audit (`ActionDescriptor::audit_input` for native providers, a command
@@ -2857,7 +2859,7 @@ sanitized error and leaves the cookie intact.
 Only the administrative identity-token and resource-attribute plaintext
 reveals require confirmation when audit is configured. The host checks
 authorization and CSRF, then allows one second total for the writer to
-confirm an attempt at configured durability before decryption. Known
+confirm an attempt at the selected destination before decryption. Known
 unavailability fails immediately. Failure, uncertainty or timeout returns
 503 `audit_unavailable` without plaintext. The writer skips expired attempts
 before dispatch. An already dispatched write may complete after timeout.
@@ -2925,8 +2927,9 @@ a flood of refusals cannot consume completion or reveal capacity.
 protects completion submissions. Neither a provider nor a stream holds a
 reservation across execution.
 
-`audit.durability` applies to written events. Pending work can be lost on
-a crash. `write` can lose recently written records on host failure. For
+Pending work can be lost on a crash. PostgreSQL audit transactions use
+`synchronous_commit = on`. Only local backends accept `audit.durability`.
+The `write` setting can lose recently written records on host failure. For
 JSONL the sync modes sync each record and also make rotation and
 retained-file deletion metadata durable; for SQLite `write` maps to
 `synchronous = NORMAL` and the sync modes to `synchronous = FULL`, which syncs
@@ -2944,8 +2947,8 @@ appear in `identitySource`.
 
 ### Audit storage backends
 
-`audit.type` selects one backend for the process; changing it requires a
-restart. The backends share admission, delivery accounting, reveal
+`audit.type` selects one backend for the process. Changing that type or the
+PostgreSQL audit UUID requires restart. The backends share admission, delivery accounting, reveal
 acknowledgment, completion capacity and bounded shutdown. They implement
 storage, recovery and retention separately.
 
@@ -2969,12 +2972,20 @@ storage, recovery and retention separately.
   are logged as `audit_maintenance_failed` and reported by admin
   `config.status`; they never affect readiness. The table-level schema is in
   [docs/database.md](database.md#audit-database).
+- **`postgresql`** uses the [separate audit schema](database.md#postgresql-history)
+  named `broker_audit`. Every operation verifies the configured store UUID,
+  role and catalog. The writer owns a dedicated connection pool and caps a
+  write attempt at 750 ms including preparation, checkout and commit. The
+  reveal deadline can shorten this further. A separate pool serves history
+  reads. A scheduled `audit prune` command handles retention under its own
+  login. The serving role cannot update or delete events.
 
 **Storage retries.** The writer can retry a transient failure with bounded
-backoff while retaining the record's ID and budget. SQLite checks any
-existing row with the same `auditId` against the entire record JSON. An
-identical row satisfies the retry without a second search index entry.
-Different content fails the write. The [recovery transaction](database.md#writing-retention-and-maintenance)
+backoff while retaining the record's ID and budget. PostgreSQL and SQLite
+check any existing row with the same `auditId` against the entire record JSON.
+An identical row satisfies the retry without another event. Different
+content fails the write. PostgreSQL rolls back a synthetic probe insert.
+The [SQLite recovery transaction](database.md#writing-retention-and-maintenance)
 checks the event and search tables with a synthetic row inside a rolled-back
 savepoint, then commits only a small probe. It retains no abandoned batch.
 
@@ -2991,7 +3002,7 @@ Results describe stored, visible records. Restart a search or refresh a
 timeline to catch late writes. A missing phase leaves that part of the
 outcome unknown.
 
-With `audit.type = "sqlite"` and management enabled, the audit store is also
+With SQLite or PostgreSQL audit and management enabled, the store is
 queryable through `/v1/admin/audit/*` (admins, auditors, and service policy managers) and
 `/v1/audit/*` (managed users with self-service enabled, for their own records), the matching
 `agent-access admin audit` and `agent-access audit` commands, and the portal's
@@ -3020,11 +3031,12 @@ Agent-invoke tokens can use neither route family. The store has a read-only
 query pool separate from its writer connection. An unchanged reload shares
 both. Queries have bounded admission and a deadline. In WAL mode a long
 read can defer a checkpoint.
-Paging uses opaque cursors that carry the first request's normalized filters
-and absolute time bounds and are bound to the route, the caller, and the audit
-`database_id`; visibility is resolved again on every page. JSONL backends and
-disabled audit leave the routes out of the runtime catalog, OpenAPI, and send
-schema. The route contract is in [docs/http-api.md](http-api.md#audit-queries).
+Opaque cursors bind the filters, absolute time bounds and page position
+to the route, caller, backend and store identity (SQLite `database_id` or
+PostgreSQL `store_id`). Visibility is resolved again on every page. JSONL
+and disabled audit leave these routes out of the catalog, OpenAPI and send
+schema. See the [HTTP contract](http-api.md#audit-queries) for current
+availability errors and search behavior.
 
 ### Source and proxy-chain derivation
 
@@ -3379,13 +3391,13 @@ than a total download deadline.
 `limits.max_download_bytes`; and an HTTP route's `max_response_body_bytes` must
 not exceed `limits.max_upstream_response_bytes`.
 
-**Audit limits.** `[audit]` is optional (absent means audit is disabled); when
-present, `type` (`sqlite` or `jsonl`) and `path` are required. `rotate_bytes`
-is valid only for `jsonl` and defaults to 104857600 (100 MiB) there;
-`retention_days` defaults to 30, `queue_capacity` to 1024,
-`terminal_queue_capacity` to `limits.max_concurrent_requests` and
-`durability` to `write`. Numeric audit limits must be positive. The full
-limits and audit config tables are in [docs/configuration.md](configuration.md).
+**Audit limits.** Omit `[audit]` to disable delivery. Otherwise specify one
+`type`. SQLite and JSONL require `path` and default to `durability = "write"`.
+Only JSONL accepts `rotate_bytes`, default 100 MiB. PostgreSQL requires
+`store_id` and `[audit.postgresql]`. The defaults for all backends are
+30 days for `retention_days`, 1024 for `queue_capacity` and
+`limits.max_concurrent_requests` for `terminal_queue_capacity`. Numeric
+limits must be positive. See [configuration](configuration.md#audit).
 
 ### Managed ownership and local state
 
@@ -3445,17 +3457,18 @@ owner with an outstanding OAuth refresh permit has only a narrow path to
 [return a rotated credential for cleanup](oauth.md). It cannot install
 that credential into a live connection.
 
-The audit store, upload spool, rate and concurrency counters, and HTTP
-MCP sessions are local to the process. Each process needs its own audit
-and spool locations. Canonical paths identify nonblocking exclusive file
+Audit queues, upload spools, rate and concurrency counters and HTTP MCP
+sessions are process-local. Each process needs its own spool location and
+private local audit files if used. Canonical paths identify nonblocking exclusive file
 locks, even across different executable names. Lock metadata includes
 the assembly name and version and the node ID. A stale unlocked file can
-be reused. Offline `audit verify` takes the same audit lock. Reload
+be reused. Offline SQLite `audit verify` takes the same audit lock. Reload
 acquires changed locks before opening candidate state and reuses unchanged
 ones. Operations retain their snapshot's local locks until completion,
 including when a requesting client disconnects. Pending events remain on
-the original host. The successor reads only its own history and starts with
-its own delivery state.
+the original host. Each successor has its own delivery counters. With
+PostgreSQL audit, both owners can contribute events to shared history,
+including late writes from a retiring owner. Local histories stay separate.
 
 ## Egress proxy model
 
@@ -3559,10 +3572,10 @@ only to a retired value becomes stale and unusable. Removing
 `[execution_context]` after active grants use explicit contexts is not a
 rollback path.
 
-The audit backend and node identity are fixed for the process. Reload rejects a
-change of `audit.type` (including adding or removing `[audit]`) or of the
-effective node ID with `config_admission_failed`; those changes require a
-restart. A new `audit.path` with the same type is opened and validated before
+The audit backend, store UUID and node identity are fixed for the process.
+Reload rejects a change of `audit.type` (including adding or removing
+`[audit]`), `audit.store_id` or the effective node ID with
+`config_admission_failed`. A new local `audit.path` is opened and validated before
 activation. Both stores receive a best-effort reload submission. Pending
 events stay with the original destination. Reload never creates or migrates a
 SQLite audit database, so a new SQLite path must name a current database

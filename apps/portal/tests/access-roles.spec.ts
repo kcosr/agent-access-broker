@@ -542,6 +542,27 @@ test("the identity token is the first, undeletable access path and its toggles s
   expect(errors).toEqual([]);
 });
 
+test("System shows the serving lease alongside a PostgreSQL audit outage", async ({ page }) => {
+  await fixture(page, "admin", false);
+  await page.route("**/v1/admin/config/status", (route) => route.fulfill({
+    json: envelope({
+      ...config,
+      audit: {
+        type: "postgresql",
+        delivery: {
+          healthy: false, lastSuccessAt: null, pending: 5, pendingBytes: 2048, oldestPendingMs: 1500,
+          retries: 8, dropped: 3, droppedPrivileged: 1, uncertain: 2
+        }
+      }
+    })
+  }));
+  await page.goto(`${baseUrl}/ui/admin/system`);
+  await expect(page.getByText("Serving", { exact: true })).toBeVisible();
+  await expect(page.getByText("PostgreSQL", { exact: true })).toBeVisible();
+  await expect(page.getByText("Unhealthy", { exact: true })).toBeVisible();
+  await expect(page.getByText("Uncertain writes", { exact: true })).toBeVisible();
+});
+
 test("System distinguishes the owner lease from a static runtime", async ({ page }) => {
   await fixture(page, "admin", false);
   let managed = true;

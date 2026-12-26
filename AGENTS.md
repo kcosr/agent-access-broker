@@ -14,7 +14,7 @@ actions and exposes typed wrappers for supported services.
 
 ## Ground Rules
 
-- Preserve deferred audit delivery for SQLite and JSONL. Submit redacted
+- Preserve deferred audit delivery for PostgreSQL, SQLite and JSONL. Submit redacted
   records immediately to the shared bounded writer. Ordinary work must never
   wait for capacity, probe the writer, withhold a result or replay an action
   for audit. Submit each existing phase independently, including completions
@@ -27,7 +27,8 @@ actions and exposes typed wrappers for supported services.
   before decryption within one second total. On failure or uncertainty return
   503 `audit_unavailable` without plaintext. Never interpret an attempt as
   proof of release.
-- Keep destination safety, schema checks and state locks at admission.
+- Keep local destination safety, schema checks and state locks at admission.
+  Check the PostgreSQL audit schema, UUID and role within each transaction.
   Exercise stalled writers, recovery without requests, shutdown, reload and
   history visibility. Tests that inspect eventual records should wait for the
   expected event with a deadline. Never assume a response flushes the writer.
@@ -481,14 +482,17 @@ Never retry issuance automatically.
 
 Use PostgreSQL for live managed storage. Change `postgresql/schema` and the
 checksummed ledger for schema changes. Keep `postgresql/import/sqlite` frozen
-for offline source verification. Each host owns a local SQLite or JSONL
-audit store. Keep delivery independent of activation, reload publication,
-lease renewal, readiness and retirement. Retain safe destination and lock
-checks. Drain actual operations before surrendering authority. Do not keep
-a lease for a deferred record. Exercise a handoff with stalled storage and
-verify the former owner's queued records stay local. A change to the measured
-audit settings or an incompatible build requires the stopped approval
-procedure in `docs/postgresql-commands.md`.
+for offline source verification. Configure one audit destination. Keep SQLite
+and JSONL private to each host. For shared PostgreSQL history, keep
+`broker_audit`, its roles, transactions and reader and writer pools separate
+from managed access. Measure the audit type, store UUID and policy in
+approval and exclude endpoint and credential settings. A change to the type
+or UUID requires restart and stopped approval in managed deployments.
+Keep delivery independent of activation, reload publication, lease renewal,
+readiness and retirement. Drain actual operations before surrendering
+authority. Exercise takeover with stalled storage. Confirm that old writers
+drain to their original destination and shared queries handle late commits.
+Check the role and recovery procedures in `docs/postgresql-audit.md`.
 Use private PostgreSQL 16 or later fixtures for managed tests. Set
 `AGENT_ACCESS_TEST_PG_BIN` to the directory containing `postgres`, `initdb`
 and `pg_ctl` when the tools are outside `PATH`. See `docs/testing.md`.
@@ -1734,7 +1738,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   composition (`src/composition.rs`), the assembly identity it checks against
   that composition (`src/identity.rs`) and the build status derived from both
   (`src/build_status.rs`), the broker application (`src/application.rs`:
-  command parsing, `config validate`, `audit verify`, exit statuses) and its
+  command parsing, `config validate`, `store`, `audit`, exit statuses) and its
   `serve` lifecycle (`src/lifecycle.rs`: logging, listeners, signals, reload, and
   bounded shutdown; `src/http_server.rs` serves each listener's connections and
   owns their tasks; `src/listener_tls.rs` loads bounded operator-provided TLS
@@ -1889,8 +1893,9 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   client recovery and failure modes.
 - `docs/database.md`: managed-store database schema, token hashing, access
   keys and usernames, credential encryption, key readiness, rewrap,
-  lifecycle, and backup/recovery model, plus the separate SQLite audit
-  database.
+  lifecycle, backup and recovery, and the separate audit databases.
+- `docs/postgresql-audit.md` covers provisioning, grants, verification,
+  migration, retention and recovery for shared audit history.
 - `docs/resources.md`: typed resources, flat include/exclude resource groups,
   execution contexts, live grant/token references, effective access, and catalog
   administration.

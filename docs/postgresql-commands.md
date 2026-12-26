@@ -2,9 +2,11 @@
 
 Use a dedicated PostgreSQL database for managed access. Every Broker for a
 deployment uses the same writable endpoint and deployment UUID. A static
-installation can omit both `[managed_store]` and `[postgresql]`. Keep the
-[audit database](database.md#audit-database) and upload spool private to
-each host.
+installation can omit both `[managed_store]` and `[postgresql]`. Keep upload
+spools and any SQLite or JSONL audit files private to each host. For
+[shared PostgreSQL audit history](postgresql-audit.md), provision the
+audit roles separately and use `agent-access-broker audit` for the schema. The
+`store` commands operate only on managed data.
 
 | Task | Command under `agent-access-broker store` | May a Broker be serving? |
 | --- | --- | --- |
@@ -55,7 +57,9 @@ probe can temporarily add one. Pools open on demand. A standby normally
 uses fewer connections and can retain idle ones after it stops serving.
 Allow for all candidates, replacement connections during outages, service
 rollouts and independent administrative commands. For example, budget
-28 connections for two Brokers at the default setting before adding that extra capacity.
+28 connections for two Brokers at the default setting before adding that
+extra capacity. Budget [audit connections](postgresql-audit.md#prepare-an-audit-database)
+separately if audit history also uses PostgreSQL.
 
 Add these sections to the complete Broker configuration. The
 [production sample](../agent-access-broker.production.sample.toml) includes
@@ -330,8 +334,10 @@ The measured audit policy changes even when a configuration with auditing
 enabled relied on the old default. Use the same staged Broker and portal on
 every candidate and the next configuration revision. The compatible patch
 procedure cannot admit this change. The SQLite audit schema stays intact.
-Back up each host's history separately. See the
-[upgrade and rollback guide](operator-guide.md#upgrade-and-rollback).
+Back up each host's history separately. Switching to shared PostgreSQL
+history also requires stopped approval. Provision and verify the audit store
+before cutover. Its UUID is measured with the audit policy. The endpoint and
+credentials are local. See the [upgrade and rollback guide](operator-guide.md#upgrade-and-rollback).
 
 For a restart-only settings change, use exactly the next
 `configuration_revision`. Keep `key_set_revision` monotonic and increment
@@ -456,8 +462,9 @@ to check admission.
 
 Check `result.audit.delivery` separately when auditing is enabled. An audit
 outage does not withdraw readiness or prevent lease renewal. Pending audit
-writes cannot delay a clean surrender. Check each host's local history after
-a handoff. See [local audit delivery](availability.md#local-audit-delivery).
+writes cannot delay a clean surrender. After a handoff, check each host's
+local history or refresh the shared history for late commits. See
+[audit delivery](availability.md#audit-delivery).
 
 During a database endpoint switch an interrupted request can fail. Later
 operations use replacement connections to the same endpoint. Confirm a

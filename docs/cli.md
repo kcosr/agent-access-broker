@@ -755,9 +755,10 @@ Queries the calling principal's own audit records: every record whose
 takes the same callers as `tokens` (`user_manage` tokens of active managed
 principals); agent-invoke and admin-class tokens get
 `broker_token_class_denied`. All `audit` subcommands reject `--token-value`.
-The routes need `audit.type = "sqlite"`. Otherwise they return 404
-`audit_query_unavailable` (exit `3`). See [audit queries](http-api.md#audit-queries)
-for filter semantics, visibility and limits.
+The routes need SQLite or PostgreSQL audit history. Disabled audit and
+JSONL return 404 `audit_query_unavailable` (exit `3`). A temporarily
+unavailable history store can return 503 `audit_store_unavailable` (exit
+`5`). See [audit queries](http-api.md#audit-queries) for visibility and limits.
 
 Records can arrive after the operation returns or be missing entirely.
 Repeat a list from the first page or inspect the request again to check
@@ -808,7 +809,8 @@ List options (shared with `admin audit events list`):
   `--since` resolved to an absolute instant, so every page covers the same
   window. The CLI rejects any filter option alongside `--cursor` before
   sending the request (exit `2`). A cursor the broker no longer accepts, for
-  example after a reload changed `audit.path`, returns 400 `input_invalid`
+  example when a handoff changes the SQLite database or a restart changes
+  the PostgreSQL audit store UUID, returns 400 `input_invalid`
   with `cursor is invalid or stale; repeat the request without cursor`: rerun
   the first command.
 - Too many concurrent audit queries return 429 `concurrency_limited` (exit

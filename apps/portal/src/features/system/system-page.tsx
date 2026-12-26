@@ -27,7 +27,8 @@ export function SystemPage() {
   const status = config.data;
   const ownership = status?.ownership;
   const attempt = status?.lastReloadAttempt;
-  const delivery = status?.audit?.delivery;
+  const audit = status?.audit;
+  const delivery = audit?.delivery;
   return (
     <PortalPage>
       <Main
@@ -91,7 +92,7 @@ export function SystemPage() {
                   />
                 </SettingsSection>
               ) : null}
-              {delivery ? (
+              {audit && delivery ? (
                 <SettingsSection
                   title="Audit delivery"
                   description="Records can arrive late or be lost even when the broker is ready. Refresh to check again."
@@ -100,6 +101,7 @@ export function SystemPage() {
                   <KeyValue
                     labelWidth={160}
                     items={[
+                      { label: "Destination", value: { sqlite: "SQLite", jsonl: "JSONL", postgresql: "PostgreSQL" }[audit.type] },
                       { label: "Last success", value: delivery.lastSuccessAt ? <Time value={delivery.lastSuccessAt} format="datetime" /> : "None" },
                       { label: "Pending", value: `${delivery.pending} (${formatBytes(delivery.pendingBytes)})` },
                       { label: "Oldest pending", value: delivery.oldestPendingMs === null ? "None" : formatDurationMs(delivery.oldestPendingMs) },

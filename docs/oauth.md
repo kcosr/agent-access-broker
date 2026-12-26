@@ -17,8 +17,8 @@ access tokens, refresh tokens, client secrets or authorization codes.
 
 Delegated OAuth requires the [PostgreSQL managed store](postgresql-commands.md)
 and a credential encryption key ring. All eligible Broker instances use the same
-deployment, registration settings and keys. Each host keeps its own local
-SQLite audit history. Only the serving Broker accepts requests and runs the
+deployment, registration settings and keys. [Audit history](operator-guide.md#audit-operations)
+can be shared or host-local. Only the serving Broker accepts requests and runs the
 revocation worker. See [ownership and recovery](#ownership-and-recovery) for
 what happens when that changes.
 

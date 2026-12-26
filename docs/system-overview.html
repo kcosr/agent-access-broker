@@ -542,7 +542,7 @@
 
           <rect class="d-stage" x="636" y="284" width="204" height="42" rx="5"/>
           <text class="d-title" x="650" y="302">Audit</text>
-          <text class="d-sub" x="650" y="318">every outcome · fail-closed</text>
+          <text class="d-sub" x="650" y="318">deferred · best effort</text>
 
           <rect class="d-node" x="636" y="336" width="204" height="34" rx="5"/>
           <text class="d-title" x="650" y="357">Portal &amp; management API</text>
@@ -887,7 +887,7 @@
           <text class="d-small" x="644" y="330">fingerprint → principal</text>
           <text class="d-small" x="644" y="346">evaluate context and policy</text>
           <text class="d-small" x="644" y="362">decrypt credential in memory</text>
-          <text class="d-small" x="644" y="378">open audit record</text>
+          <text class="d-small" x="644" y="378">prepare request metadata</text>
 
           <!-- 4 -->
           <text class="d-msg" x="840" y="410" text-anchor="middle">credential attached</text>
@@ -1486,7 +1486,7 @@
         <h3 style="margin-top:0">Audit</h3>
         <ul class="list">
           <li><b>Records.</b> Invocation outcomes and management changes include identity, action and policy context. Streams and credentialed gateways also submit their start. Routine successful management reads are unaudited.</li>
-          <li><b>Storage.</b> Each host keeps separate SQLite or rotated JSONL history. Retention and durability apply to written records. A host administrator can alter local history.</li>
+          <li><b>Storage.</b> Choose <a href="postgresql-audit.md">shared PostgreSQL history</a> or each host’s private SQLite or rotated JSONL files. Protect history, backups and retention credentials separately.</li>
           <li><b>Delivery.</b> Records can arrive late or be lost. Ordinary operations continue. Monitor <a href="operator-guide.md#writer-health-and-recovery">writer health</a> separately from readiness.</li>
           <li><b>Plaintext.</b> With auditing enabled, administrative identity-token and resource-attribute reveals require a confirmed attempt before decryption. An attempt alone leaves the outcome unknown.</li>
           <li><b>Access keys.</b> Resolution writes no audit record for any outcome and never depends on the audit store; the resolving service logs its own decisions and refusals. Issuing and revoking keys, access key type settings and username changes are audited.</li>

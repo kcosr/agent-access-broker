@@ -12,8 +12,9 @@ All notable changes to this project are documented in this file.
   Stop all writers, import a checked copy into a fresh database and verify
   before admitting traffic. Replace managed file and automatic migration
   settings with the PostgreSQL connection and deployment settings. Upgrade
-  Broker, CLI and portal together. Audit stays local. Static configurations
-  can still run without a managed database. See
+  Broker, CLI and portal together. Existing audit files stay on their
+  original hosts. Static configurations can still run without a managed
+  database. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#170](https://github.com/kcosr/agent-access-broker/pull/170))
 
@@ -361,6 +362,13 @@ All notable changes to this project are documented in this file.
   ([#53](https://github.com/kcosr/agent-access-broker/pull/53), [#55](https://github.com/kcosr/agent-access-broker/pull/55))
 
 ### Added
+
+- **Shared PostgreSQL audit history.** Select one audit destination and
+  [provision its schema and roles](docs/postgresql-audit.md) separately
+  from managed access. The portal and CLI can query committed history
+  after takeover. Schedule `audit prune` with a separate retention login.
+  Switching type or store UUID requires restart and, on managed deployments,
+  stopped approval. Earlier local records are not transferred.
 
 - [Personal account reads](docs/providers.md#personal-account-reads) expose the
   connected user's ID through `account.view` and the `account` command for

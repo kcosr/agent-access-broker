@@ -28,8 +28,9 @@ Release preparation stamps these notes as the release notes. See the
 - Review the [release notes](../CHANGELOG.md), the current
   [database migration contract](database.md), and the installed configuration.
   Remove obsolete fields before validation. Back up the managed database,
-  each local audit store and all required keys. Record the deployment ID,
-  approved settings and build identities for recovery. Review the
+  the shared audit database or each local audit store, and all required keys.
+  Record the deployment ID, approved settings and build identities for
+  recovery. Review the
   [PostgreSQL command reference](postgresql-commands.md) before changing
   the approved release or importing a stopped SQLite store.
 - Plan the [upgrade and rollback](operator-guide.md#upgrade-and-rollback) together.
@@ -416,16 +417,19 @@ Follow the [operator guide](operator-guide.md) and
    or private resource attributes. Check [audit health](operator-guide.md#writer-health-and-recovery)
    separately from readiness. Exercise delivery failures in an isolated fixture
    using the [audit test matrix](testing.md#audit-store-and-viewer-matrix).
-6. Restore PostgreSQL and the local audit stores separately in isolation.
-   Verify audit integrity. Confirm that the approved deployment can start
+6. Restore managed access and audit history separately in isolation.
+   For PostgreSQL audit, verify the UUID and roles, read restored events and
+   [rehearse retention](postgresql-audit.md#schedule-retention) on the copy.
+   Confirm that the approved deployment can start
    and read the restored principals, grants and encrypted credentials with
    the retained keys. Record the recovery owners and retention policy.
 7. For a multi-host deployment, follow the [availability guide](availability.md)
    to stop the serving Broker during a controlled test. Confirm traffic
    reaches the newly ready Broker, only one host serves after the original
    returns and the proxy never retries a mutation. In an isolated rehearsal,
-   repeat the handoff with a stalled local writer. Check that draining
-   operations permits surrender and each host retains its own history.
+   repeat the handoff with a stalled audit writer. Confirm that draining
+   operations permits surrender. Inspect both hosts' local files or check
+   shared history for late events from the previous writer.
 
 ## Publishing
 

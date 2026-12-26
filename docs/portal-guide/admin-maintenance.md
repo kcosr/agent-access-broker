@@ -295,9 +295,10 @@ For the full sequence, see
    **Identity authority**, and **Policy authority**.
 3. For a managed deployment, **PostgreSQL ownership** reports the serving
    host's lease and approved revisions. When auditing is enabled, inspect
-   **Audit delivery** separately on this host. Use **Refresh** to
-   check the backlog, writer health and loss counts. A healthy writer can
-   have earlier losses. Escalate privileged drops or uncertain writes to the
+   **Audit delivery** separately on this host. Check **Destination** and
+   use **Refresh** to check the backlog, writer health and loss counts.
+   With PostgreSQL history, these counters still cover only this writer.
+   A healthy writer can have earlier losses. Escalate privileged drops or uncertain writes to the
    operator using the [recovery guide](../operator-guide.md#writer-health-and-recovery).
 4. After an operator prepares a validated configuration change, use
    **Reload config** and inspect **Last reload** for **Applied** or **Rejected**.

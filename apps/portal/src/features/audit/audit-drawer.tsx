@@ -60,7 +60,7 @@ import {
 } from "../../workbench";
 import { paths } from "../../app/paths";
 import { useSession } from "../../app/session";
-import { AUDIT_TIMEOUT_MESSAGE, useAuditRequest, useLoadedAuditRecord } from "./audit-data";
+import { AUDIT_TIMEOUT_MESSAGE, auditHistoryError, useAuditRequest, useLoadedAuditRecord } from "./audit-data";
 import { PrincipalName, RelatedService, TokenName, decisionMeta } from "./audit-parts";
 
 type DrawerTab = "summary" | "timeline" | "raw";
@@ -446,7 +446,7 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
             </Banner>
           </div>
         ) : timeline.query.isError ? (
-          <ErrorState compact error={timeline.query.error} onRetry={() => void timeline.query.refetch()} retrying={timeline.query.isFetching} />
+          <ErrorState compact error={auditHistoryError(timeline.query.error)} onRetry={() => void timeline.query.refetch()} retrying={timeline.query.isFetching} />
         ) : (
           <div className="pt-audit-drawer-pad">
             <SkeletonBlock lines={6} />
@@ -585,7 +585,7 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
                 {AUDIT_TIMEOUT_MESSAGE}
               </Banner>
             ) : timeline.query.isError && !timeline.notFound ? (
-              <ErrorState compact error={timeline.query.error} onRetry={() => void timeline.query.refetch()} retrying={timeline.query.isFetching} />
+              <ErrorState compact error={auditHistoryError(timeline.query.error)} onRetry={() => void timeline.query.refetch()} retrying={timeline.query.isFetching} />
             ) : records.length ? (
               <RequestTimeline records={records} selectedId={record.auditId} onSelect={onSelect} />
             ) : timeline.notFound ? (

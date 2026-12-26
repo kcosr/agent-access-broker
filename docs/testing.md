@@ -1900,7 +1900,7 @@ Account test in `tests/local-sign-in.spec.ts` checks the upgrade reminder at
 
 ### Audit store and viewer matrix
 
-Use temporary databases and files. For delivery changes, exercise both
+Use temporary databases and files. For delivery changes, exercise PostgreSQL,
 SQLite and JSONL under a blocked writer, full queues, broken storage and
 blocked diagnostics. Verify the following independently of query timing.
 
@@ -1922,21 +1922,40 @@ blocked diagnostics. Verify the following independently of query timing.
   and loss of pending records on abrupt termination. Rehearse upgrade and
   rollback with existing SQLite history.
 - For managed deployments, stop all candidates and rehearse [approval](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
-  at the next configuration revision. On isolated nodes, interrupt local
-  audit delivery while PostgreSQL remains healthy. Check both cached and
-  live requests, activation, approved reload, lease renewal, readiness and
-  planned handoff. Verify a stalled writer cannot hold the lease once
-  operations drain. Exercise standby takeover, separate per-node histories,
-  old cursors and recovery without moving the original backlog.
+  at the next configuration revision. On isolated nodes, interrupt
+  audit delivery while the managed store remains healthy. Check both cached
+  and live requests, activation, approved reload, lease renewal, readiness
+  and planned handoff. Verify a stalled writer cannot hold the lease once
+  operations drain. Check the local histories independently for file stores.
+  With shared history, continue a cursor on the successor, refresh to see
+  late writes from the old writer, then try the cursor with a different UUID.
 - In the portal, refresh a partial timeline after a delayed completion.
+  Distinguish unavailable history, unsupported queries and empty pages.
   Preserve visibility checks on every read.
+
+For PostgreSQL, rehearse [audit provisioning](postgresql-audit.md) with real
+owner, service and retention logins in a disposable database. Verify after
+initialization and migration, reject a mismatched ID and overprivileged
+service login, and confirm only the retention login can prune. Run these
+focused suites with the private PostgreSQL test binaries configured.
+
+```sh
+cargo test --locked -p agent-access-core --lib postgresql::audit
+cargo test --locked -p agent-access-core --lib audit_postgresql
+cargo test --locked -p agent-access-broker-host shared_audit_survives_takeover_during_writer_outage
+```
 
 The audit store and viewer suites cover these components.
 
-- Core config tests (`lib_tests.rs`) cover `[audit]` `type`/`path`, unknown-field
-  rejection, `rotate_bytes` only for JSONL, an audit path equal to the
-  managed-store database, and offline `deployment.node_id` validation;
-  `node_identity.rs` covers the host-name default.
+- Core config tests (`lib_tests.rs`) cover mutually exclusive audit
+  destinations, endpoint validation, unknown fields, JSONL-only rotation
+  and offline node validation. `node_identity.rs` covers the host-name default.
+- `postgresql/audit/tests.rs` covers schema, identity and privilege checks,
+  bounded retention and separation from the managed pools and locks.
+  `runtime/audit_postgresql/` exercises search parity, visibility, writer
+  faults, late commits, lost replies, recovery and bounded reveals.
+  The host takeover fixture uses separate PostgreSQL servers for managed
+  and audit data.
 - Backend-neutral writer tests in `runtime/tests.rs` exercise capacity,
   shutdown, health tracking, UUIDv7 `auditId` and `nodeId`. JSONL retention
   tests keep the state lock file and other non-rotated files.
@@ -1981,13 +2000,14 @@ The audit store and viewer suites cover these components.
   restart-only type and node ID changes and path changes, `login_lockout.rs`
   covers the failed-login principal, and `tests/state_locks.rs` covers the
   `audit verify` lock and usage errors.
-- Portal unit tests cover navigation gating and URL filter state; Playwright
-  covers the admin Audit page, the service-manager view, user Activity, and
-  hidden navigation with a JSONL backend.
+- Portal unit tests cover navigation gating and URL filter state. Playwright
+  covers the admin Audit page, the service-manager view, user Activity and
+  hidden navigation with JSONL. Mocked responses exercise a PostgreSQL
+  destination in System and distinguish unavailable history from no results.
 
-Ignored scale tests measure the performance targets on developer hardware; they
-are not CI gates. Run them only in a release build, where the bundled SQLite is
-optimized, and record the results in the pull request:
+Ignored SQLite scale tests measure performance on developer hardware. They
+are separate from CI gates and PostgreSQL performance measurements. Use
+a release build with optimized SQLite. Record the results in the pull request.
 
 ```bash
 cargo test --release -p agent-access-core --lib scale_ -- --ignored --nocapture

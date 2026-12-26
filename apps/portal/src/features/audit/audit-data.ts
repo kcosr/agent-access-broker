@@ -33,6 +33,12 @@ export function isAuditError(error: unknown, ...reasonCodes: string[]): error is
   return error instanceof ApiError && reasonCodes.includes(error.reasonCode ?? "");
 }
 
+export function auditHistoryError(error: unknown) {
+  if (isAuditError(error, "audit_store_unavailable")) return "Audit history is temporarily unavailable. Try again when the store recovers.";
+  if (isAuditError(error, "audit_query_unavailable")) return "This broker does not support audit queries with its current configuration.";
+  return error;
+}
+
 type PagingSession = { id: number; key: string; range: AuditSessionRange };
 
 /**

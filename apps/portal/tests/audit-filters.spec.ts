@@ -560,6 +560,24 @@ test("a failed next page keeps the loaded records and retries the same page", as
   await expect(main.getByRole("alert")).toHaveCount(0);
 });
 
+test("an unavailable audit store can be retried without showing an empty history", async ({ page }) => {
+  await fixture(page);
+  await expect(rowLinks(page).first()).toBeVisible();
+  let unavailable = true;
+  await page.route((url) => url.pathname.endsWith("/audit/events"), async (route) => {
+    if (!unavailable) return route.fallback();
+    await route.fulfill({ status: 503, json: { ok: false, reasonCode: "audit_store_unavailable", error: { message: "Unavailable" } } });
+  });
+  const main = page.getByRole("main");
+  await main.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(main.getByRole("alert")).toContainText("Audit history is temporarily unavailable");
+  await expect(main.getByText("No matching records", { exact: true })).toHaveCount(0);
+  unavailable = false;
+  await main.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(rowLinks(page).first()).toBeVisible();
+  await expect(main.getByRole("alert")).toHaveCount(0);
+});
+
 test("audit query timeouts are explained in place", async ({ page }) => {
   await fixture(page, { timeout: true });
   await expect(page.getByText("The audit query took too long. Narrow the time range or add filters, then try again.", { exact: true })).toBeVisible();

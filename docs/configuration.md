@@ -72,7 +72,7 @@ These cross-section rules are enforced by validation (not by the parser):
 
 - Configure `[managed_store]` and `[postgresql]` together. Managed data
   requires `[credential_encryption]`. A static installation can omit both
-  store sections. Local audit is independent.
+  store sections. Audit has a separate [destination](#audit).
 - A `broker_tokens` identity source requires both `[managed_store]` and
   `[broker_tokens]`.
 - Any `[credentials.connections]` entry requires both `[managed_store]` and
@@ -207,10 +207,11 @@ standby or during a database outage. Use that endpoint for process
 liveness. During a switch an operation can fail, and a commit
 can have an unknown outcome. The Broker reconnects for subsequent work.
 It never resumes a lost stream or replays a request during takeover.
-Clients must reinitialize HTTP MCP sessions. Rate limits and local audit
-history stay on the original process or host. Local delivery outages do
-not affect lease renewal or readiness. Monitor [audit delivery](availability.md#local-audit-delivery)
-independently.
+Clients must reinitialize HTTP MCP sessions. Rate limits, audit queues and
+delivery counters stay on the original process. A successor can read shared
+PostgreSQL history. Local files stay on the original host. Monitor
+[audit delivery](availability.md#audit-delivery) independently of lease
+renewal and readiness.
 
 A routing outage alone does not stop the owner renewing while it still has
 database access. To move traffic manually, stop the isolated Broker. To
@@ -1022,10 +1023,11 @@ revision.
 Broker compares the deployment UUID, approved settings and exact installed
 build before serving. `broker-settings-v1` fingerprints typed values after
 defaults, including enabled listener modes, the body cap, identity and
-policy, provider and gateway settings, rate limits, audit policy, egress
-routes, trust roots, key IDs and compatibility versions. It excludes
-database-managed rows, host identifiers, local bind addresses, connection
-credentials, the request snapshot poll interval and local file paths.
+policy, provider and gateway settings, rate limits, audit policy and
+PostgreSQL audit store UUID, egress routes, trust roots, key IDs and
+compatibility versions. It excludes database-managed rows, host identifiers,
+local bind addresses, audit endpoints, connection credentials, the request
+snapshot poll interval and local file paths.
 A different local file must still supply the required role and material.
 Run `store` commands with the same environment and listener flags used
 by `serve`. Put the flags before the store subcommand.
@@ -1040,8 +1042,8 @@ verification, protected reports and deployment changes.
 | Change only a tested, bidirectionally compatible release | Follow the exact two-build admission and retirement procedure. Keep the settings and key set fixed during the rollout |
 | Change shared settings that require restart, or change the build and shared settings together | Stop all processes and inhibit automatic starts. Stage the next configuration revision, review `store verify --candidate --report FILE`, then run `store approve --expected-approval FILE` and verify before starting |
 
-Use the stopped procedure for a change to the audit backend, listener
-modes, CLI body cap, local socket policy or route check enablement.
+Use the stopped procedure for a change to the audit backend, audit store
+UUID, listener modes, CLI body cap, local socket policy or route check enablement.
 Toggling the portal or adding, renaming or removing commands also changes
 the set of measured artifacts and requires the stopped procedure.
 Changing only the node ID, database connection options for the same
@@ -3004,8 +3006,8 @@ Cross-section consistency checks tie the provider attachment limits from
 
 ```toml
 [audit]
-type = "sqlite"                # required: sqlite | jsonl
-path = "/var/lib/agent-access-broker/audit/audit.sqlite"   # required
+type = "sqlite"                # required: sqlite | jsonl | postgresql
+path = "/var/lib/agent-access-broker/audit/audit.sqlite"   # sqlite and jsonl only
 retention_days = 30            # default
 queue_capacity = 1024          # default
 # terminal_queue_capacity = 100 # default = limits.max_concurrent_requests
@@ -3015,12 +3017,15 @@ durability = "write"           # write | sync_data | sync_all; default
 # rotate_bytes = 104857600     # 100 MiB; default
 ```
 
-- Audit is disabled when `[audit]` is absent. When it is present, `type` and
-  `path` are required. Unknown fields are rejected.
-- Managed deployments measure the audit backend, retention, rotation,
-  capacity and durability in their [approved settings](#managed-configuration-changes).
-  The local file path is specific to each host. Upgrading to deferred
-  delivery requires [stopped approval](postgresql-commands.md#migrate-or-approve-a-stopped-installation).
+- Omit `[audit]` to disable auditing. Otherwise select exactly one `type`.
+  Unknown fields and options for a different destination are rejected.
+  SQLite and JSONL require `path`. Only PostgreSQL accepts `store_id` and
+  `[audit.postgresql]`, both required together.
+- Managed deployments measure the type, store UUID where applicable, retention,
+  capacity and any local rotation and durability policy in their
+  [approved settings](#managed-configuration-changes). The file path or
+  PostgreSQL connection details are specific to each host. Upgrading to
+  deferred delivery requires [stopped approval](postgresql-commands.md#migrate-or-approve-a-stopped-installation).
 - Delivery is deferred and best effort. Ordinary operations never wait for
   storage or capacity. Only administrative plaintext reveals of identity
   tokens and resource attributes must confirm an attempt before decryption.
@@ -3048,16 +3053,28 @@ durability = "write"           # write | sync_data | sync_all; default
   work; optional compaction slices (full-text merge, incremental vacuum,
   `PRAGMA optimize`, and a passive WAL checkpoint) never affect readiness.
   `agent-access-broker --config <file> audit verify` checks the database
-  offline (see below). With `[management]` enabled, a SQLite audit store also
-  serves the [audit query routes](http-api.md#audit-queries), the
-  `agent-access audit` and `agent-access admin audit` commands, and the
-  portal's Audit and Activity pages; JSONL records are not queryable through
-  the broker.
-- `path` may be relative. Its parent directory is created owner-only on
-  startup. Each host needs a private audit path. After takeover, earlier
-  records remain with the host that wrote them.
-- `rotate_bytes` is valid only with `type = "jsonl"`, where it defaults to
-  100 MiB; setting it with `type = "sqlite"` fails validation.
+  offline (see below).
+- `type = "postgresql"` appends events to a separately provisioned
+  `broker_audit` schema. Give `store_id` a nonzero UUID matching the schema
+  ledger. Use the same identity on every candidate. Do not set `path`,
+  `durability` or `rotate_bytes`. Writes use `synchronous_commit = on`.
+  Schedule `audit prune` with a separate login to enforce `retention_days`.
+  See [PostgreSQL audit history](postgresql-audit.md) for a complete example,
+  grants and verification.
+- In `[audit.postgresql]`, set `host`, `database` and `user`. The port defaults
+  to 5432. The [endpoint rules](postgresql-commands.md#prepare-the-endpoint)
+  for `tls`, `ca_file`, `password_file`, `client_cert_file` and `client_key_file`
+  apply. Production requires `tls = "verify"`. Audit has its own pools and
+  does not accept managed pool or snapshot settings. On the same server,
+  the audit and managed users must differ, even across databases.
+- With management enabled, PostgreSQL and SQLite support the
+  [audit query routes](http-api.md#audit-queries), `agent-access audit`,
+  `agent-access admin audit` and the portal's Audit and Activity pages.
+  JSONL records are not queryable through the Broker.
+- A local `path` may be relative. Its parent directory is created owner-only
+  on startup. Each host needs a private path. Earlier local records remain
+  with the host that wrote them after takeover.
+- `rotate_bytes` is valid only with `type = "jsonl"` and defaults to 100 MiB.
 - `rotate_bytes`, `retention_days`, `queue_capacity` and
   `terminal_queue_capacity` must be positive when set.
 - `queue_capacity` bounds ordinary writer work. `terminal_queue_capacity`
@@ -3071,8 +3088,8 @@ durability = "write"           # write | sync_data | sync_all; default
   apply. The writer can drop a record immediately when either limit is hit.
   Monitor [writer health and losses](operator-guide.md#writer-health-and-recovery)
   independently of readiness.
-- Durability applies only to written records. Even the strongest setting can
-  lose pending events on a crash.
+- For SQLite and JSONL, `durability` applies only to written records.
+  Any destination can lose pending events on a crash.
 - `durability = "write"` performs normal OS writes only: it is page-cache-only
   and is not crash-durable across an OS or host failure. For JSONL, `sync_data`
   calls `fsync`-equivalent data sync after each record and durable rotation
@@ -3082,11 +3099,11 @@ durability = "write"           # write | sync_data | sync_all; default
   `synchronous = FULL` (each commit is synced), and `sync_all` also syncs the
   parent directory after creating the database file. The sync modes trade
   throughput for stronger local durability.
-- `serve` and reload admission lock a sibling `<path>.agent-access.lock` file
-  before the audit writer can write records.
-- Reload rejects a change of `type`, including adding or removing `[audit]`,
-  with `config_admission_failed`; that change requires a restart. A new `path`
-  with the same `type` is opened and validated before activation. The broker
+- For local files, `serve` and reload lock a sibling `<path>.agent-access.lock`
+  file before the audit writer can write records.
+- Reload rejects a change of `type` (including adding or removing `[audit]`)
+  or `store_id` with `config_admission_failed`. These changes require restart.
+  A new local `path` with the same type is opened and validated before activation.
   offers the reload record to both stores on a best-effort basis. Existing
   queued work stays with its original destination. Reload never creates or
   migrates a SQLite audit database, so a new SQLite `path` must name a
@@ -3100,7 +3117,10 @@ durability = "write"           # write | sync_data | sync_all; default
 must be stopped), checks the catalog as startup does without migrating, runs
 `PRAGMA integrity_check` and the full-text index integrity check, prints each
 result, and exits `1` if any check finds a problem. With `type = "jsonl"` or
-audit disabled it exits `2` (usage error); an invalid config exits `3`.
+audit disabled it exits `2` (usage error). An invalid config exits `3`.
+With PostgreSQL, `audit verify` checks the schema, role and identity online.
+See [audit administration](postgresql-audit.md#initialize-and-check-access)
+for `audit init`, `audit migrate`, `audit verify` and `audit prune`.
 
 ## CLI client config and `config validate`
 
