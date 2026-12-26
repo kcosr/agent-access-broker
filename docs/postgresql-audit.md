@@ -149,6 +149,12 @@ confirmation of an attempt within one second. Otherwise they withhold the
 secret. See [delivery guidance](operator-guide.md#writer-health-and-recovery)
 for recovery counters and the `audit.gap` summary.
 
+Keep the database close to the serving hosts. Each deferred write attempt
+has a 750 ms budget. A reveal has one second total, including time in the
+queue. Connection setup, several sequential schema and privilege checks,
+the insert and the commit must fit within the applicable deadline. Test both
+cold connections and sustained traffic over the actual network path.
+
 A writer uses `synchronous_commit = on` and retries the original event ID.
 An existing ID only counts as success for the identical serialized event.
 A separate reader can still return committed events if the writer loses

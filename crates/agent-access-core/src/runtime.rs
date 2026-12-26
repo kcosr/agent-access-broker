@@ -9539,9 +9539,15 @@ struct AuditRuntimeRegistryInner {
     // Track the lock itself without keeping the writer or snapshot alive.
     audit_locks: Mutex<Vec<Weak<crate::StateLockSet>>>,
     // A retired writer may still be draining after its last sender is gone.
-    exits: Mutex<Vec<tokio::sync::watch::Receiver<()>>>,
+    exits: Mutex<Vec<AuditWriterExit>>,
     terminals: Mutex<Vec<Weak<TerminalAuditState>>>,
     gateway_terminals: Mutex<Vec<Weak<GatewayTerminalAuditState>>>,
+}
+
+#[derive(Clone)]
+struct AuditWriterExit {
+    closed: tokio::sync::watch::Receiver<()>,
+    delivery: Weak<Delivery>,
 }
 
 impl AuditRuntimeRegistry {
@@ -9561,8 +9567,11 @@ impl AuditRuntimeRegistry {
         writers.retain(|writer| writer.strong_count() > 0);
         writers.push(Arc::downgrade(writer));
         let mut exits = self.inner.exits.lock().unwrap();
-        exits.retain(|exit| exit.has_changed().is_ok());
-        exits.push(writer.exit.clone());
+        exits.retain(|exit| exit.closed.has_changed().is_ok());
+        exits.push(AuditWriterExit {
+            closed: writer.exit.clone(),
+            delivery: Arc::downgrade(&writer.delivery),
+        });
     }
 
     fn retain_writer_lock(&self, locks: &crate::StateLockSet) -> Arc<crate::StateLockSet> {
@@ -9644,7 +9653,7 @@ impl AuditRuntimeRegistry {
             *writers = live.iter().map(Arc::downgrade).collect();
             live
         };
-        let exits = self.inner.exits.lock().unwrap().clone();
+        let mut exits = self.inner.exits.lock().unwrap().clone();
         tokio::time::timeout(timeout, async {
             // Start every drain together so one blocked destination cannot
             // prevent another writer from receiving its shutdown command.
@@ -9652,17 +9661,28 @@ impl AuditRuntimeRegistry {
                 writers.iter().map(|writer| writer.shutdown_and_drain()),
             )
             .await;
-            for mut exit in exits {
-                let _ = exit.changed().await;
+            for exit in &mut exits {
+                let _ = exit.closed.changed().await;
             }
             results.into_iter().collect::<Result<(), _>>()
         })
         .await
         .map_err(|_| {
+            // Count retired writers too. A timeout does not prove loss, as a
+            // write can still finish before the process actually exits.
+            let (pending, bytes) = exits
+                .iter()
+                .filter_map(|exit| exit.delivery.upgrade())
+                .map(|delivery| delivery.pending_totals())
+                .fold((0, 0), |(n, size), (count, bytes)| {
+                    (n + count, size + bytes)
+                });
             audit_runtime_error(
                 "audit writers".into(),
                 std::io::ErrorKind::TimedOut,
-                "audit writer shutdown timed out",
+                format!(
+                    "audit writer shutdown timed out (pending={pending}, pendingBytes={bytes})"
+                ),
             )
         })?
     }
@@ -9712,6 +9732,7 @@ impl AuditSink {
             .filter_map(Weak::upgrade)
             .find(|w| {
                 !w.shutting_down.load(Ordering::Acquire)
+                    && !w.sender.is_closed()
                     && w.config.node_id == node_id
                     && w.config.terminal_queue_capacity == terminal_queue_capacity
                     && w.config.source.as_ref() == Some(audit)
@@ -11323,9 +11344,10 @@ impl AuditWriterLoop {
             || self.stopping.load(Ordering::Acquire)
         {
             let node = self.config.node_id.clone();
-            audit_delivery::report(
-                move || tracing::error!(event="audit_delivery_lag",nodeId=%node,dropped,uncertain),
-            );
+            let failures = self.health.recorded();
+            audit_delivery::report(move || {
+                tracing::error!(event = "audit_delivery_lag", nodeId = %node, dropped, uncertain, failures = ?failures);
+            });
             self.last_report = Instant::now();
         }
         if !self.health.recorded().is_empty() {

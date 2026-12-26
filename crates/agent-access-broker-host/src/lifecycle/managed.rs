@@ -315,9 +315,7 @@ pub(super) async fn serve(
 }
 
 fn audit_drain_budget(remaining: Option<Duration>) -> Duration {
-    remaining
-        .unwrap_or_default()
-        .clamp(super::SHUTDOWN_DRAIN_FLOOR, Duration::from_secs(1))
+    super::audit_drain_budget(remaining).min(Duration::from_secs(1))
 }
 
 impl Service {
@@ -683,6 +681,7 @@ mod tests {
         assert!(!floor.is_zero());
         assert_eq!(audit_drain_budget(None), floor);
         assert_eq!(audit_drain_budget(Some(Duration::ZERO)), floor);
+        assert_eq!(audit_drain_budget(Some(Duration::from_millis(1))), floor);
         assert_eq!(
             audit_drain_budget(Some(Duration::from_millis(500))),
             Duration::from_millis(500)

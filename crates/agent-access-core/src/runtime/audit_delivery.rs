@@ -248,6 +248,11 @@ impl Delivery {
             self.uncertain.load(Ordering::Relaxed),
         )
     }
+    pub(super) fn pending_totals(&self) -> (usize, usize) {
+        let pending = self.pending.lock().unwrap();
+        (pending.entries.len(), pending.bytes)
+    }
+
     pub(super) fn status(&self, healthy: bool) -> Value {
         let pending = self.pending.lock().unwrap();
         let age = pending
