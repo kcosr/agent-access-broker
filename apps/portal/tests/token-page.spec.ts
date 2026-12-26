@@ -855,6 +855,7 @@ test("a stale write-capable draft requires Apply read-only restriction and retai
   await expect(issueButton(page)).toBeDisabled();
   await service(page, "Jira").getByLabel("issue.update", { exact: true }).uncheck();
   await issueButton(page).click();
+  await expect.poll(() => model.issued.length).toBe(1);
   expect(model.issued[0].body.readOnly).toBe(true);
   expect(model.issued[0].body.serviceRestrictions?.jira.actions).toEqual(["issue.view"]);
 });
