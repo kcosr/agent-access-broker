@@ -1166,6 +1166,15 @@ async fn failed_jsonl_probe_adds_probe_without_replacing_prune() {
 
     sink.append_for_test(test_audit_record()).await.unwrap();
     fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    // An append is acknowledged before the maintenance slice runs. A
+    // queued probe can otherwise overtake the prune this test must preserve.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !writer.health.recorded().contains(AuditFailureClass::Prune) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first retention pass must have recorded its failure");
     assert!(sink.check_writable().await.is_err());
     assert_eq!(
         writer.health.recorded(),
