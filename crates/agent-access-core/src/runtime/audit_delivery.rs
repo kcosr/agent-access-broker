@@ -69,8 +69,46 @@ struct Pending {
     last_success_at: Option<String>,
 }
 
+// Even a blocked stderr must not tie up a request or the writer. One bounded
+// channel per process carries only correlation data, never the event body.
+struct LossNotice {
+    subscriber: tracing::Dispatch,
+    node: String,
+    request: String,
+    operation: String,
+    privileged: bool,
+    uncertain: bool,
+}
+
+fn reporter() -> &'static std::sync::mpsc::SyncSender<LossNotice> {
+    static REPORTER: OnceLock<std::sync::mpsc::SyncSender<LossNotice>> = OnceLock::new();
+    REPORTER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<LossNotice>(16);
+        // If a diagnostic thread cannot be created, the disconnected channel
+        // drops notices. Delivery counters and recovery summaries still work.
+        let _ = thread::Builder::new()
+            .name("audit-diagnostics".into())
+            .spawn(move || {
+                for item in receiver {
+                    tracing::dispatcher::with_default(&item.subscriber, || {
+                        tracing::error!(
+                            event = "audit_event_lost",
+                            nodeId = item.node,
+                            brokerRequestId = item.request,
+                            operation = item.operation,
+                            privileged = item.privileged,
+                            uncertain = item.uncertain,
+                        );
+                    });
+                }
+            });
+        sender
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Delivery {
+    notice_at: Mutex<[Option<Instant>; 5]>,
     pending: Mutex<Pending>,
     sequence: AtomicU64,
     retries: AtomicU64,
@@ -100,6 +138,37 @@ impl Drop for Ticket {
 }
 
 impl Delivery {
+    pub(super) fn start() -> Self {
+        let _ = reporter();
+        Self::default()
+    }
+
+    fn notify_loss(&self, lane: Lane, uncertain: bool, event: &StampedAuditRecord) {
+        let Ok(mut timestamps) = self.notice_at.try_lock() else {
+            return;
+        };
+        let last = &mut timestamps[lane as usize];
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(timestamps);
+        let record = &event.record;
+        let privileged = matches!(lane, Lane::Privileged | Lane::Reveal);
+        let _ = reporter().try_send(LossNotice {
+            subscriber: tracing::dispatcher::get_default(Clone::clone),
+            node: event.node_id.chars().take(128).collect(),
+            request: record.broker_request_id.chars().take(128).collect(),
+            operation: if privileged {
+                record.action.chars().take(128).collect()
+            } else {
+                "request".into()
+            },
+            privileged,
+            uncertain,
+        });
+    }
+
     pub(super) fn admit(
         self: &Arc<Self>,
         budget: &Budget,
@@ -108,21 +177,21 @@ impl Delivery {
         record: &StampedAuditRecord,
     ) -> Option<Ticket> {
         let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
-            self.overloaded(lane);
+            self.overloaded(lane, record);
             return None;
         };
         // Count without allocating a second serialized copy of the record.
         let mut size = Size::default();
         if serde_json::to_writer(&mut size, record).is_err() {
             self.oversize.fetch_add(1, Ordering::Relaxed);
-            self.lost(lane, false);
+            self.lost(lane, false, record);
             return None;
         }
         let charge = size.0.max(std::mem::size_of::<StampedAuditRecord>());
         let Ok(bytes) =
             Arc::clone(&budget.bytes[lane as usize]).try_acquire_many_owned(charge as u32)
         else {
-            self.overloaded(lane);
+            self.overloaded(lane, record);
             return None;
         };
         let mut pending = self.pending.lock().unwrap();
@@ -138,12 +207,13 @@ impl Delivery {
         })
     }
 
-    pub(super) fn overloaded(&self, lane: Lane) {
+    fn overloaded(&self, lane: Lane, record: &StampedAuditRecord) {
         self.overload.fetch_add(1, Ordering::Relaxed);
-        self.lost(lane, false);
+        self.lost(lane, false, record);
     }
 
-    pub(super) fn lost(&self, lane: Lane, uncertain: bool) {
+    pub(super) fn lost(&self, lane: Lane, uncertain: bool, record: &StampedAuditRecord) {
+        self.notify_loss(lane, uncertain, record);
         if uncertain {
             self.uncertain.fetch_add(1, Ordering::Relaxed);
             return;
