@@ -769,7 +769,9 @@ operation drain; one its deadline stops reports the usual `unknown` outcome.
 reaches its command after the command drain has begun. The broker waits within the
 remaining budget, and at least 100 ms, until each process is reaped and its
 concurrency slot released. Processes still unreaped are logged as
-`command_process_shutdown_unfinished`. The audit writer has a bounded drain.
+`command_process_shutdown_unfinished`. The audit writer gets the remaining
+shutdown budget, with a minimum of 100 ms. On timeout, `audit_shutdown_failed`
+reports the pending record and byte counts, including retired writers.
 Pending records can be lost when the broker stops. A descendant that left its command's
 process group is not killed. Command runs that fail log `command_import_failed`
 with the failure category and exit status or signal; set the command's
@@ -1266,7 +1268,8 @@ Watch for `audit_delivery_lag` and `audit_delivery_recovered` on each node.
 A separate, rate-limited `audit_event_lost` diagnostic flags individual losses
 and uncertain writes. Alert immediately on `privileged=true`. Diagnostics can
 also be dropped when logging is blocked.
-The lag diagnostic reports aggregate counts. Check disk space, permissions, file ownership,
+The lag diagnostic reports aggregate counts and current failure classes
+without storage error text. Check disk space, permissions, file ownership,
 SQLite sidecars and JSONL rotation. The writer attempts recovery on a timer
 even without traffic or health probes. SQLite tests a small synthetic write,
 rolls it back and commits a [probe timestamp](database.md#writing-retention-and-maintenance).
@@ -1277,8 +1280,8 @@ A recovered writer can submit a redacted `broker` event with action
 `uncertain` counts in `providerAudit`. The summary cannot recreate missing
 records.
 A process crash can lose the backlog, counters and even evidence of a gap.
-Keep external alerts and incident records. A writer that has exited requires
-a restart.
+Keep external alerts and incident records. If a writer exits, reload the
+configuration or restart the broker to open a new writer.
 
 ### Verify a SQLite audit database
 

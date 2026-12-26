@@ -364,6 +364,41 @@ fn hold_writer_lock(sink: &AuditSink) -> std::sync::mpsc::Sender<()> {
     release_tx
 }
 
+#[tokio::test]
+async fn audit_drain_timeout_counts_records_and_bytes_after_the_last_sender_drops() {
+    let path = temp_path("retired-writer.sqlite");
+    let registry = Arc::new(AuditRuntimeRegistry::new());
+    let retired = AuditSink::new(
+        Some(&sqlite_config(&path)),
+        &test_limits(),
+        registry.clone(),
+        TEST_NODE_ID,
+        AuditOpenMode::Startup,
+    )
+    .unwrap();
+    let gate = hold_writer_lock(&retired);
+    retired.submit(test_audit_record());
+    let (_, bytes) = retired.writer.as_ref().unwrap().delivery.pending_totals();
+    assert!(bytes > 0);
+    drop(retired);
+    let error = registry
+        .shutdown_and_drain(Duration::from_millis(10))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("pending=1, pendingBytes={bytes}")),
+        "{error}"
+    );
+    drop(gate);
+    registry
+        .shutdown_and_drain(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(stored(&path).len(), 1);
+}
+
 /// Queues a probe that parks the writer on the held lock, so appends queued
 /// after it are drained together once the lock is released. The handle
 /// yields the writer's result for the probe itself: `check_writable` also

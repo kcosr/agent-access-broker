@@ -3589,7 +3589,8 @@ submitted renewal writes, logging each one that does not finish. Application
 token mint, revocation and reload reconciliation owners each hold a drain lease
 before they can outlive their caller. Shutdown waits for those leases within
 the remaining budget (at least 100 ms) and reports the owners still running.
-The audit writer has its own bounded drain. Pending events can be lost when
+The audit writer gets the remaining budget with a 100 ms minimum.
+Pending events can be lost when
 the budget expires, storage is unavailable or the process stops abruptly.
 
 HTTP MCP sessions outlive the connections that use them, and each holds the

@@ -858,9 +858,8 @@ async fn drain_lifecycle(
                 .max(SHUTDOWN_DRAIN_FLOOR),
         )
         .await;
-    let remaining =
-        remaining_shutdown_time(&coordinator, shutdown_timeout).unwrap_or(SHUTDOWN_DRAIN_FLOOR);
-    let audit_error = match state.shutdown_audit(remaining).await {
+    let remaining = remaining_shutdown_time(&coordinator, shutdown_timeout);
+    let audit_error = match state.shutdown_audit(audit_drain_budget(remaining)).await {
         Ok(()) => None,
         Err(error) => {
             tracing::error!(event = "audit_shutdown_failed", error = %error);
@@ -949,6 +948,10 @@ async fn drain_lifecycle_handle(
 /// The least time the MCP session, command and audit drains get once the
 /// shutdown budget is spent.
 const SHUTDOWN_DRAIN_FLOOR: Duration = Duration::from_millis(100);
+
+fn audit_drain_budget(remaining: Option<Duration>) -> Duration {
+    remaining.unwrap_or_default().max(SHUTDOWN_DRAIN_FLOOR)
+}
 
 fn remaining_shutdown_time(
     coordinator: &ShutdownCoordinator,
@@ -1191,6 +1194,15 @@ mod tests {
     const SIGNAL_SMOKE_CHILD_ENV: &str = "AGENT_ACCESS_BROKER_SIGNAL_SMOKE_CHILD";
     #[cfg(unix)]
     const SIGNAL_SMOKE_CHILD_TEST: &str = "lifecycle::tests::unix_signal_smoke_child_harness";
+
+    #[test]
+    fn audit_drain_preserves_the_remaining_budget_and_always_gets_its_floor() {
+        for remaining in [None, Some(Duration::ZERO), Some(Duration::from_millis(1))] {
+            assert_eq!(audit_drain_budget(remaining), Duration::from_millis(100));
+        }
+        let remaining = Duration::from_secs(5);
+        assert_eq!(audit_drain_budget(Some(remaining)), remaining);
+    }
 
     #[test]
     fn serve_tracing_filter_uses_default_valid_override_and_invalid_fallback() {

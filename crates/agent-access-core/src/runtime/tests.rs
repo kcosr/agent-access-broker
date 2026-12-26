@@ -810,7 +810,7 @@ async fn append_failure_recovers_after_permissions_are_fixed() {
 async fn writer_exit_is_visible_and_refuses_confirmed_appends() {
     for kind in AUDIT_STORE_TYPES {
         let (config, _) = audit_config_for(kind, "writer-exit");
-        let sink = test_audit_sink(config);
+        let (sink, registry) = test_audit_runtime_parts(Some(config.clone()));
         let writer = sink.writer.as_ref().unwrap();
         assert!(writer.sender.try_send(AuditCommand::ExitForTest).is_ok());
         let join = writer.join.lock().unwrap().take().unwrap();
@@ -826,6 +826,24 @@ async fn writer_exit_is_visible_and_refuses_confirmed_appends() {
         );
         writer.health.apply(audit_jsonl::probe_success_change());
         assert!(writer.health.check().is_err());
+
+        let replacement = AuditSink::new(
+            Some(&config),
+            &test_limits(),
+            registry,
+            TEST_NODE_ID,
+            AuditOpenMode::Reload,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(writer, replacement.writer.as_ref().unwrap()));
+        replacement
+            .append_for_test(test_audit_record())
+            .await
+            .unwrap();
+        replacement
+            .shutdown_and_drain(Duration::from_secs(5))
+            .await
+            .unwrap();
     }
 }
 
