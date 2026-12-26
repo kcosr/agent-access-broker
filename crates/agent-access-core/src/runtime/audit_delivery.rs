@@ -347,31 +347,55 @@ impl BrokerRuntime {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn writers() -> &'static Mutex<BTreeMap<PathBuf, Vec<Weak<AuditWriterHandle>>>> {
-    static WRITERS: OnceLock<Mutex<BTreeMap<PathBuf, Vec<Weak<AuditWriterHandle>>>>> =
-        OnceLock::new();
+#[derive(Clone)]
+struct TestWriter {
+    handle: Weak<AuditWriterHandle>,
+    exit: tokio::sync::watch::Receiver<()>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn writers() -> &'static Mutex<BTreeMap<PathBuf, Vec<TestWriter>>> {
+    static WRITERS: OnceLock<Mutex<BTreeMap<PathBuf, Vec<TestWriter>>>> = OnceLock::new();
     WRITERS.get_or_init(Default::default)
 }
+
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn register(writer: &Arc<AuditWriterHandle>) {
     let path = PathBuf::from(&writer.config.path_label);
     let mut map = writers().lock().unwrap();
     map.retain(|_, v| {
-        v.retain(|h| h.strong_count() > 0);
+        v.retain(|w| w.exit.has_changed().is_ok());
         !v.is_empty()
     });
-    map.entry(path).or_default().push(Arc::downgrade(writer));
+    map.entry(path).or_default().push(TestWriter {
+        handle: Arc::downgrade(writer),
+        exit: writer.exit.clone(),
+    });
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn flush_for_tests(path: &Path) {
-    let handles = writers()
+    let registered = writers()
         .lock()
         .unwrap()
         .get(path)
         .cloned()
         .unwrap_or_default();
-    for writer in handles.into_iter().filter_map(|w| w.upgrade()) {
-        writer.flush_for_tests();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for writer in registered {
+        if let Some(handle) = writer.handle.upgrade() {
+            handle.flush_for_tests();
+            continue;
+        }
+        // Reload and failed startup can drop the last sender before the final
+        // append. Only the writer thread closing its exit channel proves it
+        // has closed storage and released the file lock.
+        while writer.exit.has_changed().is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "retired audit writer did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
