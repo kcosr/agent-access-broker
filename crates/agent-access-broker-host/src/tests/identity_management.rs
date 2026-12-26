@@ -667,6 +667,13 @@ async fn identity_token_reveal_allows_an_authorized_admin_without_an_audit_desti
     assert_eq!(status, StatusCode::OK);
     assert!(response["result"]["token"] == secret);
     assert!(fixture.broker.runtime().audit_delivery_status().is_null());
+
+    // Signal writer retirement independently of managed admission. A reveal
+    // already authorized without an audit destination has nothing to await.
+    fixture.broker.runtime().park_audit();
+    let (status, response) = admin(&fixture, Method::POST, &format!("{TOKEN}/reveal"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(response["result"]["token"] == secret);
 }
 
 #[tokio::test]

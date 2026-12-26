@@ -86,6 +86,63 @@ async fn assert_writer_failure(broker: &TestBroker) {
 }
 
 #[tokio::test]
+async fn retirement_releases_the_remote_audit_writer() {
+    let site = Site::new().await;
+    let history = Database::new().await;
+    let (_, control) = configure_history(&site, &history).await;
+    let broker = ManagedProcess::start(&site).await;
+    wait_ready(&broker.app).await;
+    let reply = invoke_fake_project(
+        broker.app.clone(),
+        "127.0.0.1:41015",
+        "retire-remote",
+        "TEST",
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    drop(reply);
+
+    // Only the writer has used this dedicated history database. Wait for its
+    // commit before recording the session that the retiring term must close.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            let committed: bool = control.query_one(
+                "SELECT EXISTS (SELECT 1 FROM broker_audit.events WHERE agent_request_id = 'retire-remote')",
+                &[],
+            ).await.unwrap().get(0);
+            if committed { break; }
+        }
+    }).await.expect("the first term commits its event");
+    let pid: i32 = control.query_one(
+        "SELECT pid FROM pg_stat_activity WHERE usename = 'broker_service' AND pid <> pg_backend_pid()",
+        &[],
+    ).await.unwrap().get(0);
+    broker.first.withdraw();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            let connected: bool = control
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                    &[&pid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if !connected {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the retired remote writer releases its session before process shutdown");
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn shared_audit_survives_takeover_during_writer_outage() {
     let site = Site::new().await;
     let history = Database::new().await;

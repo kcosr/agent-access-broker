@@ -3009,9 +3009,12 @@ impl BrokerRuntime {
                 "only an administrative plaintext reveal may require confirmation",
             ));
         }
-        if let Some(writer) = &self.audit.writer {
-            writer.health.check()?;
-        }
+        let Some(writer) = &self.audit.writer else {
+            // Retirement can interrupt a configured confirmation, but cannot
+            // introduce an audit requirement into an already admitted request.
+            return Ok(());
+        };
+        writer.health.check()?;
         let mut retiring = self.audit_registry.inner.retiring.subscribe();
         tokio::select! {
             biased;
@@ -9536,8 +9539,10 @@ impl AuditRuntimeRegistry {
         Self::default()
     }
 
-    /// A managed term may resume serving using the same process-owned writer.
+    /// The published runtime now owns its writer. Retire any previous
+    /// local destination only after the candidate has survived activation.
     pub fn resume_reveals(&self) {
+        self.inner.parked.lock().unwrap().take();
         self.inner.retiring.send_replace(false);
     }
 
@@ -9663,9 +9668,8 @@ impl AuditSink {
                 store: None,
             });
         };
-        // Hold a parked writer through lookup so reopening does not touch
-        // the file during a local outage. Changed settings retire it normally.
-        let _parked = registry.inner.parked.lock().unwrap().take();
+        // A managed candidate may still fail reconciliation or be cancelled.
+        // Leave the parked local writer in the registry until publication.
         let terminal_queue_capacity = audit.effective_terminal_queue_capacity(limits) as usize;
         // A reload that leaves the destination and writer settings unchanged
         // inherits the live writer, readers, queue, retry timer and counters.

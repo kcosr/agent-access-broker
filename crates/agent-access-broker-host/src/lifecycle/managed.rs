@@ -2,6 +2,7 @@
 //! survive elections. Each activation installs one new business runtime.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_access_core::{
     BrokerRuntime, BrokerTokenHasher, CredentialKeyRing, StorageScope,
@@ -261,7 +262,7 @@ pub(super) async fn serve(
     // that term. Allow buffered frames to flush, then close those idle
     // transports early enough to join their tasks within the same deadline.
     let remaining = super::remaining_shutdown_time(&coordinator, budget).unwrap_or_default();
-    let flush = (remaining / 2).min(std::time::Duration::from_millis(100));
+    let flush = (remaining / 2).min(Duration::from_millis(100));
     let failed = match tokio::time::timeout(
         flush,
         super::drain_servers_until_deadline(&mut servers.tasks, &coordinator, budget),
@@ -295,9 +296,11 @@ pub(super) async fn serve(
             count = unfinished
         );
     }
-    let remaining = super::remaining_shutdown_time(&coordinator, budget).unwrap_or_default();
+    // The supervisor is finished. Even a fully spent service budget allows
+    // the process-owned writers one short final drain after lease release.
+    let remaining = super::remaining_shutdown_time(&coordinator, budget);
     if let Err(error) = audit
-        .shutdown_and_drain(remaining.min(std::time::Duration::from_secs(1)))
+        .shutdown_and_drain(audit_drain_budget(remaining))
         .await
     {
         tracing::warn!(event = "audit_shutdown_failed", error = %error);
@@ -309,6 +312,12 @@ pub(super) async fn serve(
     );
     let report = site.drain.lock().unwrap().clone();
     Ok(report)
+}
+
+fn audit_drain_budget(remaining: Option<Duration>) -> Duration {
+    remaining
+        .unwrap_or_default()
+        .clamp(super::SHUTDOWN_DRAIN_FLOOR, Duration::from_secs(1))
 }
 
 impl Service {
@@ -534,6 +543,7 @@ impl Lifecycle for Service {
         if !Arc::ptr_eq(&cycle.published.term, term) {
             return Err(OwnershipError::Replaced);
         }
+        cycle.published.state.audit_registry.resume_reveals();
         self.active.store(Some(cycle.published.clone()));
         Ok(())
     }
@@ -602,13 +612,17 @@ impl Lifecycle for Service {
     }
 
     async fn retire(&self, term: Arc<Term>) -> RoleResult<()> {
-        self.active.store(None);
+        let published = self.active.swap(None).is_some();
         let previous = self.staged.load_full();
         let Some(mut cycle) = self.cycle.lock().unwrap().take() else {
             return Ok(());
         };
         let state = cycle.published.state.clone();
-        state.current().runtime.park_audit();
+        // An unpublished candidate may have failed even after installing a
+        // cycle. Only the last published term can replace the parked writer.
+        if published {
+            state.current().runtime.park_audit();
+        }
         cycle.shutdown.trigger(ShutdownCause::RoleChange);
         // Only wait for request bodies here. Detached work and subprocesses
         // have their own shutdown signals later in drain_runtime.
@@ -656,5 +670,26 @@ impl Lifecycle for Service {
         }
         *self.drain.lock().unwrap() = report;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, audit_drain_budget};
+
+    #[test]
+    fn managed_audit_drain_is_bounded_even_when_the_service_budget_is_spent() {
+        let floor = super::super::SHUTDOWN_DRAIN_FLOOR;
+        assert!(!floor.is_zero());
+        assert_eq!(audit_drain_budget(None), floor);
+        assert_eq!(audit_drain_budget(Some(Duration::ZERO)), floor);
+        assert_eq!(
+            audit_drain_budget(Some(Duration::from_millis(500))),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            audit_drain_budget(Some(Duration::from_secs(10))),
+            Duration::from_secs(1)
+        );
     }
 }

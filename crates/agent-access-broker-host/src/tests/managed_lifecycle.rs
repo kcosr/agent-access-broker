@@ -90,6 +90,174 @@ impl Site {
     }
 }
 
+// RunningBroker retains the initial snapshot for in-process controls. These
+// tests must let that snapshot go so it cannot keep a retired writer alive.
+struct ManagedProcess {
+    app: Router,
+    first: Arc<agent_access_core::postgresql::ownership::Term>,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<crate::lifecycle::DrainReport>>,
+}
+
+impl ManagedProcess {
+    async fn start(site: &Site) -> Self {
+        use crate::lifecycle::{
+            self, LoggingMode, ServeControl, ServeOptions, SignalSource, StartupHooks,
+        };
+        let options = ServeOptions {
+            config_path: site.config_path.clone(),
+            release_approval: None,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            gateway_listen: None,
+            local_socket: None,
+            listener_tls_files: Default::default(),
+            body_hard_cap: Some(4096),
+            reload_timeout: TestBroker::RELOAD_TIMEOUT,
+            shutdown_timeout: Duration::from_secs(10),
+        };
+        let composition = crate::test_composition::composition();
+        let (name, version) = crate::test_composition::TEST_ASSEMBLY;
+        let identity = crate::AssemblyIdentity::new(name, version);
+        lifecycle::initialize_test_service(&composition, &identity, &options)
+            .await
+            .unwrap();
+        let (shutdown, stop) = tokio::sync::oneshot::channel();
+        let (_, reload) = tokio::sync::mpsc::unbounded_channel();
+        let (listening, started) = tokio::sync::oneshot::channel();
+        let control = ServeControl {
+            signals: SignalSource::controlled(stop, reload),
+            logging: LoggingMode::Ambient,
+            startup: StartupHooks {
+                listening: Some(listening),
+                ..Default::default()
+            },
+        };
+        let task = tokio::spawn(lifecycle::serve(composition, identity, options, control));
+        let served = tokio::time::timeout(Duration::from_secs(40), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let first = served
+            .state
+            .current()
+            .runtime
+            .managed_store()
+            .unwrap()
+            .term()
+            .clone();
+        Self {
+            app: served.public_app,
+            first,
+            shutdown,
+            task,
+        }
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(()).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(15), self.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(report.is_clean(), "{report:?}");
+    }
+}
+
+#[tokio::test]
+async fn failed_activation_retains_local_audit_for_the_next_claim() {
+    use agent_access_core::postgresql::test_support::test_client;
+
+    let site = Site::new().await;
+    let audit = temp_path("activation.audit.jsonl");
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("type = \"sqlite\"", "type = \"jsonl\"")
+            .replace(site.audit.to_str().unwrap(), audit.to_str().unwrap())
+    });
+    let broker = ManagedProcess::start(&site).await;
+    wait_ready(&broker.app).await;
+    let observer = test_client(site.db.config()).await;
+    // Keep the schema fingerprint eligible for election. Deny only the
+    // grant read in startup reconciliation, after acquisition of the writer.
+    observer
+        .batch_execute("REVOKE SELECT ON main.application_grants FROM broker")
+        .await
+        .unwrap();
+    broker.first.withdraw();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            if read_audit_records(&audit).iter().any(|event| {
+                event["action"] == "applications.tokens.reconciled"
+                    && event["decision"] == "error"
+                    && event["providerAudit"]["application"]["trigger"] == "startup"
+                    && event["providerAudit"]["application"]["reason"] == "reconciliation_failed"
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a second claim tried to reconcile the managed store");
+    assert_eq!(
+        probe(&broker.app, "/v1/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let saved = audit.with_extension("saved");
+    std::fs::rename(&audit, &saved).unwrap();
+    std::fs::create_dir(&audit).unwrap();
+    observer
+        .batch_execute("GRANT SELECT ON main.application_grants TO broker")
+        .await
+        .unwrap();
+    // A fresh open would reject the directory. The next term can still
+    // serve while the original writer is offline.
+    wait_ready(&broker.app).await;
+    let generation = status(&broker.app).await["ownership"]["generation"]
+        .as_i64()
+        .unwrap();
+    assert!(generation >= broker.first.id().generation + 2);
+    let reply = invoke_fake_project(
+        broker.app.clone(),
+        "127.0.0.1:41008",
+        "during-audit-outage",
+        "TEST",
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(response_json(reply).await["result"]["message"], "hello");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            poll.tick().await;
+            let audit = &status(&broker.app).await["audit"]["delivery"];
+            if audit["healthy"] == false && audit["dropped"].as_u64().unwrap() > 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the original writer reports an actual failed append");
+    std::fs::remove_dir(&audit).unwrap();
+    std::fs::rename(saved, &audit).unwrap();
+    let reply = invoke_fake_project(
+        broker.app.clone(),
+        "127.0.0.1:41009",
+        "after-audit-outage",
+        "TEST",
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    drop(reply);
+    assert_eq!(
+        require_audit_request(&audit, "after-audit-outage", "fake", "echo").len(),
+        1
+    );
+    broker.stop().await;
+}
+
 #[tokio::test]
 async fn request_snapshot_poll_interval_reload_compares_effective_durations() {
     let site = Site::new().await;

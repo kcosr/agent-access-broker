@@ -180,7 +180,6 @@ impl Prepared {
             local_socket: local_socket_override,
             ..
         } = options;
-        audit_registry.resume_reveals();
         let runtime = hooks
             .startup_runtime(config, Arc::clone(&audit_registry), store, &inputs)
             .await
