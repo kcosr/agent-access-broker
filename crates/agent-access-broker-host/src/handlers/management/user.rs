@@ -2,9 +2,10 @@ use crate::handlers::management::common::{
     AgentTokenIssueBody, CredentialPutBody, Id, ManagementAccess, ManagementContext,
     agent_token_boundary_audit, agent_token_issue_scopes, agent_token_list_query, check_ids,
     credential_input_schema_query, is_broker_user_manage_context, management_context,
-    management_context_error_response, management_pre_audited_success_response,
-    management_store_call, management_store_error_response, management_success_response,
-    management_write_audit_preflight, self_agent_token_issue_expires_at,
+    management_context_error_response, management_pending_audit_preflight,
+    management_pre_audited_success_response, management_store_call,
+    management_store_error_response, management_success_response, management_write_audit_preflight,
+    self_agent_token_issue_expires_at,
 };
 use crate::handlers::management::connections;
 use crate::handlers::management::credentials::{
@@ -337,7 +338,7 @@ pub(crate) async fn user_token_revoke(
         "tokenClass": "agent_invoke",
         "tokenId": token_id
     }));
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    management_pending_audit_preflight(&context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
@@ -392,7 +393,7 @@ pub(crate) async fn user_token_pause(
         "tokenId": token_id,
         "resultingState": "Paused"
     }));
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    management_pending_audit_preflight(&context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
@@ -452,7 +453,7 @@ pub(crate) async fn user_token_resume(
         "tokenId": token_id,
         "resultingState": "Active"
     }));
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    management_pending_audit_preflight(&context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();

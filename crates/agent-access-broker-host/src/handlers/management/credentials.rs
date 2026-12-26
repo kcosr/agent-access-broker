@@ -838,6 +838,7 @@ pub(super) async fn verify_connection_credential(
     let verification = match outcome {
         Ok(verification) => verification,
         Err(error) => {
+            let mut failure_recorded = false;
             if verification_error_records_failure(&error) {
                 let failure_target = candidate.target.clone();
                 let provider_reason_code = error.reason_code().as_str();
@@ -851,7 +852,8 @@ pub(super) async fn verify_connection_credential(
                 })
                 .await
                 {
-                    Ok(_) | Err(ManagedStoreError::VersionConflict) => {}
+                    Ok(_) => failure_recorded = true,
+                    Err(ManagedStoreError::VersionConflict) => {}
                     Err(store_error) => {
                         tracing::warn!(
                             event = "credential_verification_failure_persist_failed",
@@ -867,12 +869,15 @@ pub(super) async fn verify_connection_credential(
                     }
                 }
             }
-            // A command's failed run keeps its process facts in audit.
-            return if command {
-                management_verification_error_response(&context, operation, target, error).await
-            } else {
-                management_provider_error_response(&context, operation, target, error).await
-            };
+            return management_verification_error_response(
+                &context,
+                operation,
+                target,
+                error,
+                command,
+                failure_recorded,
+            )
+            .await;
         }
     };
     let verification_status = if let Some(verification) = &verification {

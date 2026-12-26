@@ -1523,11 +1523,22 @@ pub(crate) async fn management_write_audit_preflight(
     operation: &str,
     target: Option<Value>,
 ) {
-    let record = management_preflight_record(context, operation, target).await;
+    let (record, _) = management_preflight_record(context, operation, target).await;
     context
         .snapshot
         .runtime
         .submit_privileged_audit_record(&record);
+}
+
+/// A personal request still needs a store check of the supplied token,
+/// consent or key. Its attempt cannot spend the protected capacity.
+pub(super) async fn management_pending_audit_preflight(
+    context: &ManagementContext,
+    operation: &str,
+    target: Option<Value>,
+) {
+    let (record, _) = management_preflight_record(context, operation, target).await;
+    context.snapshot.runtime.submit_audit_record(&record);
 }
 
 /// Only the two administrator reveal operations require confirmation before
@@ -1537,7 +1548,7 @@ pub(super) async fn confirm_reveal_preflight(
     operation: &str,
     target: Option<Value>,
 ) -> Result<(), Box<axum::response::Response>> {
-    let record = management_preflight_record(context, operation, target.clone()).await;
+    let (record, _) = management_preflight_record(context, operation, target.clone()).await;
     if context
         .snapshot
         .runtime
@@ -1560,11 +1571,11 @@ pub(super) async fn confirm_reveal_preflight(
     Ok(())
 }
 
-async fn management_preflight_record(
+pub(super) async fn management_preflight_record(
     context: &ManagementContext,
     operation: &str,
     target: Option<Value>,
-) -> AuditRecord {
+) -> (AuditRecord, Option<String>) {
     let envelope = management_success_envelope(context, operation, target, Value::Null);
     management_context_audit_record(
         context,
@@ -1728,7 +1739,7 @@ pub(super) async fn submit_management_audit_with_phase(
     envelope: &ManagementEnvelope,
     extra: ManagementAuditExtra<'_>,
 ) {
-    let record = management_audit_record(
+    let (record, _) = management_audit_record(
         ManagementAuditContext {
             snapshot,
             request_id,
@@ -1743,10 +1754,14 @@ pub(super) async fn submit_management_audit_with_phase(
         &[],
     )
     .await;
+    submit_management_record(snapshot, &record);
+}
+
+fn submit_management_record(snapshot: &RuntimeSnapshot, record: &AuditRecord) {
     if record.decision == Decision::Allow {
-        snapshot.runtime.submit_privileged_audit_record(&record);
+        snapshot.runtime.submit_privileged_audit_record(record);
     } else {
-        snapshot.runtime.submit_audit_record(&record);
+        snapshot.runtime.submit_audit_record(record);
     }
 }
 
@@ -1755,22 +1770,15 @@ async fn submit_management_audit(
     envelope: &ManagementEnvelope,
     extra: ManagementAuditExtra<'_>,
 ) {
-    let record = management_context_audit_record(context, envelope, extra).await;
-    if record.decision != Decision::Deny {
-        context
-            .snapshot
-            .runtime
-            .submit_privileged_audit_record(&record);
-    } else {
-        context.snapshot.runtime.submit_audit_record(&record);
-    }
+    let (record, _) = management_context_audit_record(context, envelope, extra).await;
+    submit_management_record(&context.snapshot, &record);
 }
 
 async fn management_context_audit_record(
     context: &ManagementContext,
     envelope: &ManagementEnvelope,
     extra: ManagementAuditExtra<'_>,
-) -> AuditRecord {
+) -> (AuditRecord, Option<String>) {
     management_audit_record(
         ManagementAuditContext {
             snapshot: &context.snapshot,
@@ -1803,7 +1811,7 @@ async fn management_audit_record(
     policy_management_scope: Option<&PolicyReadScope>,
     principal_role: Option<PrincipalRole>,
     policy_management_authorities: &[EffectiveServicePolicyManagementAuthority],
-) -> AuditRecord {
+) -> (AuditRecord, Option<String>) {
     let ManagementAuditContext {
         snapshot,
         request_id,
@@ -1829,6 +1837,7 @@ async fn management_audit_record(
     if let Some(services) = &connection_services {
         management.insert("targetServices".to_string(), json!(services));
     }
+    let mut policy_service = None;
     if let Some(scope) = policy_management_scope {
         let (target_service, service_specific) = audit_target_service(snapshot, envelope).await;
         for (key, value) in
@@ -1844,6 +1853,7 @@ async fn management_audit_record(
             service_specific,
         );
         management.insert("authorizationBasis".to_string(), json!(basis));
+        policy_service = target_service;
     } else if let Some(target_service) =
         admin_target_service(envelope, connection_services.as_deref())
     {
@@ -1860,7 +1870,7 @@ async fn management_audit_record(
     if let Some(verification) = extra.verification {
         provider_audit.insert("verification".to_string(), verification.audit.clone());
     }
-    AuditRecord {
+    let record = AuditRecord {
         required_actions: Vec::new(),
         caller_id: identity.caller_id.clone(),
         search_authorization: None,
@@ -1892,7 +1902,8 @@ async fn management_audit_record(
         execution_context: None,
         audit_inputs: Vec::new(),
         provider_audit: Some(Value::Object(provider_audit)),
-    }
+    };
+    (record, policy_service)
 }
 
 /// The services consuming the credential connection a management target
@@ -2292,26 +2303,37 @@ pub(super) async fn management_verification_error_response(
     operation: &str,
     target: Option<Value>,
     error: ProviderError,
+    command: bool,
+    failure_recorded: bool,
 ) -> axum::response::Response {
     let (status, envelope) = provider_error_envelope(context, operation, target, &error);
-    let Some(audit) = error.audit.as_deref() else {
-        return management_audited_response(context, status, envelope).await;
-    };
-    let verification = VerificationAudit {
-        audit,
-        upstream_status: error.upstream_status,
-        upstream_duration_ms: error.upstream_duration_ms,
-    };
-    submit_management_audit(
+    let verification = error
+        .audit
+        .as_deref()
+        .filter(|_| command)
+        .map(|audit| VerificationAudit {
+            audit,
+            upstream_status: error.upstream_status,
+            upstream_duration_ms: error.upstream_duration_ms,
+        });
+    let (record, _) = management_context_audit_record(
         context,
         &envelope,
         ManagementAuditExtra {
-            catalog_change: None,
-            phase: None,
-            verification: Some(verification),
+            verification,
+            ..Default::default()
         },
     )
     .await;
+    // The provider can fail while the store commits a verification change.
+    if failure_recorded {
+        context
+            .snapshot
+            .runtime
+            .submit_privileged_audit_record(&record);
+    } else {
+        context.snapshot.runtime.submit_audit_record(&record);
+    }
     management_response(status, envelope)
 }
 
