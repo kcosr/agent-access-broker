@@ -238,9 +238,7 @@ async fn admitted(
     )
     .await
     .unwrap();
-    management_write_audit_preflight(&context, operation, None)
-        .await
-        .unwrap();
+    management_write_audit_preflight(&context, operation, None).await;
     context
 }
 

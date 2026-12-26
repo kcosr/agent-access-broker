@@ -240,12 +240,9 @@ impl AuditFixture {
     }
 
     async fn append(&self, record: AuditRecord) {
-        self.state
-            .current()
-            .runtime
-            .append_audit_record(&record)
-            .await
-            .unwrap();
+        let snapshot = self.state.current();
+        snapshot.runtime.submit_audit_record(&record);
+        snapshot.runtime.flush_audit_for_tests().await;
     }
 }
 
@@ -1163,7 +1160,7 @@ async fn audit_queries_work_while_audit_writes_fail() {
     blocker.busy_timeout(Duration::from_secs(10)).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
 
-    // A failed read is still audited, so it fails closed.
+    // An invalid query keeps its own error while audit writes are blocked.
     let audited = {
         let app = fixture.app.clone();
         let token = fixture.alice.clone();
@@ -1191,8 +1188,8 @@ async fn audit_queries_work_while_audit_writes_fail() {
     assert!(started.elapsed() < Duration::from_secs(4));
 
     let (status, body) = audited.await.unwrap();
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["reasonCode"], "audit_unavailable");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["reasonCode"], "input_invalid");
     blocker.execute_batch("ROLLBACK").unwrap();
 }
 
@@ -1210,7 +1207,27 @@ async fn config_status_reports_the_node_and_audit_store_without_its_path() {
         let (status, body) = fixture.get(&fixture.admin, "/v1/admin/config/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["nodeId"], fixture.state.node_id());
-        assert_eq!(body["result"]["audit"], expected);
+        let mut audit = body["result"]["audit"].clone();
+        if backend != Backend::Disabled {
+            let delivery = audit.as_object_mut().unwrap().remove("delivery").unwrap();
+            assert_eq!(delivery["healthy"], true);
+            for counter in [
+                "pending",
+                "pendingBytes",
+                "dropped",
+                "retries",
+                "uncertain",
+                "droppedRefusals",
+                "droppedPrivileged",
+                "droppedCompletions",
+                "droppedOverload",
+                "droppedOversize",
+            ] {
+                assert_eq!(delivery[counter], 0, "{counter}");
+            }
+            assert_eq!(delivery["oldestPendingMs"], Value::Null);
+        }
+        assert_eq!(audit, expected);
         if let Some(path) = &fixture.audit_path {
             assert!(!body.to_string().contains(&path.display().to_string()));
         }
@@ -1247,18 +1264,14 @@ async fn cursors_are_bound_to_the_audit_database_across_reloads_and_restarts() {
         .map(|(index, id)| synthetic(id, index as i64 * 10, "pager", "fake", "echo"))
         .collect::<Vec<_>>();
     for record in &records {
-        state
-            .current()
-            .runtime
-            .append_audit_record(record)
-            .await
-            .unwrap();
+        state.current().runtime.submit_audit_record(record);
     }
+    state.current().runtime.flush_audit_for_tests().await;
     // Another database with the same records: the same insertion IDs and
     // timestamps.
     let creator = BrokerRuntime::new(fake_config(second_db.to_str().unwrap())).unwrap();
     for record in &records {
-        creator.append_audit_record(record).await.unwrap();
+        creator.submit_audit_record(record);
     }
     creator
         .shutdown_own_audit(Duration::from_secs(5))
@@ -1315,10 +1328,12 @@ async fn cursors_are_bound_to_the_audit_database_across_reloads_and_restarts() {
         .run(reload(&state_broker, "audit-cursor-reload-same"))
         .await;
     assert_eq!(reloaded["result"]["nodeId"], state.node_id());
-    assert_eq!(
-        reloaded["result"]["audit"],
-        json!({"type": "sqlite", "maintenanceFailure": null})
-    );
+    let mut audit = reloaded["result"]["audit"].clone();
+    let delivery = audit.as_object_mut().unwrap().remove("delivery").unwrap();
+    assert_eq!(delivery["healthy"], true);
+    assert_eq!(delivery["dropped"], 0);
+    assert_eq!(delivery["uncertain"], 0);
+    assert_eq!(audit, json!({"type":"sqlite","maintenanceFailure": null}));
     let completed = event_by_name_and_agent(
         &captured.take_events(),
         "config_reload_completed",
@@ -1425,6 +1440,7 @@ async fn service_managers_see_admin_actions_on_their_services() {
         .await;
     let own = own["brokerRequestId"].as_str().unwrap().to_string();
 
+    fixture.broker.runtime().flush_audit_for_tests().await;
     // Admin records carry the service they act on as `targetService`;
     // self-service records do not.
     let all = fixture.items(&fixture.admin, ADMIN_EVENTS).await;
@@ -1694,6 +1710,7 @@ async fn management_authentication_rate_rejections_remain_anonymous_broker_event
     assert_eq!(rejected["service"], "broker");
     assert_eq!(rejected["reasonCode"], "rate_limited");
     let id = rejected["brokerRequestId"].as_str().unwrap();
+    fixture.broker.runtime().flush_audit_for_tests().await;
     for (token, route) in [(&fixture.alice, SELF_EVENTS), (&fixture.bob, ADMIN_EVENTS)] {
         let items = fixture
             .items(token, &format!("{route}?service=broker"))
@@ -1727,6 +1744,7 @@ async fn anonymous_management_concurrency_rejections_remain_global_admin_only() 
     assert_eq!(rejected["service"], "broker");
     assert_eq!(rejected["reasonCode"], "concurrency_limited");
     let id = rejected["brokerRequestId"].as_str().unwrap();
+    fixture.broker.runtime().flush_audit_for_tests().await;
     drop(permit);
     let own = fixture
         .items(&fixture.alice, &format!("{SELF_EVENTS}?service=broker"))

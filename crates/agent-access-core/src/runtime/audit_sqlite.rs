@@ -57,7 +57,7 @@ const INSERT_EVENT_SQL: &str = "INSERT INTO audit_events (
     audit_id, node_id, ts_us, broker_request_id, agent_request_id, principal, service,
     scope_service, action, decision, reason_code, phase, token_id, token_class, grant_id,
     execution_context, upstream_status, upstream_duration_ms, remote, record_bytes, record_json
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)";
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) ON CONFLICT(audit_id) DO NOTHING";
 const INSERT_FTS_SQL: &str = "INSERT INTO audit_events_fts(rowid, text) VALUES (?1, ?2)";
 
 /// Lists one page of events on a reader of `pool`. The connection is back
@@ -104,9 +104,6 @@ pub(super) struct SqliteAuditStorage {
     conn: Connection,
     database_id: String,
     identity: FileIdentity,
-    /// The largest failed batch since `Append` or `TerminalWrite` was first
-    /// recorded, replayed (and rolled back) by recovery transactions.
-    retained: Option<RetainedBatch>,
     last_recovery_attempt: Option<Instant>,
     /// The cutoff of the delete slice whose failure recorded `Prune`.
     failed_delete_cutoff: Option<i64>,
@@ -115,11 +112,6 @@ pub(super) struct SqliteAuditStorage {
     maintenance_status: AuditMaintenanceStatus,
     #[cfg(test)]
     test: std::sync::Arc<std::sync::Mutex<tests::SqliteTestControls>>,
-}
-
-struct RetainedBatch {
-    rows: Vec<PreparedRow>,
-    bytes: usize,
 }
 
 struct MaintenanceCycle {
@@ -179,7 +171,7 @@ impl SqliteAuditStorage {
         opened
             .conn
             .execute_batch(&format!(
-                "PRAGMA busy_timeout = 5000;
+                "PRAGMA busy_timeout = 150;
                  PRAGMA foreign_keys = ON;
                  PRAGMA wal_autocheckpoint = 1000;
                  PRAGMA journal_size_limit = 67108864;
@@ -203,7 +195,6 @@ impl SqliteAuditStorage {
             conn: opened.conn,
             database_id: opened.database_id,
             identity: opened.identity,
-            retained: None,
             last_recovery_attempt: None,
             failed_delete_cutoff: None,
             last_cycle_started: None,
@@ -257,6 +248,7 @@ impl SqliteAuditStorage {
         outcomes: &mut [Option<AuditStorageOutcome>],
     ) -> bool {
         let (indexes, rows): (Vec<usize>, Vec<PreparedRow>) = pending.drain(..).unzip();
+        #[cfg(test)]
         let bytes = rows.iter().map(PreparedRow::prepared_bytes).sum::<usize>();
         match self.write_rows(&rows) {
             Ok(()) => {
@@ -279,29 +271,46 @@ impl SqliteAuditStorage {
                     records: rows.len(),
                     bytes,
                 });
+                use std::io::ErrorKind;
+                let kind = match error.sqlite_error_code() {
+                    Some(
+                        ErrorCode::ConstraintViolation
+                        | ErrorCode::TooBig
+                        | ErrorCode::TypeMismatch,
+                    ) => ErrorKind::InvalidData,
+                    Some(ErrorCode::SystemIoFailure) => ErrorKind::WouldBlock,
+                    Some(
+                        ErrorCode::DatabaseBusy
+                        | ErrorCode::DatabaseLocked
+                        | ErrorCode::DiskFull
+                        | ErrorCode::CannotOpen
+                        | ErrorCode::ReadOnly,
+                    ) => ErrorKind::Interrupted,
+                    _ if matches!(error, rusqlite::Error::InvalidQuery) => ErrorKind::InvalidData,
+                    _ => ErrorKind::Other,
+                };
+                if kind == ErrorKind::InvalidData && rows.len() > 1 {
+                    // A per-row constraint must not reject unrelated attempts.
+                    let mut left: Vec<_> = indexes.into_iter().zip(rows).collect();
+                    let mut right = left.split_off(left.len() / 2);
+                    let a = self.commit_batch(entries, &mut left, outcomes);
+                    let b = self.commit_batch(entries, &mut right, outcomes);
+                    return a || b;
+                }
                 let message = format!("audit database write failed: {error}");
                 for index in indexes {
-                    outcomes[index] = Some(failure_outcome(
-                        std::io::Error::other(message.clone()),
-                        entries[index].kind.failure_class(),
-                    ));
+                    let error = std::io::Error::new(kind, message.clone());
+                    outcomes[index] = Some(if kind == ErrorKind::InvalidData {
+                        AuditStorageOutcome {
+                            result: Err(error),
+                            health: AuditHealthChange::default(),
+                        }
+                    } else {
+                        failure_outcome(error, entries[index].kind.failure_class())
+                    });
                 }
-                self.retain_failed_batch(rows, bytes);
                 false
             }
-        }
-    }
-
-    /// Keeps the failed batch for recovery unless a larger one is retained.
-    fn retain_failed_batch(&mut self, rows: Vec<PreparedRow>, bytes: usize) {
-        if self
-            .retained
-            .as_ref()
-            .is_none_or(|retained| bytes >= retained.bytes)
-        {
-            self.retained = Some(RetainedBatch { rows, bytes });
-            #[cfg(test)]
-            self.update_test_retained();
         }
     }
 
@@ -316,7 +325,6 @@ impl SqliteAuditStorage {
         self.last_recovery_attempt = Some(Instant::now());
         let append_classes =
             AuditFailureSet::of(&[AuditFailureClass::Append, AuditFailureClass::TerminalWrite]);
-        let replay_retained = !recorded.intersection(append_classes).is_empty();
         let transaction_classes =
             recorded.intersection(append_classes.with(AuditFailureClass::Probe));
         let mut clear = AuditFailureSet::EMPTY;
@@ -325,34 +333,16 @@ impl SqliteAuditStorage {
             match self.check_files(true) {
                 Err(error) => first_error = Some(error),
                 Ok(()) => {
-                    let synthetic;
-                    let rows = match (&self.retained, replay_retained) {
-                        (Some(retained), true) => retained.rows.as_slice(),
-                        _ => {
-                            synthetic = [PreparedRow::synthetic(&self.config.node_id)];
-                            synthetic.as_slice()
-                        }
-                    };
-                    let bytes = rows.iter().map(PreparedRow::prepared_bytes).sum::<usize>();
-                    let records = rows.len();
-                    let result = recovery_transaction(&self.conn, rows, bytes, || self.commit());
+                    let result =
+                        recovery_transaction(&self.conn, &self.config.node_id, || self.commit());
                     #[cfg(test)]
                     self.test_event(tests::SqliteTestEvent::Recovery {
-                        records,
-                        bytes,
+                        records: 1,
+                        bytes: row::SYNTHETIC_RECORD_BYTES,
                         ok: result.is_ok(),
                     });
-                    #[cfg(not(test))]
-                    let _ = records;
                     match result {
-                        Ok(()) => {
-                            clear = clear.union(transaction_classes);
-                            if replay_retained {
-                                self.retained = None;
-                                #[cfg(test)]
-                                self.update_test_retained();
-                            }
-                        }
+                        Ok(()) => clear = clear.union(transaction_classes),
                         Err(error) => {
                             first_error = Some(std::io::Error::other(format!(
                                 "audit database recovery failed: {error}"
@@ -573,6 +563,21 @@ impl AuditStorage for SqliteAuditStorage {
     ) -> AuditAppendOutcome {
         #[cfg(test)]
         self.apply_test_controls();
+        if let Err(error) = self.check_files(false) {
+            return AuditAppendOutcome {
+                entries: entries
+                    .iter()
+                    .map(|e| {
+                        failure_outcome(
+                            std::io::Error::new(error.kind(), error.to_string()),
+                            e.kind.failure_class(),
+                        )
+                    })
+                    .collect(),
+                health: AuditHealthChange::default(),
+                maintenance_due: false,
+            };
+        }
         let mut outcomes = entries.iter().map(|_| None).collect::<Vec<_>>();
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
@@ -758,7 +763,7 @@ impl AuditStorage for SqliteAuditStorage {
 
 /// Inserts one event row and its full-text entry with `audit_id`.
 fn insert_row(conn: &Connection, row: &PreparedRow, audit_id: &str) -> rusqlite::Result<()> {
-    conn.prepare_cached(INSERT_EVENT_SQL)?.execute(params![
+    let inserted = conn.prepare_cached(INSERT_EVENT_SQL)?.execute(params![
         audit_id,
         row.node_id,
         row.ts_us,
@@ -781,53 +786,52 @@ fn insert_row(conn: &Connection, row: &PreparedRow, audit_id: &str) -> rusqlite:
         row.record_json.len() as i64,
         row.record_json,
     ])?;
+    if inserted == 0 {
+        // A retried commit can already be durable. Never use the previous
+        // statement's rowid or add a second full-text entry in that case.
+        let same: bool = conn.query_row(
+            "SELECT record_json = ?2 FROM audit_events WHERE audit_id = ?1",
+            params![audit_id, row.record_json],
+            |r| r.get(0),
+        )?;
+        return if same {
+            Ok(())
+        } else {
+            Err(rusqlite::Error::InvalidQuery)
+        };
+    }
     let id = conn.last_insert_rowid();
     conn.prepare_cached(INSERT_FTS_SQL)?
         .execute(params![id, row.fts_text])?;
     Ok(())
 }
 
-/// Repeats the failed storage work without keeping it: inside a savepoint,
-/// inserts `rows` (with fresh audit IDs) exactly as a batch would and rolls
-/// them back; then commits a padding blob of at least `bytes` with the
-/// configured `synchronous`, and empties it in a second transaction.
+/// A fixed-size synthetic write verifies the event and search tables inside
+/// a savepoint. Commit a small probe row only. No failed payload is retained
+/// or replayed once it leaves the bounded retry queue.
 fn recovery_transaction(
     conn: &Connection,
-    rows: &[PreparedRow],
-    bytes: usize,
+    node_id: &str,
     commit: impl Fn() -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    let rollback_if_open = |result: &rusqlite::Result<()>| {
-        if result.is_err() && !conn.is_autocommit() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-    };
-    conn.execute_batch("BEGIN IMMEDIATE")?;
+    conn.execute_batch("BEGIN IMMEDIATE; SAVEPOINT audit_recovery")?;
     let result = (|| {
-        conn.execute_batch("SAVEPOINT audit_recovery")?;
-        let inserted = rows.iter().try_for_each(|row| {
-            let audit_id = uuid::Uuid::now_v7().to_string();
-            insert_row(conn, row, &audit_id)
-        });
-        let rolled_back = conn.execute_batch("ROLLBACK TO audit_recovery; RELEASE audit_recovery");
-        inserted?;
-        rolled_back?;
+        insert_row(
+            conn,
+            &PreparedRow::synthetic(node_id),
+            &uuid::Uuid::now_v7().to_string(),
+        )?;
+        conn.execute_batch("ROLLBACK TO audit_recovery; RELEASE audit_recovery")?;
         conn.execute(
-            "INSERT INTO audit_probe(id, probed_at_us, padding) VALUES (1, ?1, zeroblob(?2))
-             ON CONFLICT(id) DO UPDATE SET probed_at_us = excluded.probed_at_us,
-                                           padding = excluded.padding",
-            params![Utc::now().timestamp_micros(), bytes as i64],
+            "INSERT INTO audit_probe(id,probed_at_us,padding) VALUES(1,?1,x'')
+        ON CONFLICT(id) DO UPDATE SET probed_at_us=excluded.probed_at_us,padding=x''",
+            [Utc::now().timestamp_micros()],
         )?;
         commit()
     })();
-    rollback_if_open(&result);
-    result?;
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = conn
-        .execute("UPDATE audit_probe SET padding = x'' WHERE id = 1", [])
-        .map(|_| ())
-        .and_then(|()| commit());
-    rollback_if_open(&result);
+    if result.is_err() && !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
     result
 }
 

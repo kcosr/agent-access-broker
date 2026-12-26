@@ -309,7 +309,7 @@ async fn supplied_values_stay_out_of_responses_logs_and_audit() {
         event_by_name_and_agent(&events, "invoke_completed", request_id);
     }
     assert!(!serde_json::to_string(&events).unwrap().contains(SECRET));
-    let audit = std::fs::read_to_string(&fixture.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&fixture.audit_path);
     for (request_id, service, action, _) in &requests {
         let records = require_audit_request(&fixture.audit_path, request_id, service, action);
         assert!(

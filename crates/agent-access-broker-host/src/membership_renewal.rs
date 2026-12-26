@@ -1,6 +1,6 @@
 //! Microsoft membership renewal (design §8): admission of the requests that
 //! need one, the process-wide flight registry and provider throttle, one
-//! renewal's durable attempt start, audit preflight, redemption, ID-token
+//! renewal's durable attempt start, redemption, ID-token
 //! validation, fenced outcome write and audit, and the shutdown drain.
 //!
 //! Identity resolution reads a [`MembershipRenewalHint`] with the person's
@@ -506,10 +506,10 @@ impl MembershipRenewals {
     ) {
         let started = Instant::now();
         let end = self.fly(&state, &flight, permit).await;
-        // Waiters continue once the outcome is written; the audit append
+        // Waiters continue once the outcome is written; audit submission
         // follows in this same tracked task.
         flight.finish();
-        report(&flight, end, started).await;
+        report(&flight, end, started);
         let mut flights = self.flights.lock().unwrap();
         if flights
             .get(&flight.login_method_id)
@@ -590,11 +590,6 @@ impl MembershipRenewals {
         };
         if flight.cancel.is_cancelled() {
             return FlightEnd::Skipped("shutdown");
-        }
-        // Audit preflight: without a writable audit store, Microsoft is not
-        // contacted; the attempt's start stays recorded.
-        if snapshot.runtime.check_audit_writable().await.is_err() {
-            return FlightEnd::Skipped("audit_unavailable");
         }
         flight.enter(Phase::Redeeming);
         let redeemed = Instant::now();
@@ -836,7 +831,7 @@ impl MembershipRenewals {
     }
 
     /// Closes, then waits up to `timeout` for every renewal task, including
-    /// submitted writes and their audit appends. Logs one error per renewal
+    /// submitted writes and audit submissions. Logs one error per renewal
     /// still unfinished, naming its login method and phase, since one that
     /// commits afterwards is never audited; returns them.
     pub(crate) async fn drain(&self, timeout: Duration) -> Vec<(String, &'static str)> {
@@ -960,16 +955,14 @@ fn log_skipped(login_method_id: &str, trigger: Trigger, reason: &'static str) {
     );
 }
 
-/// Logs a flight's end and, for a committed outcome, appends its audit
+/// Logs a flight's end and, for a committed outcome, submits its audit
 /// record. Tokens, raw bodies, `error_description` and group IDs are never
 /// logged or audited.
-async fn report(flight: &Flight, end: FlightEnd, started: Instant) {
+fn report(flight: &Flight, end: FlightEnd, started: Instant) {
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (attempt, outcome) = match &end {
         FlightEnd::Skipped(reason) => {
-            // An unavailable audit or managed store is an operational
-            // problem; the other reasons are ordinary.
-            if matches!(*reason, "audit_unavailable" | "store_unavailable") {
+            if *reason == "store_unavailable" {
                 tracing::warn!(
                     event = "oidc_membership_renewal",
                     loginMethodId = flight.login_method_id.as_str(),
@@ -1046,15 +1039,7 @@ async fn report(flight: &Flight, end: FlightEnd, started: Instant) {
         return;
     };
     let record = audit_record(flight, &committed, &attempt, &snapshot);
-    if snapshot.runtime.append_audit_record(&record).await.is_err() {
-        tracing::error!(
-            event = "oidc_membership_renewal_audit_failed",
-            loginMethodId = flight.login_method_id.as_str(),
-            action = record.action.as_str(),
-            brokerRequestId = flight.broker_request_id.as_str(),
-            "a committed Microsoft membership renewal outcome could not be audited"
-        );
-    }
+    snapshot.runtime.submit_audit_record(&record);
 }
 
 fn audit_record(

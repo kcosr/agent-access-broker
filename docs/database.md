@@ -849,12 +849,10 @@ its permits until its blocking work finishes, even if the HTTP request is cancel
 After verification, an immediate transaction checks the current active user and
 login method, matches the exact salted password hash, and issues the session or
 changes the password atomically. A concurrent administrator reset or disable
-cannot authorize a fresh session with the retired password. Password change and authenticated logout persist an
-auth audit preflight before changing durable login/session state. Their
-supplemental success completion cannot undo the commit; a completion write
-failure preserves the successful response and normal cookie handling, logs
-`auth_committed_write_audit_append_failed`, and exposes the sink fault through
-readiness. A failed logout revocation leaves the browser cookie intact.
+cannot authorize a fresh session with the retired password. Password changes
+and authenticated logout submit an attempt before the change and a separate
+success after commit. Audit delivery cannot affect the transaction or cookie
+handling. A failed logout revocation leaves the browser cookie intact.
 
 The browser-session resolver checks the broker-token hash, expiry,
 revocation, active principal, browser-session row, active login method, the
@@ -868,7 +866,7 @@ Microsoft authorization state is durable rather than process-local. The store
 persists only hashes of the authorization `state` and browser-binding secret;
 the nonce, PKCE verifier, and other flow payload fields are encrypted with the
 configured OIDC flow key. Claiming a flow records whether the callback supplied
-a code or provider error, or whether start audit failed; the single-use claim
+a code or provider error. The single-use claim
 prevents replay regardless of the eventual callback result. New flow creation
 prunes all expired rows. The configured pending-flow limit bounds unconsumed
 rows, while consumed rows remain until their expiry as replay evidence. Subject
@@ -1408,9 +1406,10 @@ not revoke issued tokens or change browser login.
 
 Identity material participates in startup readiness/key checks and credential
 rewrap. Retain old keys until rewrap completes and readiness succeeds without
-them. Ordinary reads expose no ciphertext, fingerprint or plaintext; reveal is
-explicit and audited with `Cache-Control: no-store`. Backups contain recoverable
-secrets and require the same protection as upstream credential backups.
+them. Ordinary reads expose no ciphertext, fingerprint or plaintext.
+Explicit reveal follows the [plaintext reveal rules](http-api.md#management-audit)
+and sets `Cache-Control: no-store`. Backups contain recoverable secrets and
+require the same protection as upstream credential backups.
 
 ### Registered resource types
 
@@ -1449,8 +1448,9 @@ All retained attribute rows participate in readiness, used-key inventory, and
 key ID, nonce, and ciphertext, preserving resource/material versions. Retain old
 keys until all material is rewrapped and readiness passes without them. Back up
 the database and key ring together: a policy export cannot restore these secrets.
-Explicit admin reveal is audited before decryption and returns `Cache-Control:
-no-store`; ordinary admin resource reads expose only `configuredAttributes`.
+Explicit admin reveal follows the [plaintext reveal rules](http-api.md#management-audit)
+and sets `Cache-Control: no-store`. Ordinary admin resource reads expose only
+`configuredAttributes`.
 
 ### Per-source local-password lockout
 
@@ -1534,6 +1534,13 @@ there is no audit database; records go to size-rotated JSON Lines files. See
 [configuration](configuration.md#audit) for the settings and
 [design](design.md#audit-storage-backends) for the writer model.
 
+Delivery is deferred and best effort. The audit database has no atomic
+commit with the managed store. Queries and backups see stored records only.
+A missing event can reflect pending work or a permanent gap. Check
+[writer health](operator-guide.md#writer-health-and-recovery) separately
+from readiness. The delivery change preserves the audit schema and existing
+records.
+
 ### Files and ownership
 
 - The parent directory must be broker-owned and owner-only (`0700`); startup
@@ -1587,7 +1594,7 @@ contains `001_audit_baseline`.
 | --- | --- |
 | `schema_migrations` | Applied migration versions, checksums, and times. |
 | `audit_meta` | `database_id`. |
-| `audit_probe` | One row written only by recovery transactions (a padding blob that is emptied afterwards). |
+| `audit_probe` | One recovery timestamp row with empty padding. |
 | `audit_events` | One row per record: the stored record JSON plus derived query columns. |
 | `audit_events_fts` | Contentless FTS5 full-text index, one row per `audit_events` row with the same rowid. |
 
@@ -1646,15 +1653,27 @@ Only the broker's audit writer thread writes, through one connection
 `NORMAL` for `write`, `FULL` for `sync_data` and `sync_all`). Each batch of up
 to 256 records and 16 MiB is one `BEGIN IMMEDIATE` transaction. Audit queries
 use separate read-only connections (opened read-only, `query_only = ON`), at
-most four per runtime generation.
+most four per store, shared across unchanged reloads.
+
+For a retried write, SQLite uses the stable `audit_id` to detect a previously
+committed event. It compares the stored `record_json` with the entire proposed
+record. An exact match succeeds without inserting another event or FTS row.
+Reusing an ID for different JSON fails.
+
+After a write fault, the recovery transaction inserts a synthetic event and
+its search entry inside a savepoint, then rolls back that savepoint. It
+commits only an insert or update of `audit_probe` with the current time and
+empty padding. No synthetic event is searchable. Recovery keeps no abandoned
+payload or large failed batch. A successful probe verifies that small writes
+can resume, without guaranteeing space for a large batch.
 
 Maintenance runs on the writer thread at most once an hour, one bounded slice
 at a time and only when no audit work is queued:
 
 1. **Delete**: removes at most 2,000 rows older than `retention_days` per
-   transaction (with their full-text rows), repeated until none remain. Any
-   error other than busy or locked fails readiness (a prune failure) until the
-   same delete succeeds on retry.
+   transaction (with their full-text rows), repeated until none remain.
+   The writer tracks prune failures until the delete succeeds on retry.
+   Readiness is independent of audit maintenance.
 2. **FTS merge**: `merge` with a 64-page budget, up to 64 slices per cycle.
 3. **Vacuum**: when free pages exceed 25% of the page count,
    `incremental_vacuum(1024)` until they drop below 10%, up to 64 slices.

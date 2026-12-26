@@ -731,9 +731,22 @@ fn runtime_with_actions(
     per_user: bool,
     actions: Vec<ImportedActionRecord>,
 ) -> BrokerRuntime {
-    let base = BrokerRuntime::new(config()).unwrap();
+    publish_actions(
+        BrokerRuntime::new(config()).unwrap(),
+        grants,
+        per_user,
+        actions,
+    )
+}
+
+fn publish_actions(
+    mut base: BrokerRuntime,
+    grants: Vec<PolicyGrantConfig>,
+    per_user: bool,
+    actions: Vec<ImportedActionRecord>,
+) -> BrokerRuntime {
     let mut config = import_config();
-    let mut base = base.clone();
+    config.audit.clone_from(&base.config.audit);
     base.config = Arc::new(config.clone());
     let record = if per_user {
         let mut record = record(
@@ -1855,6 +1868,88 @@ async fn broker_enforced_calls_select_one_grant_covering_the_named_resources() {
         .await;
     assert_eq!(response.status, 403);
     assert!(response.envelope.result.is_none(), "nothing was dispatched");
+}
+
+#[tokio::test]
+async fn stopped_audit_writer_preserves_command_refusal_and_write_receipt() {
+    let mut config = config();
+    config.audit = Some(crate::AuditConfig::new(
+        crate::AuditStoreType::Jsonl,
+        crate::runtime::tests::temp_path("command.audit.jsonl")
+            .display()
+            .to_string(),
+    ));
+    let mut write = action(
+        "issue.edit",
+        json!({"resources": {"type": "project", "inputs": ["/project"]}}),
+    );
+    write.definition.read_only = false;
+    let runtime = publish_actions(
+        BrokerRuntime::new(config).unwrap(),
+        vec![grant(
+            "group:engineering",
+            "issue.edit",
+            "service",
+            10,
+            &["p-eng"],
+            &[],
+        )],
+        false,
+        vec![write],
+    );
+    runtime
+        .shutdown_audit(Duration::from_secs(2))
+        .await
+        .unwrap();
+    // A closed command budget refuses admitted writes before any process starts.
+    assert_eq!(
+        runtime
+            .command_registry()
+            .close_and_drain(Duration::ZERO)
+            .await,
+        0
+    );
+    for (project, reason) in [
+        ("SEC", ReasonCode::ServiceActionDenied),
+        ("ENG", ReasonCode::OperationCancelled),
+    ] {
+        let control = InvocationControl::default();
+        let response = runtime
+            .invoke_owned(
+                GovernedOperationContext {
+                    admission: None,
+                    operation: OperationContext {
+                        agent_request_id: "agent-request".into(),
+                        broker_request_id: "broker-request".into(),
+                        identity: identity(None),
+                        service: SERVICE.into(),
+                        action: "issue.edit".into(),
+                        source: SourceContext::unknown(),
+                    },
+                    execution_context: context(),
+                },
+                InvokeRequest::new(json!({"project": project})),
+                control.clone(),
+                false,
+            )
+            .await;
+        assert_eq!(
+            response.envelope.reason_code,
+            Some(reason.into()),
+            "{project}"
+        );
+        assert_eq!(response.status, reason.http_status());
+        if project == "ENG" {
+            assert!(control.completed());
+            let receipt = response.envelope.result.unwrap();
+            assert_eq!(receipt["mutationStatus"], "not_applied");
+            assert_eq!(receipt["operationDispatched"], false);
+            assert_eq!(receipt["retrySafe"], true);
+        } else {
+            assert!(!control.dispatched());
+            assert!(response.envelope.result.is_none());
+        }
+    }
 }
 
 #[tokio::test]

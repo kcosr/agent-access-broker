@@ -24,7 +24,7 @@ export const DECISION_FILTERS: { value: "" | AuditDecision; label: string; icon:
 export function auditScopeDescription(scope: AuditScope, managedServices: string[] | null) {
   if (scope === "self") return "Your own broker activity, including requests made with your agent tokens.";
   if (managedServices) return `Audit records for the services you manage: ${managedServices.join(", ")}.`;
-  return "Every broker audit record.";
+  return "Stored records for all services and principals.";
 }
 
 /** The resolved bounds of the current paging session: "from …", "from … to …", "before …", or "all time". */

@@ -1,5 +1,5 @@
 //! A response waiter cannot cancel token insertion's completion audit, and an
-//! audit failure never exposes the newly committed one-time secret.
+//! audit delivery failures preserve authorized one-time token issuance.
 use super::audit_query::{AuditFixture, Backend, audit_fixture};
 use super::*;
 use crate::handlers::management::common::{
@@ -100,9 +100,7 @@ async fn token_issuance_owner_completes_once_after_waiter_cancellation() {
             .unwrap()
             .clone();
         let target = Some(json!({"principal":"alice","readOnly":true}));
-        management_write_audit_preflight(&context, operation, target.clone())
-            .await
-            .unwrap();
+        management_write_audit_preflight(&context, operation, target.clone()).await;
         let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let waiter = tokio::spawn(committed_token_issuance(
@@ -243,7 +241,7 @@ async fn token_issuance_owner_completes_once_after_waiter_cancellation() {
 }
 
 #[tokio::test]
-async fn token_issuance_audit_failures_preserve_commit_and_withhold_secret_on_every_route() {
+async fn token_issuance_delivers_one_usable_token_per_route_despite_audit_failures() {
     for (operation, path, generic, personal) in [
         ("tokens.issue", "/v1/tokens", false, true),
         (
@@ -283,13 +281,9 @@ async fn token_issuance_audit_failures_preserve_commit_and_withhold_secret_on_ev
                     "token-audit-failure",
                 )
                 .await;
-            assert_eq!(
-                status,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{operation}/{phase}: {response}"
-            );
-            assert_eq!(response["reasonCode"], "audit_unavailable");
-            assert!(response.get("result").is_none());
+            assert_eq!(status, StatusCode::OK, "{operation}/{phase}");
+            let secret = response["result"]["token"].as_str().unwrap();
+            assert!(secret.starts_with("aab_ai_"));
             assert!(!response.to_string().contains("private-token-audit-failure"));
             let store = fixture
                 .state
@@ -299,15 +293,36 @@ async fn token_issuance_audit_failures_preserve_commit_and_withhold_secret_on_ev
                 .unwrap()
                 .clone();
             let tokens = store.list_self_agent_tokens("alice", true, true).unwrap();
-            assert_eq!(
-                tokens
-                    .iter()
-                    .filter(|token| token.name == "completion-failure")
-                    .count(),
-                usize::from(phase == "success")
-            );
+            let issued: Vec<_> = tokens
+                .iter()
+                .filter(|token| token.name == "completion-failure")
+                .collect();
+            assert_eq!(issued.len(), 1);
+            assert_eq!(response["result"]["record"]["tokenId"], issued[0].token_id);
+            let resolved = store
+                .resolve_broker_token(
+                    fixture
+                        .state
+                        .current()
+                        .runtime
+                        .broker_token_hasher()
+                        .unwrap(),
+                    secret,
+                )
+                .unwrap();
+            assert_eq!(resolved.principal_id, "alice");
+            assert_eq!(resolved.token_id, issued[0].token_id);
             let events = issuance_events(&fixture, "token-audit-failure");
-            assert_eq!(events.len(), usize::from(phase == "success"));
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0]["providerAudit"]["management"]["phase"],
+                if phase == "preflight" {
+                    "success"
+                } else {
+                    "preflight"
+                }
+            );
+            assert!(!serde_json::to_string(&events).unwrap().contains(secret));
         }
     }
 }
@@ -337,9 +352,7 @@ async fn token_issuance_owner_rejects_a_stale_snapshot_before_insertion() {
     .await
     .unwrap();
     let snapshot = context.snapshot.clone();
-    management_write_audit_preflight(&context, "admin.tokens.issue", None)
-        .await
-        .unwrap();
+    management_write_audit_preflight(&context, "admin.tokens.issue", None).await;
     let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let entered_owner = entered.clone();
     fixture

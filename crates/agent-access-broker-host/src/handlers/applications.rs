@@ -362,7 +362,7 @@ pub(crate) async fn authorize(
             "reason": refusal.reason,
         });
         include_client_id(&mut details, refusal.client_id.as_deref());
-        let _ = append_audit(
+        submit_audit(
             &snapshot,
             AuditEvent {
                 request_id: &request_id,
@@ -374,8 +374,7 @@ pub(crate) async fn authorize(
                 reason_code: None,
                 details,
             },
-        )
-        .await;
+        );
     }
     response
 }
@@ -530,18 +529,18 @@ pub(crate) struct ProtocolRequest {
     /// `None` when the body is not the form the endpoint accepts.
     form: Option<BTreeMap<String, String>>,
     /// The request's admitted capacity. A mutation owner keeps the request,
-    /// and so this permit, until its store work and audit have completed,
+    /// and so this permit, through the store work and audit submission,
     /// whether or not the response waiter is still there.
     _permit: IngressPermit,
     /// The request's place in the shutdown drain, held like the permit: the
-    /// owner's audit is written before the audit writers close.
+    /// owner submits its records before the audit writers close.
     _lease: crate::owner_drain::OwnerLease,
 }
 
 impl ProtocolRequest {
     /// Refuses the request with a fixed, value-free reason, audited with
     /// the application's ID.
-    async fn refuse(
+    fn refuse(
         &self,
         status: StatusCode,
         error: &'static str,
@@ -560,7 +559,7 @@ impl ProtocolRequest {
             "reason": reason,
         });
         self.include_unlisted_client_id(&mut details);
-        let _ = append_audit(
+        submit_audit(
             &self.snapshot,
             AuditEvent {
                 request_id: &self.request_id,
@@ -572,8 +571,7 @@ impl ProtocolRequest {
                 reason_code: None,
                 details,
             },
-        )
-        .await;
+        );
         protocol_error(status, error)
     }
 
@@ -714,7 +712,7 @@ fn identify_protocol_client<'a>(
 /// Failed client authentication is audited, like a failed sign-in, with the
 /// claimed ID only when it names a registration. Every refusal after this
 /// point goes through [`ProtocolRequest::refuse`].
-pub(crate) async fn protocol_request(
+pub(crate) fn protocol_request(
     state: &AppState,
     remote_addr: SocketAddr,
     headers: &HeaderMap,
@@ -749,7 +747,7 @@ pub(crate) async fn protocol_request(
         match identify_protocol_client(snapshot.runtime.applications(), headers, body, endpoint) {
             Ok(client) => client,
             Err(refusal) => {
-                let _ = append_audit(
+                submit_audit(
                     &snapshot,
                     AuditEvent {
                         request_id: &request_id,
@@ -766,8 +764,7 @@ pub(crate) async fn protocol_request(
                             "reason": refusal.reason,
                         }),
                     },
-                )
-                .await;
+                );
                 return Err(Box::new(protocol_error(refusal.status, refusal.error)));
             }
         };
@@ -800,7 +797,7 @@ struct AuditEvent<'a> {
     details: Value,
 }
 
-async fn append_audit(snapshot: &RuntimeSnapshot, event: AuditEvent<'_>) -> Result<(), ()> {
+fn submit_audit(snapshot: &RuntimeSnapshot, event: AuditEvent<'_>) {
     observability::record_operation(event.action);
     if let Some(principal) = event.principal {
         observability::record_principal(principal);
@@ -834,11 +831,7 @@ async fn append_audit(snapshot: &RuntimeSnapshot, event: AuditEvent<'_>) -> Resu
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "application": event.details })),
     };
-    snapshot
-        .runtime
-        .append_audit_record(&record)
-        .await
-        .map_err(|_| ())
+    snapshot.runtime.submit_audit_record(&record);
 }
 
 /// A store failure a later attempt may not meet again, or one it will.
@@ -859,11 +852,10 @@ pub(crate) async fn token(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let request =
-        match protocol_request(&state, remote_addr, &headers, &body, TOKEN_OPERATION).await {
-            Ok(request) => request,
-            Err(response) => return *response,
-        };
+    let request = match protocol_request(&state, remote_addr, &headers, &body, TOKEN_OPERATION) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
     enum Presented {
         Code {
             code: String,
@@ -878,38 +870,32 @@ pub(crate) async fn token(
     }
     let public = request.registration.client_type == ApplicationClientType::Public;
     let Some(form) = &request.form else {
-        return request
-            .refuse(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "request_malformed",
-                None,
-            )
-            .await;
+        return request.refuse(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "request_malformed",
+            None,
+        );
     };
     let presented = match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
             if let Some(resource) = form.get("resource") {
                 if !public {
-                    return request
-                        .refuse(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request",
-                            "resource_on_code_exchange",
-                            Some("authorization_code"),
-                        )
-                        .await;
+                    return request.refuse(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "resource_on_code_exchange",
+                        Some("authorization_code"),
+                    );
                 }
                 let config = request.snapshot.runtime.config();
                 if application_resource(resource, config.mcp.public_url.as_deref()).is_none() {
-                    return request
-                        .refuse(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_target",
-                            "resource_invalid",
-                            Some("authorization_code"),
-                        )
-                        .await;
+                    return request.refuse(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_target",
+                        "resource_invalid",
+                        Some("authorization_code"),
+                    );
                 }
             }
             let redirect_uri = if public {
@@ -926,14 +912,12 @@ pub(crate) async fn token(
                     }
                 }
                 _ => {
-                    return request
-                        .refuse(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request",
-                            "grant_parameters_missing",
-                            Some("authorization_code"),
-                        )
-                        .await;
+                    return request.refuse(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "grant_parameters_missing",
+                        Some("authorization_code"),
+                    );
                 }
             }
         }
@@ -944,14 +928,12 @@ pub(crate) async fn token(
                 request.field("refresh_token")
             };
             let Some(refresh_token) = refresh_token else {
-                return request
-                    .refuse(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "grant_parameters_missing",
-                        Some("refresh_token"),
-                    )
-                    .await;
+                return request.refuse(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "grant_parameters_missing",
+                    Some("refresh_token"),
+                );
             };
             if public {
                 let config = request.snapshot.runtime.config();
@@ -968,24 +950,20 @@ pub(crate) async fn token(
             }
         }
         Some(_) => {
-            return request
-                .refuse(
-                    StatusCode::BAD_REQUEST,
-                    "unsupported_grant_type",
-                    "grant_type_unsupported",
-                    None,
-                )
-                .await;
+            return request.refuse(
+                StatusCode::BAD_REQUEST,
+                "unsupported_grant_type",
+                "grant_type_unsupported",
+                None,
+            );
         }
         None => {
-            return request
-                .refuse(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "grant_type_missing",
-                    None,
-                )
-                .await;
+            return request.refuse(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "grant_type_missing",
+                None,
+            );
         }
     };
     let grant_type = match &presented {
@@ -1001,25 +979,21 @@ pub(crate) async fn token(
             ApplicationTokenTarget::AccessKey { broker_tools: true }
         }
         Some(_) => {
-            return request
-                .refuse(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_target",
-                    "resource_invalid",
-                    Some(grant_type),
-                )
-                .await;
+            return request.refuse(
+                StatusCode::BAD_REQUEST,
+                "invalid_target",
+                "resource_invalid",
+                Some(grant_type),
+            );
         }
     };
     let Some(hasher) = request.snapshot.runtime.broker_token_hasher().cloned() else {
-        return request
-            .refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "server_unavailable",
-                Some(grant_type),
-            )
-            .await;
+        return request.refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "server_unavailable",
+            Some(grant_type),
+        );
     };
     let application_id = request.registration.application_id.clone();
     committed_application_mint(
@@ -1067,18 +1041,14 @@ fn include_client_id(details: &mut Value, client_id: Option<&str>) {
     }
 }
 
-async fn audit_mint_attempt(
-    request: &ProtocolRequest,
-    application_id: &str,
-    grant_type: &'static str,
-) -> Result<(), ()> {
+fn audit_mint_attempt(request: &ProtocolRequest, application_id: &str, grant_type: &'static str) {
     let mut details = json!({
         "applicationId": application_id,
         "endpoint": request.endpoint,
         "grantType": grant_type,
     });
     include_client_id(&mut details, request.registration.client_id.as_deref());
-    append_audit(
+    submit_audit(
         &request.snapshot,
         AuditEvent {
             request_id: &request.request_id,
@@ -1090,8 +1060,7 @@ async fn audit_mint_attempt(
             reason_code: None,
             details,
         },
-    )
-    .await
+    );
 }
 
 /// Owns a mint from its insertion to its completion audit, with the
@@ -1117,20 +1086,8 @@ where
         async move {
             let application_id = request.registration.application_id.clone();
             let public = request.registration.client_type == ApplicationClientType::Public;
-            if public
-                && audit_mint_attempt(&request, &application_id, grant_type)
-                    .await
-                    .is_err()
-            {
-                tracing::warn!(
-                    event = "application_token_attempt_audit_failed",
-                    agentRequestId = request.request_id.as_str(),
-                    brokerRequestId = request.broker_request_id.as_str(),
-                    applicationId = application_id.as_str(),
-                    reasonCode = ReasonCode::AuditUnavailable.as_str(),
-                    "application token request could not record the attempt"
-                );
-                return protocol_error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
+            if public {
+                audit_mint_attempt(&request, &application_id, grant_type);
             }
             let client_id = request.registration.client_id().to_owned();
             let outcome = state
@@ -1204,7 +1161,7 @@ where
                             (minted.issued.record.principal_id, details, body, None)
                         }
                     };
-                    let eviction_audited = if let Some(evicted) = eviction {
+                    if let Some(evicted) = eviction {
                         let mut details = json!({
                             "applicationId": application_id,
                             "grantId": evicted.grant_id,
@@ -1212,7 +1169,7 @@ where
                             "revokedTokens": evicted.revoked_tokens,
                         });
                         include_client_id(&mut details, evicted.client_id.as_deref());
-                        append_audit(
+                        submit_audit(
                             &request.snapshot,
                             AuditEvent {
                                 request_id: &request.request_id,
@@ -1224,13 +1181,9 @@ where
                                 reason_code: None,
                                 details,
                             },
-                        )
-                        .await
-                        .is_ok()
-                    } else {
-                        true
-                    };
-                    let issued_audited = append_audit(
+                        );
+                    }
+                    submit_audit(
                         &request.snapshot,
                         AuditEvent {
                             request_id: &request.request_id,
@@ -1242,21 +1195,7 @@ where
                             reason_code: None,
                             details,
                         },
-                    )
-                    .await
-                    .is_ok();
-                    if !(eviction_audited && issued_audited) {
-                        // The committed token stays; its secret is withheld.
-                        tracing::error!(
-                            event = "application_token_audit_append_failed",
-                            agentRequestId = request.request_id.as_str(),
-                            brokerRequestId = request.broker_request_id.as_str(),
-                            applicationId = application_id.as_str(),
-                            reasonCode = ReasonCode::AuditUnavailable.as_str(),
-                            "an application token was committed but its audit record is unavailable"
-                        );
-                        return protocol_error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
-                    }
+                    );
                     observability::record_decision(Decision::Allow.as_str());
                     protocol_json(StatusCode::OK, body)
                 }
@@ -1274,7 +1213,7 @@ where
                         details["revokedTokens"] = json!(ended.revoked_tokens);
                         include_client_id(&mut details, ended.client_id.as_deref());
                     }
-                    if append_audit(
+                    submit_audit(
                         &request.snapshot,
                         AuditEvent {
                             request_id: &request.request_id,
@@ -1286,21 +1225,7 @@ where
                             reason_code: None,
                             details,
                         },
-                    )
-                    .await
-                    .is_err()
-                        && let Some(ended) = refused.ended_grant
-                    {
-                        tracing::error!(
-                            event = "application_refresh_reuse_audit_append_failed",
-                            agentRequestId = request.request_id.as_str(),
-                            brokerRequestId = request.broker_request_id.as_str(),
-                            applicationId = application_id.as_str(),
-                            grantId = ended.grant_id.as_str(),
-                            reasonCode = ReasonCode::AuditUnavailable.as_str(),
-                            "refresh token reuse ended an application grant but its audit record is unavailable"
-                        );
-                    }
+                    );
                     let (status, error) = match refused.refusal {
                         ApplicationGrantRefusal::TokenLimit => {
                             (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
@@ -1330,9 +1255,7 @@ where
                         "application token request failed"
                     );
                     let (status, code) = store_failure(&error);
-                    request
-                        .refuse(status, code, "store_unavailable", Some(grant_type))
-                        .await
+                    request.refuse(status, code, "store_unavailable", Some(grant_type))
                 }
             }
         }
@@ -1350,11 +1273,10 @@ pub(crate) async fn revoke(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let request =
-        match protocol_request(&state, remote_addr, &headers, &body, REVOKE_OPERATION).await {
-            Ok(request) => request,
-            Err(response) => return *response,
-        };
+    let request = match protocol_request(&state, remote_addr, &headers, &body, REVOKE_OPERATION) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
     let public = request.registration.client_type == ApplicationClientType::Public;
     let token = request
         .form
@@ -1368,19 +1290,15 @@ pub(crate) async fn revoke(
         } else {
             "request_malformed"
         };
-        return request
-            .refuse(StatusCode::BAD_REQUEST, "invalid_request", reason, None)
-            .await;
+        return request.refuse(StatusCode::BAD_REQUEST, "invalid_request", reason, None);
     };
     let Some(hasher) = request.snapshot.runtime.broker_token_hasher().cloned() else {
-        return request
-            .refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "server_unavailable",
-                None,
-            )
-            .await;
+        return request.refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "server_unavailable",
+            None,
+        );
     };
     let application_id = request.registration.application_id.clone();
     if public {
@@ -1431,9 +1349,7 @@ pub(crate) async fn introspect(
         &headers,
         &body,
         "applications.introspect",
-    )
-    .await
-    {
+    ) {
         Ok(request) => request,
         Err(response) => return *response,
     };
@@ -1443,19 +1359,15 @@ pub(crate) async fn introspect(
         } else {
             "request_malformed"
         };
-        return request
-            .refuse(StatusCode::BAD_REQUEST, "invalid_request", reason, None)
-            .await;
+        return request.refuse(StatusCode::BAD_REQUEST, "invalid_request", reason, None);
     };
     let Some(hasher) = request.snapshot.runtime.broker_token_hasher().cloned() else {
-        return request
-            .refuse(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "server_unavailable",
-                None,
-            )
-            .await;
+        return request.refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "server_unavailable",
+            None,
+        );
     };
     let owner = tokio::spawn(
         async move {
@@ -1480,16 +1392,12 @@ pub(crate) async fn introspect(
                 .await;
             match outcome {
                 Ok(status) => protocol_json(StatusCode::OK, json!(status)),
-                Err(_) => {
-                    request
-                        .refuse(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "temporarily_unavailable",
-                            "store_unavailable",
-                            None,
-                        )
-                        .await
-                }
+                Err(_) => request.refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    "store_unavailable",
+                    None,
+                ),
             }
         }
         .in_current_span()
@@ -1586,15 +1494,12 @@ async fn run_application_revocation(
                 ),
                 Err(error) => {
                     let (status, code) = store_failure(&error);
-                    return request
-                        .refuse(status, code, "store_unavailable", None)
-                        .await;
+                    return request.refuse(status, code, "store_unavailable", None);
                 }
             };
-            // The revocation is committed; a missing audit record is logged.
             if let Some(mut details) = details {
                 include_client_id(&mut details, request.registration.client_id.as_deref());
-                if append_audit(
+                submit_audit(
                     &request.snapshot,
                     AuditEvent {
                         request_id: &request.request_id,
@@ -1606,19 +1511,7 @@ async fn run_application_revocation(
                         reason_code: None,
                         details,
                     },
-                )
-                .await
-                .is_err()
-                {
-                    tracing::error!(
-                        event = "application_revocation_audit_append_failed",
-                        agentRequestId = request.request_id.as_str(),
-                        brokerRequestId = request.broker_request_id.as_str(),
-                        applicationId = application_id.as_str(),
-                        reasonCode = ReasonCode::AuditUnavailable.as_str(),
-                        "an application revocation was committed but its audit record is unavailable"
-                    );
-                }
+                );
             }
             observability::record_decision(Decision::Allow.as_str());
             protocol_json(StatusCode::OK, json!({}))

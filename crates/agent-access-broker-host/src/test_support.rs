@@ -591,6 +591,17 @@ impl RunningBroker {
         Ok(ShutdownReport::from(drained))
     }
 
+    /// Waits for submitted audit attempts to finish, including failed writes
+    /// to an unreadable destination. Panics if the writer does not drain.
+    pub async fn flush_audit_for_tests(&self) {
+        self.state().current().runtime.flush_audit_for_tests().await;
+    }
+
+    /// The active generation's delivery counters, including lost records.
+    pub fn audit_delivery_status(&self) -> Value {
+        self.state().current().runtime.audit_delivery_status()
+    }
+
     /// The active generation's audit store, or `None` when audit is
     /// disabled. The view stays usable after shutdown: it keeps the fixture
     /// directory alive.

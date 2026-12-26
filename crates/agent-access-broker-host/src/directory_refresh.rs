@@ -371,8 +371,7 @@ async fn commit_mappings(
                         "microsoft_directory.members_updated",
                         json!(change),
                         new_broker_request_id(),
-                    )
-                    .await;
+                    );
                 }
                 if let Some(Ok((_, users))) = reads.remove(&binding) {
                     accepted.push(users);
@@ -638,16 +637,12 @@ async fn apply_and_audit(
         })
         .await?;
     if let Some(change) = change {
-        audit_change(snapshot, &principal_id, change).await;
+        audit_change(snapshot, &principal_id, change);
     }
     Ok(())
 }
 
-async fn audit_change(
-    snapshot: &RuntimeSnapshot,
-    id: &str,
-    change: MicrosoftDirectoryAccountChange,
-) {
+fn audit_change(snapshot: &RuntimeSnapshot, id: &str, change: MicrosoftDirectoryAccountChange) {
     let request_id = new_broker_request_id();
     let mut details = json!(change);
     details["principalId"] = json!(id);
@@ -662,11 +657,10 @@ async fn audit_change(
         "microsoft_directory.account_updated",
         details,
         request_id,
-    )
-    .await;
+    );
 }
 
-async fn audit_directory(
+fn audit_directory(
     snapshot: &RuntimeSnapshot,
     actor: &str,
     action: &str,
@@ -676,7 +670,7 @@ async fn audit_directory(
     let record = AuditRecord {
         timestamp: Utc::now().to_rfc3339(),
         agent_request_id: request_id.clone(),
-        broker_request_id: request_id.clone(),
+        broker_request_id: request_id,
         config_generation: Some(snapshot.generation),
         policy_generation: Some(snapshot.runtime.policy_generation()),
         principal: actor.into(),
@@ -707,8 +701,5 @@ async fn audit_directory(
         },
         provider_audit: Some(json!({"microsoftDirectory":details})),
     };
-    if let Err(error) = snapshot.runtime.append_audit_record(&record).await {
-        tracing::error!(event="microsoft_directory_audit_failed", action, brokerRequestId=%request_id,
-            change=%details, %error, "Microsoft directory account change committed and the audit write failed");
-    }
+    snapshot.runtime.submit_audit_record(&record);
 }

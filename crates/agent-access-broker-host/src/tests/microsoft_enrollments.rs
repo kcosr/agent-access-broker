@@ -590,7 +590,7 @@ async fn microsoft_enrollment_admin_cookie_mutations_require_csrf() {
 }
 
 #[tokio::test]
-async fn microsoft_principal_creation_keeps_audit_failure_contract() {
+async fn microsoft_principal_creation_commits_once_despite_audit_failure_in_either_phase() {
     for phase in ["preflight", "success"] {
         let fixture = audit_fixture(Backend::Sqlite).await;
         let store = store(&fixture);
@@ -607,38 +607,38 @@ async fn microsoft_principal_creation_keeps_audit_failure_contract() {
                 "ms-create-audit-failure",
             )
             .await;
-        if phase == "preflight" {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
-            assert_eq!(principal_ids(&store), before);
-        } else {
-            assert_eq!(status, StatusCode::OK, "{result}");
-            let principal_id = generated_principal_id(&result);
-            assert_eq!(principal_ids(&store).len(), before.len() + 1);
-            assert_eq!(
-                serde_json::to_value(store.microsoft_enrollment(principal_id).unwrap().unwrap())
-                    .unwrap(),
-                result["result"]["microsoftEnrollment"]
-            );
-            let audit: Vec<_> = fixture
-                .records()
-                .into_iter()
-                .filter(|event| event["agentRequestId"] == "ms-create-audit-failure")
-                .collect();
-            assert_eq!(audit.len(), 1, "{audit:?}");
-            assert_eq!(
-                audit[0]["providerAudit"]["management"]["phase"],
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let principal_id = generated_principal_id(&result);
+        assert_eq!(principal_ids(&store).len(), before.len() + 1);
+        assert_eq!(
+            serde_json::to_value(store.microsoft_enrollment(principal_id).unwrap().unwrap())
+                .unwrap(),
+            result["result"]["microsoftEnrollment"]
+        );
+        let audit: Vec<_> = fixture
+            .records()
+            .into_iter()
+            .filter(|event| event["agentRequestId"] == "ms-create-audit-failure")
+            .collect();
+        assert_eq!(audit.len(), 1, "{audit:?}");
+        assert_eq!(
+            audit[0]["providerAudit"]["management"]["phase"],
+            if phase == "preflight" {
+                "success"
+            } else {
                 "preflight"
-            );
-            assert_eq!(
-                audit[0]["providerAudit"]["management"]["target"]["principal"],
-                principal_id
-            );
-        }
+            }
+        );
+        assert_eq!(
+            audit[0]["providerAudit"]["management"]["target"]["principal"],
+            principal_id
+        );
+        assert!(!result.to_string().contains("injected-failure"));
     }
 }
 
 #[tokio::test]
-async fn microsoft_enrollment_preflight_failure_prevents_mutation_completion_failure_retains_it() {
+async fn microsoft_enrollment_commits_despite_audit_failure_in_either_phase() {
     for phase in ["preflight", "success"] {
         let fixture = audit_fixture(Backend::Sqlite).await;
         let store = store(&fixture);
@@ -654,18 +654,22 @@ async fn microsoft_enrollment_preflight_failure_prevents_mutation_completion_fai
                 "ms-audit-failure",
             )
             .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(store.microsoft_enrollment("alice").unwrap().is_some());
+        assert!(!result.to_string().contains("injected-failure"));
+        let audit: Vec<_> = fixture
+            .records()
+            .into_iter()
+            .filter(|event| event["agentRequestId"] == "ms-audit-failure")
+            .collect();
+        assert_eq!(audit.len(), 1);
         assert_eq!(
-            status,
+            audit[0]["providerAudit"]["management"]["phase"],
             if phase == "preflight" {
-                StatusCode::SERVICE_UNAVAILABLE
+                "success"
             } else {
-                StatusCode::OK
-            },
-            "{result}"
-        );
-        assert_eq!(
-            store.microsoft_enrollment("alice").unwrap().is_some(),
-            phase == "success"
+                "preflight"
+            }
         );
     }
 }
@@ -702,8 +706,7 @@ async fn admitted_create_context(
         "admin.principals.login_methods.oidc.microsoft.enrollment.create",
         Some(json!({"principal":"alice","provider":"microsoft"})),
     )
-    .await
-    .unwrap();
+    .await;
     context
 }
 

@@ -3,8 +3,7 @@ use super::common::{
     ManagementAccess, ManagementContext, management_committed_write_audit_completion,
     management_context, management_host_error_response, management_pre_audited_success_response,
     management_provider_error_response, management_store_call, management_store_error_response,
-    management_success_response, management_write_audit_completion,
-    management_write_audit_preflight,
+    management_success_response, management_write_audit_preflight,
 };
 use crate::state::AppState;
 use agent_access_core::imports::{
@@ -752,11 +751,7 @@ async fn change(
         }
     }
     // Auditing contains only identities, never discovery payloads or token material.
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let config_revision = format!(
         "{}:{}",
@@ -961,8 +956,6 @@ async fn change(
             .await;
         match result {
             Ok(Ok((result, completion))) => {
-                // A committed acceptance keeps its success response if the
-                // supplemental completion audit is unavailable.
                 if let Some(completion) = completion {
                     management_committed_write_audit_completion(
                         &context,
@@ -1445,11 +1438,7 @@ pub(crate) async fn discover(
         Ok(v) => v,
         Err(e) => return management_store_error_response(&context, operation, target, e).await,
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let (discovery, credential_versions) = match context
         .snapshot
         .runtime
@@ -1536,11 +1525,7 @@ pub(crate) async fn document_put(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let (discovery, credential_versions) = match context
         .snapshot
         .runtime
@@ -1704,11 +1689,8 @@ async fn publish_discovery(
             .await;
         match result {
             Ok((result, completion)) => {
-                if let Err(response) =
-                    management_write_audit_completion(&context, operation, Some(completion)).await
-                {
-                    return *response;
-                }
+                management_committed_write_audit_completion(&context, operation, Some(completion))
+                    .await;
                 match result {
                     Ok(result) => {
                         management_pre_audited_success_response(&context, operation, target, result)

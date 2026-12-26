@@ -196,11 +196,9 @@ Before starting a managed deployment:
   the Entra app a Web client with public client flows disabled and grant
   admin consent for `offline_access` where users cannot consent. See
   [Microsoft membership renewal](#microsoft-membership-renewal).
-- Local sign-in enablement requires a successful audit preflight. If its extra
-  completion audit fails after the password commits, the API still reports
-  success and the portal reveals the temporary password. Investigate
-  `management_committed_write_audit_append_failed` using its request IDs; do not
-  repeat enrollment after a successful response.
+- A successful local sign-in enrollment returns the temporary password even
+  when audit delivery is delayed or unavailable. Do not repeat a successful
+  enrollment to recreate a missing record.
 - Keep at least one active managed principal with DB role `admin`. The store
   rejects disabling the last active admin, revoking its admin role, or disabling
   its local password; disabled users' token rows are retained but do not
@@ -656,14 +654,15 @@ A client can use `agent-access identity-token`, or override its socket with
 failure writes a plain message to stderr and exits nonzero. Treat stdout as a
 credential: pass it directly to the program that needs it, without logging or
 printing it for inspection. The helper does not create or update token files.
-Configure `[audit]` before using the local operation. Without an audit sink,
-or when the required record cannot be written, it returns 503 `unavailable`
-and withholds the token. Action `local.identity_token`
+The local operation requires a configured `[audit]` destination. Without one
+it returns 503 `unavailable` and withholds the token. Once configured, an
+authorized release proceeds even if the record cannot be stored. Monitor
+[writer health and privileged losses](#writer-health-and-recovery).
+Action `local.identity_token`
 and `source.listener: "local"` identify the operation.
 `providerAudit.localOperation` contains `uid`, `accountName`, `principalId` and
 `outcome`; unknown identity fields are null. `reasonCode` is the wire refusal
-code and is absent on success. Never put the token in a record. Audit emission
-precedes token delivery; required-audit failure withholds the token.
+code and is absent on success. Never put the token in a record.
 See the [wire contract](http-api.md#local-identity-token).
 
 The directory must already exist. Relative socket paths resolve from the
@@ -753,9 +752,9 @@ shutdown. It stops accepting new public and gateway connections, cancels pending
 TLS handshakes, and lets already
 admitted work drain within `--shutdown-timeout-ms`,
 then cuts off the connections still open. If the timeout is reached while
-streaming downloads are still open, those streams are canceled and their
-terminal audit records are queued through the audit writer before final writer
-drain. Once the connections have ended, the broker closes the HTTP MCP sessions
+streaming downloads are still open, the broker cancels those streams and
+attempts to submit their terminal records. Once the connections have ended,
+the broker closes the HTTP MCP sessions
 still open, within the remaining budget and at least 100 ms, without cancelling
 admitted operations; a close that does not finish is logged as
 `mcp_session_shutdown_unfinished`. Unix `SIGUSR2` reloads continue to work before shutdown starts; once
@@ -768,8 +767,9 @@ operation drain; one its deadline stops reports the usual `unknown` outcome.
 `operation_cancelled` with nothing applied is only the backstop for a call that
 reaches its command after the command drain has begun. The broker waits within the
 remaining budget, and at least 100 ms, until each process is reaped and its
-concurrency slot released, then drains audit; processes still unreaped are logged as
-`command_process_shutdown_unfinished`. A descendant that left its command's
+concurrency slot released. Processes still unreaped are logged as
+`command_process_shutdown_unfinished`. The audit writer has a bounded drain.
+Pending records can be lost when the broker stops. A descendant that left its command's
 process group is not killed. Command runs that fail log `command_import_failed`
 with the failure category and exit status or signal; set the command's
 `log_stderr` only while debugging, because the Broker cannot redact secrets a
@@ -824,10 +824,10 @@ curl -fsS http://127.0.0.1:8787/v1/readyz
 ```
 
 `GET /v1/readyz` returns HTTP 200 when runtime dependencies are ready and HTTP
-503 when they are not. Readiness checks include the audit writer, upload spool,
-managed store, encryption keys, identity source readiness, and configured
-credentials. The audit writer is not ready while any recorded failure is
-unrecovered (see [Writer health and recovery](#writer-health-and-recovery)).
+503 otherwise. Readiness checks include the upload spool, managed store,
+encryption keys, identity source readiness and configured credentials. Audit
+delivery has [separate health and alerts](#writer-health-and-recovery). A
+healthy readiness probe can coincide with a complete audit outage.
 
 The optional gateway listener has no `/gateway-healthz` or `/gateway-readyz`
 routes today. Do not point health probes at the gateway listener; use TCP or
@@ -903,13 +903,13 @@ settings and require restart.
 Reload cannot change the audit backend or the node ID. Changing `audit.type`
 (including adding or removing `[audit]`) or the effective
 `deployment.node_id` fails with `config_admission_failed`; restart the broker
-instead. A new `audit.path` with the same type is opened and validated before
-activation, and the reload record goes to the new store (required) and the old
-one (best effort). Reload never creates or migrates a SQLite audit database, so
-point a SQLite `path` change only at a database a broker startup already
-created and migrated. Other `[audit]` settings apply to the new generation.
-Audit query cursors stay valid across a reload unless `audit.path` now names a
-different database.
+instead. The process shares a writer across unchanged reloads. A new
+`audit.path` with the same type is opened and validated before activation.
+The broker offers the reload record to both stores on a best-effort basis.
+Queued records stay with their original destination. Reload never creates or
+migrates a SQLite audit database, so select a database that a broker startup
+already created and migrated. Audit query cursors stay valid across a reload
+unless `audit.path` now names a different database.
 
 A reload that removes a context referenced by an active TOML or managed grant
 fails admission and leaves the active snapshot unchanged. Disabled or deleted
@@ -998,9 +998,7 @@ bodies, resource-scope values, and sensitive path values are not logged.
 A failed provider parser or protocol stage may add the optional closed
 `diagnosticCode` field to the terminal `invoke_completed` event. For example,
 `draft_position_shape_invalid` identifies a malformed GitLab draft-position
-readback without logging the position or draft body. If the mandatory durable
-audit append fails, the code instead appears on `audit_append_failed`, because
-no `invoke_completed` event is emitted for that request. Correlate either event
+readback without logging the position or draft body. Correlate the event
 with the response using its `agentRequestId` and `brokerRequestId`.
 
 Confluence `space.list` uses `confluence_space_list_*` diagnostic codes to
@@ -1081,6 +1079,32 @@ surface is added.
 
 ## Audit operations
 
+**Delivery is deferred and best effort.** Without `[audit]` the broker
+disables auditing. With a destination configured, the broker immediately
+offers redacted records to a bounded writer. Ordinary operations never wait
+for writer capacity, storage or recovery. The caller receives the actual
+outcome even during a complete audit outage. This includes authorization
+refusals, provider calls, gateway traffic, sign-in, logout, one-time keys and
+tokens, password changes, application access, local token release and reload.
+The broker never repeats an operation to recover its audit history.
+
+Only two administrative reads require confirmation when auditing is enabled.
+After authorization and CSRF checks, `admin.principals.identity_token.reveal`
+and `admin.policy.resources.attribute.reveal` must record an attempt before
+decrypting plaintext. The broker gives the writer at most **one second total**
+and fails immediately if delivery is known to be unavailable. Failure,
+timeout or uncertainty returns 503 `audit_unavailable` without plaintext.
+An expired attempt awaiting dispatch is skipped. A write already in progress
+can finish late. Even a confirmed attempt leaves the outcome unknown until
+there is independent evidence of completion. With auditing disabled, neither
+read requires this confirmation. The [local socket](#local-peer-credential-socket)
+has its own requirement for a configured destination.
+
+When investigating a request, compare the response, current state, upstream
+records and broker logs using request IDs. Never repeat a side effect just
+because an audit record is missing. Review [delivery alerts](#writer-health-and-recovery)
+before relying on the available history.
+
 Agent-token issuance audit includes the authenticated actor, target owner,
 token ID/class/name/expiry, allowed services and contexts, and
 canonical per-service action/resource restrictions. Completion
@@ -1096,11 +1120,11 @@ do not supply service scope. Personal refusal uses `token_issuance_denied` with
 category `disabled`, `context_not_allowed`, or `read_only_required`. Audit never
 includes the raw token secret.
 
-Token insertion and the completion audit attempt survive a client disconnect.
-If completion audit fails after insertion, issuance returns the existing
-audit-unavailable error without the one-time secret, while the row remains.
-Never retry issuance automatically: inspect/revoke an unused token before
-deliberately issuing another. The managed and audit stores do not commit atomically.
+Token insertion and submission of the completion record survive a client
+disconnect. A committed issuance returns the one-time secret even when
+audit delivery fails. If the response is lost, inspect and revoke any unused
+token before deliberately issuing another. The managed and audit stores
+commit independently.
 
 Runtime denial continues to use existing reason codes:
 `service_action_denied` for service/action/resource caveat rejection,
@@ -1127,7 +1151,6 @@ path = "/var/lib/agent-access-broker/audit/audit.sqlite"
 retention_days = 30
 queue_capacity = 1024
 # terminal_queue_capacity defaults to limits.max_concurrent_requests.
-enqueue_timeout_ms = 1000
 durability = "write" # write | sync_data | sync_all
 ```
 
@@ -1149,73 +1172,42 @@ a restart. Both write the same record JSON, and every record carries `auditId`
 (unique per record) and `nodeId`, so records from several brokers can later be
 merged without collisions.
 
-Required audit append is fail-closed for invocations and management writes. If
-the broker cannot append required evidence, the request fails with
-`audit_unavailable`.
-Password changes and authenticated logout first require a durable audit preflight.
-If it fails, the broker denies the operation without changing the password/session
-or removing the cookie. After a successful state change, failure to append the
-completion record preserves the committed success and logs
-`auth_committed_write_audit_append_failed` with request IDs; readiness reports the
-writer failure. Investigate the audit store and correlate the preflight and service
-log before taking further action. Do not repeat a confirmed password change or
-logout merely because completion audit failed. A failed persisted session
-revocation returns a sanitized error and retains the cookie/session for retry.
-
-Resource and resource-group create, edit, and delete similarly require a
-preflight before changing the managed store and append a supplemental success
-record after commit and policy publication. The success record contains safe
-event-time names and changes, searchable with SQLite audit. See the
+Some operations report multiple phases. For example, password changes,
+authenticated logout and resource changes submit an attempt and a separate
+outcome. An attempt marked **Allowed** shows admission only. A completion
+can arrive without a start, and an attempt can remain alone. Failed session
+revocation still returns a sanitized error and retains the cookie for retry.
+Resource and resource-group success records include safe event-time names
+and changes searchable with SQLite. See the
 [change-record contract](http-api.md#resource-and-resource-group-change-records)
 and [portal walkthrough](portal-guide/auditor.md#follow-resource-and-resource-group-changes).
 
-For these resource mutations, a failed completion append preserves HTTP success
-and logs `management_committed_write_audit_append_failed`. Investigate the
-writer fault, correlate both request IDs, and inspect current state before
-retrying a mutation. Client disconnects do not cancel completion emission,
-but the separate managed and audit stores cannot commit atomically: a broker
-crash after the state change can leave only the preflight. **Allowed** on that
-preflight confirms an admitted attempt, not its final outcome.
+The writer handles storage off the request and streaming paths. It bounds
+work by record count and serialized bytes, including outstanding batches and
+retries. `queue_capacity` bounds ordinary work. Refusals have a separate cap.
+`terminal_queue_capacity` protects completions and defaults to
+`limits.max_concurrent_requests`. A smaller positive value is valid and can
+increase losses in bursts. Stream starts reserve no future slot. A completion,
+error, cancellation or client disconnect triggers its own submission even
+when the start was dropped. See [audit settings](configuration.md#audit).
 
-Audit storage operations run on a dedicated writer thread so request polling,
-stream polling, and stream drop paths do not perform blocking filesystem work.
-Normal audit records wait for writer acknowledgement before a request is allowed
-to succeed; the SQLite writer commits queued records in batches of up to 256
-records and 16 MiB and acknowledges each record after its batch commits.
-Streamed downloads reserve terminal-audit capacity before the
-started record is accepted; completion, error, shutdown cancellation, or client
-drop then queues one terminal audit record through that reserved capacity.
-`queue_capacity` bounds ordinary writer work queued or awaiting acknowledgement,
-`terminal_queue_capacity` bounds reserved terminal records, and
-`enqueue_timeout_ms` bounds the fail-closed wait for capacity. Command downloads
-also use a separate internal stream-start pool, sized to the effective
-`terminal_queue_capacity`. A slot is reserved after preparation and before
-provider dispatch, covering the command-budget wait, execution, response
-validation and acknowledgement of the required started record. The writer
-channel includes this extra capacity; long commands do not occupy ordinary
-`queue_capacity` slots. The terminal reservation remains with response delivery.
-When `terminal_queue_capacity` is omitted, it derives from
-`limits.max_concurrent_requests`; when set explicitly, it must be at least
-`limits.max_concurrent_requests`, and operators must raise it when raising
-global request concurrency above the configured terminal queue value.
-
-Choose `sync_data` or `sync_all` when the audit log must be durable across host
-crashes. The default `write` durability is page-cache-only and is not
-crash-durable across an OS or host failure. For JSONL the sync modes cost one
-sync per record. For SQLite, `write` uses `synchronous = NORMAL` (it survives a
-broker crash, but the latest commits may be lost on power loss), and both sync
-modes use `synchronous = FULL`, which syncs every batch commit; `sync_all` also
-syncs the parent directory after creating the database.
+Durability applies only to records the writer actually writes, including
+confirmation of the two plaintext attempts. An application crash can lose
+pending records in every mode. JSONL `write` uses the page cache and both
+sync modes cost a sync per record. SQLite `write` uses
+`synchronous = NORMAL` and can lose recent commits on power loss.
+`sync_data` and `sync_all` use `synchronous = FULL` and sync every batch
+commit. `sync_all` also syncs the parent directory after database creation.
 
 Use a dedicated parent directory for the audit store. On Unix, the broker
 creates the parent directory owner-only and creates the JSONL file or SQLite
 database with owner read/write permissions; it never follows a symlinked audit
 path. Existing parent directories must already be broker-owned and owner-only,
 and a SQLite database and its `-wal`/`-shm` sidecars must stay `0600` and owned
-by the broker user. Permission or ownership drift while the broker is running
-causes later JSONL appends, or the SQLite writer's health probe that runs before
-supervised invocations and on readiness, to fail closed with
-`audit_unavailable`.
+by the broker user. Invalid destinations, conflicting state locks and
+incompatible SQLite schemas prevent startup. Permission or ownership drift
+at runtime can interrupt delivery. Repair it promptly even if readiness and
+ordinary traffic are healthy.
 
 ### Retention and maintenance
 
@@ -1225,15 +1217,14 @@ Both backends run retention at most once an hour on the writer thread.
   modification time is older than `retention_days`. Retention counts from a
   file's last write, so records stay until their file has rotated and then aged
   past `retention_days`. Only names that rotation produces are deleted, never
-  the `.agent-access.lock` file or other files sharing the prefix. A failed
-  prune fails readiness until a later prune or probe succeeds.
+  the `.agent-access.lock` file or other files sharing the prefix. Monitor
+  delivery failures and free space when pruning fails.
 - **SQLite** deletes rows older than `retention_days` in transactions of at most
   2,000 rows, then runs optional compaction: full-text index merges, incremental
   vacuum when more than 25% of pages are free, `PRAGMA optimize`, and a passive
-  WAL checkpoint. Every step is a bounded slice that runs only when no audit
-  work is queued, so maintenance does not delay acknowledgements. A failed
-  delete fails readiness until the same delete succeeds on retry. A failed
-  optional step never affects readiness or appends: the writer logs
+  WAL checkpoint. Each bounded step runs between queued audit work. A failed
+  delete is retried independently of readiness. If optional maintenance
+  fails, the writer logs
   `audit_maintenance_failed` with the `slice` and `sqliteErrorCode`, skips the
   rest of that cycle's optional work, and retries next cycle, and admin
   `config.status` reports it as `audit.maintenanceFailure` (`slice`,
@@ -1246,28 +1237,36 @@ Both backends run retention at most once an hour on the writer thread.
 
 ### Writer health and recovery
 
-The writer tracks each failure class separately (append, terminal write, JSONL
-rotation, prune, probe, and writer exit), and `/v1/readyz` fails while any is
-recorded. A request whose required record could not be written logs
-`audit_append_failed` with its request IDs and `nodeId`; failed terminal appends and
-retention prunes log `audit_writer_failed` with the `operation`, `auditPath`,
-and `nodeId`.
+Check `agent-access admin config status` and monitor `result.audit.delivery`
+on each broker, separately from `/v1/readyz`. Alert on the following signals.
 
-For SQLite, a full disk or I/O error fails the whole batch, and a permission or
-ownership problem fails the health probe. Either way the affected requests fail
-with `audit_unavailable`, readiness fails, and supervised invocations are not
-dispatched. No restart is needed after fixing the cause.
-The next readiness probe, supervised invocation, or successful commit makes a
-recovery attempt (at most one per second) that repeats the failed storage work
-without keeping it, restores owner-only file modes, and clears the failure only
-when that work now succeeds. The failed records are not written later, because
-their requests already failed. A writer that exited stays failed until restart.
+- A false `healthy`, rising `oldestPendingMs`, sustained `pending` or
+  `pendingBytes`, and increases in `retries` indicate delivery problems.
+  Use `lastSuccessAt` together with traffic and backlog. An idle broker
+  can have an old success time.
+- Increases in `dropped` indicate known losses. Treat `droppedPrivileged`
+  as urgent, including possible unrecorded local token releases. Inspect
+  `droppedRefusals`, `droppedCompletions`, `droppedOverload` and
+  `droppedOversize` to identify affected work and causes. These breakdowns
+  can overlap.
+- An increase in `uncertain` means the writer cannot confirm whether a
+  record reached storage. Check stored events by their stable `auditId`.
+  An uncertain result alone cannot establish either delivery or loss.
 
-A single record whose JSON plus search text exceeds 16 MiB is rejected by the
-SQLite writer: only its own request fails, the writer logs
-`audit_record_too_large` (with `auditId`, `brokerRequestId`, `preparedBytes`,
-and `nodeId`), and health is unaffected. Records are normally far smaller, so
-investigate the request that produced it.
+Watch for `audit_delivery_lag` and `audit_delivery_recovered` on each node.
+Loss diagnostics report counts. Check disk space, permissions, file ownership,
+SQLite sidecars and JSONL rotation. The writer attempts recovery on a timer
+even without traffic or health probes. SQLite tests a small synthetic write,
+rolls it back and commits a [probe timestamp](database.md#writing-retention-and-maintenance).
+A successful probe cannot guarantee free space for a large batch.
+
+A recovered writer can submit a redacted `broker` event with action
+`audit.gap`. Global administrators and auditors can review its `dropped` and
+`uncertain` counts in `providerAudit`. The summary cannot recreate missing
+records.
+A process crash can lose the backlog, counters and even evidence of a gap.
+Keep external alerts and incident records. A writer that has exited requires
+a restart.
 
 ### Verify a SQLite audit database
 
@@ -1295,7 +1294,13 @@ sessions report `auditQueryable`. With JSONL or audit disabled, the query
 routes are absent from the runtime catalog and return 404
 `audit_query_unavailable`.
 
-Admins and auditors see every record, service policy managers see records for the services
+Results contain stored records only. A successful request can precede its
+search result. Restart the search from the first page to catch late arrivals,
+or refresh the request timeline. A missing record or phase leaves that part
+of the history unknown. Visibility restrictions, retention and delivery
+losses can all produce gaps.
+
+Admins and auditors see every stored record, service policy managers see records for the services
 they currently manage (including admin actions on those services, such as
 manager assignments and credential changes), and every managed user with self-service enabled sees
 records whose principal is their own. Admins use the portal's Admin > Audit page (service policy managers
@@ -1324,16 +1329,16 @@ usable for other values or when suggestions are unavailable.
 Filters include time range, principal, service, action (exact or `prefix.*`),
 decision, reason code, phase, token, grant, node, request ID, and full-text
 `--query`. See [cli.md](cli.md) and [http-api.md](http-api.md#audit-queries)
-for every option. Each runtime generation runs at most 4 queries at once with
+for every option. Each SQLite audit store runs at most 4 queries at once with
 16 waiting (more return 429 `concurrency_limited`), and a query that exceeds its
 5-second budget returns 503 `audit_query_timeout`; narrow the filters.
 
 Successful read-only management operations, audit queries included, are not
 written to the audit store and emit no log event, so portal page loads do not
 fill the store and the viewer and other reads keep working while audit writes
-fail. Denied and failed reads are audited as other management errors are, and
-mutations, logins, reloads, and invocations are audited as before. Ordinary logged-out
-session probes with no session cookie also write no audit record; invalid or
+fail. Denied and failed reads, mutations, logins, reloads and invocations
+submit records on a best-effort basis. Ordinary logged-out
+session probes with no session cookie also write no audit record. Invalid or
 expired presented cookies and admission rejections remain audited. Secret
 reveals, the policy export (`admin.policy.grants.export`), credential
 verification, live Microsoft directory searches and group member reads, and OAuth callbacks stay audited when they succeed. See
@@ -1788,6 +1793,24 @@ assets, configuration, and persisted schema. Use matching clients that consume
 `agent-access.catalog.v3`, including its required `scopedMcpName` and
 `scopedMcpReady` metadata.
 
+**Review audit delivery before upgrading.** Ordinary operations now continue
+even when audit storage fails. Deployments based on the production sample
+change behavior without a configuration error. Remove `audit.enqueue_timeout_ms`
+from configurations copied from the full sample and from generated templates.
+Keep the previous binary and its matching configuration. Replace alerts
+based on readiness or request failures with [writer health and loss
+monitoring](#writer-health-and-recovery). With auditing enabled, confirm
+`audit_delivery_started` with `delivery = "deferred"` in startup logs. Check
+`config.status`, perform a safe audited operation and confirm that the event
+becomes visible.
+
+For rollback, stop ingress, check the backlog and let the broker shut down
+before starting the previous binary with its saved configuration. This
+delivery change preserves the SQLite audit schema and existing history. Check
+other managed-store and release-specific compatibility requirements below.
+Rollback cannot restore lost records or undo operations completed during an
+audit outage.
+
 Review existing Jira `issue.view` grants and consumers before upgrading.
 They now receive aggregate time, including time from restricted entries,
 without separate worklog grants. Even a null aggregate marks the whole view
@@ -1943,10 +1966,10 @@ namespace, and names no person itself.
 Nothing is derived until `[usernames].email_domains` is configured. Once
 it is, the Broker names the existing people whose email is in a listed
 domain shortly after it starts or reloads, in batches beside serving, and
-writes a `account_usernames.assigned` audit record for each batch that named
+submits an `account_usernames.assigned` audit record for each batch that named
 somebody; a failed fill is logged as `account_username_fill_failed`, audited, and
 tried again at the next reload or startup. Shutdown stops the fill between
-batches after the committed batch's audit completes. Names on
+batches after the committed batch submits its record. Names on
 `[usernames].existing_usernames` are allocated but usable only after an
 administrator confirms each account (see the
 [administrator guide](administrator-guide.md#how-people-get-their-usernames)).
@@ -2550,7 +2573,7 @@ thresholds; raising invocation limits does not raise login budgets.
 | `encryption_key_missing` | Restore or configure the key id referenced by stored credential material. |
 | `encryption_key_invalid` | Replace malformed key material with a 32-byte base64url value. |
 | `credential_decrypt_failed` | Check that the correct encryption key is configured and that the store was not restored from mismatched key material. |
-| `audit_unavailable` | Fix audit path permissions and ownership (including SQLite `-wal`/`-shm` sidecars), the parent directory, disk space, or log collector behavior. The writer recovers on its own once the cause is fixed; a writer that exited needs a restart. See [Writer health and recovery](#writer-health-and-recovery). |
+| `audit_unavailable` | An administrative plaintext reveal could not confirm its audit attempt. Check the writer, queue pressure, disk space, file permissions, ownership and SQLite sidecars. See [Writer health and recovery](#writer-health-and-recovery). |
 | `audit_query_unavailable` | Audit queries need `audit.type = "sqlite"`; JSONL and disabled audit are not queryable. Changing the type requires a restart. |
 | `audit_query_timeout` | The audit query exceeded its 5-second budget. Narrow the time range or filters. |
 | `input_invalid` with `cursor is invalid or stale` | The cursor belongs to another route, caller, or audit database (for example after `audit.path` changed). Repeat the query without `--cursor`. |
@@ -2688,7 +2711,7 @@ qualifying group, JIT returns `oidc_admission_denied`. Sign in again once that
 mapping shows a successful refresh.
 
 Large tenants can have long passes. The timer reads accounts outside every
-successful mapping individually. Each picker search writes an audit record,
+successful mapping individually. Each picker search submits an audit record,
 and a members response can contain 10,000 entries.
 
 ### Enable the broker
@@ -2961,7 +2984,7 @@ Attempts are bounded:
 - An HTTP 429 from Microsoft pauses every renewal start in the process until
   its `Retry-After` (seconds or an HTTP date), or for 60 seconds without one. A
   later, shorter value never shortens the pause.
-- Without a writable audit store, the attempt ends without contacting Microsoft.
+- Renewal proceeds independently of audit delivery.
 
 The redemption uses the same pinned HTTPS client as sign-in
 (`login.microsoftonline.com` only, no redirects or proxy, 3-second connect and
@@ -3024,7 +3047,7 @@ Microsoft groups lapse when their evidence expires.
 
 #### Logs and audit
 
-Every renewal attempt that reaches its outcome is audited as
+Every renewal attempt that reaches its outcome submits a record as
 `oidc.membership.renewed` (decision `allow`) or `oidc.membership.renewal_failed`
 (decision `deny`); see [Microsoft membership renewal](http-api.md#microsoft-membership-renewal)
 for the record fields and reason codes. Renewals that are skipped or
@@ -3039,20 +3062,17 @@ superseded are logged, not audited. Renewal events use the
   plus `invalid_request`, `invalid_scope` and `unsupported_grant_type` (any
   other value is `other`), up to eight numeric `errorCodes`, and
   `nextAttemptAfter`. A skipped attempt carries `reason`: `throttled`,
-  `capacity`, `audit_unavailable`, `attempt_interval`, `evidence_current`,
+  `capacity`, `attempt_interval`, `evidence_current`,
   `not_due` (logged at debug level when a request finds the renewal in its
   backoff), `not_renewable`, `provider_changed`, `snapshot_changed`,
   `store_unavailable` or `shutdown`. A completed renewal logs at `info`,
-  failures at `warn` and `write_failed` at `error`. Skips log at `debug`, except
-  `audit_unavailable` and `store_unavailable`, which log at `warn`; superseded
-  attempts log at `debug`.
+  failures at `warn` and `write_failed` at `error`. Skips and superseded
+  attempts log at `debug` except `store_unavailable`, which logs at `warn`.
 - `oidc_membership_renewal_throttled` (warn) reports, once each time a 429 starts
   or extends the process-wide pause, the time until which no renewal starts.
 - `oidc_membership_renewal_queue_full` (warn) reports, at most once a minute, that
   renewals are at capacity and requests with expired evidence proceed without
   renewal.
-- `oidc_membership_renewal_audit_failed` (error) reports a committed outcome
-  whose audit record could not be appended; the committed result stands.
 - `oidc_membership_renewal_unfinished` (error) names, at shutdown, each renewal
   that did not finish within the drain budget and its phase; one that commits
   afterwards has no audit record.
@@ -3065,7 +3085,8 @@ Logs and audit records never contain refresh, ID or access tokens, response
 bodies or Microsoft's `error_description`; Microsoft group IDs appear only in the
 debug-level `oidc_claims_observed` event. Graceful shutdown stops new
 renewals, cancels those that have not yet submitted their outcome, and waits
-within the shutdown budget for submitted outcomes and their audit records.
+within the shutdown budget for submitted outcomes. The writer drains
+separately.
 
 #### Revoking stored refresh tokens
 
@@ -3250,14 +3271,14 @@ independently to the usual defaults. See
 - At startup the same step must succeed before the Broker serves. If it
   fails, startup stops with `application token reconciliation failed at
   startup`, after logging `application_token_reconciliation_failed` and
-  writing the audit record: a token minted under an earlier registration
+  submitting an audit event. A token minted under an earlier registration
   would otherwise keep authority the configuration no longer grants. Restore
   write access to the managed store (a locked or read-only database is the
   usual cause) and start again; nothing needs to be repaired by hand.
 - Shutdown waits, within `--shutdown-timeout-ms`, for token requests,
-  revocations and a reload's reconciliation that are still completing, so
-  that their audit records are written before the audit store closes, also
-  when their caller has disconnected. The same wait covers a completing
+  revocations and a reload's reconciliation that are still completing, even
+  when their caller has disconnected. This lets them submit their outcomes
+  before writer shutdown. The same wait covers a completing
   sign-in, an access key being created, and an administrator's change to a
   username, an access key, identity access or application access. One
   that does not finish in time is logged as

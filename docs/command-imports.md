@@ -1100,7 +1100,7 @@ a call the host abandoned reports the host's interrupted outcome,
 conservatively `unknown`, even when it was still queued.
 Command downloads retain this independently owned execution through preparation
 and validation even if the HTTP waiter disconnects. Once execution completes,
-dropping the response body cancels delivery and records its terminal audit.
+dropping the response body cancels delivery and submits the terminal outcome.
 
 **Shutdown.** After draining operations, shutdown stops new commands (a call
 that has not started fails with `operation_cancelled`), kills every running
@@ -1133,13 +1133,11 @@ revisions. `providerAudit.command` adds the process facts, for example:
   "contractViolation": false, "operationDispatched": true }
 ```
 
-With audit enabled, command downloads reserve a dedicated stream-start audit
-slot after preparation and before provider dispatch. It covers the command's
-budget wait, execution and response validation until the required started
-record is acknowledged. The separate terminal reservation covers final delivery
-audit. The internal start pool is sized to the effective
-`audit.terminal_queue_capacity`, so command execution leaves ordinary
-`audit.queue_capacity` available for queued writer work.
+Command downloads submit a start and a separate terminal outcome without
+waiting for storage. A slow or unavailable writer cannot delay execution,
+prevent delivery or cause the command to run again. Completion submissions
+have protected capacity even if a start was lost. See
+[audit operations](operator-guide.md#audit-operations).
 
 Calls also record `providerAudit.commandAuthorization`, the authorization
 the request carried, never attributes. A Broker-enforced call records

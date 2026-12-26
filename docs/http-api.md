@@ -105,8 +105,8 @@ recovery if it is still valid.
 On the public API this failure returns HTTP 503 `identity_unavailable`.
 Invocation and discovery errors use `broker` / `request.admit` and
 `decision = "error"`. Authentication and management routes retain their
-own operation and audit the failure as an anonymous denial. Admission limits
-and mandatory audit failures can still return 429 or 503 `audit_unavailable`.
+own operation and submit an anonymous denial. Admission limits can still
+return 429.
 Logout retains its specific store error if lookup or revocation fails.
 
 | `GET /v1/auth/session` | HTTP | Cookie | Audit |
@@ -317,12 +317,12 @@ the upstream path, preserving any configured base path prefix. Upstreams must
 serve `.git` smart HTTP endpoints; redirects are not followed. See
 [Git gateway paths](git-http-gateway.md#paths-queries-and-scopes).
 
-Credentialed gateway forwarding is audit-gated. The broker appends a durable
-started audit record with `decision = allow` and
-`providerAudit.gateway.phase = "started"` before sending upstream credentials,
-then appends a terminal record with upstream status, duration, and response-byte
-metadata through reserved terminal audit capacity. Classifier denials for
-matched gateway hosts use synthetic `action = "gateway.classify"`; this action
+Credentialed gateway forwarding submits a start with `decision = allow` and
+`providerAudit.gateway.phase = "started"` before sending upstream credentials.
+A separate terminal submission carries upstream status, duration and
+response-byte metadata. Neither submission waits for storage. Either phase
+can be missing. Classifier denials for matched gateway hosts use synthetic
+`action = "gateway.classify"`. This action
 is not grantable policy and exists only to classify pre-auth gateway denials.
 Authenticated gateway header denials after a Git action is known, including
 `Content-Encoding` and `Trailer` representation-header denials, use the resolved
@@ -742,16 +742,12 @@ Password verification and session issuance share one store transaction, so admin
 password reset or disable cannot race an old password into a new session.
 
 All browser-authentication JSON envelopes, including session reads and errors,
-set `Cache-Control: no-store`. Password change and authenticated logout require
-a persisted audit preflight (`providerAudit.auth.phase = "preflight"`) before
-changing the store. On success, a supplemental completion uses `phase =
-"success"`. A preflight failure returns 503 `audit_unavailable` without changing
-the password, session, or cookie. If completion audit fails after commit, HTTP
-200 and the normal replacement/cleared cookie are preserved; the broker logs
-`auth_committed_write_audit_append_failed` with both request IDs and reports the
-audit sink fault through readiness. Do not repeat the committed change to
-recover the completion record. A logout store failure retains the cookie and
-returns the classified reason with `browser session could not be revoked`.
+set `Cache-Control: no-store`. Password change and authenticated logout submit
+an attempt (`providerAudit.auth.phase = "preflight"`) before the store change
+and a separate `phase = "success"` on success. Sign-in, session issuance,
+password changes, logout and cookie handling proceed independently of
+audit delivery. A logout store failure retains the cookie and returns the
+classified reason with `browser session could not be revoked`.
 
 Lockout is tracked per `(principal, source)`, where the source is the resolved
 client IPv4 address or IPv6 /64 prefix (IPv4-mapped and `64:ff9b::/96` NAT64
@@ -849,7 +845,7 @@ account’s email. Enabling a blocked account returns HTTP 409
 `principal_blocked_by_microsoft`. Config status exposes `microsoftDirectory.enabled` and the number of active mappings reporting a directory error in `microsoftDirectory.failingMappings`.
 
 Searches accept 2–100 characters. A GUID identifies one object exactly. Successful
-searches and member reads write one audit record without the query or any results.
+searches and member reads submit one audit event without the query or any results.
 A malformed page or missing enabled state fails the complete read.
 
 With directory integration off and an explicit group overage marker, an existing or matching email-prepared
@@ -1384,7 +1380,7 @@ order:
 Only requested contexts participate in the last check. Broker rejects the whole
 request without changing its Boolean, trimming contexts, or splitting tokens.
 Body/name validation, token hasher availability, the empty-grants check, scope
-and target-option validation, expiry and audit preflight precede transactional
+and target-option validation and expiry checks precede transactional
 active-account, self-service and issuance-policy checks. Unconfigured
 context names and contexts outside target grant options still produce HTTP 400
 `input_invalid`; no grants still returns `service_action_denied`. An explicitly
@@ -1713,13 +1709,11 @@ It creates an absent method or re-enables a disabled one with a fresh password.
 Acknowledgment must be explicitly `true` (otherwise 400 `input_invalid`);
 an already active method returns 409 `local_password_already_enabled`.
 The response contains the standard login-method fields plus `previousStatus`
-(`absent` or `disabled`). A mandatory audit preflight must succeed before any
-change. A supplemental completion audit records the transaction's actual
-`previousStatus`; if that append fails after commit, the response still reports
-success so the caller can retain the newly issued password. The broker emits a
-secret-free `management_committed_write_audit_append_failed` diagnostic. This
-adds an independent Broker authentication path; Microsoft authentication policies do
-not apply to local sign-in. Both operations remain admin-only, with CSRF for
+(`absent` or `disabled`). The completion event carries the transaction's
+actual `previousStatus`. Audit delivery cannot withhold the newly issued
+password. Local sign-in adds an independent Broker authentication path.
+Microsoft authentication policies do not apply. Both operations remain
+admin-only, with CSRF for
 browser sessions, and perform their state checks atomically.
 
 Admin local-password reset, enable, disable, unlock, and list operations can
@@ -1817,13 +1811,12 @@ guard. Profile email updates are independent.
 
 The catalog operation IDs are
 `admin.principals.login_methods.oidc.microsoft.enrollment.inspect`, `.create`,
-`.update`, and `.cancel`. Mutations retain mandatory preflight and emit completion
-audit from transaction-captured principal/provider/tenant/enrollment identifiers
-and revision, without match email or claims. Audit and managed stores are
-separate; completion emission is not crash-atomic with the mutation.
+`.update` and `.cancel`. Mutations submit a preflight and a separate completion
+with transaction-captured principal, provider, tenant and enrollment IDs and
+revision, without match email or claims. The two stores commit independently.
 
-These routes require a managed store and normal admin authorization, audit, and
-management envelopes. OIDC enablement is separately restricted to managed
+These routes require a managed store and normal admin authorization. They
+use management envelopes and deferred audit delivery. OIDC enablement is separately restricted to managed
 identity authority. Linking also requires reconciled Microsoft provider state
 so the server can supply the tenant. All writes require the browser CSRF header
 when cookie-authenticated. External group and user Object IDs must use canonical
@@ -1973,9 +1966,9 @@ token validation. Principal creation completion captures the initial configured
 pair, including creation defaults; policy-edit completion captures the previous
 and current complete pairs. No-op replacements do not report a policy change.
 A policy refusal carries `providerAudit.management.details.category`; the API exposes
-`details.category`. Commit and the completion attempt survive disconnect. If
-completion fails after commit, the response is audit-unavailable without the
-one-time secret; the token row remains and issuance must not be retried automatically.
+`details.category`. Commit and completion submission survive disconnect.
+A committed issuance returns the one-time secret even if delivery fails.
+Never retry issuance automatically.
 
 Principal-scoped and general-admin pause/resume routes accept only
 `agent_invoke` tokens; browser-session, `user_manage`, and `admin` tokens cannot
@@ -2057,17 +2050,16 @@ memberships intact. If the group is also mapped from Microsoft, an enrolled
 user has `local_and_microsoft` provenance while both contributions are current
 and keeps local membership when Microsoft evidence expires or is removed.
 
-Group create and patch retain mandatory audit preflight, including the requested
+Group create and patch submit a preflight, including the requested
 `autoEnrollNewMicrosoftUsers` boolean when supplied. Actual flag changes also
 emit a supplemental record under `admin.groups.create` or `admin.groups.patch`
 with `phase = "success"` and a target containing `group` plus
 `autoEnrollNewMicrosoftUsers: {previous, current}`, captured inside the mutation
 transaction. Creation emits that record when the flag is enabled. A flag-only
 patch to the current value changes no row metadata and emits no supplemental
-record. The mutation owner completes the write and supplemental audit even if
-the client disconnects; failure of that supplemental audit does not change a
-committed mutation's response. The audit and managed stores are separate, so
-completion records are not crash-atomic with the write.
+record. The mutation owner completes the write and submits its outcome even
+if the client disconnects. The response reflects the managed transaction.
+Audit delivery can fail independently.
 
 `PUT /v1/admin/groups/{group}/members/{principal}` and the equivalent principal-owned
 `PUT /v1/admin/principals/{principal}/groups/{group}` require both resources to
@@ -2193,10 +2185,11 @@ after unlinking references. All selectors have no private attributes.
 Ordinary admin reads and mutation responses contain only `configuredAttributes`,
 an array of configured attribute names. Values remain absent from exports and
 agent discovery. Reveal returns `result.value`, requires admin authorization and
-browser CSRF when using a session, and audits resource ID and attribute name
-before decryption. Every reveal response has `Cache-Control: no-store`; a failed
-required audit prevents disclosure. Runtime schemas mark attribute write input
-and reveal output sensitive. Reveal is a management route, never an agent action.
+browser CSRF when using a session. With auditing configured, an attempt
+including the resource ID and attribute name must be confirmed before
+decryption under the [plaintext reveal rules](#management-audit). Every
+reveal response has `Cache-Control: no-store`. Runtime schemas mark attribute
+write input and reveal output sensitive. Reveal is a management route only.
 
 Deletion is blocked while group, grant, or live restricted-token references
 remain. Paused tokens still count; expired and revoked tokens do not. Unlink
@@ -2397,6 +2390,12 @@ authenticated, authorized requests return 404 `audit_query_unavailable`. The
 catalog entries carry `requiredFeature = "audit_query"`. Browser sessions report
 the same condition as `auditQueryable`.
 
+**Visibility delay.** Reads query stored records only. A response can arrive
+before its event is searchable, and records can be lost. Refresh a timeline
+or restart the list from the first page to pick up late writes. A cursor
+cannot recover a late event that sorts into a page already read. A missing
+phase leaves that part of the history unknown.
+
 **Access and visibility.** `/v1/admin/audit/*` uses the admin policy routes'
 caller rules and `/v1/audit/*` the rules of `/v1/tokens` (`user_manage` tokens
 and browser sessions of active managed principals). Agent-invoke tokens can use
@@ -2415,15 +2414,16 @@ A record's scope service is its `service`, except that `broker` records use
 service or grant, and on admin operations (`admin.*`) whose target names a
 service or a credential connection with a single consuming service).
 Management admission rejections also use `service = "broker"` but have no scope
-service. Self-service operations never carry `targetService`.
+service. Self-service operations never carry `targetService`. The broker's
+`audit.gap` summaries are visible only on global admin and auditor queries.
 
 **Filter suggestions.** `GET …/options` takes no query parameters and returns
 `result = {"services": [{"service": "broker", "actions": ["auth.local.login", …]}]}`.
 These are canonical broker audit action names, independent of retained history,
 list pagination, and time filters. The endpoint does not use audit readers or
-scan the database, and works before the first record is written. Global admins, auditors,
-and self-service callers receive all known broker actions, including operations
-whose denied attempts can appear in their history. Service managers receive
+scan the database, and works before the first record is written. Global admins,
+auditors and self-service callers receive broker actions that can appear in
+their respective histories, including denied attempts. Service managers receive
 only actions that can carry a related service. This is not a list of operations
 the caller is authorized to invoke. The portal combines these names with its
 configured provider actions; manual exact and prefix filters remain available
@@ -2484,12 +2484,12 @@ later pages, while late records with older timestamps can.
 parameters and returns every record visible to the caller with that
 `brokerRequestId`, oldest first, at most 100:
 `result = {"brokerRequestId": "...", "items": [...]}`. A value that is not a
-UUID returns 400 `input_invalid`; when the caller can see no records for it,
-whether none exist or they are out of scope, the response is 404
-`audit_request_not_found`.
+UUID returns 400 `input_invalid`. When no records for that ID are visible
+to the caller, including while the first write is pending, the response is
+404 `audit_request_not_found`.
 
-**Limits.** Each runtime generation reads through its own pool of read-only
-connections: at most 4 queries run and 16 wait; the next returns 429
+**Limits.** Each SQLite audit store has a read-only connection pool shared
+across unchanged reloads. At most 4 queries run and 16 wait. The next returns 429
 `concurrency_limited`. A query has 5 seconds from admission, including waiting;
 past it the query does not start or is interrupted, and the response is 503
 `audit_query_timeout` (narrow the filters). Other read failures return 500
@@ -3303,19 +3303,29 @@ invalid-body answer.
 
 ### Management audit
 
-Every management call is audited, including denials and failures, except
-successful read-only operations. A successful plain read of data the caller may
-see (no secret material returned, no upstream call, no state change) writes no
-audit record and emits no replacement log event, so page loads and refreshes do
-not fill the audit store and these reads keep working while audit writes fail.
-Mandatory mutation preflights fail closed with `audit_unavailable` before the
-store changes. If a supplemental completion append fails after a committed
-password change, authenticated logout, local-password enable operation, or
-resource/resource-group create, PATCH, or DELETE, the
-response preserves the completed outcome and any cookie or issued password;
-the broker logs the correlated completion failure instead of inviting a retry.
-Other post-execution failures preserve their documented operation-outcome
-evidence; an audit error does not prove that a mutation was unapplied.
+When auditing is configured, the broker submits redacted records for
+management calls, including refusals and failures, except successful plain
+reads. A successful read of visible data without secret disclosure, upstream
+calls or state changes writes no audit record and emits no replacement log.
+
+**Ordinary delivery is deferred and best effort.** The broker never waits
+for writer space or storage to return a provider outcome, issue a credential,
+set or clear a cookie, perform a mutation or activate a reload. An attempt
+and an outcome are separate submissions. Either can arrive late or be lost.
+Audit problems alone never trigger a replay or change the operation result.
+See [audit delivery monitoring](operator-guide.md#writer-health-and-recovery).
+
+**Plaintext reveals.** Only `admin.principals.identity_token.reveal` and
+`admin.policy.resources.attribute.reveal` require a confirmed attempt with
+auditing enabled. After authorization and CSRF checks, the broker allows
+at most one second total to confirm local storage at configured durability
+before decryption. Known unavailability fails immediately. Failure,
+uncertainty or timeout returns 503 `audit_unavailable` without plaintext.
+A timed-out attempt waiting for dispatch is skipped. A write in progress
+can finish late. An attempt alone establishes no disclosure. If auditing
+is disabled, these reads retain their authorization and CSRF checks and
+need no audit confirmation.
+
 A principal or group ID taken from the path or body that starts with the
 Broker secret prefix `aab_` is read as an ID only when it names a principal or
 group that exists: a managed principal, or a managed group or, under TOML
@@ -3327,9 +3337,9 @@ the same way. A new principal or group cannot take an ID with that prefix.
 #### Resource and resource-group change records
 
 The six create, PATCH, and DELETE operations on resources and resource groups
-first persist `providerAudit.management.phase = "preflight"`. This records an
-allowed attempt, not a committed mutation. After the managed transaction and
-policy publication succeed, a supplemental record has `phase = "success"` and
+submit `providerAudit.management.phase = "preflight"` for the allowed
+attempt. After the managed transaction and policy publication succeed,
+a separate record has `phase = "success"` and
 the same `brokerRequestId`. Denials and failed mutations do not emit a success
 record. Each record remains a separate event in list and timeline responses.
 
@@ -3382,12 +3392,9 @@ never include private resource attributes, credential material, or raw mutation
 bodies. They do not add `targetService` to global resource/group events or alter
 their visibility.
 
-The mutation owner attempts completion even if the HTTP client disconnects.
-If the completion append fails, HTTP success is preserved and
-`management_committed_write_audit_append_failed` logs the correlated failure.
-The managed and audit stores are separate transactions: a process crash between
-commit and completion can leave only the preflight. This is not an outbox or a
-guarantee that every committed mutation has a completion record.
+The mutation owner submits completion even if the client disconnects or
+the preflight is lost. The managed and audit stores commit separately.
+A committed change may lack either or both audit records.
 
 Stored names remain historical after renames or deletion. The portal's
 capability-gated links open current state at the recorded ID; IDs may be reused,
@@ -3418,10 +3425,10 @@ answering as `admin.credentials.list_principal`.
 
 Some reads stay audited when they succeed:
 `admin.principals.identity_token.reveal` and
-`admin.policy.resources.attribute.reveal` return plaintext secrets and are
-audited before decryption; `admin.policy.grants.export` returns the whole
-policy; `credentials.verify` and `admin.credentials.verify` send stored secrets
-upstream; and `oauth.connections.callback` completes a connection. The Microsoft
+`admin.policy.resources.attribute.reveal` use the plaintext rules above.
+`admin.policy.grants.export` returns the whole policy.
+`credentials.verify` and `admin.credentials.verify` send stored secrets
+upstream. `oauth.connections.callback` completes a connection. The Microsoft
 directory user and group searches and live group-members read are also audited.
 The members read records the Microsoft group object ID as its target.
 
@@ -3456,7 +3463,7 @@ principal or turning the setting off stops renewal. The
 login-method listing also reports `oidc.groupsReceived` with the same meaning
 as the caller's `microsoftMembership.groupsReceived`.
 
-Each renewal attempt that reaches its outcome appends one audit record with
+Each renewal attempt that reaches its outcome submits one audit record with
 `service = "broker"`, the person as `principal`, their effective `groups` after
 the outcome, `source.listener = "membership_renewal"`, `source.remote =
 "process"`, Microsoft's HTTP status as `upstreamStatus` and the redemption time
@@ -3854,7 +3861,7 @@ JSON provider invocations have a supervised operation owner independent of the
 HTTP response connection. Disconnecting does not roll back or replay an operation.
 For HTTP MCP, explicit cancellation prevents dispatch only if it wins the dispatch
 gate. After dispatch, the operation continues under its deadline so verification
-and terminal audit can finish. The shared owner also protects ordinary JSON HTTP
+and terminal submission can finish. The shared owner also protects ordinary JSON HTTP
 invocation, without adding the MCP deadline to existing HTTP/stdio calls.
 
 `operation_cancelled` identifies cancellation before dispatch or forced shutdown;
@@ -3869,11 +3876,9 @@ plus `deadlineKind`; it retains the surface's timeout reason and status. See
 [rate limits](#rate-limits). These proofs establish no dispatch for this attempt;
 they do not guarantee unchanged identity, configuration or authorization for a
 later attempt. Cancellation and timeout after dispatch do not prove that a
-mutation failed. An audit failure
-after provider completion remains `audit_unavailable` and includes bounded
-completion evidence with `retrySafe: false`; it never returns execution success
-before the required audit acknowledgement. Inspect operation state and audit
-correlations before considering another attempt. No action is automatically retried.
+mutation failed. Deferred audit delivery never replaces the provider's outcome.
+Inspect operation state and available records before considering another
+attempt. No action is automatically retried.
 
 ## Rate limits
 
@@ -4066,9 +4071,9 @@ service accounts, and system principals, active or disabled.
 These routes use management envelopes and audit. `GET` permits an active human
 administrator or auditor through an `admin` broker token or browser session.
 `PUT` and `DELETE` require the `admin` role. Browser-session `PUT` and `DELETE`
-require the CSRF header; `GET` does not. Writes are audited before the store
-changes with the target `principal`, `service`, and, for `PUT`, the new
-`requests` and `windowSeconds`; a successful `GET` is an
+require the CSRF header. Before changing the store, writes submit the target
+`principal`, `service` and, for `PUT`, the new `requests` and `windowSeconds`.
+`GET` needs no CSRF header. A successful `GET` is an
 [unaudited read](#management-audit). Operations are
 `admin.principals.service_limits.list`, `.set`, and `.clear`.
 
@@ -4193,11 +4198,10 @@ step again.
 
 Failed reload admission returns the mapped HTTP status and `reasonCode` in the
 management envelope. Candidate config parse and validation failures return
-`config_parse_failed` or `config_validation_failed`; candidate state-lock,
-runtime-admission, timeout, and audit-append failures return
-`config_admission_failed` unless the audit failure occurs while writing the
-terminal management response, in which case the response uses
-`audit_unavailable`.
+`config_parse_failed` or `config_validation_failed`. Candidate state-lock,
+runtime-admission and timeout failures return `config_admission_failed`.
+A new audit destination must pass admission checks. Failure to deliver a
+reload event never changes the response or reverses publication.
 
 `GET /v1/admin/config/status` (after authentication) returns HTTP 200 with
 `operation = "config.status"` and `result` containing:
@@ -4207,12 +4211,30 @@ nodeId, audit, generation, policyGeneration, configHash, loadedAt, identityAutho
 policyAuthority, microsoftEnrollment, bodyHardCapBytes, reloadTimeoutMs, shutdownTimeoutMs, lastReloadAttempt
 ```
 
-`nodeId` is the broker's effective node ID. `audit` describes the audit store
-of the active generation (for reload, the new one): `null` when audit is
-disabled, `{"type": "jsonl"}`, or `{"type": "sqlite", "maintenanceFailure":
-...}`, where `maintenanceFailure` is the most recent failure of an optional
-SQLite maintenance slice, `{"slice", "errorCode", "at"}`, kept until that slice
-next succeeds, or `null`.
+`nodeId` is the broker's effective node ID. `audit` describes the active
+generation's destination (the new generation after a successful reload).
+It is `null` when disabled. Both destinations report `type` (`jsonl` or
+`sqlite`) and a `delivery` object. SQLite also reports `maintenanceFailure`,
+the most recent optional maintenance failure as `{slice, errorCode, at}`
+until that slice next succeeds, or `null`.
+
+| Field in `result.audit.delivery` | Meaning |
+| --- | --- |
+| `healthy` | Boolean indicating current writer health, independent of readiness and earlier losses |
+| `pending`, `pendingBytes` | Outstanding records and bytes charged against the delivery budget |
+| `oldestPendingMs` | Age of the oldest pending record in milliseconds, or `null` with no backlog |
+| `lastSuccessAt` | RFC 3339 time of the most recent successful write, or `null` before the first |
+| `retries` | Retried records |
+| `dropped` | Known losses |
+| `uncertain` | Records with an unknown write outcome, separate from known drops |
+| `droppedPrivileged`, `droppedRefusals`, `droppedCompletions` | Known drops in those classes |
+| `droppedOverload`, `droppedOversize` | Drops due to capacity or size limits, which can overlap the class counts |
+
+Counters describe the writer's lifetime. They can reset when the writer
+is replaced or the process restarts. Recovery can produce a global
+`service = "broker"`, `action = "audit.gap"` event with `decision = "error"`
+and `providerAudit.dropped` and `providerAudit.uncertain` counts. Only global
+administrators and auditors can query these summaries.
 
 `microsoftEnrollment` is `{"available":true,"tenantId":"<tenant-UUID>"}` when
 managed identity and reconciled Microsoft provider state permit administrative
@@ -4222,7 +4244,7 @@ from anonymous/session login availability. If its advisory provider-state read
 fails, config status still returns the active snapshot's status with
 `microsoftEnrollment` set to `{"available":false,"tenantId":null}`.
 
-Successful HTTP reload requests append `providerAudit.admin` audit records; a
+Successful HTTP reload requests submit `providerAudit.admin` audit records. A
 successful config status request is an [unaudited read](#management-audit).
 The config path and the audit path are intentionally omitted from both
 responses.
@@ -4365,8 +4387,9 @@ Metadata reads permit administrators and auditors with an `admin` Broker token
 or browser session, and need no CSRF header. Mutations and secret reveal require
 the administrator role, with CSRF for cookie-authenticated requests. Trusted
 username and fingerprint identities never authorize management. Responses use the management envelope and
-`Cache-Control: no-store`; mutations require audit preflight and safe completion
-audit. Successful metadata reads are [unaudited reads](#management-audit).
+`Cache-Control: no-store`. Mutations submit a preflight and a separate
+outcome. Identity-token reveal follows the [plaintext reveal rules](#management-audit).
+Successful metadata reads are [unaudited reads](#management-audit).
 
 | Method | Suffix under `/v1/admin/principals/{principal}` | Body / result |
 | --- | --- | --- |
@@ -4390,7 +4413,7 @@ optional `enabled` and `readOnly` with the required `expectedVersion`; at least 
 setting is required and unknown fields are rejected. A change to either setting
 advances the version once and ends the binding's MCP sessions; a PATCH that
 changes nothing returns the binding unchanged at the same version and still
-writes a success audit record whose `before` equals `after`. Success audit
+submits a success audit record whose `before` equals `after`. Success audit
 targets are `{principal, bindingId, namespace, before, after}`, where `before` and
 `after` are `{enabled, readOnly, version}` read inside the transaction (`before`
 is null on creation and `after` is null on deletion).
@@ -4482,9 +4505,9 @@ previous token can recover the same current refresh token in another mint.
 An older token retired inside that window returns `invalid_grant` without
 ending its grant. Any other token with the handle of a live grant of that
 client returns `invalid_grant` and ends the grant with its Broker tokens.
-Exchange and renewal require a successful attempt audit before store work.
-If the completion audit fails after a rotation commits, the client can
-use the same retry window to recover. See
+Exchange and renewal submit an attempt before store work. A committed
+rotation returns the token independently of audit delivery. If a response
+is lost, use the original retry window. See
 [rotation and retries](applications.md#rotation-and-retries).
 
 Revocation accepts a form `token`. A confidential client may revoke its
@@ -4968,18 +4991,18 @@ ignored here too.
 Refusal codes are `os_account_refused`, `os_account_unknown` (failed lookup
 or UID/name round trip), `no_matching_account`, the account-standing reasons
 above, and `identity_token_unavailable` for missing inventory. A body or
-malformed request is refused; internal failure, an absent audit sink or a failed
-required audit write is 503 `unavailable`. Configure `[audit]` to use this
-operation.
+malformed request is refused. An internal failure or absent `[audit]`
+destination returns 503 `unavailable`. With a configured destination, audit
+delivery failures do not prevent an authorized token release.
 Each UID has at most four concurrent connections and ten complete requests per
 minute; excess connections close immediately and excess complete requests
 return 429 without an operation audit. A connection that ends or times out before
 its complete request head produces no operation audit. See the
 [listener bounds](operator-guide.md#local-peer-credential-socket) for global
-capacity and overload behavior. Every admitted complete operation is audited
-with the UID, account name and person when known, and outcome, never the token;
-this includes root and own-UID refusals. A successful audit is required before
-secret delivery. Responses must not be cached. Use
+capacity and overload behavior. Each admitted complete operation, including
+root and own-UID refusals, submits the UID, account name and person when
+known, and the outcome. The token is always excluded. Responses must not
+be cached. Use
 [`agent-access identity-token`](cli.md#identity-token) as a credential helper.
 
 ## Usernames and access keys
@@ -4993,9 +5016,9 @@ access key type is set with the [access key types](roles.md#access-key-types)
 of accounts and groups. They use the
 management envelope with `Cache-Control: no-store`, and the catalog and
 OpenAPI projection list them with their request and result schemas. A
-successful read writes no audit record. A change writes a preflight record
-before it runs and a success record whose target carries what its transaction
-did; the owner of the change finishes both when the client disconnects, and a
+successful read writes no audit record. A change submits a preflight before
+it runs and a success record whose target carries the transaction's result.
+The owner finishes both submissions if the client disconnects. A
 change that began under a configuration a reload has since replaced answers
 409 `version_conflict` and changes nothing. Cookie-authenticated writes need
 the CSRF header. Every body, and every entry of a list in a body, is a JSON
@@ -5082,7 +5105,7 @@ transaction that changes an input:
   serving, in batches that each examine at most 200 accounts in one
   transaction; a later reload stops it and starts its own, and a change
   to an imported service made meanwhile does not interrupt it. Each batch that
-  names somebody writes one `account_usernames.assigned` audit record of the
+  names somebody submits one `account_usernames.assigned` audit record of the
   system's, with `providerAudit.accountUsernames`
   `{trigger, examined, assigned: [{principal, derivedAccountUsername}]}`. A fill
   that fails is recorded with decision `error` and
@@ -5245,10 +5268,9 @@ createdAt, createdBy, expiresAt, revokedAt, revokedBy, lastUsedAt}`.
 chosen duration, or null for `"never"`; it never changes after minting. `origin`
 is `portal` for a key the person created and `administrator` for one an
 administrator issued for them, with that administrator in `createdBy`; both
-are the person's own to list and revoke. The
-mint and its success audit record belong to one owner: a record that cannot
-be written answers 503 `audit_unavailable` without the secret and leaves the
-committed key, which the person can revoke; the request is not retried.
+are the person's own to list and revoke. The mint and its success submission
+belong to one owner. A committed mint returns the secret independently of
+audit delivery. The broker never retries the mint.
 
 A listed key is its record with `status`, `usableAccessKeyTypes`,
 `accessKeyTypeStates` and `access`. `status`
@@ -5412,7 +5434,7 @@ write) takes optional `enabled` and `readOnly` with the required
 rejected. A stale revision returns 409 `identity_version_conflict`. A change
 advances the revision once and ends fingerprint MCP sessions; a PATCH that
 changes nothing returns the metadata unchanged at the same revision and still
-writes a success audit record whose `before` equals `after`. Its audit preflight
+submits a success audit record whose `before` equals `after`. Its audit preflight
 target is `{principal}`; its success target is `{principal, before, after}` with
 `{enabled, readOnly, revision}` read inside the transaction. Set, generation and
 removal keep both settings, and their success records' `after` includes

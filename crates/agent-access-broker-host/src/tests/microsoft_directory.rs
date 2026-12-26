@@ -495,7 +495,7 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
         f.store.directory_owners(TENANT_ID, &ids).unwrap()[CLIENT_ID],
         "admin"
     );
-    let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&f.audit_path);
     for op in ["users.search", "groups.search", "groups.members"] {
         let entries = audit
             .lines()
@@ -953,7 +953,7 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     let mut same = user();
     same["displayName"] = json!("Ada Lovelace");
     same["mail"] = json!("ada@example.test");
-    let before = std::fs::read(&f.audit_path).unwrap();
+    let before = crate::tests::read_existing_audit_text(&f.audit_path);
     queue(&f, 200, None, same);
     pass(&f).await;
     assert_eq!(
@@ -966,7 +966,10 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
         "ada"
     );
     assert!(key_active());
-    assert_eq!(std::fs::read(&f.audit_path).unwrap(), before);
+    assert_eq!(
+        crate::tests::read_existing_audit_text(&f.audit_path),
+        before
+    );
     on.configure_account_usernames(
         agent_access_core::AccountUsernamePolicy::from_config(&f.config).unwrap(),
     );
@@ -1030,8 +1033,7 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     assert!(key_active());
     assert!(store.oidc_membership_renewal(&method).unwrap().is_none());
     let audit = || {
-        std::fs::read_to_string(&f.audit_path)
-            .unwrap()
+        crate::tests::read_existing_audit_text(&f.audit_path)
             .lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .filter(|r| r["action"] == "microsoft_directory.account_updated")
@@ -1377,11 +1379,11 @@ async fn microsoft_directory_active_account_survives_every_inconclusive_read() {
     assert_eq!(f.provider.state.lock().unwrap().app_tokens, 0);
     link_test_account(&f, "second", CLIENT_ID);
     enable_directory(&f);
-    let before = std::fs::read(&f.audit_path).unwrap_or_default();
+    let before = crate::tests::read_audit_text(&f.audit_path);
     let unchanged = || {
         assert_eq!(f.store.principal("person").unwrap().status, "active");
         assert!(f.store.microsoft_blocked_at("person").unwrap().is_none());
-        assert_eq!(std::fs::read(&f.audit_path).unwrap_or_default(), before);
+        assert_eq!(crate::tests::read_audit_text(&f.audit_path), before);
     };
     for (attempt, status) in [500, 404].into_iter().enumerate() {
         f.provider
@@ -1452,7 +1454,7 @@ async fn microsoft_directory_skips_failed_accounts_and_checks_active_methods_at_
     for id in ["b", "c"] {
         assert!(f.store.microsoft_blocked_at(id).unwrap().is_some());
     }
-    let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&f.audit_path);
     assert!(audit.contains("not_found") && audit.contains("disabled"));
 
     let db = rusqlite::Connection::open(&f.config.managed_store.as_ref().unwrap().path).unwrap();

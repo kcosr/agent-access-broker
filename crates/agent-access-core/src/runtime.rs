@@ -14,8 +14,10 @@ use admission_audit::{
 mod audit_inputs;
 pub use audit_inputs::AuditInputValue;
 use audit_inputs::capture_audit_inputs;
+pub(crate) mod audit_delivery;
 #[cfg(test)]
 mod audit_input_tests;
+use audit_delivery::{Budget, Delivery, Lane, REVEAL_SLOTS, REVEAL_WAIT, Ticket};
 mod audit_jsonl;
 mod audit_sqlite;
 mod availability;
@@ -1455,59 +1457,6 @@ fn emit_gateway_terminal(record: &AuditRecord, phase: &str, duration_ms: u64) {
     }
 }
 
-fn emit_audit_append_failed(
-    record: &AuditRecord,
-    node_id: &str,
-    status: u16,
-    error: &RuntimeError,
-    diagnostic_code: Option<&'static str>,
-) {
-    let audit_path = match error {
-        RuntimeError::Audit { path, .. } => path.as_str(),
-        _ => "",
-    };
-    tracing::error!(
-        event = "audit_append_failed",
-        nodeId = node_id,
-        agentRequestId = record.agent_request_id.as_str(),
-        brokerRequestId = record.broker_request_id.as_str(),
-        configGeneration = record.config_generation,
-        service = record.service.as_str(),
-        action = record.action.as_str(),
-        principal = record.principal.as_str(),
-        decision = Decision::Error.as_str(),
-        reasonCode = ReasonCode::AuditUnavailable.as_str(),
-        "http.statusCode" = status,
-        auditPath = audit_path,
-        diagnosticCode = diagnostic_code,
-        error = %error,
-    );
-}
-
-fn emit_audit_terminal_append_failed(
-    path: &str,
-    node_id: &str,
-    operation: &str,
-    record: &AuditRecord,
-    error: &std::io::Error,
-) {
-    tracing::error!(
-        event = "audit_terminal_append_failed",
-        auditPath = path,
-        nodeId = node_id,
-        operation = operation,
-        agentRequestId = record.agent_request_id.as_str(),
-        brokerRequestId = record.broker_request_id.as_str(),
-        configGeneration = record.config_generation,
-        service = record.service.as_str(),
-        action = record.action.as_str(),
-        principal = record.principal.as_str(),
-        decision = record.decision.as_str(),
-        reasonCode = record.reason_code.as_ref().map(ReasonCodeId::as_str).unwrap_or(""),
-        error = %error,
-    );
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CredentialVerificationInput {
@@ -2186,7 +2135,7 @@ impl Drop for GatewayRequestBodyAudit {
 }
 
 impl PreparedGatewayOperation {
-    /// Retain a body owner after the required started record and before dispatch.
+    /// Retain a body owner after submitting the started record and before dispatch.
     /// The host keeps separate owners for upstream upload and unread disposal.
     pub fn retain_gateway_request_body(&self) -> Option<GatewayRequestBodyAudit> {
         let state = &self.terminal_audit.as_ref()?.state;
@@ -2197,28 +2146,11 @@ impl PreparedGatewayOperation {
             })
     }
 
-    fn take_gateway_audit_append_mode(&mut self) -> AuditAppendMode {
-        match self.terminal_audit.take() {
-            Some(terminal) => AuditAppendMode::GatewayTerminal(terminal),
-            None => AuditAppendMode::Normal,
-        }
-    }
-
     pub fn observe_gateway_response_progress(&self, upstream_status: u16, audit: Value) {
         if let Some(terminal) = &self.terminal_audit {
             terminal.observe_progress(upstream_status, self.with_credential_method(audit));
         }
     }
-}
-
-enum AuditAppendMode {
-    Normal,
-    StreamStart(StreamStartAuditPermit),
-    Owned {
-        terminal: TerminalAuditPermit,
-        started: Option<StreamStartAuditPermit>,
-    },
-    GatewayTerminal(GatewayTerminalAuditGuard),
 }
 
 #[derive(Clone)]
@@ -2850,7 +2782,29 @@ impl BrokerRuntime {
         self.policy_snapshot.load_full()
     }
 
-    pub async fn append_audit_record(&self, record: &AuditRecord) -> Result<(), RuntimeError> {
+    /// Submit an ordinary record without waiting for capacity or storage.
+    pub fn submit_audit_record(&self, record: &AuditRecord) {
+        self.audit.submit(record.clone());
+    }
+
+    /// With auditing configured, confirm the authorized attempt before decrypting
+    /// an administrative plaintext reveal. The writer bounds the entire wait.
+    pub async fn confirm_reveal_audit(&self, record: &AuditRecord) -> Result<(), RuntimeError> {
+        if !matches!(
+            record.action.as_str(),
+            "admin.principals.identity_token.reveal" | "admin.policy.resources.attribute.reveal"
+        ) {
+            return Err(audit_runtime_error(
+                self.audit_store()
+                    .map(|store| store.path().display().to_string())
+                    .unwrap_or_default(),
+                std::io::ErrorKind::InvalidInput,
+                "only an administrative plaintext reveal may require confirmation",
+            ));
+        }
+        if let Some(writer) = &self.audit.writer {
+            writer.health.check()?;
+        }
         self.audit.append_required(record.clone()).await
     }
 
@@ -3381,7 +3335,6 @@ impl BrokerRuntime {
     }
 
     pub async fn local_state_readiness(&self) -> Result<(), RuntimeError> {
-        self.audit.check_writable().await?;
         let runtime = self.clone();
         tokio::task::spawn_blocking(move || runtime.non_audit_local_state_readiness())
             .await
@@ -3453,13 +3406,6 @@ impl BrokerRuntime {
         let admission = self.admit_ingress(headers)?;
         let admitted = self.resolve_admitted_identity_with_proof(headers, &admission)?;
         Ok((admission, admitted))
-    }
-
-    /// Whether this generation's audit store can accept records now,
-    /// without appending one: the audit preflight of work whose only record
-    /// is written after it completes.
-    pub async fn check_audit_writable(&self) -> Result<(), RuntimeError> {
-        self.audit.check_writable().await
     }
 
     fn resolve_identity_with_anonymous_fallback(
@@ -3641,7 +3587,6 @@ impl BrokerRuntime {
             },
             Err(error),
         )
-        .await
     }
 
     pub async fn execution_context_error_response_for_operation(
@@ -3696,7 +3641,6 @@ impl BrokerRuntime {
             },
             Err(error),
         )
-        .await
     }
 
     pub fn capabilities(
@@ -4336,7 +4280,7 @@ impl BrokerRuntime {
             match self.imported_gateway_dispatch_fence(&service, &action) {
                 Ok(fence) => Some(fence),
                 Err(error) => {
-                    return Err(Box::new(self.finalize(finalize_context, Err(error)).await));
+                    return Err(Box::new(self.finalize(finalize_context, Err(error))));
                 }
             }
         } else {
@@ -4348,7 +4292,7 @@ impl BrokerRuntime {
         {
             Ok(access) => access,
             Err(error) => {
-                return Err(Box::new(self.finalize(finalize_context, Err(error)).await));
+                return Err(Box::new(self.finalize(finalize_context, Err(error))));
             }
         };
 
@@ -4378,7 +4322,7 @@ impl BrokerRuntime {
             .plan_gateway_operation(context, resource_scopes, required_actions)
             .await
         {
-            Ok(plan) => self.finalize(plan.finalize_context, Err(error)).await,
+            Ok(plan) => self.finalize(plan.finalize_context, Err(error)),
             Err(response) => *response,
         }
     }
@@ -4513,8 +4457,7 @@ impl BrokerRuntime {
             Ok(value) => value,
             Err(error) => {
                 return Err(Box::new(
-                    self.finalize_pre_dispatch(finalize_context, Err(error))
-                        .await,
+                    self.finalize_pre_dispatch(finalize_context, Err(error)),
                 ));
             }
         };
@@ -4574,8 +4517,7 @@ impl BrokerRuntime {
                 evidence.reason_code = Some(error.reason_code().into());
                 finalize_context.required_actions.push(evidence);
                 return Err(Box::new(
-                    self.finalize_pre_dispatch(finalize_context, Err(error))
-                        .await,
+                    self.finalize_pre_dispatch(finalize_context, Err(error)),
                 ));
             }
             finalize_context.required_actions.push(evidence);
@@ -4629,20 +4571,24 @@ impl BrokerRuntime {
 
     pub async fn fail_prepared_gateway_operation(
         &self,
-        mut prepared: PreparedGatewayOperation,
+        prepared: PreparedGatewayOperation,
         error: ProviderError,
     ) -> BrokerResponse<Value> {
         let error = prepared.with_error_credential_method(error);
-        let append_mode = prepared.take_gateway_audit_append_mode();
-        self.finalize_with_append_mode(prepared.finalize_context, Err(error), append_mode)
-            .await
+        self.finalize_with_gateway(
+            prepared.finalize_context,
+            Err(error),
+            prepared.terminal_audit,
+        )
     }
 
-    pub async fn start_prepared_gateway_operation(
+    /// Track the gateway request through upload, response and disposal even if
+    /// the started record cannot be delivered.
+    pub fn start_prepared_gateway_operation(
         &self,
         prepared: &mut PreparedGatewayOperation,
         audit: Value,
-    ) -> Result<(), Box<BrokerResponse<Value>>> {
+    ) {
         let audit = prepared.with_credential_method(audit);
         let context = &prepared.finalize_context;
         let identity = &context.identity;
@@ -4684,59 +4630,15 @@ impl BrokerRuntime {
             ),
         };
 
-        let terminal_permit = match self.audit.reserve_terminal().await {
-            Ok(permit) => permit,
-            Err(error) => {
-                emit_audit_append_failed(
-                    &audit_record,
-                    self.node_id(),
-                    ReasonCode::AuditUnavailable.http_status(),
-                    &error,
-                    None,
-                );
-                return Err(Box::new(
-                    trusted_callers::PreDispatchFailure::Admission.apply(
-                        audit_unavailable_response(
-                            context.agent_request_id.clone(),
-                            context.broker_request_id.clone(),
-                            context.service.clone(),
-                            context.action.clone(),
-                            context.resource_scopes.clone(),
-                            error,
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        if let Err(error) = self.audit.append_required(audit_record.clone()).await {
-            emit_audit_append_failed(
-                &audit_record,
-                self.node_id(),
-                ReasonCode::AuditUnavailable.http_status(),
-                &error,
-                None,
-            );
-            return Err(Box::new(
-                trusted_callers::PreDispatchFailure::Admission.apply(audit_unavailable_response(
-                    context.agent_request_id.clone(),
-                    context.broker_request_id.clone(),
-                    context.service.clone(),
-                    context.action.clone(),
-                    context.resource_scopes.clone(),
-                    error,
-                )),
-            ));
-        }
-        prepared.terminal_audit = Some(GatewayTerminalAuditGuard::new(
-            audit_record.clone(),
-            terminal_permit,
-            Arc::clone(&self.audit_registry),
-        ));
+        self.submit_audit_record(&audit_record);
         let duration_ms = elapsed_millis(context.started);
         record_span_from_audit(&audit_record, 200);
         emit_invoke_stream_started(&audit_record, 200, duration_ms);
-        Ok(())
+        prepared.terminal_audit = Some(GatewayTerminalAuditGuard::new(
+            audit_record,
+            self.audit.terminal(),
+            Arc::clone(&self.audit_registry),
+        ));
     }
 
     /// Finalizes a forwarded gateway request after its response was passed
@@ -4745,13 +4647,12 @@ impl BrokerRuntime {
     /// allow.
     pub async fn complete_prepared_gateway_operation(
         &self,
-        mut prepared: PreparedGatewayOperation,
+        prepared: PreparedGatewayOperation,
         upstream_status: u16,
         upstream_duration_ms: u64,
         audit: Value,
     ) -> Result<(), Box<BrokerResponse<Value>>> {
         let audit = prepared.with_credential_method(audit);
-        let append_mode = prepared.take_gateway_audit_append_mode();
         let result = if upstream_status == 429 {
             Err(
                 agent_access_provider::upstream_rate_limited(&prepared.service, None)
@@ -4763,9 +4664,8 @@ impl BrokerRuntime {
                 .with_audit(audit)
                 .with_upstream(Some(upstream_status), Some(upstream_duration_ms)))
         };
-        let response = self
-            .finalize_with_append_mode(prepared.finalize_context, result, append_mode)
-            .await;
+        let response =
+            self.finalize_with_gateway(prepared.finalize_context, result, prepared.terminal_audit);
         if response.status == 200 {
             Ok(())
         } else {
@@ -4898,8 +4798,7 @@ impl BrokerRuntime {
         match self.prepare_invoke(context, request).await {
             Ok(prepared) => Ok(prepared),
             Err(failure) => Err(Box::new(
-                self.finalize_pre_dispatch(failure.context, failure.result)
-                    .await,
+                self.finalize_pre_dispatch(failure.context, failure.result),
             )),
         }
     }
@@ -5995,7 +5894,7 @@ impl BrokerRuntime {
                     error,
                 );
                 Err(Box::new(
-                    self.finalize(prepared.finalize_context, Err(error)).await,
+                    self.finalize(prepared.finalize_context, Err(error)),
                 ))
             }
         }
@@ -6006,7 +5905,7 @@ impl BrokerRuntime {
         prepared: PreparedInvocation,
         error: ProviderError,
     ) -> BrokerResponse<Value> {
-        self.finalize(prepared.finalize_context, Err(error)).await
+        self.finalize(prepared.finalize_context, Err(error))
     }
 
     pub async fn finish_prepared_invoke(
@@ -6027,7 +5926,7 @@ impl BrokerRuntime {
         let (context, result) = self
             .execute_prepared_invoke(prepared, body_parts, require_stream)
             .await;
-        self.finalize(context, result).await
+        self.finalize(context, result)
     }
 
     async fn execute_prepared_invoke(
@@ -7094,20 +6993,19 @@ impl BrokerRuntime {
         load_execution_credential(service, credential_mode, credential, Some(identity))
     }
 
-    async fn finalize(
+    fn finalize(
         &self,
         context: FinalizeContext,
         result: Result<ProviderResult, ProviderError>,
     ) -> BrokerResponse<Value> {
-        self.finalize_with_append_mode(context, result, AuditAppendMode::Normal)
-            .await
+        self.finalize_with_gateway(context, result, None)
     }
 
-    async fn finalize_with_append_mode(
+    fn finalize_with_gateway(
         &self,
         context: FinalizeContext,
         result: Result<ProviderResult, ProviderError>,
-        append_mode: AuditAppendMode,
+        gateway_terminal: Option<GatewayTerminalAuditGuard>,
     ) -> BrokerResponse<Value> {
         let FinalizeContext {
             required_actions,
@@ -7276,8 +7174,8 @@ impl BrokerRuntime {
             required_actions,
             search_authorization,
             timestamp: Utc::now().to_rfc3339(),
-            agent_request_id: agent_request_id.clone(),
-            broker_request_id: broker_request_id.clone(),
+            agent_request_id,
+            broker_request_id,
             config_generation: self.config_generation,
             policy_generation: Some(policy_generation),
             principal_subject: identity.principal_subject,
@@ -7303,124 +7201,49 @@ impl BrokerRuntime {
         };
         let stream =
             stream.map(|stream| limited_download(stream, self.config.limits.max_download_bytes));
-        let mut terminal_permit = None;
-        let stream_needs_terminal_audit = stream
-            .as_ref()
-            .is_some_and(ProviderResultStream::is_streaming);
-        let (append_mode, reserved_terminal) = match append_mode {
-            // Required-stream owners reserve both records before dispatch.
-            // Delivery retains terminal capacity while its started record uses
-            // the separate stream-start capacity reserved after preparation.
-            // An optional stream from an unrestricted invocation has no started
-            // reservation and uses the ordinary required-append path.
-            AuditAppendMode::Owned { terminal, started } if stream_needs_terminal_audit => (
-                started.map_or(AuditAppendMode::Normal, AuditAppendMode::StreamStart),
-                Some(terminal),
-            ),
-            append_mode => (append_mode, None),
-        };
-        if stream_needs_terminal_audit {
-            let reservation = match reserved_terminal {
-                Some(permit) => Ok(permit),
-                None => self.audit.reserve_terminal().await,
+        let stream = if let Some(terminal) = gateway_terminal {
+            // Gateway completion joins response, upload and unread-disposal owners.
+            // Its state emits terminal telemetry only when that join is complete.
+            let phase = if status == 200 && audit_record.decision == Decision::Allow {
+                "completed"
+            } else {
+                "failed"
             };
-            match reservation {
-                Ok(permit) => {
-                    terminal_permit = Some(permit);
-                    audit_record.provider_audit =
-                        stream_started_audit_value(audit_record.provider_audit.take());
-                }
-                Err(error) => {
-                    emit_audit_append_failed(
-                        &audit_record,
-                        self.node_id(),
-                        ReasonCode::AuditUnavailable.http_status(),
-                        &error,
-                        internal_diagnostic_code,
-                    );
-                    return audit_unavailable_response(
-                        agent_request_id,
-                        broker_request_id,
-                        envelope.service,
-                        envelope.action,
-                        envelope.resource_scopes,
-                        error,
-                    );
-                }
-            }
-        }
-
-        let gateway_terminal = matches!(&append_mode, AuditAppendMode::GatewayTerminal(_));
-        match append_mode {
-            AuditAppendMode::Normal
-            | AuditAppendMode::StreamStart(_)
-            | AuditAppendMode::Owned { .. } => {
-                let appended = match append_mode {
-                    AuditAppendMode::StreamStart(permit) => {
-                        permit.append_required(audit_record.clone()).await
-                    }
-                    AuditAppendMode::Owned { terminal, started } => {
-                        drop(started);
-                        terminal.append_required(audit_record.clone()).await
-                    }
-                    _ => self.audit.append_required(audit_record.clone()).await,
-                };
-                if let Err(error) = appended {
-                    emit_audit_append_failed(
-                        &audit_record,
-                        self.node_id(),
-                        ReasonCode::AuditUnavailable.http_status(),
-                        &error,
-                        internal_diagnostic_code,
-                    );
-                    return audit_unavailable_response(
-                        agent_request_id,
-                        broker_request_id,
-                        envelope.service,
-                        envelope.action,
-                        envelope.resource_scopes,
-                        error,
-                    );
-                }
-            }
-            AuditAppendMode::GatewayTerminal(terminal) => {
-                let phase = if status == 200 && audit_record.decision == Decision::Allow {
-                    "completed"
-                } else {
-                    "failed"
-                };
-                audit_record.provider_audit =
-                    gateway_terminal_audit_value(audit_record.provider_audit.take(), phase, None);
-                terminal.finish_record(audit_record.clone());
-            }
-        }
-        // Gateway completion joins response, upload and unread-disposal owners.
-        // Its state emits terminal telemetry only when that join is complete.
-        if !gateway_terminal {
+            audit_record.provider_audit =
+                gateway_terminal_audit_value(audit_record.provider_audit.take(), phase, None);
+            terminal.finish_record(audit_record);
+            stream
+        } else {
             let duration_ms = elapsed_millis(started);
             record_span_from_audit(&audit_record, status);
-            if stream_needs_terminal_audit {
-                emit_invoke_stream_started(&audit_record, status, duration_ms);
-            } else {
-                emit_invoke_completed(&audit_record, status, duration_ms, internal_diagnostic_code);
+            match stream {
+                Some(stream) if stream.is_streaming() => {
+                    audit_record.provider_audit =
+                        stream_started_audit_value(audit_record.provider_audit.take());
+                    self.submit_audit_record(&audit_record);
+                    emit_invoke_stream_started(&audit_record, status, duration_ms);
+                    // The terminal event is independent of delivery of the start.
+                    Some(stream.map_byte_stream(|inner| {
+                        Box::pin(TerminalAuditStream::new(
+                            inner,
+                            self.audit.terminal(),
+                            audit_record,
+                            Arc::clone(&self.audit_registry),
+                        ))
+                    }))
+                }
+                stream => {
+                    emit_invoke_completed(
+                        &audit_record,
+                        status,
+                        duration_ms,
+                        internal_diagnostic_code,
+                    );
+                    self.audit.submit(audit_record);
+                    stream
+                }
             }
-        }
-
-        let stream = stream.map(|stream| {
-            if let Some(permit) = terminal_permit {
-                let registry = Arc::clone(&self.audit_registry);
-                stream.map_byte_stream(|inner| {
-                    Box::pin(TerminalAuditStream::new(
-                        inner,
-                        permit,
-                        audit_record,
-                        registry,
-                    ))
-                })
-            } else {
-                stream
-            }
-        });
+        };
 
         BrokerResponse {
             retry_after_seconds: None,
@@ -9347,53 +9170,6 @@ pub struct AuditRecord {
     pub provider_audit: Option<Value>,
 }
 
-fn audit_unavailable_response(
-    agent_request_id: String,
-    broker_request_id: String,
-    service: String,
-    action: String,
-    resource_scopes: ResourceScopes,
-    _error: RuntimeError,
-) -> BrokerResponse<Value> {
-    audit_unavailable_envelope(
-        agent_request_id,
-        broker_request_id,
-        service,
-        action,
-        resource_scopes,
-    )
-}
-
-/// The 503 `audit_unavailable` envelope, which names no cause.
-fn audit_unavailable_envelope(
-    agent_request_id: String,
-    broker_request_id: String,
-    service: String,
-    action: String,
-    resource_scopes: ResourceScopes,
-) -> BrokerResponse<Value> {
-    let reason_code = ReasonCode::AuditUnavailable;
-    BrokerResponse {
-        retry_after_seconds: None,
-        status: reason_code.http_status(),
-        envelope: ResponseEnvelope {
-            agent_request_id,
-            broker_request_id,
-            decision: Decision::Error,
-            service,
-            action,
-            resource_scopes,
-            reason_code: Some(reason_code.into()),
-            reason: Some("audit sink unavailable".to_string()),
-            result: None,
-            error: Some(crate::ErrorBody {
-                message: "audit sink unavailable".to_string(),
-            }),
-        },
-        stream: None,
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct AuditRuntimeRegistry {
     inner: Arc<AuditRuntimeRegistryInner>,
@@ -9401,7 +9177,10 @@ pub struct AuditRuntimeRegistry {
 
 #[derive(Default)]
 struct AuditRuntimeRegistryInner {
+    budget: Arc<Budget>,
     writers: Mutex<Vec<Weak<AuditWriterHandle>>>,
+    // A retired writer may still be draining after its last sender is gone.
+    exits: Mutex<Vec<tokio::sync::watch::Receiver<()>>>,
     terminals: Mutex<Vec<Weak<TerminalAuditState>>>,
     gateway_terminals: Mutex<Vec<Weak<GatewayTerminalAuditState>>>,
 }
@@ -9415,6 +9194,9 @@ impl AuditRuntimeRegistry {
         let mut writers = self.inner.writers.lock().unwrap();
         writers.retain(|writer| writer.strong_count() > 0);
         writers.push(Arc::downgrade(writer));
+        let mut exits = self.inner.exits.lock().unwrap();
+        exits.retain(|exit| exit.has_changed().is_ok());
+        exits.push(writer.exit.clone());
     }
 
     fn register_terminal(&self, terminal: &Arc<TerminalAuditState>) {
@@ -9476,30 +9258,27 @@ impl AuditRuntimeRegistry {
             *writers = live.iter().map(Arc::downgrade).collect();
             live
         };
-        let started = Instant::now();
-        for writer in writers {
-            let remaining = timeout
-                .checked_sub(started.elapsed())
-                .unwrap_or(Duration::ZERO);
-            if remaining.is_zero() {
-                return Err(audit_runtime_error(
-                    writer.path_label(),
-                    std::io::ErrorKind::TimedOut,
-                    "audit writer shutdown timed out",
-                ));
+        let exits = self.inner.exits.lock().unwrap().clone();
+        tokio::time::timeout(timeout, async {
+            // Start every drain together so one blocked destination cannot
+            // prevent another writer from receiving its shutdown command.
+            let results = futures_util::future::join_all(
+                writers.iter().map(|writer| writer.shutdown_and_drain()),
+            )
+            .await;
+            for mut exit in exits {
+                let _ = exit.changed().await;
             }
-            match tokio::time::timeout(remaining, writer.shutdown_and_drain()).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    return Err(audit_runtime_error(
-                        writer.path_label(),
-                        std::io::ErrorKind::TimedOut,
-                        "audit writer shutdown timed out",
-                    ));
-                }
-            }
-        }
-        Ok(())
+            results.into_iter().collect::<Result<(), _>>()
+        })
+        .await
+        .map_err(|_| {
+            audit_runtime_error(
+                "audit writers".into(),
+                std::io::ErrorKind::TimedOut,
+                "audit writer shutdown timed out",
+            )
+        })?
     }
 }
 
@@ -9533,6 +9312,28 @@ impl AuditSink {
                 store: None,
             });
         };
+        let terminal_queue_capacity = audit.effective_terminal_queue_capacity(limits) as usize;
+        // A reload that leaves the destination and writer settings unchanged
+        // inherits the live writer, readers, queue, retry timer and counters.
+        if let Some(writer) = registry
+            .inner
+            .writers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|w| {
+                !w.shutting_down.load(Ordering::Acquire)
+                    && w.config.node_id == node_id
+                    && w.config.terminal_queue_capacity == terminal_queue_capacity
+                    && w.config.source.as_ref() == Some(audit)
+            })
+        {
+            return Ok(Self {
+                store: writer.config.store.clone(),
+                writer: Some(writer),
+            });
+        }
         let path = PathBuf::from(&audit.path);
         let path_label = path.display().to_string();
         let (storage, store) = open_audit_storage(audit, &path, &path_label, node_id, mode)?;
@@ -9540,12 +9341,21 @@ impl AuditSink {
             path_label,
             node_id: node_id.to_string(),
             queue_capacity: audit.queue_capacity as usize,
-            terminal_queue_capacity: audit.effective_terminal_queue_capacity(limits) as usize,
-            enqueue_timeout: Duration::from_millis(audit.enqueue_timeout_ms),
+            terminal_queue_capacity,
+            source: Some(audit.clone()),
+            store: Some(store.clone()),
+            budget: registry.inner.budget.clone(),
+            state_lock: OnceLock::new(),
             lock: audit_lock_for_path(&path),
         };
         let writer = AuditWriterHandle::start(config, storage);
         registry.register_writer(&writer);
+        tracing::info!(
+            event = "audit_delivery_started",
+            backend = audit.kind.as_str(),
+            delivery = "deferred",
+            reveal_timeout_ms = 1000
+        );
         Ok(Self {
             writer: Some(writer),
             store: Some(store),
@@ -9559,25 +9369,28 @@ impl AuditSink {
         writer.append_required(record).await
     }
 
+    fn submit(&self, record: AuditRecord) {
+        if let Some(writer) = &self.writer {
+            writer.submit(record, false);
+        }
+    }
+
+    fn terminal(&self) -> TerminalAuditPermit {
+        self.writer
+            .as_ref()
+            .map_or(TerminalAuditPermit::Noop, |writer| {
+                TerminalAuditPermit::Writer(writer.clone())
+            })
+    }
+
+    #[cfg(test)]
     async fn check_writable(&self) -> Result<(), RuntimeError> {
-        let Some(writer) = &self.writer else {
-            return Ok(());
-        };
-        writer.check_writable().await
+        self.writer.as_ref().unwrap().check_writable().await
     }
 
-    async fn reserve_terminal(&self) -> Result<TerminalAuditPermit, RuntimeError> {
-        let Some(writer) = &self.writer else {
-            return Ok(TerminalAuditPermit::Noop);
-        };
-        writer.reserve_terminal().await
-    }
-
-    async fn reserve_stream_start(&self) -> Result<StreamStartAuditPermit, RuntimeError> {
-        let Some(writer) = &self.writer else {
-            return Ok(StreamStartAuditPermit::Noop);
-        };
-        writer.reserve_stream_start().await
+    #[cfg(test)]
+    async fn append_for_test(&self, record: AuditRecord) -> Result<(), RuntimeError> {
+        self.writer.as_ref().unwrap().append_for_test(record).await
     }
 
     async fn shutdown_and_drain(&self, timeout: Duration) -> Result<(), RuntimeError> {
@@ -9732,6 +9545,17 @@ fn open_audit_storage(
         retention_days: audit.retention_days,
         durability: audit.durability,
     };
+    // Configuration admission still rejects an unsafe file, even though
+    // the writer no longer participates in service readiness.
+    if audit.kind == crate::AuditStoreType::Jsonl
+        && let Err(error) = fs_permissions::check_private_file(path, false)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(RuntimeError::AuditStore {
+            path: path_label.into(),
+            message: error.to_string(),
+        });
+    }
     match audit.kind {
         crate::AuditStoreType::Jsonl => Ok((
             Box::new(audit_jsonl::JsonlAuditStorage::open(
@@ -9774,7 +9598,10 @@ struct AuditWriterConfig {
     node_id: String,
     queue_capacity: usize,
     terminal_queue_capacity: usize,
-    enqueue_timeout: Duration,
+    source: Option<crate::AuditConfig>,
+    store: Option<AuditStoreInfo>,
+    budget: Arc<Budget>,
+    state_lock: OnceLock<crate::StateLockSet>,
     /// Serializes appends, probes, and maintenance slices of every writer for
     /// the same path in this process.
     lock: Arc<Mutex<()>>,
@@ -9812,11 +9639,10 @@ impl StampedAuditRecord {
     }
 }
 
-/// Whether a record was a required append (acknowledged to its request) or
-/// a best-effort terminal append.
+/// Which writer health class a record affects. Only reveals wait for a write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuditAppendKind {
-    Required,
+    Regular,
     Terminal,
 }
 
@@ -9824,7 +9650,7 @@ impl AuditAppendKind {
     /// The class a failed append of this kind records.
     fn failure_class(self) -> AuditFailureClass {
         match self {
-            Self::Required => AuditFailureClass::Append,
+            Self::Regular => AuditFailureClass::Append,
             Self::Terminal => AuditFailureClass::TerminalWrite,
         }
     }
@@ -9916,29 +9742,30 @@ struct AuditHealthChange {
 }
 
 struct AuditWriterHandle {
+    exit: tokio::sync::watch::Receiver<()>,
     sender: mpsc::Sender<AuditCommand>,
     normal_capacity: Arc<Semaphore>,
     terminal_capacity: Arc<Semaphore>,
-    stream_start_capacity: Arc<Semaphore>,
+    privileged_capacity: Arc<Semaphore>,
+    refusal_capacity: Arc<Semaphore>,
+    reveal_capacity: Arc<Semaphore>,
+    reveals: mpsc::Sender<QueuedAppend>,
+    delivery: Arc<Delivery>,
     config: Arc<AuditWriterConfig>,
     health: Arc<AuditWriterHealth>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
-    shutting_down: AtomicBool,
+    shutting_down: Arc<AtomicBool>,
     command_order: Mutex<()>,
 }
 
 enum AuditCommand {
-    Append {
-        record: StampedAuditRecord,
-        ack: oneshot::Sender<std::io::Result<()>>,
-        _permit: OwnedSemaphorePermit,
-    },
+    Append(Box<QueuedAppend>),
+    Wake,
+    #[cfg(any(test, feature = "test-support"))]
+    Barrier(std::sync::mpsc::Sender<()>),
+    #[cfg(test)]
     Probe {
         ack: oneshot::Sender<std::io::Result<()>>,
-        _permit: OwnedSemaphorePermit,
-    },
-    TerminalAppend {
-        record: StampedAuditRecord,
         _permit: OwnedSemaphorePermit,
     },
     Shutdown {
@@ -10000,143 +9827,229 @@ fn emit_audit_writer_test_event(path: &str, kind: AuditWriterTestEventKind) {
 
 impl AuditWriterHandle {
     fn start(config: AuditWriterConfig, storage: Box<dyn AuditStorage>) -> Arc<Self> {
-        // Each ordinary, stream-start, and terminal reservation can enqueue one
-        // command. Stream starts share the terminal pool's validated size, but
-        // use an independent pool so long invocations cannot starve normal work.
-        let total_capacity = config
+        let privileged = config.queue_capacity.clamp(16, 256);
+        let refusals = config.queue_capacity.clamp(1, 128);
+        let total = config
             .queue_capacity
             .saturating_add(config.terminal_queue_capacity)
-            .saturating_add(config.terminal_queue_capacity);
-        let (sender, receiver) = mpsc::channel(total_capacity);
+            .saturating_add(privileged + refusals + REVEAL_SLOTS + 1);
+        let (sender, receiver) = mpsc::channel(total);
+        let (reveals, priority) = mpsc::channel(REVEAL_SLOTS);
         let config = Arc::new(config);
         let health = Arc::new(AuditWriterHealth::new(config.path_label.clone()));
-        let normal_capacity = Arc::new(Semaphore::new(config.queue_capacity));
-        let terminal_capacity = Arc::new(Semaphore::new(config.terminal_queue_capacity));
-        let stream_start_capacity = Arc::new(Semaphore::new(config.terminal_queue_capacity));
-        let thread_config = Arc::clone(&config);
-        let thread_health = Arc::clone(&health);
-        // The writer logs to the subscriber in effect where it was started.
+        let delivery = Arc::new(Delivery::default());
+        let thread_config = config.clone();
+        let thread_health = health.clone();
+        let thread_delivery = delivery.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let thread_stopping = stopping.clone();
+        let (finish, exit) = tokio::sync::watch::channel(());
         let join = thread::Builder::new()
             .name("agent-access-audit-writer".to_string())
             .spawn(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    run_audit_writer(receiver, thread_config, thread_health, storage)
+                    let mut writer = AuditWriterLoop {
+                        config: thread_config,
+                        health: thread_health,
+                        storage,
+                        delivery: thread_delivery,
+                        stopping: thread_stopping,
+                        priority,
+                        held: None,
+                        maintenance: MaintenanceState::Idle,
+                        last_report: Instant::now(),
+                        reported: (0, 0),
+                        gap: None,
+                        next_probe: Instant::now() + Duration::from_secs(1),
+                    };
+                    writer.run(receiver);
+                    drop(writer);
+                    drop(finish);
                 })
             })
             .expect("audit writer thread starts");
-        Arc::new(Self {
+        let writer = Arc::new(Self {
             sender,
-            normal_capacity,
-            terminal_capacity,
-            stream_start_capacity,
+            reveals,
+            exit,
+            normal_capacity: Arc::new(Semaphore::new(config.queue_capacity)),
+            terminal_capacity: Arc::new(Semaphore::new(config.terminal_queue_capacity)),
+            privileged_capacity: Arc::new(Semaphore::new(privileged)),
+            refusal_capacity: Arc::new(Semaphore::new(refusals)),
+            reveal_capacity: Arc::new(Semaphore::new(REVEAL_SLOTS)),
             config,
             health,
+            delivery,
             join: Mutex::new(Some(join)),
-            shutting_down: AtomicBool::new(false),
+            shutting_down: stopping,
             command_order: Mutex::new(()),
-        })
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        audit_delivery::register(&writer);
+        writer
     }
 
     fn path_label(&self) -> String {
         self.config.path_label.clone()
     }
 
-    async fn reserve_normal_capacity(&self) -> Result<OwnedSemaphorePermit, RuntimeError> {
-        if self.shutting_down.load(Ordering::SeqCst) {
+    fn submit(&self, record: AuditRecord, terminal: bool) {
+        let lane = if terminal {
+            Lane::Completion
+        } else {
+            Lane::deferred(&record)
+        };
+        let _ = self.enqueue(record, lane, None, None);
+    }
+
+    fn enqueue(
+        &self,
+        record: AuditRecord,
+        lane: Lane,
+        ack: Option<oneshot::Sender<std::io::Result<()>>>,
+        deadline: Option<Instant>,
+    ) -> Result<(), RuntimeError> {
+        let slots = match lane {
+            Lane::Reveal => &self.reveal_capacity,
+            Lane::Normal => &self.normal_capacity,
+            Lane::Privileged => &self.privileged_capacity,
+            Lane::Refusal => &self.refusal_capacity,
+            Lane::Completion => &self.terminal_capacity,
+        };
+        let record = StampedAuditRecord::new(record, &self.config.node_id);
+        let ticket = self
+            .delivery
+            .admit(&self.config.budget, slots, lane, &record)
+            .ok_or_else(|| {
+                audit_runtime_error(
+                    self.path_label(),
+                    std::io::ErrorKind::WouldBlock,
+                    "audit queue full or record too large",
+                )
+            })?;
+        let append = QueuedAppend {
+            record,
+            ack,
+            ticket,
+            deadline,
+            uncertain: false,
+        };
+        // Only serialize the check and nonwaiting send against shutdown.
+        // No writer I/O, serialization, tracing or awaits under this lock.
+        let _order = self.command_order.lock().unwrap();
+        if self.shutting_down.load(Ordering::Acquire) {
+            self.delivery.lost(lane, false);
             return Err(audit_runtime_error(
                 self.path_label(),
                 std::io::ErrorKind::BrokenPipe,
-                "audit writer is shutting down",
+                "audit writer stopping",
             ));
         }
-        tokio::time::timeout(
-            self.config.enqueue_timeout,
-            self.normal_capacity.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| {
-            audit_runtime_error(
-                self.path_label(),
-                std::io::ErrorKind::TimedOut,
-                "audit writer queue capacity timed out",
-            )
-        })?
-        .map_err(|source| {
-            audit_runtime_error(self.path_label(), std::io::ErrorKind::BrokenPipe, source)
-        })
+        if lane == Lane::Reveal {
+            self.reveals.try_send(append).map_err(|_| {
+                self.delivery.lost(lane, false);
+                audit_runtime_error(
+                    self.path_label(),
+                    std::io::ErrorKind::WouldBlock,
+                    "reveal audit queue unavailable",
+                )
+            })?;
+            // A full ordinary channel already guarantees a wake-up.
+            let _ = self.sender.try_send(AuditCommand::Wake);
+            Ok(())
+        } else {
+            self.sender
+                .try_send(AuditCommand::Append(Box::new(append)))
+                .map_err(|error| {
+                    self.delivery.lost(lane, false);
+                    self.command_send_error(error)
+                })
+        }
     }
 
     async fn append_required(&self, record: AuditRecord) -> Result<(), RuntimeError> {
-        let permit = self.reserve_normal_capacity().await?;
-        self.append_with_permit(record, permit).await
-    }
-
-    async fn append_with_permit(
-        &self,
-        record: AuditRecord,
-        permit: OwnedSemaphorePermit,
-    ) -> Result<(), RuntimeError> {
-        let record = StampedAuditRecord::new(record, &self.config.node_id);
+        let deadline = Instant::now() + REVEAL_WAIT;
         let (ack, done) = oneshot::channel();
-        {
-            let _order = self.command_order.lock().unwrap();
-            if self.shutting_down.load(Ordering::SeqCst) {
-                return Err(audit_runtime_error(
+        self.enqueue(record, Lane::Reveal, Some(ack), Some(deadline))?;
+        let result = tokio::time::timeout_at(deadline.into(), done)
+            .await
+            .map_err(|_| self.reveal_timeout())?
+            .map_err(|_| {
+                audit_runtime_error(
                     self.path_label(),
                     std::io::ErrorKind::BrokenPipe,
-                    "audit writer is shutting down",
-                ));
-            }
-            self.sender
-                .try_send(AuditCommand::Append {
-                    record,
-                    ack,
-                    _permit: permit,
-                })
-                .map_err(|error| self.command_send_error(error))?;
+                    "audit writer exited",
+                )
+            })?;
+        if Instant::now() >= deadline {
+            return Err(self.reveal_timeout());
         }
+        result.map_err(|source| RuntimeError::Audit {
+            path: self.path_label(),
+            source,
+        })
+    }
+
+    fn reveal_timeout(&self) -> RuntimeError {
+        audit_runtime_error(
+            self.path_label(),
+            std::io::ErrorKind::TimedOut,
+            "reveal audit confirmation timed out",
+        )
+    }
+
+    #[cfg(test)]
+    async fn append_for_test(&self, record: AuditRecord) -> Result<(), RuntimeError> {
+        let (ack, done) = oneshot::channel();
+        self.enqueue(record, Lane::Normal, Some(ack), None)?;
         done.await
-            .map_err(|source| {
-                self.health.mark_writer_exit();
-                audit_runtime_error(self.path_label(), std::io::ErrorKind::BrokenPipe, source)
-            })?
+            .map_err(|e| audit_runtime_error(self.path_label(), std::io::ErrorKind::BrokenPipe, e))?
             .map_err(|source| RuntimeError::Audit {
                 path: self.path_label(),
                 source,
             })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn flush_for_tests(&self) {
+        let (ack, done) = std::sync::mpsc::channel();
+        if self.shutting_down.load(Ordering::Acquire) || self.sender.is_closed() {
+            return;
+        }
+        self.sender
+            .try_send(AuditCommand::Barrier(ack))
+            .expect("queue audit barrier");
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("audit writer barrier");
+    }
+
+    #[cfg(test)]
     async fn check_writable(&self) -> Result<(), RuntimeError> {
         self.probe_storage().await?;
         self.health.check()
     }
 
-    /// Queues a storage probe and returns the writer's result for it alone.
-    /// Health checked afterwards can also reflect commands handled since.
+    #[cfg(test)]
     async fn probe_storage(&self) -> Result<(), RuntimeError> {
-        let permit = self.reserve_normal_capacity().await?;
+        let permit = self
+            .normal_capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|e| {
+                audit_runtime_error(self.path_label(), std::io::ErrorKind::WouldBlock, e)
+            })?;
         let (ack, done) = oneshot::channel();
-        {
-            let _order = self.command_order.lock().unwrap();
-            if self.shutting_down.load(Ordering::SeqCst) {
-                return Err(audit_runtime_error(
-                    self.path_label(),
-                    std::io::ErrorKind::BrokenPipe,
-                    "audit writer is shutting down",
-                ));
-            }
-            self.sender
-                .try_send(AuditCommand::Probe {
-                    ack,
-                    _permit: permit,
-                })
-                .map_err(|error| self.command_send_error(error))?;
-        }
+        self.sender
+            .try_send(AuditCommand::Probe {
+                ack,
+                _permit: permit,
+            })
+            .map_err(|e| self.command_send_error(e))?;
         done.await
-            .map_err(|source| {
+            .map_err(|e| {
                 self.health.mark_writer_exit();
-                audit_runtime_error(self.path_label(), std::io::ErrorKind::BrokenPipe, source)
+                audit_runtime_error(self.path_label(), std::io::ErrorKind::BrokenPipe, e)
             })?
             .map_err(|source| RuntimeError::Audit {
                 path: self.path_label(),
@@ -10162,94 +10075,15 @@ impl AuditWriterHandle {
         }
     }
 
-    async fn reserve_stream_start(
-        self: &Arc<Self>,
-    ) -> Result<StreamStartAuditPermit, RuntimeError> {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(audit_runtime_error(
-                self.path_label(),
-                std::io::ErrorKind::BrokenPipe,
-                "audit writer is shutting down",
-            ));
-        }
-        let permit = tokio::time::timeout(
-            self.config.enqueue_timeout,
-            self.stream_start_capacity.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| {
-            audit_runtime_error(
-                self.path_label(),
-                std::io::ErrorKind::TimedOut,
-                "audit stream-start queue capacity timed out",
-            )
-        })?
-        .map_err(|source| {
-            audit_runtime_error(self.path_label(), std::io::ErrorKind::BrokenPipe, source)
-        })?;
-        Ok(StreamStartAuditPermit::Writer {
-            writer: Arc::clone(self),
-            permit,
-        })
-    }
-
-    async fn reserve_terminal(self: &Arc<Self>) -> Result<TerminalAuditPermit, RuntimeError> {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(audit_runtime_error(
-                self.path_label(),
-                std::io::ErrorKind::BrokenPipe,
-                "audit writer is shutting down",
-            ));
-        }
-        let permit = tokio::time::timeout(
-            self.config.enqueue_timeout,
-            self.terminal_capacity.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| {
-            audit_runtime_error(
-                self.path_label(),
-                std::io::ErrorKind::TimedOut,
-                "audit terminal queue capacity timed out",
-            )
-        })?
-        .map_err(|source| {
-            audit_runtime_error(self.path_label(), std::io::ErrorKind::BrokenPipe, source)
-        })?;
-        Ok(TerminalAuditPermit::Writer {
-            writer: Arc::clone(self),
-            permit: Some(permit),
-        })
-    }
-
-    fn send_terminal(&self, record: AuditRecord, permit: OwnedSemaphorePermit) {
-        let record = StampedAuditRecord::new(record, &self.config.node_id);
-        let _order = self.command_order.lock().unwrap();
-        if self.shutting_down.load(Ordering::SeqCst) {
-            self.health.mark_failure(AuditFailureClass::TerminalWrite);
-            let error = std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "audit writer is shutting down",
-            );
-            log_terminal_append_failure(&self.config.path_label, &record, &error);
-            return;
-        }
-        if let Err(error) = self.sender.try_send(AuditCommand::TerminalAppend {
-            record: record.clone(),
-            _permit: permit,
-        }) {
-            self.health.mark_failure(AuditFailureClass::TerminalWrite);
-            let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, error.to_string());
-            log_terminal_append_failure(&self.config.path_label, &record, &error);
-        }
-    }
-
     async fn shutdown_and_drain(&self) -> Result<(), RuntimeError> {
         let first = {
             let _order = self.command_order.lock().unwrap();
             !self.shutting_down.swap(true, Ordering::SeqCst)
         };
         if first {
+            if let Some(thread) = self.join.lock().unwrap().as_ref() {
+                thread.thread().unpark();
+            }
             let (ack, done) = oneshot::channel();
             self.sender
                 .send(AuditCommand::Shutdown { ack })
@@ -10440,51 +10274,16 @@ impl AuditWriterHealth {
     }
 }
 
-enum StreamStartAuditPermit {
-    Noop,
-    Writer {
-        writer: Arc<AuditWriterHandle>,
-        permit: OwnedSemaphorePermit,
-    },
-}
-
-impl StreamStartAuditPermit {
-    async fn append_required(self, record: AuditRecord) -> Result<(), RuntimeError> {
-        match self {
-            Self::Noop => Ok(()),
-            Self::Writer { writer, permit } => writer.append_with_permit(record, permit).await,
-        }
-    }
-}
-
+// Streams retain a sender, never a capacity permit across provider work.
 enum TerminalAuditPermit {
     Noop,
-    Writer {
-        writer: Arc<AuditWriterHandle>,
-        permit: Option<OwnedSemaphorePermit>,
-    },
+    Writer(Arc<AuditWriterHandle>),
 }
 
 impl TerminalAuditPermit {
-    async fn append_required(self, record: AuditRecord) -> Result<(), RuntimeError> {
-        match self {
-            Self::Noop => Ok(()),
-            Self::Writer { writer, mut permit } => {
-                writer
-                    .append_with_permit(record, permit.take().expect("reserved terminal permit"))
-                    .await
-            }
-        }
-    }
-
-    fn send(mut self, record: AuditRecord) {
-        match &mut self {
-            Self::Noop => {}
-            Self::Writer { writer, permit } => {
-                if let Some(permit) = permit.take() {
-                    writer.send_terminal(record, permit);
-                }
-            }
+    fn send(self, record: AuditRecord) {
+        if let Self::Writer(writer) = self {
+            writer.submit(record, true);
         }
     }
 }
@@ -10741,6 +10540,13 @@ impl GatewayTerminalAuditState {
 
 /// The writer thread's state: the shared loop around one storage backend.
 struct AuditWriterLoop {
+    priority: mpsc::Receiver<QueuedAppend>,
+    stopping: Arc<AtomicBool>,
+    delivery: Arc<Delivery>,
+    last_report: Instant,
+    next_probe: Instant,
+    reported: (u64, u64),
+    gap: Option<(StampedAuditRecord, (u64, u64))>,
     config: Arc<AuditWriterConfig>,
     health: Arc<AuditWriterHealth>,
     storage: Box<dyn AuditStorage>,
@@ -10761,186 +10567,263 @@ enum MaintenanceState {
 
 /// An append command's parts after it is taken from the queue.
 struct QueuedAppend {
-    kind: AuditAppendKind,
     record: StampedAuditRecord,
     ack: Option<oneshot::Sender<std::io::Result<()>>>,
-    _permit: OwnedSemaphorePermit,
+    ticket: Ticket,
+    deadline: Option<Instant>,
+    uncertain: bool,
 }
 
 impl QueuedAppend {
-    /// Takes the parts of an append or terminal-append command.
-    fn from_append(command: AuditCommand) -> Self {
-        match command {
-            AuditCommand::Append {
-                record,
-                ack,
-                _permit,
-            } => Self {
-                kind: AuditAppendKind::Required,
-                record,
-                ack: Some(ack),
-                _permit,
-            },
-            AuditCommand::TerminalAppend { record, _permit } => Self {
-                kind: AuditAppendKind::Terminal,
-                record,
-                ack: None,
-                _permit,
-            },
-            _ => unreachable!("only append commands are queued appends"),
+    fn kind(&self) -> AuditAppendKind {
+        if self.ticket.lane == Lane::Completion {
+            AuditAppendKind::Terminal
+        } else {
+            AuditAppendKind::Regular
         }
     }
-}
 
-impl AuditCommand {
-    fn is_append(&self) -> bool {
-        matches!(self, Self::Append { .. } | Self::TerminalAppend { .. })
-    }
-}
-
-fn run_audit_writer(
-    mut receiver: mpsc::Receiver<AuditCommand>,
-    config: Arc<AuditWriterConfig>,
-    health: Arc<AuditWriterHealth>,
-    storage: Box<dyn AuditStorage>,
-) {
-    let mut writer = AuditWriterLoop {
-        config,
-        health,
-        storage,
-        held: None,
-        maintenance: MaintenanceState::Idle,
-    };
-    while let Some(command) = writer.next_command(&mut receiver) {
-        #[cfg(test)]
-        if matches!(command, AuditCommand::ExitForTest) {
-            break;
-        }
-        if let Some(shutdown_ack) = writer.handle(command, &mut receiver) {
-            writer.drain_for_shutdown(&mut receiver);
-            let _ = shutdown_ack.send(writer.storage.close());
-            break;
-        }
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|end| {
+            Instant::now() >= end || self.ack.as_ref().is_some_and(oneshot::Sender::is_closed)
+        })
     }
 }
 
 impl AuditWriterLoop {
-    /// The next command to handle. While maintenance is pending, runs one
-    /// slice at a time whenever the queue is empty.
-    fn next_command(
-        &mut self,
-        receiver: &mut mpsc::Receiver<AuditCommand>,
-    ) -> Option<AuditCommand> {
-        if let Some(command) = self.held.take() {
-            return Some(command);
-        }
-        while self.maintenance == MaintenanceState::Pending {
-            match receiver.try_recv() {
-                Ok(command) => return Some(command),
-                Err(mpsc::error::TryRecvError::Empty) => self.run_maintenance_slice(),
-                Err(mpsc::error::TryRecvError::Disconnected) => return None,
+    fn run(&mut self, mut receiver: mpsc::Receiver<AuditCommand>) {
+        // Only the idle receive runs on this timer runtime. Storage calls run
+        // on the dedicated thread outside any asynchronous executor.
+        let timer = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("audit timer");
+        loop {
+            if self.next_probe <= Instant::now() {
+                self.tick();
+                self.next_probe = Instant::now() + Duration::from_secs(1);
             }
-        }
-        let command = receiver.blocking_recv();
-        if self.maintenance == MaintenanceState::Deferred {
-            self.maintenance = MaintenanceState::Pending;
-        }
-        command
-    }
-
-    /// Handles one command, draining queued appends into its batch. Returns
-    /// the acknowledgement of a shutdown command.
-    fn handle(
-        &mut self,
-        command: AuditCommand,
-        receiver: &mut mpsc::Receiver<AuditCommand>,
-    ) -> Option<oneshot::Sender<std::io::Result<()>>> {
-        let first = match command {
-            AuditCommand::Probe { ack, _permit } => {
-                let outcome = {
-                    let lock = Arc::clone(&self.config.lock);
-                    let _guard = lock.lock().unwrap();
-                    self.storage.probe(self.health.recorded())
-                };
-                self.health.apply(outcome.health);
-                let _ = ack.send(outcome.result);
-                return None;
+            // Reveals have an independent, small allocation and are dispatched
+            // alone. An unrelated malformed record cannot reject a reveal.
+            if let Ok(reveal) = self.priority.try_recv() {
+                self.append_batch(vec![reveal]);
+                continue;
             }
-            AuditCommand::Shutdown { ack } => return Some(ack),
-            #[cfg(test)]
-            AuditCommand::ExitForTest => return None,
-            append => QueuedAppend::from_append(append),
-        };
-        let mut batch = vec![first];
-        while batch.len() < AUDIT_MAX_BATCH_RECORDS {
-            match receiver.try_recv() {
-                Ok(command) if command.is_append() => {
-                    batch.push(QueuedAppend::from_append(command));
-                }
-                Ok(other) => {
-                    self.held = Some(other);
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-        self.append_batch(batch);
-        None
-    }
-
-    /// Writes a drained batch, applies its health changes, and then
-    /// acknowledges each record with its own result. As with a probe, no
-    /// record is acknowledged before every health change of its batch,
-    /// including a recovery its commit triggered, is recorded.
-    fn append_batch(&mut self, batch: Vec<QueuedAppend>) {
-        let AuditAppendOutcome {
-            entries,
-            health,
-            maintenance_due,
-        } = {
-            let entries = batch
-                .iter()
-                .map(|append| AuditAppendEntry {
-                    kind: append.kind,
-                    record: &append.record,
-                })
-                .collect::<Vec<_>>();
-            let lock = Arc::clone(&self.config.lock);
-            let _guard = lock.lock().unwrap();
-            self.storage.append_batch(&entries, self.health.recorded())
-        };
-        let mut outcomes = entries.into_iter();
-        let results = batch
-            .iter()
-            .map(|append| {
-                let outcome = outcomes.next().unwrap_or_else(|| AuditStorageOutcome {
-                    result: Err(std::io::Error::other(
-                        "audit storage reported no append outcome",
-                    )),
-                    health: AuditHealthChange {
-                        mark: AuditFailureSet::of(&[append.kind.failure_class()]),
-                        clear: AuditFailureSet::EMPTY,
+            let command = if let Some(held) = self.held.take() {
+                held
+            } else {
+                match receiver.try_recv() {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(mpsc::error::TryRecvError::Empty)
+                        if self.maintenance == MaintenanceState::Pending =>
+                    {
+                        self.run_maintenance_slice();
+                        continue;
+                    }
+                    Err(_) => match timer.block_on(async {
+                        tokio::time::timeout_at(self.next_probe.into(), receiver.recv()).await
+                    }) {
+                        Ok(Some(cmd)) => cmd,
+                        Ok(None) => break,
+                        Err(_) => continue,
                     },
+                }
+            };
+            if self.maintenance == MaintenanceState::Deferred {
+                self.maintenance = MaintenanceState::Pending;
+            }
+            match command {
+                AuditCommand::Wake => continue,
+                AuditCommand::Shutdown { ack } => {
+                    while let Ok(reveal) = self.priority.try_recv() {
+                        self.delivery.lost(reveal.ticket.lane, false);
+                    }
+                    self.finish();
+                    let _ = ack.send(self.storage.close());
+                    return;
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                AuditCommand::Barrier(ack) => {
+                    let _ = ack.send(());
+                }
+                #[cfg(test)]
+                AuditCommand::Probe { ack, _permit } => {
+                    let _ = ack.send(self.probe());
+                }
+                #[cfg(test)]
+                AuditCommand::ExitForTest => break,
+                AuditCommand::Append(first) => {
+                    let mut batch = vec![*first];
+                    while batch.len() < AUDIT_MAX_BATCH_RECORDS {
+                        match receiver.try_recv() {
+                            Ok(AuditCommand::Append(next)) => batch.push(*next),
+                            Ok(other) => {
+                                self.held = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    self.append_batch(batch);
+                }
+            }
+        }
+        self.finish();
+        let _ = self.storage.close();
+    }
+
+    fn finish(&mut self) {
+        if self.storage.finishes_maintenance_at_shutdown() {
+            if self.maintenance == MaintenanceState::Deferred {
+                self.maintenance = MaintenanceState::Pending;
+            }
+            while self.maintenance == MaintenanceState::Pending {
+                self.run_maintenance_slice();
+            }
+        }
+        self.report_losses();
+    }
+
+    fn probe(&mut self) -> std::io::Result<()> {
+        let outcome = {
+            let _guard = self.config.lock.lock().unwrap();
+            self.storage.probe(self.health.recorded())
+        };
+        self.health.apply(outcome.health);
+        outcome.result
+    }
+
+    fn tick(&mut self) {
+        let recorded = self.health.recorded();
+        if !recorded.is_empty() && self.probe().is_ok() && self.health.recorded().is_empty() {
+            tracing::info!(event="audit_delivery_recovered",nodeId=%self.config.node_id);
+        }
+        self.report_losses();
+    }
+
+    fn report_losses(&mut self) {
+        let losses = self.delivery.losses();
+        if losses == self.reported {
+            return;
+        }
+        let dropped = losses.0 - self.reported.0;
+        let uncertain = losses.1 - self.reported.1;
+        if self.last_report.elapsed() >= Duration::from_secs(1)
+            || self.stopping.load(Ordering::Acquire)
+        {
+            tracing::error!(event="audit_delivery_lag",nodeId=%self.config.node_id,dropped,uncertain);
+            self.last_report = Instant::now();
+        }
+        if !self.health.recorded().is_empty() {
+            return;
+        }
+        let (record, count) = self.gap.get_or_insert_with(|| {
+            (
+                audit_delivery::gap(&self.config.node_id, dropped, uncertain),
+                losses,
+            )
+        });
+        let outcome = {
+            let _lock = self.config.lock.lock().unwrap();
+            self.storage.append_batch(
+                &[AuditAppendEntry {
+                    record,
+                    kind: AuditAppendKind::Regular,
+                }],
+                self.health.recorded(),
+            )
+        };
+        self.health.apply(outcome.health);
+        if let Some(entry) = outcome.entries.first() {
+            self.health.apply(entry.health);
+            if entry.result.is_ok() {
+                self.reported = *count;
+                self.gap = None;
+                self.delivery.success();
+            }
+        }
+    }
+
+    fn append_batch(&mut self, mut batch: Vec<QueuedAppend>) {
+        let mut retry = 0;
+        loop {
+            let outcome = {
+                let _guard = self.config.lock.lock().unwrap();
+                batch.retain(|item| {
+                    if item.expired()
+                        || (item.deadline.is_some() && self.stopping.load(Ordering::Acquire))
+                    {
+                        self.delivery.lost(item.ticket.lane, false);
+                        false
+                    } else {
+                        true
+                    }
                 });
-                self.health.apply(outcome.health);
-                outcome.result
-            })
-            .collect::<Vec<_>>();
-        self.health.apply(health);
-        for (append, result) in batch.into_iter().zip(results) {
-            match append.ack {
-                Some(ack) => {
+                if batch.is_empty() {
+                    return;
+                }
+                let entries = batch
+                    .iter()
+                    .map(|item| AuditAppendEntry {
+                        kind: item.kind(),
+                        record: &item.record,
+                    })
+                    .collect::<Vec<_>>();
+                self.storage.append_batch(&entries, self.health.recorded())
+            };
+            for entry in &outcome.entries {
+                self.health.apply(entry.health);
+            }
+            self.health.apply(outcome.health);
+            if outcome.maintenance_due && self.maintenance == MaintenanceState::Idle {
+                self.maintenance = MaintenanceState::Pending;
+            }
+            let mut entries = outcome.entries.into_iter();
+            let mut pending = Vec::new();
+            let mut success = false;
+            for mut item in batch {
+                let result = entries.next().map_or_else(
+                    || Err(std::io::Error::other("missing audit append result")),
+                    |o| o.result,
+                );
+                if let Err(error) = &result {
+                    // Backends only opt into retry after a verified rollback,
+                    // or if a stable audit ID makes a lost commit reply safe.
+                    use std::io::ErrorKind;
+                    item.uncertain |= matches!(
+                        error.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::UnexpectedEof
+                    );
+                    let retryable =
+                        matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock);
+                    if retryable
+                        && item.ack.is_none()
+                        && retry < 3
+                        && !self.stopping.load(Ordering::Acquire)
+                    {
+                        pending.push(item);
+                        continue;
+                    }
+                    self.delivery.lost(item.ticket.lane, item.uncertain);
+                } else {
+                    success = true;
+                }
+                if let Some(ack) = item.ack {
                     let _ = ack.send(result);
                 }
-                None => {
-                    if let Err(error) = &result {
-                        log_terminal_append_failure(&self.config.path_label, &append.record, error);
-                    }
-                }
             }
-        }
-        if maintenance_due && self.maintenance == MaintenanceState::Idle {
-            self.maintenance = MaintenanceState::Pending;
+            if success {
+                self.delivery.success();
+            }
+            if pending.is_empty() {
+                return;
+            }
+            let jitter = Uuid::new_v4().as_bytes()[0] as u64 % 20;
+            thread::park_timeout(Duration::from_millis((50 << retry) + jitter));
+            self.delivery.retry(pending.len());
+            batch = pending;
+            retry += 1;
         }
     }
 
@@ -10965,28 +10848,6 @@ impl AuditWriterLoop {
             AuditMaintenanceProgress::Deferred => MaintenanceState::Deferred,
             AuditMaintenanceProgress::Done => MaintenanceState::Idle,
         };
-    }
-
-    /// Handles every command still queued at shutdown, then finishes a
-    /// pending maintenance cycle if the backend asks for it.
-    fn drain_for_shutdown(&mut self, receiver: &mut mpsc::Receiver<AuditCommand>) {
-        while let Some(command) = self.held.take().or_else(|| receiver.try_recv().ok()) {
-            #[cfg(test)]
-            if matches!(command, AuditCommand::ExitForTest) {
-                break;
-            }
-            if let Some(extra_shutdown_ack) = self.handle(command, receiver) {
-                let _ = extra_shutdown_ack.send(Ok(()));
-            }
-        }
-        if self.storage.finishes_maintenance_at_shutdown() {
-            if self.maintenance == MaintenanceState::Deferred {
-                self.maintenance = MaintenanceState::Pending;
-            }
-            while self.maintenance == MaintenanceState::Pending {
-                self.run_maintenance_slice();
-            }
-        }
     }
 }
 
@@ -11028,23 +10889,6 @@ fn log_audit_writer_failure(
         service = service.unwrap_or(""),
         action = action.unwrap_or(""),
         error = %error,
-    );
-}
-
-fn log_terminal_append_failure(path: &str, record: &StampedAuditRecord, error: &std::io::Error) {
-    log_audit_writer_failure(
-        path,
-        &record.node_id,
-        "terminal_append",
-        Some(&record.record),
-        error,
-    );
-    emit_audit_terminal_append_failed(
-        path,
-        &record.node_id,
-        "terminal_append",
-        &record.record,
-        error,
     );
 }
 

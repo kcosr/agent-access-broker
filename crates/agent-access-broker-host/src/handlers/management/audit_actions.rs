@@ -209,6 +209,7 @@ pub(crate) fn suggestions(
         .into_iter()
         .filter(|route| route.response_kind == ResponseKind::ManagementEnvelope)
         .map(|route| handler_operation(&route.operation).to_string())
+        .chain(matches!(visibility, AuditVisibility::Global).then(|| "audit.gap".to_string()))
         .chain(
             NON_MANAGEMENT_ACTIONS
                 .iter()

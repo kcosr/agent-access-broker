@@ -1543,7 +1543,7 @@ impl AuditStoreType {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     #[serde(rename = "type")]
@@ -1556,8 +1556,6 @@ pub struct AuditConfig {
     #[serde(default = "default_audit_queue_capacity")]
     pub queue_capacity: u32,
     pub terminal_queue_capacity: Option<u32>,
-    #[serde(default = "default_audit_enqueue_timeout_ms")]
-    pub enqueue_timeout_ms: u64,
     #[serde(default)]
     pub durability: AuditDurability,
 }
@@ -1573,7 +1571,6 @@ impl AuditConfig {
             retention_days: default_audit_retention_days(),
             queue_capacity: default_audit_queue_capacity(),
             terminal_queue_capacity: None,
-            enqueue_timeout_ms: default_audit_enqueue_timeout_ms(),
             durability: AuditDurability::default(),
         }
     }
@@ -1597,9 +1594,6 @@ fn default_audit_retention_days() -> u32 {
 }
 fn default_audit_queue_capacity() -> u32 {
     1024
-}
-fn default_audit_enqueue_timeout_ms() -> u64 {
-    1000
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -4721,19 +4715,8 @@ fn validate_audit(config: &BrokerConfig, errors: &mut Vec<String>) {
     if audit.queue_capacity == 0 {
         errors.push("audit.queue_capacity must be non-zero".to_string());
     }
-    if audit.enqueue_timeout_ms == 0 {
-        errors.push("audit.enqueue_timeout_ms must be non-zero".to_string());
-    }
     if matches!(audit.terminal_queue_capacity, Some(0)) {
         errors.push("audit.terminal_queue_capacity must be non-zero when set".to_string());
-    }
-    if let Some(terminal_queue_capacity) = audit.terminal_queue_capacity
-        && terminal_queue_capacity < config.limits.max_concurrent_requests
-    {
-        errors.push(format!(
-            "audit.terminal_queue_capacity must be at least limits.max_concurrent_requests ({})",
-            config.limits.max_concurrent_requests
-        ));
     }
 }
 

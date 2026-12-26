@@ -461,11 +461,7 @@ async fn managed_identity_admin_inventory_reveal_is_explicit_and_no_store() {
             && record["callerId"] == "identity_ingress"
             && record["identitySource"]["type"] == "broker_tokens"
     }));
-    assert!(
-        !std::fs::read_to_string(&audit_path)
-            .unwrap()
-            .contains(&token)
-    );
+    assert!(!crate::tests::read_existing_audit_text(&audit_path).contains(&token));
 }
 
 #[tokio::test]

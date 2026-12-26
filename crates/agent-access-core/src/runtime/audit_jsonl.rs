@@ -26,6 +26,7 @@ pub(super) struct JsonlAuditStorage {
     config: AuditStorageConfig,
     rotate_bytes: u64,
     parent_ready: bool,
+    rotate_torn: bool,
     last_prune: Option<SystemTime>,
 }
 
@@ -44,6 +45,7 @@ impl JsonlAuditStorage {
             config,
             rotate_bytes: jsonl.rotate_bytes,
             parent_ready: false,
+            rotate_torn: false,
             last_prune: None,
         }
     }
@@ -56,16 +58,32 @@ impl JsonlAuditStorage {
         self.validate_parent().map_err(JsonlAppendError::Write)?;
         fs_permissions::restrict_existing_file(&self.config.path)
             .map_err(JsonlAppendError::Write)?;
-        let line = serde_json::to_string(entry.record)
+        let mut line = serde_json::to_vec(entry.record)
             .map_err(|error| JsonlAppendError::Write(std::io::Error::other(error)))?;
-        let rotated = self.rotate_if_needed(line.len() as u64 + 1)?;
-        let write = || -> std::io::Result<()> {
-            let mut file = fs_permissions::open_private_append(&self.config.path)?;
-            file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
-            self.apply_file_durability(&file)
-        };
-        write().map_err(JsonlAppendError::Write)?;
+        line.push(b'\n');
+        let rotated = self.rotate_if_needed(line.len() as u64)?;
+        self.rotate_torn = false;
+        let mut file = fs_permissions::open_private_append(&self.config.path)
+            .map_err(JsonlAppendError::Write)?;
+        let offset = file.metadata().map_err(JsonlAppendError::Write)?.len();
+        if let Err(error) = file.write_all(&line) {
+            // The path lock and state lock serialize all writes. Never join the
+            // next record to a torn line or retry an ambiguous durability error.
+            if file.set_len(offset).is_err() {
+                self.rotate_torn = true;
+                return Err(JsonlAppendError::Write(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    error,
+                )));
+            }
+            return Err(JsonlAppendError::Write(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                error,
+            )));
+        }
+        self.apply_file_durability(&file).map_err(|e| {
+            JsonlAppendError::Write(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, e))
+        })?;
         Ok((rotated, self.mark_prune_due_if_due()))
     }
 
@@ -86,7 +104,9 @@ impl JsonlAuditStorage {
         let Ok(metadata) = fs::metadata(&self.config.path) else {
             return Ok(false);
         };
-        if metadata.len() == 0 || metadata.len().saturating_add(next_bytes) <= self.rotate_bytes {
+        if metadata.len() == 0
+            || (!self.rotate_torn && metadata.len().saturating_add(next_bytes) <= self.rotate_bytes)
+        {
             return Ok(false);
         }
         if self.config.durability != AuditDurability::Write {
@@ -320,12 +340,12 @@ impl AuditStorage for JsonlAuditStorage {
     }
 }
 
-/// A successful required append clears `Append` and `TerminalWrite`; a
+/// A successful regular append clears `Append` and `TerminalWrite`; a
 /// successful terminal append clears `TerminalWrite`. Either also clears
 /// `Rotation` when it rotated the file.
 fn append_success_change(kind: AuditAppendKind, rotated: bool) -> AuditHealthChange {
     let mut clear = AuditFailureSet::of(&[AuditFailureClass::TerminalWrite]);
-    if kind == AuditAppendKind::Required {
+    if kind == AuditAppendKind::Regular {
         clear = clear.with(AuditFailureClass::Append);
     }
     if rotated {
@@ -337,12 +357,12 @@ fn append_success_change(kind: AuditAppendKind, rotated: bool) -> AuditHealthCha
     }
 }
 
-/// A failed rotation records `Rotation` (for a required append, instead of
+/// A failed rotation records `Rotation` (for a regular append, instead of
 /// `Append`); any failed terminal append records `TerminalWrite`.
 fn append_failure_change(kind: AuditAppendKind, rotation: bool) -> AuditHealthChange {
     let mark = match (kind, rotation) {
-        (AuditAppendKind::Required, true) => AuditFailureSet::of(&[AuditFailureClass::Rotation]),
-        (AuditAppendKind::Required, false) => AuditFailureSet::of(&[AuditFailureClass::Append]),
+        (AuditAppendKind::Regular, true) => AuditFailureSet::of(&[AuditFailureClass::Rotation]),
+        (AuditAppendKind::Regular, false) => AuditFailureSet::of(&[AuditFailureClass::Append]),
         (AuditAppendKind::Terminal, true) => AuditFailureSet::of(&[
             AuditFailureClass::Rotation,
             AuditFailureClass::TerminalWrite,
@@ -459,11 +479,11 @@ mod tests {
         let set = |classes: &[AuditFailureClass]| AuditFailureSet::of(classes);
 
         assert_eq!(
-            append_success_change(AuditAppendKind::Required, false).clear,
+            append_success_change(AuditAppendKind::Regular, false).clear,
             set(&[Append, TerminalWrite])
         );
         assert_eq!(
-            append_success_change(AuditAppendKind::Required, true).clear,
+            append_success_change(AuditAppendKind::Regular, true).clear,
             set(&[Append, TerminalWrite, Rotation])
         );
         assert_eq!(
@@ -475,11 +495,11 @@ mod tests {
             set(&[TerminalWrite, Rotation])
         );
         assert_eq!(
-            append_failure_change(AuditAppendKind::Required, false).mark,
+            append_failure_change(AuditAppendKind::Regular, false).mark,
             set(&[Append])
         );
         assert_eq!(
-            append_failure_change(AuditAppendKind::Required, true).mark,
+            append_failure_change(AuditAppendKind::Regular, true).mark,
             set(&[Rotation])
         );
         assert_eq!(

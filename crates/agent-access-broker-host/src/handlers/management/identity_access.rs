@@ -94,11 +94,7 @@ pub(crate) async fn patch(
         )
         .await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
         let after = store.set_identity_access_paused(
@@ -135,11 +131,10 @@ impl From<(Value, Value)> for IdentityMutationOutcome {
     }
 }
 
-/// Keep mandatory-preflight writes and their safe completion audit owned after
-/// the HTTP response waiter disappears. Completion failure cannot undo a commit.
-/// The owner holds a shutdown-drain lease from before it is spawned until its
-/// store work and completion audit are done, so shutdown waits for it before
-/// the audit writers close.
+/// Keep identity writes and their completion records together after the
+/// HTTP response waiter disappears.
+/// Hold the shutdown-drain lease from before the owner is spawned through
+/// the store work and submission of the completion record.
 pub(crate) async fn committed_identity_mutation<F, T>(
     state: AppState,
     context: ManagementContext,

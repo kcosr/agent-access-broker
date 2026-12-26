@@ -132,7 +132,7 @@ describe("authorization requests", () => {
     for (const [status, reasonCode] of [[409, "version_conflict"], [403, "csrf_invalid"], [401, "identity_required"], [401, "broker_token_expired"], [401, undefined], [403, "broker_token_revoked"], [403, "password_change_required"]] as const) {
       expect(decisionSessionChanged(new ApiError("refused", status, reasonCode)), String(reasonCode)).toBe(true);
     }
-    for (const error of [new ApiError("denied", 403, "application_access_denied"), new ApiError("denied", 403, "management_denied"), new ApiError("gone", 404, "application_authorization_invalid"), new ApiError("down", 503, "audit_unavailable"), new Error("network")]) {
+    for (const error of [new ApiError("denied", 403, "application_access_denied"), new ApiError("denied", 403, "management_denied"), new ApiError("gone", 404, "application_authorization_invalid"), new ApiError("down", 503, "managed_store_unavailable"), new Error("network")]) {
       expect(decisionSessionChanged(error)).toBe(false);
     }
   });

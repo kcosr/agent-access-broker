@@ -571,8 +571,11 @@ fn audit_status_json(runtime: &agent_access_core::BrokerRuntime) -> Value {
             agent_access_core::AuditStoreType::Sqlite => json!({
                 "type": "sqlite",
                 "maintenanceFailure": store.maintenance_failure(),
+                "delivery": runtime.audit_delivery_status(),
             }),
-            agent_access_core::AuditStoreType::Jsonl => json!({ "type": "jsonl" }),
+            agent_access_core::AuditStoreType::Jsonl => {
+                json!({ "type": "jsonl", "delivery": runtime.audit_delivery_status() })
+            }
         },
     }
 }
@@ -732,8 +735,7 @@ async fn reconcile_application_tokens(
                 Decision::Error,
                 Some(error.reason_code()),
                 json!({"trigger": input.trigger, "reason": "reconciliation_failed"}),
-            )
-            .await;
+            );
             return ApplicationTokenOutcome::Failed;
         }
     };
@@ -759,15 +761,14 @@ async fn reconcile_application_tokens(
                 "reason": application.reason,
                 "revokedTokens": application.revoked_tokens,
             }),
-        )
-        .await;
+        );
     }
     ApplicationTokenOutcome::Reconciled(reconciled)
 }
 
 /// The revocations are committed (or the failure is final for this attempt),
 /// so a failed append is logged.
-async fn append_application_reconciliation_record(
+fn append_application_reconciliation_record(
     snapshot: &RuntimeSnapshot,
     input: &ApplicationReconciliationAudit<'_>,
     decision: Decision,
@@ -813,16 +814,7 @@ async fn append_application_reconciliation_record(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "application": details })),
     };
-    if let Err(error) = snapshot.runtime.append_audit_record(&record).await {
-        tracing::error!(
-            event = "application_reconciliation_audit_append_failed",
-            agentRequestId = input.agent_request_id,
-            brokerRequestId = input.broker_request_id,
-            reasonCode = ReasonCode::AuditUnavailable.as_str(),
-            error = %error,
-            "application token reconciliation finished but its audit record is unavailable"
-        );
-    }
+    snapshot.runtime.submit_audit_record(&record);
 }
 
 /// What the reconciliation owner needs after the reload's waiter may be gone.
@@ -871,42 +863,10 @@ async fn finalize_application_tokens(
     (input.fence, outcome)
 }
 
-async fn append_admin_audit(
-    snapshot: Arc<RuntimeSnapshot>,
-    input: &AdminAuditInput<'_>,
-) -> Result<(), RuntimeError> {
-    let record = admin_audit_record(&snapshot, input);
-    snapshot.runtime.append_audit_record(&record).await
-}
-
-async fn append_admin_audit_best_effort(
-    snapshot: Arc<RuntimeSnapshot>,
-    input: AdminAuditInput<'_>,
-) -> Option<String> {
-    if let Err(error) = append_admin_audit(snapshot.clone(), &input).await {
-        log_admin_audit_failure(&snapshot, &input, &error);
-        return Some(error.to_string());
-    }
-    None
-}
-
-fn log_admin_audit_failure(
-    snapshot: &RuntimeSnapshot,
-    input: &AdminAuditInput<'_>,
-    error: &RuntimeError,
-) {
-    tracing::error!(
-        event = "admin_audit_append_failed",
-        operation = input.operation,
-        trigger = input.trigger.as_str(),
-        decision = input.decision.as_str(),
-        agentRequestId = input.agent_request_id,
-        brokerRequestId = input.broker_request_id,
-        configGeneration = snapshot.generation,
-        activeGeneration = input.active_generation,
-        reasonCode = input.reason_code.map(ReasonCode::as_str).unwrap_or(""),
-        error = %error,
-    );
+fn submit_admin_audit(snapshot: &RuntimeSnapshot, input: &AdminAuditInput<'_>) {
+    snapshot
+        .runtime
+        .submit_audit_record(&admin_audit_record(snapshot, input));
 }
 
 /// Whether the candidate writes audit to a different store: another type or
@@ -1248,9 +1208,9 @@ impl ReloadableState {
                 message: Some(errors[0].clone()),
             };
             self.set_last_reload_attempt(summary);
-            let _ = append_admin_audit_best_effort(
-                active.clone(),
-                AdminAuditInput {
+            submit_admin_audit(
+                &active,
+                &AdminAuditInput {
                     agent_request_id: &agent_request_id,
                     broker_request_id: &broker_request_id,
                     trigger,
@@ -1266,8 +1226,7 @@ impl ReloadableState {
                     active_config_hash: Some(active.config_hash.as_str()),
                     errors: &errors,
                 },
-            )
-            .await;
+            );
             observability::record_decision(AdminDecision::Error.as_str());
             observability::record_reason_code(reason_code.as_str());
             let status = reason_status(reason_code);
@@ -1306,9 +1265,9 @@ impl ReloadableState {
                 message: Some(errors[0].clone()),
             };
             self.set_last_reload_attempt(summary);
-            let _ = append_admin_audit_best_effort(
-                active.clone(),
-                AdminAuditInput {
+            submit_admin_audit(
+                &active,
+                &AdminAuditInput {
                     agent_request_id: &agent_request_id,
                     broker_request_id: &broker_request_id,
                     trigger,
@@ -1324,8 +1283,7 @@ impl ReloadableState {
                     active_config_hash: Some(active.config_hash.as_str()),
                     errors: &errors,
                 },
-            )
-            .await;
+            );
             observability::record_decision(AdminDecision::Error.as_str());
             observability::record_reason_code(reason_code.as_str());
             let status = reason_status(reason_code);
@@ -1387,48 +1345,6 @@ impl ReloadableState {
                 }
                 let candidate_hash = candidate.config_hash;
                 let changed_audit_file = audit_store_changed(&active, &new_snapshot);
-                let success_audit = AdminAuditInput {
-                    agent_request_id: &agent_request_id,
-                    broker_request_id: &broker_request_id,
-                    trigger,
-                    operation: crate::handlers::management::audit_actions::CONFIG_RELOAD,
-                    decision: AdminDecision::Allow,
-                    reason_code: None,
-                    source: &source,
-                    identity: identity.as_ref(),
-                    previous_generation,
-                    active_generation: new_snapshot.generation,
-                    previous_config_hash: Some(previous_hash.as_str()),
-                    candidate_config_hash: Some(candidate_hash.as_str()),
-                    active_config_hash: Some(new_snapshot.config_hash.as_str()),
-                    errors: &[],
-                };
-                if let Err(error) = append_admin_audit(new_snapshot.clone(), &success_audit).await {
-                    log_admin_audit_failure(&new_snapshot, &success_audit, &error);
-                    self.shutdown_candidate_audit(&new_snapshot, self.reload_timeout)
-                        .await;
-                    let failure = ReloadFailure::new(
-                        AdminDecision::Error,
-                        ReasonCode::ConfigAdmissionFailed,
-                        vec![format!("candidate audit append failed: {error}")],
-                        Some(candidate_hash),
-                    );
-                    return self
-                        .reload_failure_response(
-                            ReloadFailureContext {
-                                active: active.clone(),
-                                trigger,
-                                attempted_at: &attempted_at,
-                                started,
-                                agent_request_id: &agent_request_id,
-                                broker_request_id: &broker_request_id,
-                                source: &source,
-                                identity: identity.as_ref(),
-                            },
-                            failure,
-                        )
-                        .await;
-                }
                 if let Err(error) = new_snapshot
                     .reconcile_microsoft_oidc_provider_with_fallback(Some(&active.runtime))
                 {
@@ -1501,6 +1417,26 @@ impl ReloadableState {
                     .runtime
                     .retire_superseded_import_dispatch(&new_snapshot.runtime);
                 let new_snapshot = self.publish_snapshot_locked(new_snapshot, publication);
+                let success_audit = AdminAuditInput {
+                    agent_request_id: &agent_request_id,
+                    broker_request_id: &broker_request_id,
+                    trigger,
+                    operation: crate::handlers::management::audit_actions::CONFIG_RELOAD,
+                    decision: AdminDecision::Allow,
+                    reason_code: None,
+                    source: &source,
+                    identity: identity.as_ref(),
+                    previous_generation,
+                    active_generation: new_snapshot.generation,
+                    previous_config_hash: Some(previous_hash.as_str()),
+                    candidate_config_hash: Some(candidate_hash.as_str()),
+                    active_config_hash: Some(new_snapshot.config_hash.as_str()),
+                    errors: &[],
+                };
+                submit_admin_audit(&new_snapshot, &success_audit);
+                if changed_audit_file {
+                    submit_admin_audit(&active, &success_audit);
+                }
                 self.directory_refresh.reloaded(&active, &new_snapshot);
                 new_snapshot.runtime.warn_aggregate_mcp_names();
                 self.active_lock_set
@@ -1555,30 +1491,6 @@ impl ReloadableState {
                     Ok((fence, outcome)) => (Some(fence), outcome),
                     Err(_) => (None, ApplicationTokenOutcome::Failed),
                 };
-                let previous_audit_error = if changed_audit_file {
-                    append_admin_audit_best_effort(
-                        active.clone(),
-                        AdminAuditInput {
-                            agent_request_id: &agent_request_id,
-                            broker_request_id: &broker_request_id,
-                            trigger,
-                            operation: crate::handlers::management::audit_actions::CONFIG_RELOAD,
-                            decision: AdminDecision::Allow,
-                            reason_code: None,
-                            source: &source,
-                            identity: identity.as_ref(),
-                            previous_generation,
-                            active_generation: new_snapshot.generation,
-                            previous_config_hash: Some(previous_hash.as_str()),
-                            candidate_config_hash: Some(candidate_hash.as_str()),
-                            active_config_hash: Some(new_snapshot.config_hash.as_str()),
-                            errors: &[],
-                        },
-                    )
-                    .await
-                } else {
-                    None
-                };
                 let summary = ReloadAttemptSummary {
                     trigger,
                     attempted_at,
@@ -1587,15 +1499,8 @@ impl ReloadableState {
                     candidate_config_hash: Some(candidate_hash.clone()),
                     previous_generation,
                     active_generation: new_snapshot.generation,
-                    message: match (
-                        previous_audit_error
-                            .map(|error| format!("previous audit append failed: {error}")),
-                        matches!(application_tokens, ApplicationTokenOutcome::Failed)
-                            .then(|| APPLICATION_TOKEN_RECONCILIATION_FAILED.to_string()),
-                    ) {
-                        (Some(audit), Some(tokens)) => Some(format!("{audit}; {tokens}")),
-                        (audit, tokens) => audit.or(tokens),
-                    },
+                    message: matches!(application_tokens, ApplicationTokenOutcome::Failed)
+                        .then(|| APPLICATION_TOKEN_RECONCILIATION_FAILED.to_string()),
                 };
                 self.set_last_reload_attempt(summary);
                 observability::record_decision(AdminDecision::Allow.as_str());
@@ -1813,6 +1718,12 @@ impl ReloadableState {
     }
 
     async fn shutdown_candidate_audit(&self, snapshot: &RuntimeSnapshot, timeout: Duration) {
+        if snapshot
+            .runtime
+            .shares_audit_writer(&self.current().runtime)
+        {
+            return;
+        }
         if let Err(error) = snapshot.runtime.shutdown_own_audit(timeout).await {
             tracing::error!(
                 event = "candidate_audit_shutdown_failed",
@@ -1839,9 +1750,9 @@ impl ReloadableState {
             message: failure.errors.first().cloned(),
         };
         self.set_last_reload_attempt(summary);
-        let audit_error = append_admin_audit_best_effort(
-            context.active.clone(),
-            AdminAuditInput {
+        submit_admin_audit(
+            &context.active,
+            &AdminAuditInput {
                 agent_request_id: context.agent_request_id,
                 broker_request_id: context.broker_request_id,
                 trigger: context.trigger,
@@ -1857,8 +1768,7 @@ impl ReloadableState {
                 active_config_hash: Some(context.active.config_hash.as_str()),
                 errors: &failure.errors,
             },
-        )
-        .await;
+        );
         let listener = reload_listener(context.trigger, context.source);
         observability::record_decision(failure.decision.as_str());
         observability::record_reason_code(failure.reason_code.as_str());
@@ -1885,22 +1795,6 @@ impl ReloadableState {
         match failure.event_kind {
             ReloadFailureEventKind::Failed => emit_event!(error),
             ReloadFailureEventKind::Rejected => emit_event!(warn),
-        }
-        if let Some(error) = audit_error
-            && context.trigger == ReloadTrigger::AdminHttp
-        {
-            let reason_code = ReasonCode::AuditUnavailable;
-            let status = reason_status(reason_code);
-            observability::record_decision(AdminDecision::Error.as_str());
-            observability::record_reason_code(reason_code.as_str());
-            observability::record_status(status.as_u16());
-            return ConfigOperationResponse {
-                status,
-                decision: AdminDecision::Error,
-                reason_code: Some(reason_code),
-                message: Some(format!("audit append failed: {error}")),
-                result: Value::Null,
-            };
         }
         ConfigOperationResponse {
             status: failure.status,

@@ -584,11 +584,12 @@ resolved principal, the real gateway action, and `providerAudit.rateLimit`, whos
 `limitScope` distinguishes `principal` and `service`. New contention can make
 a queued POST infeasible and remove it with 429 before its unchanged deadline.
 
-Credentialed gateway forwarding is audit-gated with
-`providerAudit.gateway.phase = "started"` before upstream credentials are sent,
-followed by a terminal audit record containing upstream status, duration, and
-response byte metadata. Request capacity remains held until response delivery
-and request upload, including any bounded disposal, have finished. An upstream
+Credentialed forwarding submits `providerAudit.gateway.phase = "started"`
+before sending upstream credentials. The separate terminal record carries
+upstream status, duration and response byte metadata. Both submissions are
+best effort. The broker attempts the terminal record even if the start was
+lost. Request capacity remains held until response delivery and request
+upload, including any bounded disposal, have finished. An upstream
 that completes a 2xx response early can still leave an unfinished upload: if that
 upload later fails, the terminal transfer audit is failed and preserves the
 received `upstreamStatus`. The gateway does not replay the request after this

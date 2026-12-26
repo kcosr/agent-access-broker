@@ -207,7 +207,7 @@ async fn credential_verification_keeps_domain_reason_outcomes() {
             "{body}"
         );
 
-        let audit = std::fs::read_to_string(&audit_path).unwrap();
+        let audit = crate::tests::read_existing_audit_text(&audit_path);
         let outcomes = audit
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())

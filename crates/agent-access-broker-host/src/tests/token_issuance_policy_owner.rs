@@ -35,9 +35,7 @@ async fn context(
     )
     .await
     .unwrap();
-    management_write_audit_preflight(&context, operation, None)
-        .await
-        .unwrap();
+    management_write_audit_preflight(&context, operation, None).await;
     context
 }
 
@@ -216,15 +214,14 @@ async fn actual_principal_routes_capture_creation_defaults_and_keep_commits_afte
                 let db = rusqlite::Connection::open(fixture.audit_path.as_ref().unwrap()).unwrap();
                 db.execute_batch("CREATE TRIGGER fail_policy_receipt BEFORE INSERT ON audit_events WHEN NEW.phase = 'success' BEGIN SELECT RAISE(ABORT, 'private-policy-receipt'); END;").unwrap();
             }
-            let captured = install_trace_capture().start();
-            let (status, result) = captured
-                .run(fixture.request(
+            let (status, result) = fixture
+                .request(
                     method.clone(),
                     &fixture.admin,
                     path,
                     Some(&body.to_string()),
                     "actual-policy-receipt",
-                ))
+                )
                 .await;
             assert_eq!(status, StatusCode::OK, "{result}");
             assert_eq!(result["result"]["agentTokenIssuance"], expected);
@@ -249,12 +246,13 @@ async fn actual_principal_routes_capture_creation_defaults_and_keep_commits_afte
                     expected
                 );
             } else {
-                assert!(
-                    captured.take_events().iter().any(|event| event["event"]
-                        == "management_committed_write_audit_append_failed"
-                        && event["agentRequestId"] == "actual-policy-receipt"),
-                    "the mutation owner must preserve the request's diagnostic subscriber"
+                let records = events(&fixture, "actual-policy-receipt");
+                assert_eq!(records.len(), 1);
+                assert_eq!(
+                    records[0]["providerAudit"]["management"]["phase"],
+                    "preflight"
                 );
+                assert!(!result.to_string().contains("private-policy-receipt"));
             }
             if method == Method::POST {
                 let (status, _) = fixture

@@ -185,6 +185,7 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
     <Sidebar label={scope === "admin" ? "Audit filters" : "Activity filters"}>
       <SidebarTop>
         <p className="pt-audit-scope">{description}</p>
+        <p className="pt-audit-side-note">Records can arrive late or be missing. Refresh to check again.</p>
         <SidebarQuick note={active ? `${active} ${plural(active, "filter")} active` : undefined}>
           {active ? (
             <button type="button" className="wb-side-quick-btn" onClick={url.clearFilters}>

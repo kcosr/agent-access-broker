@@ -11,8 +11,8 @@ use agent_access_core::{
     AuditRecord, BrokerConfig, BrokerTokenClass, DEFAULT_MAX_SELF_ISSUED_AGENT_INVOKE_TTL,
     ErrorBody, IdentityContext, IdentityFailure, IdentitySourceAudit, LocalPasswordChangeRequest,
     LocalPasswordVerifyRequest, ManagedStoreError, ObjectOnly, PolicyReadScope, PrincipalRole,
-    RuntimeError, SignInMethods, SourceContext, broker_token_ttl_option_for_ttl,
-    new_broker_request_id, parse_ttl_seconds,
+    SignInMethods, SourceContext, broker_token_ttl_option_for_ttl, new_broker_request_id,
+    parse_ttl_seconds,
 };
 use agent_access_provider::{Decision, REQUEST_ID_HEADER, ReasonCode, ResourceScopes};
 use axum::Json;
@@ -155,12 +155,12 @@ pub(crate) async fn auth_session(
         operation,
         source: &source,
     };
-    let _source_permit = match acquire_auth_global_guard(&state, response_context).await {
+    let _source_permit = match acquire_auth_global_guard(&state, response_context) {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
     if !snapshot.runtime.config().browser_auth.enabled {
-        if let Err(response) = check_auth_source_guard(&state, response_context).await {
+        if let Err(response) = check_auth_source_guard(&state, response_context) {
             return *response;
         }
         return auth_error_response(
@@ -169,34 +169,30 @@ pub(crate) async fn auth_session(
             StatusCode::NOT_FOUND,
             ReasonCode::ManagementDenied,
             "browser authentication is disabled",
-        )
-        .await;
+        );
     }
-    let pending = match resolve_browser_cookie_identity_pending(snapshot.clone(), headers.clone())
-        .await
-    {
-        Ok(Some(pending)) => pending,
-        Ok(None) => {
-            // A browser opening the login page normally has no session
-            // cookie. Keep admission limits, but do not turn that ordinary
-            // read into audit traffic or make it depend on audit-writer
-            // availability.
-            if let Err(response) = check_auth_source_guard(&state, response_context).await {
-                return *response;
+    let pending =
+        match resolve_browser_cookie_identity_pending(snapshot.clone(), headers.clone()).await {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                // A browser opening the login page normally has no session
+                // cookie. Apply admission limits and skip audit for this read.
+                if let Err(response) = check_auth_source_guard(&state, response_context) {
+                    return *response;
+                }
+                return auth_response(
+                    StatusCode::OK,
+                    auth_success_envelope(
+                        &request_id,
+                        &broker_request_id,
+                        operation,
+                        None,
+                        unauthenticated_result(&snapshot),
+                    ),
+                );
             }
-            return auth_response(
-                StatusCode::OK,
-                auth_success_envelope(
-                    &request_id,
-                    &broker_request_id,
-                    operation,
-                    None,
-                    unauthenticated_result(&snapshot),
-                ),
-            );
-        }
-        Err(failure) => return session_failure_response(&state, response_context, failure).await,
-    };
+            Err(failure) => return session_failure_response(&state, response_context, failure),
+        };
     // A membership renewal wait holds the principal's own capacity. A session
     // read spends no password-login budget.
     let _principal_permit = match acquire_auth_principal_concurrency(
@@ -204,9 +200,7 @@ pub(crate) async fn auth_session(
         response_context,
         &pending.value().identity.principal,
         &pending.value().identity.principal,
-    )
-    .await
-    {
+    ) {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
@@ -214,7 +208,7 @@ pub(crate) async fn auth_session(
         Ok(cookie_identity) => {
             let result = match session_result(&snapshot, &cookie_identity).await {
                 Ok(result) => result,
-                Err(error) => return session_policy_error_response(response_context, error).await,
+                Err(error) => return session_policy_error_response(response_context, error),
             };
             auth_success_response(
                 response_context,
@@ -222,20 +216,19 @@ pub(crate) async fn auth_session(
                 &cookie_identity.identity,
                 result,
             )
-            .await
         }
-        Err(failure) => session_failure_response(&state, response_context, failure).await,
+        Err(failure) => session_failure_response(&state, response_context, failure),
     }
 }
 
 /// Apply the same source limit and audit requirements before and after a
 /// renewal wait. Only clear the cookie when verification established a denial.
-async fn session_failure_response(
+fn session_failure_response(
     state: &AppState,
     context: AuthResponseContext<'_>,
     failure: IdentityFailure,
 ) -> Response {
-    if let Err(response) = check_auth_source_guard(state, context).await {
+    if let Err(response) = check_auth_source_guard(state, context) {
         return *response;
     }
     if failure == IdentityFailure::Unavailable {
@@ -245,8 +238,7 @@ async fn session_failure_response(
             StatusCode::SERVICE_UNAVAILABLE,
             failure.reason_code(),
             failure.message(),
-        )
-        .await;
+        );
     }
     let envelope = auth_success_envelope(
         context.request_id,
@@ -262,8 +254,7 @@ async fn session_failure_response(
         envelope,
         &identity,
         context.source,
-    )
-    .await;
+    );
     clear_session_cookie(context.snapshot, response.headers_mut());
     response
 }
@@ -290,14 +281,12 @@ pub(crate) async fn auth_local_login(
         operation,
         source: &source,
     };
-    let source_permit = match acquire_auth_source_guard(&state, response_context).await {
+    let source_permit = match acquire_auth_source_guard(&state, response_context) {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
     let principal_permit = if principal_rate_key_is_safe(&body.principal_id) {
-        match acquire_auth_principal_guard(&state, response_context, &body.principal_id, false)
-            .await
-        {
+        match acquire_auth_principal_guard(&state, response_context, &body.principal_id, false) {
             Ok(permit) => Some(permit),
             Err(response) => return *response,
         }
@@ -311,8 +300,7 @@ pub(crate) async fn auth_local_login(
             status,
             reason_code,
             message,
-        )
-        .await;
+        );
     }
     let Some(store) = snapshot.runtime.managed_store() else {
         return local_login_failure_response(
@@ -321,8 +309,7 @@ pub(crate) async fn auth_local_login(
             StatusCode::SERVICE_UNAVAILABLE,
             ReasonCode::ManagedStoreUnavailable,
             "managed store is unavailable",
-        )
-        .await;
+        );
     };
     let Some(password_hasher) = snapshot.runtime.local_password_hasher().cloned() else {
         return local_login_failure_response(
@@ -331,8 +318,7 @@ pub(crate) async fn auth_local_login(
             StatusCode::SERVICE_UNAVAILABLE,
             ReasonCode::EncryptionKeyMissing,
             "local password hasher is unavailable",
-        )
-        .await;
+        );
     };
     let Some(token_hasher) = snapshot.runtime.broker_token_hasher().cloned() else {
         return local_login_failure_response(
@@ -341,8 +327,7 @@ pub(crate) async fn auth_local_login(
             StatusCode::SERVICE_UNAVAILABLE,
             ReasonCode::EncryptionKeyMissing,
             "broker token hash key is unavailable",
-        )
-        .await;
+        );
     };
     let lockout_ttl_seconds = parse_ttl_seconds(
         &snapshot
@@ -379,8 +364,7 @@ pub(crate) async fn auth_local_login(
                 StatusCode::TOO_MANY_REQUESTS,
                 ReasonCode::ConcurrencyLimited,
                 "local password capacity is exhausted",
-            )
-            .await;
+            );
         }
     };
     // The owner keeps the request's permits and a drain lease from the store
@@ -417,16 +401,13 @@ pub(crate) async fn auth_local_login(
     );
     match owner.await {
         Ok(response) => response,
-        Err(_) => {
-            local_login_failure_response(
-                response_context,
-                body.principal_id,
-                StatusCode::SERVICE_UNAVAILABLE,
-                ReasonCode::ManagedStoreUnavailable,
-                "login is unavailable",
-            )
-            .await
-        }
+        Err(_) => local_login_failure_response(
+            response_context,
+            body.principal_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ReasonCode::ManagedStoreUnavailable,
+            "login is unavailable",
+        ),
     }
 }
 
@@ -450,7 +431,7 @@ struct LocalLoginOwner {
 }
 
 /// Verifies the password, completes the sign-in under the reload fence and
-/// appends its audit record. The password is hashed before the fence; the
+/// submits its audit record. The password is hashed before the fence. The
 /// transaction that issues the session and derives a first sign-in's
 /// username runs only while the request's snapshot is still the current one, so
 /// it never applies a retired generation's username settings.
@@ -554,8 +535,7 @@ async fn local_login_complete(
                     .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
                 reason_code,
                 message,
-            )
-            .await;
+            );
         }
     };
     let verified = authenticated.verified;
@@ -602,17 +582,13 @@ async fn local_login_complete(
                 .map(agent_access_core::AccountUsernameRecord::audit_details),
             ..AuthAuditDetail::default()
         },
-    )
-    .await;
-    attach_session_cookie_or_revoke(
+    );
+    set_session_cookie(
         &snapshot,
-        &issued.record.token_id,
         &issued.token,
         session_ttl_seconds,
-        &identity.principal,
-        &mut response,
-    )
-    .await;
+        response.headers_mut(),
+    );
     response
 }
 
@@ -638,12 +614,12 @@ pub(crate) async fn auth_password_change(
         operation,
         source: &source,
     };
-    let _source_permit = match acquire_auth_source_guard(&state, response_context).await {
+    let _source_permit = match acquire_auth_source_guard(&state, response_context) {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
     if let Err((status, reason_code, message)) = auth_preflight(&snapshot, &headers) {
-        return auth_error_response(response_context, None, status, reason_code, message).await;
+        return auth_error_response(response_context, None, status, reason_code, message);
     }
     let session_failure = |failure: IdentityFailure| async move {
         let reason_code = failure.reason_code();
@@ -654,7 +630,6 @@ pub(crate) async fn auth_password_change(
             reason_code,
             failure.message(),
         )
-        .await
     };
     let pending =
         match resolve_browser_cookie_identity_pending(snapshot.clone(), headers.clone()).await {
@@ -666,8 +641,7 @@ pub(crate) async fn auth_password_change(
                     StatusCode::UNAUTHORIZED,
                     ReasonCode::IdentityRequired,
                     "browser session is required",
-                )
-                .await;
+                );
             }
             Err(failure) => return session_failure(failure).await,
         };
@@ -677,9 +651,7 @@ pub(crate) async fn auth_password_change(
         response_context,
         &pending.value().identity.principal,
         true,
-    )
-    .await
-    {
+    ) {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
@@ -694,8 +666,7 @@ pub(crate) async fn auth_password_change(
             StatusCode::FORBIDDEN,
             ReasonCode::CsrfInvalid,
             "CSRF token is invalid",
-        )
-        .await;
+        );
     }
     let Some(password_hasher) = snapshot.runtime.local_password_hasher().cloned() else {
         return auth_error_response(
@@ -704,8 +675,7 @@ pub(crate) async fn auth_password_change(
             StatusCode::SERVICE_UNAVAILABLE,
             ReasonCode::EncryptionKeyMissing,
             "local password hasher is unavailable",
-        )
-        .await;
+        );
     };
     let Some(token_hasher) = snapshot.runtime.broker_token_hasher().cloned() else {
         return auth_error_response(
@@ -714,8 +684,7 @@ pub(crate) async fn auth_password_change(
             StatusCode::SERVICE_UNAVAILABLE,
             ReasonCode::EncryptionKeyMissing,
             "broker token hash key is unavailable",
-        )
-        .await;
+        );
     };
     let lockout_ttl_seconds = parse_ttl_seconds(
         &snapshot
@@ -753,11 +722,7 @@ pub(crate) async fn auth_password_change(
         .as_ref()
         .map(|_| snapshot.runtime.agent_token_issuance_environment());
     let principal_for_change = principal_id.clone();
-    if let Err(response) =
-        auth_write_audit_preflight(response_context, &cookie_identity.identity).await
-    {
-        return *response;
-    }
+    auth_write_audit_preflight(response_context, &cookie_identity.identity);
     let work = match store.try_admit_local_password_request() {
         Ok(work) => work,
         Err(_) => {
@@ -767,8 +732,7 @@ pub(crate) async fn auth_password_change(
                 StatusCode::TOO_MANY_REQUESTS,
                 ReasonCode::ConcurrencyLimited,
                 "local password capacity is exhausted",
-            )
-            .await;
+            );
         }
     };
     let changed = match snapshot
@@ -813,8 +777,7 @@ pub(crate) async fn auth_password_change(
                 StatusCode::from_u16(reason.http_status()).unwrap_or(StatusCode::BAD_REQUEST),
                 reason,
                 &message,
-            )
-            .await;
+            );
         }
     };
     let Some(issued) = changed.replacement_session else {
@@ -831,8 +794,7 @@ pub(crate) async fn auth_password_change(
             Some(principal_id),
             &cookie_identity.identity,
             result,
-        )
-        .await;
+        );
     };
     let verified = changed.verified;
     let identity = cookie_identity_from_session(
@@ -868,17 +830,13 @@ pub(crate) async fn auth_password_change(
         Some(identity.principal.clone()),
         &identity,
         result,
-    )
-    .await;
-    attach_session_cookie_or_revoke(
+    );
+    set_session_cookie(
         &snapshot,
-        &issued.record.token_id,
         &issued.token,
         session_ttl_seconds,
-        &identity.principal,
-        &mut response,
-    )
-    .await;
+        response.headers_mut(),
+    );
     response
 }
 
@@ -903,12 +861,12 @@ pub(crate) async fn auth_logout(
         operation,
         source: &source,
     };
-    let _source_permit = match acquire_auth_global_guard(&state, response_context).await {
+    let _source_permit = match acquire_auth_global_guard(&state, response_context) {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
     if !snapshot.runtime.config().browser_auth.enabled {
-        if let Err(response) = check_auth_source_guard(&state, response_context).await {
+        if let Err(response) = check_auth_source_guard(&state, response_context) {
             return *response;
         }
         return auth_error_response(
@@ -917,8 +875,7 @@ pub(crate) async fn auth_logout(
             StatusCode::NOT_FOUND,
             ReasonCode::ManagementDenied,
             "browser authentication is disabled",
-        )
-        .await;
+        );
     }
     let cookie_identity =
         match resolve_browser_cookie_identity_detailed_blocking(snapshot.clone(), headers.clone())
@@ -926,7 +883,7 @@ pub(crate) async fn auth_logout(
         {
             Ok(Some(cookie_identity)) => cookie_identity,
             Err(BrowserCookieResolutionError::Store(reason)) => {
-                if let Err(response) = check_auth_source_guard(&state, response_context).await {
+                if let Err(response) = check_auth_source_guard(&state, response_context) {
                     return *response;
                 }
                 return auth_error_response(
@@ -936,11 +893,10 @@ pub(crate) async fn auth_logout(
                         .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
                     reason,
                     "browser session could not be revoked",
-                )
-                .await;
+                );
             }
             Ok(None) | Err(_) => {
-                if let Err(response) = check_auth_source_guard(&state, response_context).await {
+                if let Err(response) = check_auth_source_guard(&state, response_context) {
                     return *response;
                 }
                 let envelope = auth_success_envelope(
@@ -952,8 +908,7 @@ pub(crate) async fn auth_logout(
                 );
                 let identity = IdentityContext::anonymous();
                 let mut response =
-                    auth_audited_response(&snapshot, StatusCode::OK, envelope, &identity, &source)
-                        .await;
+                    auth_audited_response(&snapshot, StatusCode::OK, envelope, &identity, &source);
                 clear_session_cookie(&snapshot, response.headers_mut());
                 return response;
             }
@@ -965,14 +920,9 @@ pub(crate) async fn auth_logout(
             StatusCode::FORBIDDEN,
             ReasonCode::CsrfInvalid,
             "CSRF token is invalid",
-        )
-        .await;
+        );
     }
-    if let Err(response) =
-        auth_write_audit_preflight(response_context, &cookie_identity.identity).await
-    {
-        return *response;
-    }
+    auth_write_audit_preflight(response_context, &cookie_identity.identity);
     let token_id = cookie_identity.token_id.clone();
     let actor = cookie_identity.identity.principal.clone();
     if let Err(error) = snapshot
@@ -986,30 +936,28 @@ pub(crate) async fn auth_logout(
                 .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
             error.reason_code(),
             "browser session could not be revoked",
-        )
-        .await;
+        );
     }
     let mut response = auth_committed_success_response(
         response_context,
         Some(cookie_identity.identity.principal.clone()),
         &cookie_identity.identity,
         json!({"authenticated": false}),
-    )
-    .await;
+    );
     clear_session_cookie(&snapshot, response.headers_mut());
     response
 }
 
-async fn acquire_auth_source_guard(
+fn acquire_auth_source_guard(
     state: &AppState,
     context: AuthResponseContext<'_>,
 ) -> Result<IngressPermit, Box<Response>> {
-    let global_permit = acquire_auth_global_guard(state, context).await?;
-    check_auth_source_guard(state, context).await?;
+    let global_permit = acquire_auth_global_guard(state, context)?;
+    check_auth_source_guard(state, context)?;
     Ok(global_permit)
 }
 
-async fn acquire_auth_global_guard(
+fn acquire_auth_global_guard(
     state: &AppState,
     context: AuthResponseContext<'_>,
 ) -> Result<IngressPermit, Box<Response>> {
@@ -1019,11 +967,11 @@ async fn acquire_auth_global_guard(
         .try_global_concurrency(context.snapshot.runtime.limits().max_concurrent_requests)
     {
         Ok(permit) => Ok(permit),
-        Err(error) => Err(Box::new(auth_limit_response(context, None, error).await)),
+        Err(error) => Err(Box::new(auth_limit_response(context, None, error))),
     }
 }
 
-async fn check_auth_source_guard(
+fn check_auth_source_guard(
     state: &AppState,
     context: AuthResponseContext<'_>,
 ) -> Result<(), Box<Response>> {
@@ -1036,7 +984,7 @@ async fn check_auth_source_guard(
             .limits()
             .auth_requests_per_source_per_minute,
     ) {
-        return Err(Box::new(auth_limit_response(context, None, error).await));
+        return Err(Box::new(auth_limit_response(context, None, error)));
     }
     Ok(())
 }
@@ -1046,7 +994,7 @@ async fn check_auth_source_guard(
 /// spend it. Before authentication the principal is only claimed, so login
 /// also keys its in-flight slot by `(principal, source)` rather than holding
 /// the principal's own concurrency.
-async fn acquire_auth_principal_guard(
+fn acquire_auth_principal_guard(
     state: &AppState,
     context: AuthResponseContext<'_>,
     principal: &str,
@@ -1059,7 +1007,7 @@ async fn acquire_auth_principal_guard(
         principal_source.as_str()
     };
     let principal_permit =
-        acquire_auth_principal_concurrency(state, context, principal, concurrency_key).await?;
+        acquire_auth_principal_concurrency(state, context, principal, concurrency_key)?;
     if let Err(error) = state.reloadable.shared_ingress.check_auth_principal_rate(
         &principal_source,
         context
@@ -1068,16 +1016,18 @@ async fn acquire_auth_principal_guard(
             .limits()
             .auth_requests_per_principal_per_minute,
     ) {
-        return Err(Box::new(
-            auth_limit_response(context, Some(principal.to_string()), error).await,
-        ));
+        return Err(Box::new(auth_limit_response(
+            context,
+            Some(principal.to_string()),
+            error,
+        )));
     }
     Ok(principal_permit)
 }
 
 /// Takes one of `principal`'s concurrent request slots under `key`, without
 /// charging any authentication rate budget.
-async fn acquire_auth_principal_concurrency(
+fn acquire_auth_principal_concurrency(
     state: &AppState,
     context: AuthResponseContext<'_>,
     principal: &str,
@@ -1092,13 +1042,15 @@ async fn acquire_auth_principal_concurrency(
             .max_concurrent_requests_per_principal,
     ) {
         Ok(permit) => Ok(permit),
-        Err(error) => Err(Box::new(
-            auth_limit_response(context, Some(principal.to_string()), error).await,
-        )),
+        Err(error) => Err(Box::new(auth_limit_response(
+            context,
+            Some(principal.to_string()),
+            error,
+        ))),
     }
 }
 
-async fn auth_limit_response(
+fn auth_limit_response(
     context: AuthResponseContext<'_>,
     principal: Option<String>,
     error: IngressLimitError,
@@ -1125,7 +1077,6 @@ async fn auth_limit_response(
         error.reason_code(),
         &provider_error.message,
     )
-    .await
 }
 
 /// Composite `(principal, source)` limiter key. Principals used here are
@@ -1459,7 +1410,7 @@ async fn session_result_with_policy(
     )
 }
 
-async fn session_policy_error_response(
+fn session_policy_error_response(
     context: AuthResponseContext<'_>,
     error: ManagedStoreError,
 ) -> Response {
@@ -1471,7 +1422,6 @@ async fn session_policy_error_response(
         reason,
         "session access policy is unavailable",
     )
-    .await
 }
 
 async fn session_management_access(
@@ -1738,25 +1688,6 @@ fn browser_session_cookie(
     Ok(token)
 }
 
-async fn attach_session_cookie_or_revoke(
-    snapshot: &RuntimeSnapshot,
-    token_id: &str,
-    token: &str,
-    ttl_seconds: u64,
-    actor: &str,
-    response: &mut Response,
-) {
-    if response.status() == StatusCode::OK {
-        set_session_cookie(snapshot, token, ttl_seconds, response.headers_mut());
-        return;
-    }
-    let token_id = token_id.to_string();
-    let actor = actor.to_string();
-    let _ = snapshot
-        .managed_store_call(move |store| store.revoke_browser_session(&token_id, &actor))
-        .await;
-}
-
 pub(crate) fn set_session_cookie(
     snapshot: &RuntimeSnapshot,
     token: &str,
@@ -1824,9 +1755,9 @@ fn auth_success_envelope(
 
 /// A successful auth response. Like management successes, an operation
 /// classified as an unaudited read (`auth.session` for a signed-in session)
-/// is answered without touching the audit writer; logins and password
-/// changes append their record first and fail closed.
-async fn auth_success_response(
+/// is answered without submitting a record. Logins and password changes
+/// submit redacted records independently of delivery.
+fn auth_success_response(
     context: AuthResponseContext<'_>,
     principal: Option<String>,
     identity: &IdentityContext,
@@ -1839,10 +1770,9 @@ async fn auth_success_response(
         result,
         AuthAuditDetail::default(),
     )
-    .await
 }
 
-async fn auth_success_response_with(
+fn auth_success_response_with(
     context: AuthResponseContext<'_>,
     principal: Option<String>,
     identity: &IdentityContext,
@@ -1867,10 +1797,9 @@ async fn auth_success_response_with(
         context.source,
         detail,
     )
-    .await
 }
 
-async fn auth_error_response(
+fn auth_error_response(
     context: AuthResponseContext<'_>,
     principal: Option<String>,
     status: StatusCode,
@@ -1885,14 +1814,13 @@ async fn auth_error_response(
         message,
         AuthAuditDetail::default(),
     )
-    .await
 }
 
 /// A failed `auth.local.login` names the submitted principal ID only when it
 /// passes the principal key check. Any other value is neither recorded in
 /// audit nor echoed: the record uses `anonymous` and sets
 /// `providerAudit.auth.claimedPrincipalInvalid`.
-async fn local_login_failure_response(
+fn local_login_failure_response(
     context: AuthResponseContext<'_>,
     claimed_principal: String,
     status: StatusCode,
@@ -1910,7 +1838,7 @@ async fn local_login_failure_response(
             },
         )
     };
-    auth_error_response_with(context, principal, status, reason_code, message, detail).await
+    auth_error_response_with(context, principal, status, reason_code, message, detail)
 }
 
 /// Extra `providerAudit.auth` fields for one authentication record.
@@ -1922,7 +1850,7 @@ struct AuthAuditDetail {
     derived_account_username: Option<Value>,
 }
 
-async fn auth_error_response_with(
+fn auth_error_response_with(
     context: AuthResponseContext<'_>,
     principal: Option<String>,
     status: StatusCode,
@@ -1964,10 +1892,9 @@ async fn auth_error_response_with(
         context.source,
         detail,
     )
-    .await
 }
 
-async fn auth_audited_response(
+fn auth_audited_response(
     snapshot: &RuntimeSnapshot,
     status: StatusCode,
     envelope: AuthEnvelope,
@@ -1982,10 +1909,9 @@ async fn auth_audited_response(
         source,
         AuthAuditDetail::default(),
     )
-    .await
 }
 
-async fn auth_audited_response_with(
+fn auth_audited_response_with(
     snapshot: &RuntimeSnapshot,
     status: StatusCode,
     envelope: AuthEnvelope,
@@ -1993,45 +1919,17 @@ async fn auth_audited_response_with(
     source: &SourceContext,
     detail: AuthAuditDetail,
 ) -> Response {
-    let envelope = match append_auth_audit(snapshot, &envelope, identity, source, detail).await {
-        Ok(()) => envelope,
-        Err(error) => {
-            tracing::error!(
-                event = "auth_audit_append_failed",
-                error = %error,
-                brokerRequestId = envelope.broker_request_id,
-                agentRequestId = envelope.request_id,
-            );
-            AuthEnvelope {
-                ok: false,
-                decision: Decision::Deny,
-                reason_code: Some(ReasonCode::AuditUnavailable),
-                request_id: envelope.request_id,
-                broker_request_id: envelope.broker_request_id,
-                operation: envelope.operation,
-                principal: envelope.principal,
-                result: None,
-                error: Some(ErrorBody {
-                    message: "audit sink is unavailable".to_string(),
-                }),
-            }
-        }
-    };
-    let status = if envelope.reason_code == Some(ReasonCode::AuditUnavailable) {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        status
-    };
+    submit_auth_audit(snapshot, &envelope, identity, source, detail);
     auth_response(status, envelope)
 }
 
-async fn append_auth_audit(
+fn submit_auth_audit(
     snapshot: &RuntimeSnapshot,
     envelope: &AuthEnvelope,
     identity: &IdentityContext,
     source: &SourceContext,
     detail: AuthAuditDetail,
-) -> Result<(), RuntimeError> {
+) {
     let mut auth_audit = json!({
         "operation": &envelope.operation,
         "reasonCode": envelope.reason_code,
@@ -2074,15 +1972,12 @@ async fn append_auth_audit(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "auth": auth_audit })),
     };
-    snapshot.runtime.append_audit_record(&record).await
+    snapshot.runtime.submit_audit_record(&record);
 }
 
 /// Record intent before a durable authentication change. No passwords or
 /// response/session material are included in either audit phase.
-async fn auth_write_audit_preflight(
-    context: AuthResponseContext<'_>,
-    identity: &IdentityContext,
-) -> Result<(), Box<Response>> {
+fn auth_write_audit_preflight(context: AuthResponseContext<'_>, identity: &IdentityContext) {
     let envelope = auth_success_envelope(
         context.request_id,
         context.broker_request_id,
@@ -2090,28 +1985,19 @@ async fn auth_write_audit_preflight(
         Some(identity.principal.clone()),
         Value::Null,
     );
-    let response = auth_audited_response_with(
+    submit_auth_audit(
         context.snapshot,
-        StatusCode::OK,
-        envelope,
+        &envelope,
         identity,
         context.source,
         AuthAuditDetail {
             phase: Some("preflight"),
             ..AuthAuditDetail::default()
         },
-    )
-    .await;
-    if response.status() == StatusCode::OK {
-        Ok(())
-    } else {
-        Err(Box::new(response))
-    }
+    );
 }
 
-/// A preflight was persisted and the store committed. A failed completion
-/// append cannot turn a completed password change or logout into a retryable error.
-async fn auth_committed_success_response(
+fn auth_committed_success_response(
     context: AuthResponseContext<'_>,
     principal: Option<String>,
     identity: &IdentityContext,
@@ -2124,7 +2010,7 @@ async fn auth_committed_success_response(
         principal,
         result,
     );
-    if append_auth_audit(
+    submit_auth_audit(
         context.snapshot,
         &envelope,
         identity,
@@ -2133,19 +2019,7 @@ async fn auth_committed_success_response(
             phase: Some("success"),
             ..AuthAuditDetail::default()
         },
-    )
-    .await
-    .is_err()
-    {
-        tracing::error!(
-            event = "auth_committed_write_audit_append_failed",
-            operation = context.operation,
-            agentRequestId = context.request_id,
-            brokerRequestId = context.broker_request_id,
-            reasonCode = ReasonCode::AuditUnavailable.as_str(),
-            "committed authentication change succeeded; completion audit is unavailable",
-        );
-    }
+    );
     auth_response(StatusCode::OK, envelope)
 }
 

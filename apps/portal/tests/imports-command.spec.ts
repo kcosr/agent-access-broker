@@ -344,6 +344,10 @@ test("administrator imports the reference command, grants it, and agents invoke 
     await expect(table.getByRole("row", { name: /issue\.view/ })).toContainText("Broker · Project");
     await expect(table.getByRole("row", { name: /issue\.close/ })).toContainText("Command · Projects");
     await page.screenshot({ path: testInfo.outputPath("command-actions.png") });
+    await expect.poll(async () => {
+      const records = await browserManagementRequest<{ items: { brokerRequestId: string }[] }>(page, "/v1/admin/audit/events?service=ticketing");
+      return records.items.map(record => record.brokerRequestId);
+    }).toEqual(expect.arrayContaining([...deniedRequests, ...spawnedRequests]));
     await page.goto(`${baseUrl}/ui/admin/audit`);
     await expect(page.getByRole("main")).toContainText("issue.create");
     await page.screenshot({ path: testInfo.outputPath("command-audit.png") });

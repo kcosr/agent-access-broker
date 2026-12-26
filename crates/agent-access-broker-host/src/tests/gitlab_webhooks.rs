@@ -418,7 +418,7 @@ async fn webhook_direct_http_invoke_preserves_safe_mutation_envelopes_without_se
     );
     assert!(!update.to_string().contains(WEBHOOK_SECRET_SENTINEL));
 
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&audit_path);
     assert!(!audit.contains(WEBHOOK_SECRET_SENTINEL));
     assert!(audit.contains("\"action\":\"webhook.create\""));
     assert!(audit.contains("\"action\":\"webhook.update\""));
@@ -791,7 +791,7 @@ async fn webhook_destination_reload_denies_introduction_but_preserves_existing_m
         "gitlab",
         "webhook.create",
     );
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&audit_path);
     assert!(!audit.contains("reload-secret"));
     assert!(!audit.contains("https://hooks.example.com/gitlab/events"));
 

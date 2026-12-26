@@ -450,7 +450,7 @@ async fn imports_mcp_credentials_policy_context_and_audit_use_real_host_boundary
         let denied = records.iter().find(|r| r["agentRequestId"] == id).unwrap();
         assert_ne!(denied["decision"], "allow");
     }
-    let audit = std::fs::read_to_string(&fixture.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&fixture.audit_path);
     for secret in [
         "service-one-secret",
         "service-two-secret",
@@ -610,7 +610,7 @@ async fn imports_mcp_audits_admitted_revisions_on_success_and_provider_error() {
         .find(|r| r["agentRequestId"] == "revision-error")
         .unwrap();
     assert_eq!(error["reasonCode"], "upstream_failed");
-    let audit = std::fs::read_to_string(&fixture.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&fixture.audit_path);
     for private in [
         "service-one-secret",
         "synthetic-sensitive-upstream-body",

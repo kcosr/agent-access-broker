@@ -403,7 +403,7 @@ fn supervisor_failure(context: &GovernedOperationContext) -> BrokerResponse<Valu
     let message = "admission finalization failed; outcome must be reconciled";
     BrokerResponse {
         retry_after_seconds: None,
-        status: agent_access_provider::ReasonCode::AuditUnavailable.http_status(),
+        status: agent_access_provider::ReasonCode::OperationFailed.http_status(),
         envelope: agent_access_core::ResponseEnvelope {
             agent_request_id: context.operation.agent_request_id.clone(),
             broker_request_id: context.operation.broker_request_id.clone(),
@@ -411,7 +411,7 @@ fn supervisor_failure(context: &GovernedOperationContext) -> BrokerResponse<Valu
             service: context.operation.service.clone(),
             action: context.operation.action.clone(),
             resource_scopes: agent_access_provider::ResourceScopes::new(),
-            reason_code: Some(agent_access_provider::ReasonCode::AuditUnavailable.into()),
+            reason_code: Some(agent_access_provider::ReasonCode::OperationFailed.into()),
             reason: Some(message.into()),
             result: Some(serde_json::json!({"executionState":"not_dispatched","retrySafe":false})),
             error: Some(agent_access_core::ErrorBody {

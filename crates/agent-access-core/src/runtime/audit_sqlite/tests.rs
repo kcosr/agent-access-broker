@@ -24,8 +24,6 @@ pub(super) struct SqliteTestControls {
     pub(super) slice_durations: Vec<(&'static str, Duration)>,
     /// The writer connection's `PRAGMA synchronous` after open.
     pub(super) synchronous: Option<i64>,
-    /// The retained failed batch: (records, prepared bytes).
-    pub(super) retained: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,13 +111,6 @@ impl SqliteAuditStorage {
 
     pub(super) fn test_event(&self, event: SqliteTestEvent) {
         self.test.lock().unwrap().events.push(event);
-    }
-
-    pub(super) fn update_test_retained(&self) {
-        self.test.lock().unwrap().retained = self
-            .retained
-            .as_ref()
-            .map(|retained| (retained.rows.len(), retained.bytes));
     }
 
     pub(super) fn inject_slice_failure(&self, slice: MaintenanceSlice) -> rusqlite::Result<()> {
@@ -226,7 +217,6 @@ use super::super::{
     RuntimeError, SourceContext, StampedAuditRecord,
 };
 use crate::{AuditConfig, AuditStoreType, DEFAULT_EXECUTION_CONTEXT, ExecutionContext};
-use agent_access_provider::ReasonCode;
 use rusqlite::OpenFlags;
 use serde_json::{Value, json};
 use std::future::Future;
@@ -354,7 +344,7 @@ where
 
 fn enqueue_required(sink: &AuditSink, record: AuditRecord) -> JoinHandle<Result<(), RuntimeError>> {
     let sink = sink.clone();
-    start_now(async move { sink.append_required(record).await })
+    start_now(async move { sink.append_for_test(record).await })
 }
 
 /// Holds the per-path lock on another thread until the returned sender is
@@ -408,7 +398,7 @@ async fn run_maintenance_cycle(sink: &AuditSink, path: &Path) {
         .filter(|event| **event == SqliteTestEvent::Slice("checkpoint"))
         .count();
     controls(path).lock().unwrap().force_maintenance = true;
-    sink.append_required(record_with("maintenance-trigger", 0))
+    sink.append_for_test(record_with("maintenance-trigger", 0))
         .await
         .unwrap();
     wait_for_cycle_end(sink, path, before).await;
@@ -469,7 +459,7 @@ fn mode(path: &Path) -> u32 {
 async fn startup_creates_an_owner_only_database_and_migrates_it_from_empty() {
     let path = temp_path("created.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
 
     assert_eq!(mode(&path), 0o600);
     for sidecar in sqlite_support::sqlite_sidecar_paths(&path) {
@@ -540,7 +530,7 @@ async fn unknown_or_mismatched_migrations_fail_startup_without_touching_data() {
     let path = temp_path("unknown-migration.audit.sqlite");
     let config = sqlite_config(&path);
     let audit = sink(&config);
-    audit.append_required(test_audit_record()).await.unwrap();
+    audit.append_for_test(test_audit_record()).await.unwrap();
     shutdown(&audit).await;
     drop(audit);
     let conn = reader(&path);
@@ -691,7 +681,7 @@ async fn database_id_is_created_once_and_preserved_across_restarts_and_reloads()
         Uuid::parse_str(&database_id).unwrap().to_string(),
         database_id
     );
-    first.append_required(test_audit_record()).await.unwrap();
+    first.append_for_test(test_audit_record()).await.unwrap();
     shutdown(&first).await;
 
     for mode in [AuditOpenMode::Startup, AuditOpenMode::Reload] {
@@ -793,7 +783,7 @@ async fn batch_acknowledges_each_record_only_after_its_commit() {
 async fn a_failed_commit_fails_every_record_in_its_batch() {
     let path = temp_path("failed-batch.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("before", 0))
+    sink.append_for_test(record_with("before", 0))
         .await
         .unwrap();
     take_events(&path);
@@ -801,10 +791,7 @@ async fn a_failed_commit_fails_every_record_in_its_batch() {
     let (release, probe) = park_writer(&sink);
     let first = enqueue_required(&sink, record_with("batch-1", 0));
     let second = enqueue_required(&sink, record_with("batch-2", 0));
-    sink.reserve_terminal()
-        .await
-        .unwrap()
-        .send(record_with("batch-terminal", 0));
+    sink.terminal().send(record_with("batch-terminal", 0));
     controls(&path).lock().unwrap().fail_commits = true;
     drop(release);
     probe.await.unwrap().unwrap();
@@ -819,18 +806,14 @@ async fn a_failed_commit_fails_every_record_in_its_batch() {
     ));
     let _ = sink.check_writable().await;
     assert!(
-        events(&path).contains(&SqliteTestEvent::FailedCommit {
-            records: 3,
-            bytes: controls(&path).lock().unwrap().retained.unwrap().1,
-        }),
-        "{:?}",
         events(&path)
+            .iter()
+            .any(|e| matches!(e,SqliteTestEvent::FailedCommit{records:3,bytes} if *bytes>0))
     );
     assert_eq!(
         recorded(&sink),
         set(&[AuditFailureClass::Append, AuditFailureClass::TerminalWrite])
     );
-    assert_eq!(controls(&path).lock().unwrap().retained.unwrap().0, 3);
     let records = stored(&path);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["brokerRequestId"], "before");
@@ -842,7 +825,7 @@ async fn a_failed_commit_fails_every_record_in_its_batch() {
 async fn a_healthy_probe_writes_nothing() {
     let path = temp_path("healthy-probe.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
     // The first append also starts the first maintenance cycle.
     wait_for_cycle_end(&sink, &path, 0).await;
     let conn = reader(&path);
@@ -881,7 +864,7 @@ async fn a_healthy_probe_writes_nothing() {
 async fn a_probe_that_finds_loose_permissions_records_probe() {
     let path = temp_path("loose-probe.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(sink.check_writable().await.is_err());
     assert_eq!(recorded(&sink), set(&[AuditFailureClass::Probe]));
@@ -936,7 +919,7 @@ async fn startup_open_keeps_the_sqlite_locks_of_the_writer() {
     let created = sink(&config);
     lock_probe::assert_sqlite_locks_held(&path, "creating and migrating the database");
     created
-        .append_required(record_with("created", 0))
+        .append_for_test(record_with("created", 0))
         .await
         .unwrap();
     shutdown(&created).await;
@@ -946,7 +929,7 @@ async fn startup_open_keeps_the_sqlite_locks_of_the_writer() {
     let restarted = sink(&config);
     lock_probe::assert_sqlite_locks_held(&path, "reopening the database at startup");
     restarted
-        .append_required(record_with("restarted", 0))
+        .append_for_test(record_with("restarted", 0))
         .await
         .unwrap();
     assert_eq!(timeline(&restarted, "restarted").await, ["restarted"]);
@@ -961,7 +944,7 @@ async fn reload_admission_keeps_the_sqlite_locks_of_the_live_generation() {
     let config = sqlite_config(&path);
     let first = sink(&config);
     first
-        .append_required(record_with("first", 0))
+        .append_for_test(record_with("first", 0))
         .await
         .unwrap();
     // The first generation's writer and a pooled reader are open.
@@ -972,11 +955,11 @@ async fn reload_admission_keeps_the_sqlite_locks_of_the_live_generation() {
     lock_probe::assert_sqlite_locks_held(&path, "reload admission of a second generation");
 
     first
-        .append_required(record_with("first-after-reload", 0))
+        .append_for_test(record_with("first-after-reload", 0))
         .await
         .unwrap();
     second
-        .append_required(record_with("second", 0))
+        .append_for_test(record_with("second", 0))
         .await
         .unwrap();
     for sink in [&first, &second] {
@@ -996,7 +979,7 @@ async fn reload_admission_keeps_the_sqlite_locks_of_the_live_generation() {
 async fn recovery_repairs_loose_modes_without_releasing_the_sqlite_locks() {
     let path = temp_path("repair-locks.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("before-repair", 0))
+    sink.append_for_test(record_with("before-repair", 0))
         .await
         .unwrap();
     assert_eq!(timeline(&sink, "before-repair").await, ["before-repair"]);
@@ -1019,7 +1002,7 @@ async fn recovery_repairs_loose_modes_without_releasing_the_sqlite_locks() {
             &format!("recovery repairing {}", loose.display()),
         );
     }
-    sink.append_required(record_with("after-repair", 0))
+    sink.append_for_test(record_with("after-repair", 0))
         .await
         .unwrap();
     assert_eq!(timeline(&sink, "after-repair").await, ["after-repair"]);
@@ -1035,7 +1018,7 @@ async fn an_online_backup_by_another_process_leaves_the_live_database_intact() {
     let sink = sink(&sqlite_config(&path));
     let mut appended = 0_i64;
     for _ in 0..20 {
-        sink.append_required(record_with(&format!("record-{appended}"), 512))
+        sink.append_for_test(record_with(&format!("record-{appended}"), 512))
             .await
             .unwrap();
         appended += 1;
@@ -1051,7 +1034,7 @@ async fn an_online_backup_by_another_process_leaves_the_live_database_intact() {
             Instant::now() < deadline,
             "the online backups did not finish"
         );
-        sink.append_required(record_with(&format!("record-{appended}"), 512))
+        sink.append_for_test(record_with(&format!("record-{appended}"), 512))
             .await
             .unwrap();
         appended += 1;
@@ -1065,7 +1048,7 @@ async fn an_online_backup_by_another_process_leaves_the_live_database_intact() {
 
     // Appends and queries still succeed, the live database is intact, and a
     // backup taken now by another process has every acknowledged record.
-    sink.append_required(record_with("after-backup", 0))
+    sink.append_for_test(record_with("after-backup", 0))
         .await
         .unwrap();
     appended += 1;
@@ -1118,17 +1101,17 @@ async fn derived_columns_follow_the_record() {
         token_id: Some("tok_1".to_string()),
         token_scopes: None,
     });
-    sink.append_required(record.clone()).await.unwrap();
+    sink.append_for_test(record.clone()).await.unwrap();
     let mut management = record.clone();
     management.service = "broker".to_string();
     management.provider_audit = Some(json!({"gatewayPhase": "failed", "streamPhase": "started"}));
     management.timestamp = "not a timestamp".to_string();
-    sink.append_required(management).await.unwrap();
+    sink.append_for_test(management).await.unwrap();
     let mut invoke = test_audit_record();
     invoke.provider_audit = Some(json!({"gateway": {"phase": "completed"}}));
     invoke.upstream_status = Some(201);
     invoke.upstream_duration_ms = Some(17);
-    sink.append_required(invoke).await.unwrap();
+    sink.append_for_test(invoke).await.unwrap();
 
     let conn = reader(&path);
     let rows = conn
@@ -1193,7 +1176,7 @@ async fn audit_verify_reports_a_healthy_database_and_fts_corruption() {
     let path = temp_path("verify.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
     for index in 0..20 {
-        sink.append_required(record_with(&format!("verify-{index}"), 64))
+        sink.append_for_test(record_with(&format!("verify-{index}"), 64))
             .await
             .unwrap();
     }
@@ -1301,16 +1284,6 @@ fn commits(path: &Path) -> Vec<usize> {
         .collect()
 }
 
-fn prepared_bytes(record: &AuditRecord) -> usize {
-    prepared_bytes_on(record, TEST_NODE_ID)
-}
-
-fn prepared_bytes_on(record: &AuditRecord, node_id: &str) -> usize {
-    PreparedRow::prepare(&StampedAuditRecord::new(record.clone(), node_id))
-        .unwrap()
-        .prepared_bytes()
-}
-
 async fn wait_for_health(sink: &AuditSink, expected: AuditFailureSet) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while recorded(sink) != expected {
@@ -1334,7 +1307,7 @@ async fn append_many(sink: &AuditSink, records: impl IntoIterator<Item = AuditRe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_database_fails_closed_and_recovers_without_a_restart() {
+async fn full_audit_storage_preserves_results_and_recovers_without_requests() {
     let path = temp_path("full.audit.sqlite");
     let mut config = base_fake_config();
     config.audit = Some(sqlite_config(&path));
@@ -1376,39 +1349,25 @@ async fn a_full_database_fails_closed_and_recovers_without_a_restart() {
             .unwrap();
     }
     let full_record = record_with("full-record", (free as usize + 4) * page_size);
-    let error = runtime.append_audit_record(&full_record).await.unwrap_err();
+    let error = runtime
+        .audit
+        .append_for_test(full_record)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("full"), "{error}");
     assert_eq!(recorded(&runtime.audit), set(&[AuditFailureClass::Append]));
 
-    // Recovery attempts fail and readiness stays failing.
-    tokio::time::sleep(RECOVERY_INTERVAL).await;
-    assert!(runtime.local_state_readiness().await.is_err());
-    let full_bytes = prepared_bytes_on(&full_record, runtime.node_id());
-    assert_eq!(recoveries(&path), vec![(1, full_bytes, false)]);
-    assert_eq!(recorded(&runtime.audit), set(&[AuditFailureClass::Append]));
-
-    // Supervised invocations are not dispatched.
-    let denied = invoke("full-denied").await;
-    assert_eq!(
-        denied.envelope.reason_code,
-        Some(ReasonCode::AuditUnavailable.into())
-    );
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-
-    // Once the limit is raised, the next probe recovers without a restart.
-    controls(&path).lock().unwrap().max_page_count = Some(1 << 30);
-    tokio::time::sleep(RECOVERY_INTERVAL).await;
     runtime.local_state_readiness().await.unwrap();
-    assert_eq!(recorded(&runtime.audit), AuditFailureSet::EMPTY);
-    assert_eq!(recoveries(&path).last(), Some(&(1, full_bytes, true)));
-    assert_eq!(invoke("full-recovered").await.status, 200);
+    assert_eq!(invoke("full-allowed").await.status, 200);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
-    runtime
-        .append_audit_record(&test_audit_record())
-        .await
-        .unwrap();
+    runtime.flush_audit_for_tests().await;
+    controls(&path).lock().unwrap().max_page_count = Some(1 << 30);
+    wait_for_health(&runtime.audit, AuditFailureSet::EMPTY).await;
+    assert_eq!(invoke("full-recovered").await.status, 200);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    runtime.flush_audit_for_tests().await;
 
-    // The failed record was never committed, and the padding is empty.
+    // No replay of failed events by the health probe.
     let records = stored(&path);
     assert!(
         !records
@@ -1424,15 +1383,15 @@ async fn a_full_database_fails_closed_and_recovers_without_a_restart() {
 }
 
 #[tokio::test]
-async fn a_persistent_commit_failure_fails_closed_until_a_recovery_commit_succeeds() {
+async fn persistent_commit_failure_remains_visible_until_a_recovery_commit_succeeds() {
     let path = temp_path("commit-failure.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, &path, 0).await;
 
     controls(&path).lock().unwrap().fail_commits = true;
     assert!(
-        sink.append_required(record_with("failed", 0))
+        sink.append_for_test(record_with("failed", 0))
             .await
             .is_err()
     );
@@ -1448,7 +1407,7 @@ async fn a_persistent_commit_failure_fails_closed_until_a_recovery_commit_succee
     // Within the recovery interval a successful ordinary commit clears
     // nothing by itself.
     controls(&path).lock().unwrap().fail_commits = false;
-    sink.append_required(record_with("ordinary", 0))
+    sink.append_for_test(record_with("ordinary", 0))
         .await
         .unwrap();
     assert_eq!(recorded(&sink), set(&[AuditFailureClass::Append]));
@@ -1457,7 +1416,7 @@ async fn a_persistent_commit_failure_fails_closed_until_a_recovery_commit_succee
 
     // After it, the next ordinary commit triggers a recovery attempt.
     tokio::time::sleep(RECOVERY_INTERVAL).await;
-    sink.append_required(record_with("recovering", 0))
+    sink.append_for_test(record_with("recovering", 0))
         .await
         .unwrap();
     assert_eq!(recorded(&sink), AuditFailureSet::EMPTY);
@@ -1476,11 +1435,11 @@ async fn a_persistent_commit_failure_fails_closed_until_a_recovery_commit_succee
 async fn recovery_is_attempted_at_most_once_per_second() {
     let path = temp_path("recovery-rate.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, &path, 0).await;
     controls(&path).lock().unwrap().fail_commits = true;
     assert!(
-        sink.append_required(record_with("failed", 0))
+        sink.append_for_test(record_with("failed", 0))
             .await
             .is_err()
     );
@@ -1503,7 +1462,7 @@ async fn recovery_is_attempted_at_most_once_per_second() {
 async fn failure_classes_are_cleared_only_by_their_own_evidence() {
     let path = temp_path("classes.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, &path, 0).await;
 
     {
@@ -1514,7 +1473,7 @@ async fn failure_classes_are_cleared_only_by_their_own_evidence() {
         controls.force_maintenance = true;
     }
     assert!(
-        sink.append_required(record_with("failed", 0))
+        sink.append_for_test(record_with("failed", 0))
             .await
             .is_err()
     );
@@ -1542,30 +1501,21 @@ async fn failure_classes_are_cleared_only_by_their_own_evidence() {
 async fn terminal_write_failures_recover_the_same_way() {
     let path = temp_path("terminal-recovery.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, &path, 0).await;
 
     controls(&path).lock().unwrap().fail_commits = true;
     let terminal = record_with("terminal", 256);
-    sink.reserve_terminal()
-        .await
-        .unwrap()
-        .send(terminal.clone());
+    sink.terminal().send(terminal.clone());
     wait_for_health(&sink, set(&[AuditFailureClass::TerminalWrite])).await;
-    assert_eq!(
-        controls(&path).lock().unwrap().retained,
-        Some((1, prepared_bytes(&terminal)))
-    );
-
     controls(&path).lock().unwrap().fail_commits = false;
     tokio::time::sleep(RECOVERY_INTERVAL).await;
     sink.check_writable().await.unwrap();
     assert_eq!(recorded(&sink), AuditFailureSet::EMPTY);
     assert_eq!(
         recoveries(&path),
-        vec![(1, prepared_bytes(&terminal), true)]
+        vec![(1, row::SYNTHETIC_RECORD_BYTES, true)]
     );
-    assert_eq!(controls(&path).lock().unwrap().retained, None);
     shutdown(&sink).await;
 }
 
@@ -1580,7 +1530,7 @@ async fn queued_257_records_commit_as_two_batches() {
         queue_capacity: 1024,
         ..sqlite_config(&path)
     });
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, &path, 0).await;
     take_events(&path);
 
@@ -1605,7 +1555,7 @@ async fn queued_257_records_commit_as_two_batches() {
 async fn queued_records_over_16_mib_split_at_the_limit() {
     let path = temp_path("16mib-split.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, &path, 0).await;
     take_events(&path);
 
@@ -1648,7 +1598,7 @@ async fn a_record_at_the_size_limit_commits_on_its_own() {
     let path = temp_path("16mib-record.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
     let record = record_with_prepared_bytes("at-limit", MAX_PREPARED_BYTES);
-    sink.append_required(record).await.unwrap();
+    sink.append_for_test(record).await.unwrap();
     assert!(events(&path).contains(&SqliteTestEvent::Commit {
         records: 1,
         bytes: MAX_PREPARED_BYTES,
@@ -1662,7 +1612,7 @@ async fn an_oversized_record_fails_only_its_own_append() {
     let (captured, _guard) = capture_events();
     let path = temp_path("oversized.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, &path, 0).await;
     take_events(&path);
     captured.take();
@@ -1683,7 +1633,6 @@ async fn an_oversized_record_fails_only_its_own_append() {
     after.await.unwrap().unwrap();
     assert_eq!(commits(&path), vec![2]);
     assert_eq!(recorded(&sink), AuditFailureSet::EMPTY);
-    assert_eq!(controls(&path).lock().unwrap().retained, None);
     let logs = logged(&captured, "audit_record_too_large");
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0]["brokerRequestId"], "oversized");
@@ -1699,10 +1648,10 @@ async fn an_oversized_record_fails_only_its_own_append() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_replays_the_largest_failed_batch_until_it_fits() {
+async fn recovery_after_large_failures_uses_only_a_small_synthetic_record() {
     let path = temp_path("largest-batch.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, &path, 0).await;
     controls(&path).lock().unwrap().fail_commits = true;
 
@@ -1722,33 +1671,25 @@ async fn recovery_replays_the_largest_failed_batch_until_it_fits() {
     for append in large {
         assert!(append.await.unwrap().is_err());
     }
-    let retained = controls(&path).lock().unwrap().retained;
-    assert_eq!(retained, Some((2, 2 * half)));
-    assert!(sink.append_required(record_with("small", 0)).await.is_err());
-    // Memory stays bounded at one batch: the smaller batch did not replace it.
-    assert_eq!(controls(&path).lock().unwrap().retained, retained);
-
-    // Commits work again, and a small transaction fits, but the full batch
-    // does not: recovery keeps failing.
+    assert!(sink.append_for_test(record_with("small", 0)).await.is_err());
     controls(&path).lock().unwrap().fail_commits = false;
     let pages = count(&reader(&path), "PRAGMA page_count");
     controls(&path).lock().unwrap().max_page_count = Some(pages as u64 + 512);
-    tokio::time::sleep(RECOVERY_INTERVAL).await;
-    assert!(sink.check_writable().await.is_err());
-    assert_eq!(recoveries(&path), vec![(2, 2 * half, false)]);
-    sink.append_required(record_with("fits", 0)).await.unwrap();
-    assert_eq!(recorded(&sink), set(&[AuditFailureClass::Append]));
-
-    controls(&path).lock().unwrap().max_page_count = Some(1 << 30);
-    tokio::time::sleep(RECOVERY_INTERVAL).await;
-    sink.check_writable().await.unwrap();
-    assert_eq!(recoveries(&path).last(), Some(&(2, 2 * half, true)));
-    assert_eq!(controls(&path).lock().unwrap().retained, None);
-    let ids = stored(&path)
-        .into_iter()
-        .map(|record| record["brokerRequestId"].as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(ids, ["warm", "fits"]);
+    wait_for_health(&sink, AuditFailureSet::EMPTY).await;
+    assert_eq!(
+        recoveries(&path).last(),
+        Some(&(1, row::SYNTHETIC_RECORD_BYTES, true))
+    );
+    sink.append_for_test(record_with("fits", 0)).await.unwrap();
+    let records = stored(&path);
+    assert!(records.iter().all(
+        |r| matches!(r["brokerRequestId"].as_str(), Some("warm" | "fits"))
+            || r["action"] == "audit.gap"
+    ));
+    assert_eq!(
+        count(&reader(&path), "SELECT length(padding) FROM audit_probe"),
+        0
+    );
     shutdown(&sink).await;
 }
 
@@ -1767,7 +1708,7 @@ fn retention_config(path: &Path) -> AuditConfig {
 /// A sink whose first maintenance cycle has finished.
 async fn warm_sink(config: &AuditConfig, path: &Path) -> AuditSink {
     let sink = sink(config);
-    sink.append_required(record_with("warm", 0)).await.unwrap();
+    sink.append_for_test(record_with("warm", 0)).await.unwrap();
     wait_for_cycle_end(&sink, path, 0).await;
     sink
 }
@@ -1827,10 +1768,7 @@ async fn chunked_deletes_remove_expired_rows_and_their_full_text_entries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn appends_during_a_maintenance_cycle_are_acknowledged_between_slices() {
     let path = temp_path("mid-cycle.audit.sqlite");
-    let config = AuditConfig {
-        enqueue_timeout_ms: 1_000,
-        ..retention_config(&path)
-    };
+    let config = retention_config(&path);
     let sink = warm_sink(&config, &path).await;
     append_many(
         &sink,
@@ -1853,7 +1791,7 @@ async fn appends_during_a_maintenance_cycle_are_acknowledged_between_slices() {
         ];
         controls.force_maintenance = true;
     }
-    sink.append_required(record_with("trigger", 0))
+    sink.append_for_test(record_with("trigger", 0))
         .await
         .unwrap();
 
@@ -1983,7 +1921,7 @@ async fn a_persistent_optional_slice_failure_never_affects_readiness() {
         assert!(chrono::DateTime::parse_from_rfc3339(&failure.at).is_ok());
         assert_eq!(recorded(&sink), AuditFailureSet::EMPTY);
         sink.check_writable().await.unwrap();
-        sink.append_required(record_with("still-writing", 0))
+        sink.append_for_test(record_with("still-writing", 0))
             .await
             .unwrap();
     }
@@ -2026,7 +1964,7 @@ async fn a_failed_delete_slice_records_prune_until_that_delete_succeeds() {
     assert!(sink.check_writable().await.is_err());
     // Neither an ordinary commit nor a successful probe of other classes
     // clears it.
-    sink.append_required(record_with("ordinary", 0))
+    sink.append_for_test(record_with("ordinary", 0))
         .await
         .unwrap();
     assert_eq!(recorded(&sink), set(&[AuditFailureClass::Prune]));
@@ -2074,7 +2012,7 @@ async fn scale_writer_sustains_2000_acknowledged_records_per_second() {
                 for index in 0..per_caller {
                     let mut record = test_audit_record();
                     record.broker_request_id = format!("scale-{caller}-{index}");
-                    sink.append_required(record).await.unwrap();
+                    sink.append_for_test(record).await.unwrap();
                 }
             })
         })
@@ -2119,7 +2057,7 @@ async fn scale_prune_of_100k_rows_does_not_delay_acknowledgements() {
             let mut latencies = Vec::new();
             while !stop.load(Ordering::SeqCst) {
                 let started = Instant::now();
-                sink.append_required(record_with("during-prune", 0))
+                sink.append_for_test(record_with("during-prune", 0))
                     .await
                     .unwrap();
                 latencies.push(started.elapsed());
@@ -2157,4 +2095,139 @@ async fn scale_prune_of_100k_rows_does_not_delay_acknowledgements() {
     );
     assert!(max <= Duration::from_millis(250), "{max:?}");
     shutdown(&sink).await;
+}
+
+#[tokio::test]
+async fn duplicate_commit_replies_never_duplicate_search_rows_or_accept_another_payload() {
+    let path = temp_path("idempotent.audit.sqlite");
+    let sink = sink(&sqlite_config(&path));
+    sink.append_for_test(test_audit_record()).await.unwrap();
+    shutdown(&sink).await;
+    let db = Connection::open(&path).unwrap();
+    let row =
+        PreparedRow::prepare(&StampedAuditRecord::new(test_audit_record(), TEST_NODE_ID)).unwrap();
+    insert_row(&db, &row, &row.audit_id).unwrap();
+    insert_row(&db, &row, &row.audit_id).unwrap();
+    let different = PreparedRow::prepare(&StampedAuditRecord::new(
+        record_with("different", 0),
+        TEST_NODE_ID,
+    ))
+    .unwrap();
+    assert!(insert_row(&db, &different, &row.audit_id).is_err());
+    assert_eq!(count(&db, "SELECT count(*) FROM audit_events"), 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM audit_events_fts"), 2);
+}
+
+#[tokio::test]
+async fn isolated_bad_record_does_not_lose_neighbors() {
+    let path = temp_path("isolate.audit.sqlite");
+    let sink = sink(&sqlite_config(&path));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_bad BEFORE INSERT ON audit_events
+                       WHEN NEW.broker_request_id='bad' BEGIN SELECT RAISE(ABORT, 'bad row'); END;",
+    )
+    .unwrap();
+    let (release, probe) = park_writer(&sink);
+    let first = enqueue_required(&sink, record_with("first", 0));
+    let bad = enqueue_required(&sink, record_with("bad", 0));
+    let last = enqueue_required(&sink, record_with("last", 0));
+    drop(release);
+    probe.await.unwrap().unwrap();
+    first.await.unwrap().unwrap();
+    bad.await.unwrap().unwrap_err();
+    last.await.unwrap().unwrap();
+    assert_eq!(recorded(&sink), AuditFailureSet::EMPTY);
+    shutdown(&sink).await;
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_events WHERE broker_request_id IN ('first','last')"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_events WHERE action='audit.gap'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn timed_out_reveal_never_dispatches_behind_a_stalled_writer() {
+    let path = temp_path("bounded-reveal.audit.sqlite");
+    let sink = sink(&sqlite_config(&path));
+    let (release, probe) = park_writer(&sink);
+    let mut reveal = record_with("abandoned", 0);
+    reveal.action = "admin.principals.identity_token.reveal".into();
+    let started = Instant::now();
+    let failed = tokio::time::timeout(Duration::from_secs(3), sink.append_required(reveal))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(failed.to_string().contains("timed out"));
+    assert!(started.elapsed() >= Duration::from_millis(950));
+    sink.submit(record_with("independent", 0));
+    drop(release);
+    probe.await.unwrap().unwrap();
+    shutdown(&sink).await;
+    let db = reader(&path);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_events WHERE broker_request_id='abandoned'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_events WHERE broker_request_id='independent'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn refusal_flood_protects_privileged_and_completion_capacity() {
+    let path = temp_path("flood.audit.sqlite");
+    let sink = sink(&AuditConfig {
+        queue_capacity: 1,
+        ..sqlite_config(&path)
+    });
+    let (release, probe) = park_writer(&sink);
+    let mut refusal = record_with("refusal", 0);
+    refusal.principal = "unknown".into();
+    refusal.decision = super::super::Decision::Deny;
+    for _ in 0..50 {
+        sink.submit(refusal.clone());
+    }
+    let mut privileged = record_with("protected", 0);
+    privileged.service = "broker".into();
+    sink.submit(privileged);
+    sink.terminal().send(record_with("completion", 0));
+    let writer = sink.writer.as_ref().unwrap();
+    assert_eq!(writer.delivery.status(true)["droppedRefusals"], 49);
+    assert_eq!(writer.delivery.status(true)["pending"], 3);
+    drop(release);
+    probe.await.unwrap().unwrap();
+    shutdown(&sink).await;
+    let db = reader(&path);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_events WHERE broker_request_id IN ('protected','completion')"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM audit_events WHERE action='audit.gap'"
+        ),
+        1
+    );
+    assert_eq!(writer.delivery.status(true)["pendingBytes"], 0);
 }
