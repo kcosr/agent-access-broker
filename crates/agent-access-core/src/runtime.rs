@@ -9837,7 +9837,7 @@ impl AuditWriterHandle {
         let (reveals, priority) = mpsc::channel(REVEAL_SLOTS);
         let config = Arc::new(config);
         let health = Arc::new(AuditWriterHealth::new(config.path_label.clone()));
-        let delivery = Arc::new(Delivery::default());
+        let delivery = Arc::new(Delivery::start());
         let thread_config = config.clone();
         let thread_health = health.clone();
         let thread_delivery = delivery.clone();
@@ -9939,7 +9939,7 @@ impl AuditWriterHandle {
         // No writer I/O, serialization, tracing or awaits under this lock.
         let _order = self.command_order.lock().unwrap();
         if self.shutting_down.load(Ordering::Acquire) {
-            self.delivery.lost(lane, false);
+            self.delivery.lost(lane, false, &append.record);
             return Err(audit_runtime_error(
                 self.path_label(),
                 std::io::ErrorKind::BrokenPipe,
@@ -9947,8 +9947,8 @@ impl AuditWriterHandle {
             ));
         }
         if lane == Lane::Reveal {
-            self.reveals.try_send(append).map_err(|_| {
-                self.delivery.lost(lane, false);
+            self.reveals.try_send(append).map_err(|error| {
+                self.delivery.lost(lane, false, &error.into_inner().record);
                 audit_runtime_error(
                     self.path_label(),
                     std::io::ErrorKind::WouldBlock,
@@ -9962,7 +9962,12 @@ impl AuditWriterHandle {
             self.sender
                 .try_send(AuditCommand::Append(Box::new(append)))
                 .map_err(|error| {
-                    self.delivery.lost(lane, false);
+                    use mpsc::error::TrySendError::{Closed, Full};
+                    if let Closed(AuditCommand::Append(item)) | Full(AuditCommand::Append(item)) =
+                        &error
+                    {
+                        self.delivery.lost(lane, false, &item.record);
+                    }
                     self.command_send_error(error)
                 })
         }
@@ -10106,6 +10111,9 @@ impl AuditWriterHandle {
                     source,
                 })?;
         }
+        // A previous shutdown waiter may have timed out. Wait for the thread
+        // to finish asynchronously before handing its join to Tokio.
+        let _ = self.exit.clone().changed().await;
         let join = self.join.lock().unwrap().take();
         if let Some(join) = join {
             tokio::task::spawn_blocking(move || join.join())
@@ -10637,7 +10645,8 @@ impl AuditWriterLoop {
                 AuditCommand::Wake => continue,
                 AuditCommand::Shutdown { ack } => {
                     while let Ok(reveal) = self.priority.try_recv() {
-                        self.delivery.lost(reveal.ticket.lane, false);
+                        self.delivery
+                            .lost(reveal.ticket.lane, false, &reveal.record);
                     }
                     self.finish();
                     let _ = ack.send(self.storage.close());
@@ -10741,6 +10750,14 @@ impl AuditWriterLoop {
                 self.reported = *count;
                 self.gap = None;
                 self.delivery.success();
+            } else if entry
+                .result
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
+            {
+                // The JSONL line might already exist. Never append it twice.
+                self.reported = *count;
+                self.gap = None;
             }
         }
     }
@@ -10754,7 +10771,7 @@ impl AuditWriterLoop {
                     if item.expired()
                         || (item.deadline.is_some() && self.stopping.load(Ordering::Acquire))
                     {
-                        self.delivery.lost(item.ticket.lane, false);
+                        self.delivery.lost(item.ticket.lane, false, &item.record);
                         false
                     } else {
                         true
@@ -10805,10 +10822,12 @@ impl AuditWriterLoop {
                         pending.push(item);
                         continue;
                     }
-                    self.delivery.lost(item.ticket.lane, item.uncertain);
+                    self.delivery
+                        .lost(item.ticket.lane, item.uncertain, &item.record);
                 } else {
                     success = true;
                 }
+                drop(item.ticket);
                 if let Some(ack) = item.ack {
                     let _ = ack.send(result);
                 }

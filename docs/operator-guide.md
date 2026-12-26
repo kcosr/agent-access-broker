@@ -1254,6 +1254,9 @@ on each broker, separately from `/v1/readyz`. Alert on the following signals.
   An uncertain result alone cannot establish either delivery or loss.
 
 Watch for `audit_delivery_lag` and `audit_delivery_recovered` on each node.
+A separate, rate-limited `audit_event_lost` diagnostic flags individual losses
+and uncertain writes. Alert immediately on `privileged=true`. Diagnostics can
+also be dropped when logging is blocked.
 Loss diagnostics report counts. Check disk space, permissions, file ownership,
 SQLite sidecars and JSONL rotation. The writer attempts recovery on a timer
 even without traffic or health probes. SQLite tests a small synthetic write,

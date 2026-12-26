@@ -14817,9 +14817,9 @@ async fn readiness_fails_when_credential_material_is_unavailable() {
         )
         .await
         .unwrap();
-    assert_eq!(ready.status(), StatusCode::OK);
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
     let value = response_json(ready).await;
-    assert_eq!(value["status"], "ready");
+    assert_eq!(value["status"], "not_ready");
     assert_eq!(value["reason"], "active runtime is not ready");
 }
 
@@ -14888,7 +14888,16 @@ async fn health_and_readiness_stay_available_when_audit_delivery_fails() {
         agent_access_core::AuditStoreType::Jsonl,
         audit_path.display().to_string(),
     ));
+    let service_token = temp_path("ready-service-token");
+    std::fs::write(&service_token, "synthetic-service-token").unwrap();
+    config
+        .credentials
+        .service
+        .get_mut("fake")
+        .unwrap()
+        .token_ref = Some(format!("file:{}", service_token.display()));
     let broker = TestBroker::start_config(&config).await;
+    broker.runtime().readiness().await.unwrap();
     let app = broker.app();
     // Startup refuses an unwritable audit store, so the store's directory
     // becomes a file while the broker serves.
@@ -14926,9 +14935,9 @@ async fn health_and_readiness_stay_available_when_audit_delivery_fails() {
         )
         .await
         .unwrap();
-    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready.status(), StatusCode::OK);
     let value = response_json(ready).await;
-    assert_eq!(value["status"], "not_ready");
+    assert_eq!(value["status"], "ready");
 }
 
 #[tokio::test]

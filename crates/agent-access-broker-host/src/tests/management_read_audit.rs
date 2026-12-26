@@ -343,7 +343,16 @@ async fn successful_reads_work_while_audit_writes_fail() {
     let (status, body) = audited.await.unwrap();
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["reasonCode"], "input_invalid");
-    // Reads keep working once the audit failure is known.
+    // Observe the failed delivery before exercising reads a second time.
+    let snapshot = fixture.state.current();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        while snapshot.runtime.audit_delivery_status()["healthy"] != false {
+            poll.tick().await;
+        }
+    })
+    .await
+    .expect("the locked audit database must report a delivery failure");
     reads().await;
     blocker.execute_batch("ROLLBACK").unwrap();
 }

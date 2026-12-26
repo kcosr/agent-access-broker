@@ -274,10 +274,10 @@ pub(crate) async fn admit(
                             return;
                         }
                     }
-                    // Keep a proof copy until the response waiter acknowledges the
-                    // handoff. Sending alone does not prove its future still exists.
+                    // Keep the permits for cancellation until the waiter takes
+                    // them. A successful send alone cannot prove it survived.
                     let proof = context.clone();
-                    let retained_permits = Arc::new(permits);
+                    let retained_permits = Arc::new(Mutex::new(Some(permits)));
                     let handed = send.send(Ok((context, retained_permits.clone()))).is_ok();
                     if !handed || acknowledgement.await.is_err() {
                         owner_snapshot
@@ -360,16 +360,15 @@ pub(crate) async fn admit(
     );
     match receive.await {
         Ok(Ok((context, permits))) => {
+            // Transfer the sole lease before acknowledging. A completed
+            // response can release capacity even if the owner has not resumed.
+            let permits = permits
+                .lock()
+                .unwrap()
+                .take()
+                .expect("only the admission waiter takes the permits");
             let _ = accepted.send(());
-            // The owner may still hold its acknowledgement proof. Clone leases
-            // rather than wait for that task to be rescheduled.
-            Ok((
-                context,
-                RequestPermits {
-                    _global: permits._global.clone(),
-                    _principal: permits._principal.clone(),
-                },
-            ))
+            Ok((context, permits))
         }
         Ok(Err(response)) => Err(response),
         Err(_) => Err(Box::new(supervisor_failure(&failed_context))),

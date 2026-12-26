@@ -1333,6 +1333,7 @@ async fn installed_exchange_with_a_lost_attempt_evicts_one_lru_grant_and_spends_
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 5);
     let saved_code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
     let candidate_code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
+    assert!(application_audit(&apps, "applications.token.revoked").is_empty());
     let audit = Connection::open(&apps.fixture.audit_path).unwrap();
     audit
         .execute_batch(

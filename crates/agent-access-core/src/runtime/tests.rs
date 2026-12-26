@@ -891,6 +891,11 @@ impl AuditStorage for ScriptedAuditStorage {
         let entries = entries
             .iter()
             .map(|entry| {
+                if entry.record.record.action == "audit.gap" {
+                    // Loss summaries get their own commit after recovery.
+                    assert_eq!(entries.len(), 1);
+                    return scripted_outcome(Ok(()), &[], &[]);
+                }
                 self.appended_ids
                     .lock()
                     .unwrap()
@@ -984,42 +989,52 @@ async fn shared_writer_applies_backend_health_changes_without_overwriting_classe
     assert!(closed.load(Ordering::SeqCst));
 }
 
-/// Holds the audit writer where it reports a failed terminal append until
-/// `gate` is released or [`GATE_HOLD_LIMIT`] passes, and counts the reports.
-struct HoldTerminalAppendFailureReports {
-    gate: Arc<(Mutex<bool>, Condvar)>,
-    reports: Arc<AtomicUsize>,
-}
-
-impl<S> tracing_subscriber::Layer<S> for HoldTerminalAppendFailureReports
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_event(&self, event: &Event<'_>, _ctx: TracingLayerContext<'_, S>) {
-        let mut fields = BTreeMap::new();
-        event.record(&mut JsonVisitor(&mut fields));
-        if fields.get("event").and_then(Value::as_str) == Some("audit_terminal_append_failed") {
-            self.reports.fetch_add(1, Ordering::SeqCst);
-            wait_at_gate(&self.gate);
+#[tokio::test]
+async fn a_blocked_audit_diagnostic_does_not_delay_delivery_or_shutdown() {
+    struct Held(Arc<(Mutex<bool>, Condvar)>, std::sync::mpsc::SyncSender<()>);
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for Held {
+        fn on_event(&self, event: &Event<'_>, _: TracingLayerContext<'_, S>) {
+            let mut fields = BTreeMap::new();
+            event.record(&mut JsonVisitor(&mut fields));
+            if fields.get("event").and_then(Value::as_str) == Some("audit_event_lost") {
+                let _ = self.1.try_send(());
+                wait_at_gate(&self.0);
+            }
         }
     }
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release = GateRelease(gate.clone());
+    let (start, started) = std::sync::mpsc::sync_channel(1);
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(Held(gate, start)));
+    let (config, _) = audit_config_for(crate::AuditStoreType::Jsonl, "blocked-diagnostic");
+    let sink = test_audit_sink(crate::AuditConfig {
+        queue_capacity: 1,
+        ..config
+    });
+    let writer = sink.writer.as_ref().unwrap();
+    let held = writer
+        .normal_capacity
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    sink.submit(test_audit_record());
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the diagnostic is blocked");
+    drop(held);
+    sink.append_for_test(test_audit_record()).await.unwrap();
+    sink.shutdown_and_drain(Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(writer.delivery.losses(), (1, 0));
 }
 
 #[tokio::test]
 async fn shared_writer_records_batch_health_before_acknowledging_its_records() {
     use AuditFailureClass::*;
     use futures_util::FutureExt;
-    // The writer reports a batch's failed terminal append after it has
-    // acknowledged the batch's earlier records, and is held there while the
-    // test reads health after such an acknowledgement.
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let reports = Arc::new(AtomicUsize::new(0));
-    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(
-        HoldTerminalAppendFailureReports {
-            gate: Arc::clone(&gate),
-            reports: Arc::clone(&reports),
-        },
-    ));
     let storage = ScriptedAuditStorage {
         appends: [
             scripted_outcome(Err(std::io::Error::other("database full")), &[Append], &[]),
@@ -1062,7 +1077,6 @@ async fn shared_writer_records_batch_health_before_acknowledging_its_records() {
         },
         Box::new(storage),
     );
-    let _release = GateRelease(Arc::clone(&gate));
 
     assert!(writer.append_for_test(test_audit_record()).await.is_err());
     assert_eq!(writer.health.recorded(), AuditFailureSet::of(&[Append]));
@@ -1084,9 +1098,8 @@ async fn shared_writer_records_batch_health_before_acknowledging_its_records() {
     // The acknowledgement follows the recovery the batch's commit triggered.
     recovering.await.unwrap();
     assert_eq!(writer.health.recorded(), AuditFailureSet::EMPTY);
-    release_gate(&gate);
     writer.shutdown_and_drain().await.unwrap();
-    assert_eq!(reports.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.delivery.losses(), (2, 0));
     assert_eq!(appended_ids.lock().unwrap().len(), 3);
 }
 
