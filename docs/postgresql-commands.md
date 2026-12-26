@@ -174,11 +174,10 @@ a fresh backup and a separate empty target at cutover.
 
 1. Confirm the source has the complete SQLite ledger through
    `046_microsoft_membership_lifetime`. If the ledger ends earlier, such as
-   `031` in v0.2.0, first follow the
-   [SQLite upgrade instructions at revision 4cb8795f](https://github.com/kcosr/agent-access-broker/blob/4cb8795f6e1d6e36b0b2d9576dfab495d5204f95/docs/operator-guide.md#upgrade-and-rollback)
-   with a Broker built from that revision. Protect the original backup.
-   Upgrade a separate copy in isolation using the SQLite configuration
-   for that build. Keep the execution-context registry unchanged while
+   `031` in v0.2.0, first use Broker v0.3.0 and follow its
+   [SQLite upgrade instructions](https://github.com/kcosr/agent-access-broker/blob/v0.3.0/docs/operator-guide.md#upgrade-and-rollback).
+   Protect the original backup. Upgrade a separate copy in isolation using
+   the v0.3.0 SQLite configuration. Keep the execution-context registry unchanged while
    migration `034` seeds token issuance policies. Verify the resulting
    schema with `admin store status` and stop the SQLite Broker. The
    PostgreSQL executable cannot perform those SQLite migrations.
