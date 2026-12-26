@@ -419,6 +419,63 @@ fn issue_body(read_only: bool) -> Value {
 }
 
 #[tokio::test]
+async fn personal_resume_submits_success_after_the_http_waiter_disconnects() {
+    let fixture = Fixture::new().await;
+    fixture.grant("fake", &["echo"], "project-test").await;
+    fixture.policy("read_only").await;
+    let token = fixture.issue(true).await;
+    let id = token["record"]["tokenId"].as_str().unwrap();
+    fixture
+        .ok(
+            &fixture.alice,
+            Method::POST,
+            &format!("/v1/tokens/{id}/pause"),
+            None,
+        )
+        .await;
+
+    let state = fixture.broker.state();
+    let waiting = Arc::new(crate::state::McpAdmissionBarrier {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    *state.before_token_store_lock.lock().unwrap() = Some(waiting.clone());
+    let path = format!("/v1/tokens/{id}/resume");
+    {
+        let request = fixture.request(&fixture.alice, Method::POST, &path, None);
+        tokio::select! {
+            () = waiting.reached.notified() => {}
+            result = request => panic!("resume did not reach its store task: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("resume never reached the barrier"),
+        }
+    }
+    // The HTTP future has been dropped before the store could commit.
+    assert_eq!(state.application_owners.count(), 1);
+    waiting.release.add_permits(1);
+    assert_eq!(
+        state
+            .application_owners
+            .drain(Duration::from_secs(10))
+            .await,
+        0
+    );
+    let records = read_audit_records(&fixture._directory.path().join("audit.jsonl"));
+    let phases: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record["action"] == "tokens.resume"
+                && record["providerAudit"]["management"]["target"]["tokenId"] == id
+        })
+        .map(|record| {
+            record["providerAudit"]["management"]["phase"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(phases, ["preflight", "success"]);
+}
+
+#[tokio::test]
 async fn personal_audit_capacity_is_protected_until_the_store_checks_authority() {
     let fixture = Fixture::new().await;
     fixture.grant("fake", &["echo"], "project-test").await;

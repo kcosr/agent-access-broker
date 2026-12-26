@@ -3318,7 +3318,8 @@ See [audit delivery monitoring](operator-guide.md#writer-health-and-recovery).
 For personal token issuance, pause, resume and revocation, and for personal
 deletion of a retained credential, the attempt uses ordinary capacity until
 the store checks the caller's authority. A successful operation submits a
-separate protected `success` event. A refusal cannot claim that capacity.
+separate protected `success` event, even if the caller disconnects while
+the store is working. A refusal cannot claim that capacity.
 
 **Plaintext reveals.** Only `admin.principals.identity_token.reveal` and
 `admin.policy.resources.attribute.reveal` require a confirmed attempt with
