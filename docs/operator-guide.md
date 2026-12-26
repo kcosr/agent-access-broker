@@ -700,8 +700,9 @@ with a one-second backoff that shutdown can interrupt.
 
 Each UID may send ten complete requests per fixed one-minute window. Further
 requests receive 429 `rate_limited`, without an operation audit record; one
-`local_socket_uid_rate_limited` warning is logged per window. The first ten
-operations retain their audits, including root and own-UID refusals. The server
+`local_socket_uid_rate_limited` warning is logged per window. For the first ten
+operations, the server submits audit records for deferred delivery, including
+root and own-UID refusals. The server
 tracks at most 1,024 UID windows, expires idle windows after a minute, and closes
 connections for new UIDs without a response if that bound is full, with at most
 one `local_socket_uid_table_full` warning per minute. Existing UIDs retain their
@@ -1320,16 +1321,20 @@ following signals.
   as urgent, including possible unrecorded local token releases. Inspect
   `droppedRefusals`, `droppedCompletions`, `droppedOverload` and
   `droppedOversize` to identify affected work and causes. These breakdowns
-  can overlap.
+  can overlap. `droppedOversize` counts records rejected while measuring their
+  serialized size at admission. Records that exceed the storage limit only
+  after search text is added count toward `dropped` and their event class.
 - An increase in `uncertain` means the writer cannot confirm whether a
-  record reached storage. Check stored events by their stable `auditId`.
+  record reached storage. Use the `brokerRequestId` from an available loss
+  diagnostic to inspect the request timeline or find JSONL records. The
+  `auditId` identifies the same event across retries.
   An uncertain result alone cannot establish either delivery or loss.
 
 Watch for `audit_delivery_lag` and `audit_delivery_recovered` on each node.
 A separate, rate-limited `audit_event_lost` diagnostic flags individual losses
 and uncertain writes. Alert immediately on `privileged=true`. Diagnostics can
 also be dropped when logging is blocked.
-Loss diagnostics report counts. For local files check disk space, permissions,
+The lag diagnostic reports aggregate counts. For local files check disk space, permissions,
 file ownership, SQLite sidecars and JSONL rotation. For PostgreSQL run
 `audit verify` with the service credentials. Check TLS, role grants, database
 capacity and routing to the intended primary. Readers have a separate pool

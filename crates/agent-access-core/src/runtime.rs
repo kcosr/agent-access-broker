@@ -2994,6 +2994,12 @@ impl BrokerRuntime {
         self.audit.submit(record.clone());
     }
 
+    /// Reserve protected capacity only for broker-generated operations
+    /// after admission. Never infer this from a caller's service or action.
+    pub fn submit_privileged_audit_record(&self, record: &AuditRecord) {
+        self.audit.submit_privileged(record.clone());
+    }
+
     /// With auditing configured, confirm the authorized attempt before decrypting
     /// an administrative plaintext reveal. The writer bounds the entire wait.
     pub async fn confirm_reveal_audit(&self, record: &AuditRecord) -> Result<(), RuntimeError> {
@@ -3009,12 +3015,11 @@ impl BrokerRuntime {
                 "only an administrative plaintext reveal may require confirmation",
             ));
         }
-        let Some(writer) = &self.audit.writer else {
+        if self.audit.writer.is_none() {
             // Retirement can interrupt a configured confirmation, but cannot
             // introduce an audit requirement into an already admitted request.
             return Ok(());
-        };
-        writer.health.check()?;
+        }
         let mut retiring = self.audit_registry.inner.retiring.subscribe();
         tokio::select! {
             biased;
@@ -3064,6 +3069,8 @@ impl BrokerRuntime {
         self.audit_registry.shutdown_and_drain(timeout).await
     }
 
+    /// Explicitly stop this writer for every generation sharing it. Discard
+    /// an unpublished runtime by dropping it so earlier senders can finish.
     pub async fn shutdown_own_audit(&self, timeout: Duration) -> Result<(), RuntimeError> {
         self.audit.shutdown_and_drain(timeout).await
     }
@@ -9528,6 +9535,9 @@ struct AuditRuntimeRegistryInner {
     parked: Mutex<Option<Arc<AuditWriterHandle>>>,
     retiring: tokio::sync::watch::Sender<bool>,
     writers: Mutex<Vec<Weak<AuditWriterHandle>>>,
+    // A thread can retain its destination lock after its last sender drops.
+    // Track the lock itself without keeping the writer or snapshot alive.
+    audit_locks: Mutex<Vec<Weak<crate::StateLockSet>>>,
     // A retired writer may still be draining after its last sender is gone.
     exits: Mutex<Vec<tokio::sync::watch::Receiver<()>>>,
     terminals: Mutex<Vec<Weak<TerminalAuditState>>>,
@@ -9553,6 +9563,26 @@ impl AuditRuntimeRegistry {
         let mut exits = self.inner.exits.lock().unwrap();
         exits.retain(|exit| exit.has_changed().is_ok());
         exits.push(writer.exit.clone());
+    }
+
+    fn retain_writer_lock(&self, locks: &crate::StateLockSet) -> Arc<crate::StateLockSet> {
+        let lock = locks.audit_only();
+        let mut held = self.inner.audit_locks.lock().unwrap();
+        held.retain(|set| set.strong_count() > 0);
+        held.push(Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Local audit locks available to a new generation of this broker,
+    /// including those held solely by threads draining their final writes.
+    pub fn live_audit_locks(&self) -> Vec<Arc<crate::StateLockSet>> {
+        self.inner
+            .audit_locks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 
     fn register_terminal(&self, terminal: &Arc<TerminalAuditState>) {
@@ -9737,7 +9767,14 @@ impl AuditSink {
 
     fn submit(&self, record: AuditRecord) {
         if let Some(writer) = &self.writer {
-            writer.submit(record, false);
+            let lane = Lane::deferred(&record);
+            writer.submit(record, lane);
+        }
+    }
+
+    fn submit_privileged(&self, record: AuditRecord) {
+        if let Some(writer) = &self.writer {
+            writer.submit(record, Lane::Privileged);
         }
     }
 
@@ -10008,7 +10045,7 @@ struct AuditWriterConfig {
     source: Option<crate::AuditConfig>,
     store: Option<AuditStoreInfo>,
     budget: Arc<Budget>,
-    state_lock: OnceLock<crate::StateLockSet>,
+    state_lock: OnceLock<Arc<crate::StateLockSet>>,
     /// Serializes appends, probes, and maintenance slices of every writer for
     /// the same path in this process.
     lock: Arc<Mutex<()>>,
@@ -10168,7 +10205,6 @@ struct AuditWriterHandle {
 
 enum AuditCommand {
     Append(Box<QueuedAppend>),
-    Wake,
     #[cfg(any(test, feature = "test-support"))]
     Barrier(std::sync::mpsc::Sender<()>),
     #[cfg(test)]
@@ -10240,7 +10276,7 @@ impl AuditWriterHandle {
         let total = config
             .queue_capacity
             .saturating_add(config.terminal_queue_capacity)
-            .saturating_add(privileged + refusals + REVEAL_SLOTS + 1);
+            .saturating_add(privileged + refusals + 1);
         let (sender, receiver) = mpsc::channel(total);
         let (reveals, priority) = mpsc::channel(REVEAL_SLOTS);
         let config = Arc::new(config);
@@ -10259,9 +10295,9 @@ impl AuditWriterHandle {
                 tracing::dispatcher::with_default(&dispatch, || {
                     let mut writer = AuditWriterLoop {
                         stats: AuditWriterStats::new(),
+                        storage,
                         config: thread_config,
                         health: thread_health,
-                        storage,
                         delivery: thread_delivery,
                         stopping: thread_stopping,
                         priority,
@@ -10303,12 +10339,7 @@ impl AuditWriterHandle {
         self.config.path_label.clone()
     }
 
-    fn submit(&self, record: AuditRecord, terminal: bool) {
-        let lane = if terminal {
-            Lane::Completion
-        } else {
-            Lane::deferred(&record)
-        };
+    fn submit(&self, record: AuditRecord, lane: Lane) {
         let _ = self.enqueue(record, lane, None, None);
     }
 
@@ -10364,8 +10395,6 @@ impl AuditWriterHandle {
                     "reveal audit queue unavailable",
                 )
             })?;
-            // A full ordinary channel already guarantees a wake-up.
-            let _ = self.sender.try_send(AuditCommand::Wake);
             Ok(())
         } else {
             self.sender
@@ -10384,6 +10413,10 @@ impl AuditWriterHandle {
 
     async fn append_required(&self, record: AuditRecord) -> Result<(), RuntimeError> {
         let deadline = Instant::now() + REVEAL_WAIT;
+        // A failed retention delete is still reported in status but does
+        // not prevent confirming a new insert.
+        self.health
+            .check_failures(self.health.recorded().without(AuditFailureClass::Prune))?;
         let (ack, done) = oneshot::channel();
         self.enqueue(record, Lane::Reveal, Some(ack), Some(deadline))?;
         let result = tokio::time::timeout_at(deadline.into(), done)
@@ -10632,8 +10665,7 @@ impl std::fmt::Debug for AuditFailureSet {
 }
 
 /// Writer health: every recorded failure class, each cleared only by the
-/// evidence the backend reports for it. Readiness fails while any class is
-/// recorded; `WriterExit` is never cleared.
+/// evidence the backend reports for it. `WriterExit` is never cleared.
 struct AuditWriterHealth {
     path: String,
     failures: Mutex<AuditFailureSet>,
@@ -10666,8 +10698,12 @@ impl AuditWriterHealth {
         *self.failures.lock().unwrap()
     }
 
+    #[cfg(test)]
     fn check(&self) -> Result<(), RuntimeError> {
-        let failures = self.recorded();
+        self.check_failures(self.recorded())
+    }
+
+    fn check_failures(&self, failures: AuditFailureSet) -> Result<(), RuntimeError> {
         if failures.contains(AuditFailureClass::WriterExit) {
             return Err(audit_runtime_error(
                 self.path.clone(),
@@ -10700,7 +10736,7 @@ enum TerminalAuditPermit {
 impl TerminalAuditPermit {
     fn send(self, record: AuditRecord) {
         if let Self::Writer(writer) = self {
-            writer.submit(record, true);
+            writer.submit(record, Lane::Completion);
         }
     }
 }
@@ -10957,6 +10993,7 @@ impl GatewayTerminalAuditState {
 
 const AUDIT_WRITER_STATS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[derive(Clone)]
 struct AuditWriterStats {
     window_batches: u64,
     window_records: u64,
@@ -11045,22 +11082,25 @@ impl AuditWriterStats {
             .window_total_required_ack_us
             .checked_div(self.window_required_records)
             .unwrap_or(0);
-        tracing::debug!(
-            event = "audit_writer_stats",
-            shutdown,
-            window_batches = self.window_batches,
-            window_records = self.window_records,
-            window_required_records = self.window_required_records,
-            window_terminal_records = self.window_terminal_records,
-            window_single_record_batches = self.window_single_record_batches,
-            window_max_batch_records = self.window_max_batch_records as u64,
-            avg_append_us = self.window_total_append_us / self.window_batches,
-            max_append_us = self.window_max_append_us,
-            avg_required_ack_us,
-            max_required_ack_us = self.window_max_required_ack_us,
-            total_batches = self.total_batches,
-            total_records = self.total_records
-        );
+        let window = self.clone();
+        audit_delivery::report(move || {
+            tracing::debug!(
+                event = "audit_writer_stats",
+                shutdown,
+                window_batches = window.window_batches,
+                window_records = window.window_records,
+                window_required_records = window.window_required_records,
+                window_terminal_records = window.window_terminal_records,
+                window_single_record_batches = window.window_single_record_batches,
+                window_max_batch_records = window.window_max_batch_records as u64,
+                avg_append_us = window.window_total_append_us / window.window_batches,
+                max_append_us = window.window_max_append_us,
+                avg_required_ack_us,
+                max_required_ack_us = window.window_max_required_ack_us,
+                total_batches = window.total_batches,
+                total_records = window.total_records
+            );
+        });
         self.window_batches = 0;
         self.window_records = 0;
         self.window_required_records = 0;
@@ -11084,9 +11124,11 @@ struct AuditWriterLoop {
     next_probe: Instant,
     reported: (u64, u64),
     gap: Option<(StampedAuditRecord, (u64, u64))>,
+    // Fields drop in declaration order. Close the storage connection
+    // before releasing its final process lock in config.
+    storage: Box<dyn AuditStorage>,
     config: Arc<AuditWriterConfig>,
     health: Arc<AuditWriterHealth>,
-    storage: Box<dyn AuditStorage>,
     /// A command taken from the queue while draining a batch that is not an
     /// append; it is handled next, so probes and shutdown keep their order.
     held: Option<AuditCommand>,
@@ -11135,6 +11177,7 @@ impl AuditWriterLoop {
             .enable_time()
             .build()
             .expect("audit timer");
+        let mut reveal_burst = 0;
         loop {
             if self.next_probe <= Instant::now() {
                 self.tick();
@@ -11142,11 +11185,14 @@ impl AuditWriterLoop {
             }
             // Reveals have an independent, small allocation and are dispatched
             // alone. An unrelated malformed record cannot reject a reveal.
-            if let Ok(reveal) = self.priority.try_recv() {
-                self.append_batch(vec![reveal]);
-                continue;
-            }
-            let command = if let Some(held) = self.held.take() {
+            // After a full burst, give older ordinary work one batch even
+            // if new reveal requests keep filling the reserved slots.
+            let command = if (reveal_burst < REVEAL_SLOTS
+                || (self.held.is_none() && receiver.is_empty()))
+                && let Ok(reveal) = self.priority.try_recv()
+            {
+                AuditCommand::Append(Box::new(reveal))
+            } else if let Some(held) = self.held.take() {
                 held
             } else {
                 match receiver.try_recv() {
@@ -11159,7 +11205,15 @@ impl AuditWriterLoop {
                         continue;
                     }
                     Err(_) => match timer.block_on(async {
-                        tokio::time::timeout_at(self.next_probe.into(), receiver.recv()).await
+                        // Listen to both queues directly. A reveal must never
+                        // consume space reserved for ordinary commands.
+                        tokio::time::timeout_at(self.next_probe.into(), async {
+                            tokio::select! {
+                                biased;
+                                Some(reveal) = self.priority.recv() => Some(AuditCommand::Append(Box::new(reveal))),
+                                command = receiver.recv() => command,
+                            }
+                        }).await
                     }) {
                         Ok(Some(cmd)) => cmd,
                         Ok(None) => break,
@@ -11167,11 +11221,17 @@ impl AuditWriterLoop {
                     },
                 }
             };
+            if let AuditCommand::Append(reveal) = &command
+                && reveal.ticket.lane == Lane::Reveal
+            {
+                reveal_burst = (reveal_burst + 1).min(REVEAL_SLOTS);
+            } else {
+                reveal_burst = 0;
+            }
             if self.maintenance == MaintenanceState::Deferred {
                 self.maintenance = MaintenanceState::Pending;
             }
             match command {
-                AuditCommand::Wake => continue,
                 AuditCommand::Shutdown { ack } => {
                     while let Ok(reveal) = self.priority.try_recv() {
                         self.delivery
@@ -11191,6 +11251,9 @@ impl AuditWriterLoop {
                 }
                 #[cfg(test)]
                 AuditCommand::ExitForTest => break,
+                AuditCommand::Append(reveal) if reveal.ticket.lane == Lane::Reveal => {
+                    self.append_batch(vec![*reveal]);
+                }
                 AuditCommand::Append(first) => {
                     let mut batch = vec![*first];
                     while batch.len() < AUDIT_MAX_BATCH_RECORDS {
@@ -11236,7 +11299,10 @@ impl AuditWriterLoop {
     fn tick(&mut self) {
         let recorded = self.health.recorded();
         if !recorded.is_empty() && self.probe().is_ok() && self.health.recorded().is_empty() {
-            tracing::info!(event="audit_delivery_recovered",nodeId=%self.config.node_id);
+            let node = self.config.node_id.clone();
+            audit_delivery::report(
+                move || tracing::info!(event="audit_delivery_recovered",nodeId=%node),
+            );
         }
         self.report_losses();
     }
@@ -11251,7 +11317,10 @@ impl AuditWriterLoop {
         if self.last_report.elapsed() >= Duration::from_secs(1)
             || self.stopping.load(Ordering::Acquire)
         {
-            tracing::error!(event="audit_delivery_lag",nodeId=%self.config.node_id,dropped,uncertain);
+            let node = self.config.node_id.clone();
+            audit_delivery::report(
+                move || tracing::error!(event="audit_delivery_lag",nodeId=%node,dropped,uncertain),
+            );
             self.last_report = Instant::now();
         }
         if !self.health.recorded().is_empty() {
@@ -11413,13 +11482,19 @@ impl AuditWriterLoop {
         };
         self.health.apply(outcome.health);
         if let Err(error) = &outcome.result {
-            log_audit_writer_failure(
-                &self.config.path_label,
-                &self.config.node_id,
-                outcome.operation,
-                None,
-                error,
-            );
+            let path = self.config.path_label.clone();
+            let node = self.config.node_id.clone();
+            let operation = outcome.operation;
+            let error = error.to_string();
+            audit_delivery::report(move || {
+                tracing::error!(
+                    event = "audit_writer_failed",
+                    auditPath = path,
+                    nodeId = node,
+                    operation,
+                    error = %error,
+                )
+            });
         }
         self.maintenance = match outcome.progress {
             AuditMaintenanceProgress::More => MaintenanceState::Pending,
@@ -11438,36 +11513,6 @@ fn audit_runtime_error(
         path,
         source: std::io::Error::new(kind, message.to_string()),
     }
-}
-
-fn log_audit_writer_failure(
-    path: &str,
-    node_id: &str,
-    operation: &str,
-    record: Option<&AuditRecord>,
-    error: &std::io::Error,
-) {
-    let (agent_request_id, broker_request_id, service, action) = record
-        .map(|record| {
-            (
-                Some(record.agent_request_id.as_str()),
-                Some(record.broker_request_id.as_str()),
-                Some(record.service.as_str()),
-                Some(record.action.as_str()),
-            )
-        })
-        .unwrap_or((None, None, None, None));
-    tracing::error!(
-        event = "audit_writer_failed",
-        auditPath = path,
-        nodeId = node_id,
-        operation = operation,
-        agentRequestId = agent_request_id.unwrap_or(""),
-        brokerRequestId = broker_request_id.unwrap_or(""),
-        service = service.unwrap_or(""),
-        action = action.unwrap_or(""),
-        error = %error,
-    );
 }
 
 fn audit_lock_for_path(path: &Path) -> Arc<Mutex<()>> {

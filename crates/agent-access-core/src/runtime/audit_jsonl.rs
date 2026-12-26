@@ -26,7 +26,6 @@ pub(super) struct JsonlAuditStorage {
     config: AuditStorageConfig,
     rotate_bytes: u64,
     parent_ready: bool,
-    check_tail: bool,
     last_prune: Option<SystemTime>,
 }
 
@@ -45,7 +44,6 @@ impl JsonlAuditStorage {
             config,
             rotate_bytes: jsonl.rotate_bytes,
             parent_ready: false,
-            check_tail: true,
             last_prune: None,
         }
     }
@@ -53,6 +51,7 @@ impl JsonlAuditStorage {
     fn append_record(
         &mut self,
         entry: &AuditAppendEntry<'_>,
+        check_tail: bool,
     ) -> Result<(bool, bool), JsonlAppendError> {
         self.ensure_parent_once().map_err(JsonlAppendError::Write)?;
         self.validate_parent().map_err(JsonlAppendError::Write)?;
@@ -61,8 +60,7 @@ impl JsonlAuditStorage {
         let mut line = serde_json::to_vec(entry.record)
             .map_err(|error| JsonlAppendError::Write(std::io::Error::other(error)))?;
         line.push(b'\n');
-        let rotated = self.rotate_if_needed(line.len() as u64)?;
-        self.check_tail = false;
+        let rotated = self.rotate_if_needed(line.len() as u64, check_tail)?;
         let mut file = fs_permissions::open_private_append(&self.config.path)
             .map_err(JsonlAppendError::Write)?;
         let offset = file.metadata().map_err(JsonlAppendError::Write)?.len();
@@ -70,7 +68,6 @@ impl JsonlAuditStorage {
             // The path lock and state lock serialize all writes. Never join the
             // next record to a torn line or retry an ambiguous durability error.
             if file.set_len(offset).is_err() {
-                self.check_tail = true;
                 return Err(JsonlAppendError::Write(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     error,
@@ -100,7 +97,11 @@ impl JsonlAuditStorage {
         Ok(())
     }
 
-    fn rotate_if_needed(&mut self, next_bytes: u64) -> Result<bool, JsonlAppendError> {
+    fn rotate_if_needed(
+        &self,
+        next_bytes: u64,
+        check_tail: bool,
+    ) -> Result<bool, JsonlAppendError> {
         let metadata = match fs::metadata(&self.config.path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -110,11 +111,10 @@ impl JsonlAuditStorage {
             return Ok(false);
         }
         if metadata.len().saturating_add(next_bytes) <= self.rotate_bytes {
-            if !self.check_tail {
+            if !check_tail {
                 return Ok(false);
             }
-            // An interrupted previous process can leave a partial line. Keep
-            // that evidence in the rotated file, and start a clean line here.
+            // Preserve a partial line as evidence in the rotated file.
             use std::io::{Read, Seek, SeekFrom};
             let mut options = fs::OpenOptions::new();
             options.read(true);
@@ -293,24 +293,32 @@ impl AuditStorage for JsonlAuditStorage {
         _recorded: AuditFailureSet,
     ) -> AuditAppendOutcome {
         let mut maintenance_due = false;
+        // The path lock covers one batch. Between batches a writer from
+        // another generation may have left a partial line after a failed
+        // truncate. Only trust our own successful append under this lock.
+        let mut check_tail = true;
         let entries = entries
             .iter()
-            .map(|entry| match self.append_record(entry) {
-                Ok((rotated, prune_due)) => {
-                    maintenance_due |= prune_due;
-                    AuditStorageOutcome {
-                        result: Ok(()),
-                        health: append_success_change(entry.kind, rotated),
+            .map(|entry| {
+                let append = self.append_record(entry, check_tail);
+                check_tail = append.is_err();
+                match append {
+                    Ok((rotated, prune_due)) => {
+                        maintenance_due |= prune_due;
+                        AuditStorageOutcome {
+                            result: Ok(()),
+                            health: append_success_change(entry.kind, rotated),
+                        }
                     }
+                    Err(JsonlAppendError::Rotation(error)) => AuditStorageOutcome {
+                        result: Err(error),
+                        health: append_failure_change(entry.kind, true),
+                    },
+                    Err(JsonlAppendError::Write(error)) => AuditStorageOutcome {
+                        result: Err(error),
+                        health: append_failure_change(entry.kind, false),
+                    },
                 }
-                Err(JsonlAppendError::Rotation(error)) => AuditStorageOutcome {
-                    result: Err(error),
-                    health: append_failure_change(entry.kind, true),
-                },
-                Err(JsonlAppendError::Write(error)) => AuditStorageOutcome {
-                    result: Err(error),
-                    health: append_failure_change(entry.kind, false),
-                },
             })
             .collect();
         AuditAppendOutcome {
@@ -452,6 +460,74 @@ fn is_rotated_audit_file_name(file_name: &str, candidate: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_writers_recheck_the_tail_before_confirming_an_append() {
+        use crate::runtime::{
+            AuditOpenMode, AuditRuntimeRegistry, AuditSink,
+            tests::{TEST_NODE_ID, test_audit_record, test_audit_sink_lock, test_limits},
+        };
+        use std::sync::Arc;
+
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("audit");
+        fs_permissions::ensure_private_dir(&parent).unwrap();
+        let path = parent.join("events.jsonl");
+        let registry = Arc::new(AuditRuntimeRegistry::new());
+        let open = |config: &crate::AuditConfig, mode| {
+            AuditSink::new(
+                Some(config),
+                &test_limits(),
+                registry.clone(),
+                TEST_NODE_ID,
+                mode,
+            )
+            .unwrap()
+        };
+        let mut config =
+            crate::AuditConfig::new(crate::AuditStoreType::Jsonl, path.display().to_string());
+        let old = open(&config, AuditOpenMode::Startup);
+        config.queue_capacity += 1;
+        let current = open(&config, AuditOpenMode::Reload);
+        assert!(!Arc::ptr_eq(
+            old.writer.as_ref().unwrap(),
+            current.writer.as_ref().unwrap()
+        ));
+        current.append_for_test(test_audit_record()).await.unwrap();
+        old.append_for_test(test_audit_record()).await.unwrap();
+
+        // Simulate an old-generation write whose partial line could not be
+        // truncated. The new writer has already seen a clean tail.
+        let lock = test_audit_sink_lock(&old);
+        let torn = {
+            let _guard = lock.lock().unwrap();
+            fs_permissions::open_private_append(&path)
+                .unwrap()
+                .write_all(b"{\"auditId\":\"unfinished")
+                .unwrap();
+            fs::read(&path).unwrap()
+        };
+        let mut reveal = test_audit_record();
+        reveal.service = "broker".into();
+        reveal.action = "admin.principals.identity_token.reveal".into();
+        current.append_required(reveal.clone()).await.unwrap();
+        registry
+            .shutdown_and_drain(Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let line = fs::read_to_string(&path).unwrap();
+        assert!(line.ends_with('\n'));
+        let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["action"], reveal.action);
+        let rotated = fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| entry != &path)
+            .collect::<Vec<_>>();
+        assert_eq!(rotated.len(), 1);
+        assert_eq!(fs::read(&rotated[0]).unwrap(), torn);
+    }
 
     #[test]
     fn rotated_names_round_trip_through_the_prune_pattern() {

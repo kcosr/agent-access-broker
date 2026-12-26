@@ -107,11 +107,18 @@ impl Prepared {
         let listener_tls = options.listener_tls_files.load()?;
         let node_id = resolve_node_id(&config.deployment)?;
         let hash = config_hash(&raw);
-        let state_locks = StateLockSet::acquire_for_config(
+        // A parked or draining local audit writer can outlive the
+        // previously staged configuration during standby reloads.
+        let mut live_locks = Vec::new();
+        if let Some(old) = previous {
+            live_locks.push(old.state_locks.clone());
+            live_locks.extend(old.audit_registry.live_audit_locks());
+        }
+        let state_locks = StateLockSet::acquire_for_config_reusing(
             &config,
             &options.config_path,
             &build.lock_holder(&node_id),
-            previous.map(|old| old.state_locks.as_ref()),
+            &live_locks,
         )?;
         let inputs = if let Some(old) = previous {
             if old.node_id != node_id
@@ -1058,13 +1065,16 @@ fn append_application_reconciliation_record(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "application": details })),
     };
-    snapshot.runtime.submit_audit_record(&record);
+    snapshot.runtime.submit_privileged_audit_record(&record);
 }
 
 fn submit_admin_audit(snapshot: &RuntimeSnapshot, input: &AdminAuditInput<'_>) {
-    snapshot
-        .runtime
-        .submit_audit_record(&admin_audit_record(snapshot, input));
+    let record = admin_audit_record(snapshot, input);
+    if record.decision == Decision::Deny {
+        snapshot.runtime.submit_audit_record(&record);
+    } else {
+        snapshot.runtime.submit_privileged_audit_record(&record);
+    }
 }
 
 /// Whether the candidate writes audit to a different store: another type or
@@ -1160,6 +1170,10 @@ impl AdminDecision {
     }
 }
 
+/// Rejection drops this candidate's sender. Its writer may also belong to
+/// earlier requests, even if the active generation uses a different store.
+/// After the last sender drops, the writer drains on its own thread and
+/// retains its audit lock until exit. Rejection never waits for that drain.
 struct CandidateRuntime {
     config_hash: String,
     snapshot: Arc<RuntimeSnapshot>,
@@ -1598,8 +1612,7 @@ impl ReloadableState {
                 let previous_hash = active.config_hash.clone();
                 let new_snapshot = candidate.snapshot;
                 if let Err(failure) = deadline.check() {
-                    self.shutdown_candidate_audit(&new_snapshot, Duration::from_millis(100))
-                        .await;
+                    drop(new_snapshot);
                     return self
                         .reload_failure_response(
                             ReloadFailureContext {
@@ -1700,8 +1713,7 @@ impl ReloadableState {
                     _ => Err("changing managed storage requires a restart"),
                 };
                 if let Err(message) = result {
-                    self.shutdown_candidate_audit(&new_snapshot, self.reload_timeout)
-                        .await;
+                    drop(new_snapshot);
                     return self
                         .reload_failure_response(
                             ReloadFailureContext {
@@ -1874,28 +1886,14 @@ impl ReloadableState {
                 let files = result?;
                 let candidate =
                     build_candidate_runtime(files, generation, &previous, &deadline).await?;
-                if let Err(failure) = deadline.check_with_hash(Some(candidate.config_hash.clone()))
-                {
-                    self.shutdown_candidate_audit(&candidate.snapshot, Duration::from_millis(100))
-                        .await;
-                    return Err(failure);
-                }
+                deadline.check_with_hash(Some(candidate.config_hash.clone()))?;
                 let remaining = deadline
                     .remaining()
                     .ok_or_else(|| reload_timeout_failure(Some(candidate.config_hash.clone())))?;
                 match tokio::time::timeout(remaining, candidate.snapshot.runtime.readiness()).await
                 {
                     Ok(Ok(())) => {
-                        if let Err(failure) =
-                            deadline.check_with_hash(Some(candidate.config_hash.clone()))
-                        {
-                            self.shutdown_candidate_audit(
-                                &candidate.snapshot,
-                                Duration::from_millis(100),
-                            )
-                            .await;
-                            return Err(failure);
-                        }
+                        deadline.check_with_hash(Some(candidate.config_hash.clone()))?;
                         let remaining = deadline.remaining().ok_or_else(|| {
                             reload_timeout_failure(Some(candidate.config_hash.clone()))
                         })?;
@@ -1932,44 +1930,22 @@ impl ReloadableState {
                                     target: candidate.target,
                                 })
                             }
-                            Ok(Err(error)) => {
-                                self.shutdown_candidate_audit(&candidate.snapshot, remaining)
-                                    .await;
-                                Err(ReloadFailure::new(
-                                    AdminDecision::Error,
-                                    ReasonCode::ConfigAdmissionFailed,
-                                    vec![format!(
-                                        "Microsoft OIDC runtime preparation failed: {error}"
-                                    )],
-                                    Some(candidate.config_hash),
-                                ))
-                            }
-                            Err(_) => {
-                                self.shutdown_candidate_audit(
-                                    &candidate.snapshot,
-                                    Duration::from_millis(100),
-                                )
-                                .await;
-                                Err(reload_timeout_failure(Some(candidate.config_hash)))
-                            }
+                            Ok(Err(error)) => Err(ReloadFailure::new(
+                                AdminDecision::Error,
+                                ReasonCode::ConfigAdmissionFailed,
+                                vec![format!(
+                                    "Microsoft OIDC runtime preparation failed: {error}"
+                                )],
+                                Some(candidate.config_hash),
+                            )),
+                            Err(_) => Err(reload_timeout_failure(Some(candidate.config_hash))),
                         }
                     }
-                    Ok(Err(error)) => {
-                        self.shutdown_candidate_audit(&candidate.snapshot, remaining)
-                            .await;
-                        Err(runtime_admission_failure(
-                            error,
-                            Some(candidate.config_hash.clone()),
-                        ))
-                    }
-                    Err(_) => {
-                        self.shutdown_candidate_audit(
-                            &candidate.snapshot,
-                            Duration::from_millis(100),
-                        )
-                        .await;
-                        Err(reload_timeout_failure(Some(candidate.config_hash.clone())))
-                    }
+                    Ok(Err(error)) => Err(runtime_admission_failure(
+                        error,
+                        Some(candidate.config_hash),
+                    )),
+                    Err(_) => Err(reload_timeout_failure(Some(candidate.config_hash))),
                 }
             }
             Ok(Err(error)) => Err(ReloadFailure::new(
@@ -1981,28 +1957,11 @@ impl ReloadableState {
             Err(_) => {
                 deadline.cancel();
                 let candidate_hash = deadline.candidate_config_hash();
-                // Wait for candidate admission to observe cancellation so candidate-only
-                // state locks are dropped before this failed reload response returns.
+                // Wait for admission to observe cancellation and drop the
+                // candidate. Its writer retains only its own audit lock.
                 let _ = build.await;
                 Err(reload_timeout_failure(candidate_hash))
             }
-        }
-    }
-
-    async fn shutdown_candidate_audit(&self, snapshot: &RuntimeSnapshot, timeout: Duration) {
-        if snapshot
-            .runtime
-            .shares_audit_writer(&self.current().runtime)
-        {
-            return;
-        }
-        if let Err(error) = snapshot.runtime.shutdown_own_audit(timeout).await {
-            tracing::error!(
-                event = "candidate_audit_shutdown_failed",
-                generation = snapshot.generation,
-                configHash = snapshot.config_hash.as_str(),
-                error = %error,
-            );
         }
     }
 

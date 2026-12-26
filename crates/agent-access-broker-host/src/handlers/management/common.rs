@@ -1533,7 +1533,10 @@ pub(crate) async fn management_write_audit_preflight(
     target: Option<Value>,
 ) {
     let record = management_preflight_record(context, operation, target).await;
-    context.snapshot.runtime.submit_audit_record(&record);
+    context
+        .snapshot
+        .runtime
+        .submit_privileged_audit_record(&record);
 }
 
 /// Only the two administrator reveal operations require confirmation before
@@ -1749,7 +1752,11 @@ pub(super) async fn submit_management_audit_with_phase(
         &[],
     )
     .await;
-    snapshot.runtime.submit_audit_record(&record);
+    if record.decision == Decision::Allow {
+        snapshot.runtime.submit_privileged_audit_record(&record);
+    } else {
+        snapshot.runtime.submit_audit_record(&record);
+    }
 }
 
 async fn submit_management_audit(
@@ -1758,7 +1765,14 @@ async fn submit_management_audit(
     extra: ManagementAuditExtra<'_>,
 ) {
     let record = management_context_audit_record(context, envelope, extra).await;
-    context.snapshot.runtime.submit_audit_record(&record);
+    if record.decision != Decision::Deny {
+        context
+            .snapshot
+            .runtime
+            .submit_privileged_audit_record(&record);
+    } else {
+        context.snapshot.runtime.submit_audit_record(&record);
+    }
 }
 
 async fn management_context_audit_record(

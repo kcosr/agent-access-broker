@@ -66,6 +66,7 @@ mod application_identity;
 mod applications;
 mod atlassian_connections;
 mod audit_query;
+mod audit_reload;
 mod body_admission;
 mod broker;
 mod cloudbees_plain_schemas;
