@@ -423,7 +423,7 @@ impl SqliteAuditStorage {
                 .last_cycle_started
                 .is_none_or(|started| started.elapsed() >= AUDIT_RETENTION_PRUNE_INTERVAL);
         if due {
-            let retention_us = i64::from(self.config.retention_days) * 24 * 60 * 60 * 1_000_000;
+            let retention_us = i64::from(self.config.retention_days).saturating_mul(86_400_000_000);
             self.last_cycle_started = Some(Instant::now());
             self.cycle = Some(MaintenanceCycle {
                 slice: MaintenanceSlice::Delete,
@@ -520,15 +520,20 @@ impl SqliteAuditStorage {
                     || (log_frames > 0 && checkpointed_frames < log_frames)
                     || wal_bytes > WAL_DEFERRAL_BYTES
                 {
-                    tracing::warn!(
-                        event = "audit_wal_checkpoint_deferred",
-                        auditPath = self.config.path_label.as_str(),
-                        nodeId = self.config.node_id.as_str(),
-                        walBytes = wal_bytes,
-                        walFrames = log_frames,
-                        checkpointedFrames = checkpointed_frames,
-                        "audit WAL checkpoint could not finish because readers hold older snapshots; retrying next cycle",
-                    );
+                    let path = self.config.path_label.clone();
+                    let node = self.config.node_id.clone();
+
+                    super::audit_delivery::report(move || {
+                        tracing::warn!(
+                            event = "audit_wal_checkpoint_deferred",
+                            auditPath = path,
+                            nodeId = node,
+                            walBytes = wal_bytes,
+                            walFrames = log_frames,
+                            checkpointedFrames = checkpointed_frames,
+                            "audit WAL checkpoint could not finish because readers hold older snapshots; retrying next cycle",
+                        )
+                    });
                 }
                 Ok(SliceResult::Next(None))
             }
@@ -539,14 +544,20 @@ impl SqliteAuditStorage {
     /// this cycle's optional work.
     fn optional_slice_failed(&mut self, slice: MaintenanceSlice, error: &rusqlite::Error) {
         let error_code = sqlite_error_code_name(error);
-        tracing::error!(
-            event = "audit_maintenance_failed",
-            auditPath = self.config.path_label.as_str(),
-            nodeId = self.config.node_id.as_str(),
-            slice = slice.as_str(),
-            sqliteErrorCode = error_code.as_str(),
-            error = %error,
-        );
+        let path = self.config.path_label.clone();
+        let node = self.config.node_id.clone();
+        let error = error.to_string();
+        let code = error_code.clone();
+        super::audit_delivery::report(move || {
+            tracing::error!(
+                event = "audit_maintenance_failed",
+                auditPath = path,
+                nodeId = node,
+                slice = slice.as_str(),
+                sqliteErrorCode = code,
+                error = %error,
+            )
+        });
         self.maintenance_status.record(AuditMaintenanceFailure {
             slice: slice.as_str().to_string(),
             error_code,
@@ -599,15 +610,21 @@ impl AuditStorage for SqliteAuditStorage {
             };
             let bytes = row.prepared_bytes();
             if bytes > MAX_PREPARED_BYTES {
-                tracing::error!(
-                    event = "audit_record_too_large",
-                    auditPath = self.config.path_label.as_str(),
-                    nodeId = self.config.node_id.as_str(),
-                    auditId = entry.record.audit_id.as_str(),
-                    brokerRequestId = entry.record.record.broker_request_id.as_str(),
-                    preparedBytes = bytes,
-                    maxBytes = MAX_PREPARED_BYTES,
-                );
+                let path = self.config.path_label.clone();
+                let node = self.config.node_id.clone();
+                let audit_id = entry.record.audit_id.clone();
+                let request = entry.record.record.broker_request_id.clone();
+                super::audit_delivery::report(move || {
+                    tracing::error!(
+                        event = "audit_record_too_large",
+                        auditPath = path,
+                        nodeId = node,
+                        auditId = audit_id,
+                        brokerRequestId = request,
+                        preparedBytes = bytes,
+                        maxBytes = MAX_PREPARED_BYTES,
+                    )
+                });
                 outcomes[index] = Some(AuditStorageOutcome {
                     result: Err(std::io::Error::other(format!(
                         "audit record prepared size of {bytes} bytes exceeds the {MAX_PREPARED_BYTES}-byte limit"

@@ -18,16 +18,13 @@ pub(super) enum Lane {
 
 impl Lane {
     pub(super) fn deferred(record: &AuditRecord) -> Self {
-        if (record.decision != Decision::Allow
-            && matches!(record.principal.as_str(), "anonymous" | "unknown"))
+        if record.decision == Decision::Deny
             || record
                 .reason_code
                 .as_ref()
                 .is_some_and(|code| matches!(code.as_str(), "rate_limited" | "concurrency_limited"))
         {
             Self::Refusal
-        } else if record.service == "broker" {
-            Self::Privileged
         } else {
             Self::Normal
         }
@@ -71,39 +68,40 @@ struct Pending {
 
 // Even a blocked stderr must not tie up a request or the writer. One bounded
 // channel per process carries only correlation data, never the event body.
-struct LossNotice {
-    subscriber: tracing::Dispatch,
-    node: String,
-    request: String,
-    operation: String,
-    privileged: bool,
-    uncertain: bool,
-}
+type Diagnostic = Box<dyn FnOnce() + Send>;
 
-fn reporter() -> &'static std::sync::mpsc::SyncSender<LossNotice> {
-    static REPORTER: OnceLock<std::sync::mpsc::SyncSender<LossNotice>> = OnceLock::new();
+fn reporter() -> &'static std::sync::mpsc::SyncSender<Diagnostic> {
+    static REPORTER: OnceLock<std::sync::mpsc::SyncSender<Diagnostic>> = OnceLock::new();
     REPORTER.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<LossNotice>(16);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Diagnostic>(16);
         // If a diagnostic thread cannot be created, the disconnected channel
         // drops notices. Delivery counters and recovery summaries still work.
         let _ = thread::Builder::new()
             .name("audit-diagnostics".into())
             .spawn(move || {
-                for item in receiver {
-                    tracing::dispatcher::with_default(&item.subscriber, || {
-                        tracing::error!(
-                            event = "audit_event_lost",
-                            nodeId = item.node,
-                            brokerRequestId = item.request,
-                            operation = item.operation,
-                            privileged = item.privileged,
-                            uncertain = item.uncertain,
-                        );
-                    });
+                for emit in receiver {
+                    emit();
                 }
             });
         sender
     })
+}
+
+pub(super) fn report(emit: impl FnOnce() + Send + 'static) {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let _ = reporter().try_send(Box::new(move || {
+        tracing::dispatcher::with_default(&dispatch, emit)
+    }));
+}
+
+#[cfg(test)]
+pub(super) fn flush_diagnostics() {
+    let (send, done) = std::sync::mpsc::channel();
+    reporter()
+        .send(Box::new(move || send.send(()).unwrap()))
+        .unwrap();
+    done.recv_timeout(Duration::from_secs(5))
+        .expect("diagnostic barrier");
 }
 
 #[derive(Default)]
@@ -155,17 +153,24 @@ impl Delivery {
         drop(timestamps);
         let record = &event.record;
         let privileged = matches!(lane, Lane::Privileged | Lane::Reveal);
-        let _ = reporter().try_send(LossNotice {
-            subscriber: tracing::dispatcher::get_default(Clone::clone),
-            node: event.node_id.chars().take(128).collect(),
-            request: record.broker_request_id.chars().take(128).collect(),
-            operation: if privileged {
-                record.action.chars().take(128).collect()
-            } else {
-                "request".into()
-            },
-            privileged,
-            uncertain,
+        let node: String = event.node_id.chars().take(128).collect();
+        let request: String = record.broker_request_id.chars().take(128).collect();
+        let audit_id = event.audit_id.clone();
+        let operation: String = if privileged {
+            record.action.chars().take(128).collect()
+        } else {
+            "request".into()
+        };
+        report(move || {
+            tracing::error!(
+                event = "audit_event_lost",
+                nodeId = node,
+                auditId = audit_id,
+                brokerRequestId = request,
+                operation,
+                privileged,
+                uncertain,
+            );
         });
     }
 
@@ -303,7 +308,10 @@ impl BrokerRuntime {
     /// Bind local audit exclusivity to the storage lifetime on this process.
     pub fn retain_audit_lock(&self, locks: &crate::StateLockSet) {
         if let Some(writer) = &self.audit.writer {
-            writer.config.state_lock.get_or_init(|| locks.audit_only());
+            writer
+                .config
+                .state_lock
+                .get_or_init(|| self.audit_registry.retain_writer_lock(locks));
         }
     }
 

@@ -1039,7 +1039,7 @@ fn report(flight: &Flight, end: FlightEnd, started: Instant) {
         return;
     };
     let record = audit_record(flight, &committed, &attempt, &snapshot);
-    snapshot.runtime.submit_audit_record(&record);
+    snapshot.runtime.submit_privileged_audit_record(&record);
 }
 
 fn audit_record(

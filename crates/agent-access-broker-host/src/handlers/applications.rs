@@ -370,6 +370,7 @@ pub(crate) async fn authorize(
                 source: &source,
                 action: APPLICATIONS_AUTHORIZE_REFUSED,
                 principal: None,
+                changed_grant: false,
                 decision: Decision::Deny,
                 reason_code: None,
                 details,
@@ -567,6 +568,7 @@ impl ProtocolRequest {
                 source: &self.source,
                 action: APPLICATIONS_TOKEN_REFUSED,
                 principal: None,
+                changed_grant: false,
                 decision,
                 reason_code: None,
                 details,
@@ -755,6 +757,7 @@ pub(crate) fn protocol_request(
                         source: &source,
                         action: APPLICATIONS_TOKEN_REFUSED,
                         principal: None,
+                        changed_grant: false,
                         decision: Decision::Deny,
                         reason_code: (refusal.error == "invalid_client")
                             .then_some(ReasonCode::CallerAuthenticationInvalid),
@@ -791,6 +794,7 @@ struct AuditEvent<'a> {
     broker_request_id: &'a str,
     source: &'a SourceContext,
     action: &'static str,
+    changed_grant: bool,
     principal: Option<&'a str>,
     decision: Decision,
     reason_code: Option<ReasonCode>,
@@ -831,7 +835,11 @@ fn submit_audit(snapshot: &RuntimeSnapshot, event: AuditEvent<'_>) {
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "application": event.details })),
     };
-    snapshot.runtime.submit_audit_record(&record);
+    if event.changed_grant {
+        snapshot.runtime.submit_privileged_audit_record(&record);
+    } else {
+        snapshot.runtime.submit_audit_record(&record);
+    }
 }
 
 /// A store failure a later attempt may not meet again, or one it will.
@@ -1056,6 +1064,7 @@ fn audit_mint_attempt(request: &ProtocolRequest, application_id: &str, grant_typ
             source: &request.source,
             action: APPLICATIONS_TOKEN_ATTEMPTED,
             principal: None,
+            changed_grant: false,
             decision: Decision::Allow,
             reason_code: None,
             details,
@@ -1177,6 +1186,7 @@ where
                                 source: &request.source,
                                 action: APPLICATIONS_TOKEN_REVOKED,
                                 principal: Some(&principal),
+                                changed_grant: true,
                                 decision: Decision::Allow,
                                 reason_code: None,
                                 details,
@@ -1191,6 +1201,7 @@ where
                             source: &request.source,
                             action: APPLICATIONS_TOKEN_ISSUED,
                             principal: Some(&principal),
+                            changed_grant: true,
                             decision: Decision::Allow,
                             reason_code: None,
                             details,
@@ -1221,6 +1232,7 @@ where
                             source: &request.source,
                             action: APPLICATIONS_TOKEN_REFUSED,
                             principal: refused.principal_id.as_deref(),
+                            changed_grant: refused.ended_grant.is_some(),
                             decision: Decision::Deny,
                             reason_code: None,
                             details,
@@ -1507,6 +1519,7 @@ async fn run_application_revocation(
                         source: &request.source,
                         action: APPLICATIONS_TOKEN_REVOKED,
                         principal: principal.as_deref(),
+                        changed_grant: true,
                         decision: Decision::Allow,
                         reason_code: None,
                         details,

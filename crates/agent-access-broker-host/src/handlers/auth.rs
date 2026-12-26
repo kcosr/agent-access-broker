@@ -1972,7 +1972,11 @@ fn submit_auth_audit(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "auth": auth_audit })),
     };
-    snapshot.runtime.submit_audit_record(&record);
+    if identity.authenticated && record.decision == Decision::Allow {
+        snapshot.runtime.submit_privileged_audit_record(&record);
+    } else {
+        snapshot.runtime.submit_audit_record(&record);
+    }
 }
 
 /// Record intent before a durable authentication change. No passwords or

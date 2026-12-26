@@ -223,8 +223,8 @@ impl Drop for FileStateLock {
 impl StateLockSet {
     /// Keep just this destination locked until its last deferred append
     /// finishes, including after the owning request generation retires.
-    pub(crate) fn audit_only(&self) -> Self {
-        Self {
+    pub(crate) fn audit_only(&self) -> Arc<Self> {
+        Arc::new(Self {
             entries: self
                 .entries
                 .iter()
@@ -234,7 +234,7 @@ impl StateLockSet {
                     handle: entry.handle.clone(),
                 })
                 .collect(),
-        }
+        })
     }
 
     pub fn empty() -> Arc<Self> {

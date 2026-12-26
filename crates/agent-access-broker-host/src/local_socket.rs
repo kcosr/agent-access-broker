@@ -702,7 +702,11 @@ fn submit_audit(
             json!({"localOperation": {"uid": peer.uid, "accountName": peer.name, "principalId": principal, "outcome": outcome}}),
         ),
     };
-    snapshot.runtime.submit_audit_record(&record);
+    if outcome == "success" {
+        snapshot.runtime.submit_privileged_audit_record(&record);
+    } else {
+        snapshot.runtime.submit_audit_record(&record);
+    }
 }
 
 #[cfg(test)]

@@ -1393,7 +1393,11 @@ fn submit_oidc_audit(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({"oidc": details})),
     };
-    snapshot.runtime.submit_audit_record(&record);
+    if identity.authenticated && record.decision == Decision::Allow {
+        snapshot.runtime.submit_privileged_audit_record(&record);
+    } else {
+        snapshot.runtime.submit_audit_record(&record);
+    }
 }
 
 fn oidc_direct_error(

@@ -1262,6 +1262,10 @@ impl ReloadableState {
             }
         }
         *history = live.iter().map(Arc::downgrade).collect();
+        drop(history);
+        // A retired writer may still be draining after all references to
+        // its snapshot and the snapshot's other state locks have gone.
+        live.extend(self.audit_registry.live_audit_locks());
         live
     }
 

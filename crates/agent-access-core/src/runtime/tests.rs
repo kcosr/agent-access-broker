@@ -1019,12 +1019,22 @@ async fn shared_writer_applies_backend_health_changes_without_overwriting_classe
 
 #[tokio::test]
 async fn a_blocked_audit_diagnostic_does_not_delay_delivery_or_shutdown() {
-    struct Held(Arc<(Mutex<bool>, Condvar)>, std::sync::mpsc::SyncSender<()>);
+    for event in ["audit_event_lost", "audit_delivery_lag"] {
+        check_blocked_diagnostic(event).await;
+    }
+}
+
+async fn check_blocked_diagnostic(event: &'static str) {
+    struct Held(
+        Arc<(Mutex<bool>, Condvar)>,
+        std::sync::mpsc::SyncSender<()>,
+        &'static str,
+    );
     impl<S: Subscriber> tracing_subscriber::Layer<S> for Held {
         fn on_event(&self, event: &Event<'_>, _: TracingLayerContext<'_, S>) {
             let mut fields = BTreeMap::new();
             event.record(&mut JsonVisitor(&mut fields));
-            if fields.get("event").and_then(Value::as_str) == Some("audit_event_lost") {
+            if fields.get("event").and_then(Value::as_str) == Some(self.2) {
                 let _ = self.1.try_send(());
                 wait_at_gate(&self.0);
             }
@@ -1033,8 +1043,9 @@ async fn a_blocked_audit_diagnostic_does_not_delay_delivery_or_shutdown() {
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let _release = GateRelease(gate.clone());
     let (start, started) = std::sync::mpsc::sync_channel(1);
-    let _subscriber =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(Held(gate, start)));
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(Held(gate, start, event)),
+    );
     let (config, _) = audit_config_for(crate::AuditStoreType::Jsonl, "blocked-diagnostic");
     let sink = test_audit_sink(crate::AuditConfig {
         queue_capacity: 1,
@@ -1052,7 +1063,13 @@ async fn a_blocked_audit_diagnostic_does_not_delay_delivery_or_shutdown() {
         .recv_timeout(Duration::from_secs(3))
         .expect("the diagnostic is blocked");
     drop(held);
-    sink.append_for_test(test_audit_record()).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        sink.append_for_test(test_audit_record()),
+    )
+    .await
+    .expect("delivery blocked by diagnostic")
+    .unwrap();
     sink.shutdown_and_drain(Duration::from_secs(1))
         .await
         .unwrap();
@@ -1450,6 +1467,55 @@ fn command_registry_is_shared_across_generations_but_not_brokers() {
             .command_registry()
             .ptr_eq(another_broker.command_registry())
     );
+}
+
+#[tokio::test]
+async fn draining_writer_keeps_only_its_audit_lock_reusable_after_the_last_sender_drops() {
+    use crate::{StateLockDomain, StateLockFailureKind, StateLockHolder, StateLockSet};
+
+    for kind in AUDIT_STORE_TYPES {
+        let (audit, path) = audit_config_for(kind, "draining-writer");
+        let mut config = base_fake_config();
+        config.audit = Some(audit);
+        let config_path = temp_path("broker.toml");
+        let holder = StateLockHolder::new("example-broker", "1", TEST_NODE_ID);
+        let locks = StateLockSet::acquire_for_config(&config, &config_path, &holder, None).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        runtime.retain_audit_lock(&locks);
+        let registry = runtime.audit_registry();
+        let sender = Arc::downgrade(runtime.audit.writer.as_ref().unwrap());
+        let gate = test_audit_sink_lock(&runtime.audit);
+        {
+            let _blocked = gate.lock().unwrap();
+            runtime.submit_audit_record(&test_audit_record());
+            drop(locks);
+            drop(runtime);
+            assert!(sender.upgrade().is_none());
+            let retained = registry.live_audit_locks();
+            assert_eq!(retained.len(), 1);
+            let infos = retained[0].infos();
+            assert_eq!(infos.len(), 1);
+            assert_eq!(infos[0].domains, [StateLockDomain::Audit]);
+            let conflict =
+                StateLockSet::acquire_audit_for_config(&config, &config_path, &holder).unwrap_err();
+            assert_eq!(conflict.kind(), StateLockFailureKind::Held);
+            let back =
+                StateLockSet::acquire_for_config_reusing(&config, &config_path, &holder, &retained)
+                    .unwrap();
+            assert!(back.shares_identity_handle_with(&retained[0], &infos[0].identity));
+        }
+        registry
+            .shutdown_and_drain(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(registry.live_audit_locks().is_empty());
+        let _released =
+            StateLockSet::acquire_for_config(&config, &config_path, &holder, None).unwrap();
+        assert_eq!(
+            crate::test_support::read_audit_records(kind, &path).len(),
+            1
+        );
+    }
 }
 
 #[test]

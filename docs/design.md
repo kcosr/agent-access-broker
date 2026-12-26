@@ -2043,8 +2043,9 @@ resolver uses that bare form for malformed values too, while malformed HTTP
 requests are refused with 400. Resolution identifies a key; it decides nothing
 about a request. No outcome writes an audit record, including caller or input
 refusals, limits and failed lookups. The resolving service logs every decision
-and refusal itself. Audit-store availability never changes an answer; issue,
-revoke, settings and username changes retain their audits. A resolution reads
+and refusal itself. Audit-store availability never changes an answer. Issue,
+revoke, settings and username changes still submit deferred audit records.
+A resolution reads
 current state every time and writes nothing but a coarse last-used time, at
 most once in five minutes per key, whose failure never fails it. An answer
 never returns fewer groups than the subject holds: beyond 256 the key is
@@ -2924,7 +2925,14 @@ never block on storage. The writer caps work by count and charges pending bytes 
 a shared 64 MiB process budget split across ordinary events, completions,
 refusals, privileged events and priority reveal attempts. A permit stays
 with an event during batch preparation, writes and retries. In particular,
-a flood of refusals cannot consume completion or reveal capacity.
+a flood of refusals cannot consume completion, privileged or reveal capacity.
+Only broker code handling admitted actions or verified changes can submit
+privileged records. A submitted username or requested service name cannot
+select this class. Public sign-in and token attempts use ordinary capacity
+until verified. A refused exchange that revokes an existing grant still
+gets privileged capacity for that change. Reveal confirmations run separately,
+with a maximum of 16 consecutive attempts when ordinary work is waiting.
+A retention failure stays visible in status and does not prevent new inserts.
 `audit.queue_capacity` bounds ordinary work. `audit.terminal_queue_capacity`
 protects completion submissions. Neither a provider nor a stream holds a
 reservation across execution.

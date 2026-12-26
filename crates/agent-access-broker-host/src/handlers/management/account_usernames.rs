@@ -464,5 +464,5 @@ fn submit_fill_record(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "accountUsernames": details })),
     };
-    snapshot.runtime.submit_audit_record(&record);
+    snapshot.runtime.submit_privileged_audit_record(&record);
 }

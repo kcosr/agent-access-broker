@@ -54,13 +54,18 @@ impl PreparedRow {
         let ts_us = match parse_timestamp_us(&record.timestamp) {
             Some(ts_us) => ts_us,
             None => {
-                tracing::warn!(
-                    event = "audit_timestamp_invalid",
-                    auditId = stamped.audit_id.as_str(),
-                    brokerRequestId = record.broker_request_id.as_str(),
-                    nodeId = stamped.node_id.as_str(),
-                    "audit record timestamp is not RFC 3339; indexing it at the insert time",
-                );
+                let audit_id = stamped.audit_id.clone();
+                let request = record.broker_request_id.clone();
+                let node = stamped.node_id.clone();
+                super::super::audit_delivery::report(move || {
+                    tracing::warn!(
+                        event = "audit_timestamp_invalid",
+                        auditId = audit_id,
+                        brokerRequestId = request,
+                        nodeId = node,
+                        "audit record timestamp is not RFC 3339; indexing it at the insert time",
+                    )
+                });
                 Utc::now().timestamp_micros()
             }
         };

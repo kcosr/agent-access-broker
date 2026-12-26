@@ -438,6 +438,7 @@ fn capture_events() -> (CapturedEvents, tracing::subscriber::DefaultGuard) {
 }
 
 fn logged(captured: &CapturedEvents, event: &str) -> Vec<BTreeMap<String, Value>> {
+    super::super::audit_delivery::flush_diagnostics();
     captured
         .take()
         .into_iter()
@@ -1967,6 +1968,9 @@ async fn a_failed_delete_slice_records_prune_until_that_delete_succeeds() {
     sink.append_for_test(record_with("ordinary", 0))
         .await
         .unwrap();
+    sink.append_required(record_with("confirmed", 0))
+        .await
+        .unwrap();
     assert_eq!(recorded(&sink), set(&[AuditFailureClass::Prune]));
     let conn = reader(&path);
     assert_eq!(
@@ -2156,6 +2160,41 @@ async fn isolated_bad_record_does_not_lose_neighbors() {
 }
 
 #[tokio::test]
+async fn reveal_queue_never_consumes_ordinary_command_capacity() {
+    use super::super::{Lane, REVEAL_SLOTS};
+    let path = temp_path("reserved-queue.audit.sqlite");
+    let sink = sink(&sqlite_config(&path));
+    let (release, probe) = park_writer(&sink);
+    let writer = sink.writer.as_ref().unwrap();
+    let available = writer.sender.capacity();
+    let mut confirmations = Vec::new();
+    for _ in 0..REVEAL_SLOTS {
+        let (ack, done) = tokio::sync::oneshot::channel();
+        writer
+            .enqueue(record_with("priority", 0), Lane::Reveal, Some(ack), None)
+            .unwrap();
+        confirmations.push(done);
+    }
+    assert_eq!(writer.sender.capacity(), available);
+    sink.terminal().send(record_with("terminal", 0));
+    sink.submit_privileged(record_with("admin", 0));
+    drop(release);
+    probe.await.unwrap().unwrap();
+    for done in confirmations {
+        done.await.unwrap().unwrap();
+    }
+    shutdown(&sink).await;
+    let db = reader(&path);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM audit_events WHERE broker_request_id IN ('terminal','admin')"
+        ),
+        2
+    );
+}
+
+#[tokio::test]
 async fn timed_out_reveal_never_dispatches_behind_a_stalled_writer() {
     let path = temp_path("bounded-reveal.audit.sqlite");
     let sink = sink(&sqlite_config(&path));
@@ -2199,18 +2238,29 @@ async fn refusal_flood_protects_privileged_and_completion_capacity() {
     });
     let (release, probe) = park_writer(&sink);
     let mut refusal = record_with("refusal", 0);
-    refusal.principal = "unknown".into();
+    refusal.service = "broker".into();
+    refusal.principal = "claimed-user".into();
     refusal.decision = super::super::Decision::Deny;
     for _ in 0..50 {
-        sink.submit(refusal.clone());
+        for action in ["auth.local.login", "admin.denied", "caller-supplied"] {
+            refusal.action = action.into();
+            sink.submit(refusal.clone());
+        }
+        let mut attempt = record_with("unverified", 0);
+        attempt.service = "broker".into();
+        attempt.action = "applications.token.attempted".into();
+        sink.submit(attempt);
     }
-    let mut privileged = record_with("protected", 0);
-    privileged.service = "broker".into();
-    sink.submit(privileged);
+    for id in ["protected", "token-release"] {
+        let mut privileged = record_with(id, 0);
+        privileged.service = "broker".into();
+        sink.submit_privileged(privileged);
+    }
     sink.terminal().send(record_with("completion", 0));
     let writer = sink.writer.as_ref().unwrap();
-    assert_eq!(writer.delivery.status(true)["droppedRefusals"], 49);
-    assert_eq!(writer.delivery.status(true)["pending"], 3);
+    assert_eq!(writer.delivery.status(true)["droppedRefusals"], 149);
+    assert_eq!(writer.delivery.status(true)["droppedPrivileged"], 0);
+    assert_eq!(writer.delivery.status(true)["pending"], 5);
     drop(release);
     probe.await.unwrap().unwrap();
     shutdown(&sink).await;
@@ -2218,9 +2268,9 @@ async fn refusal_flood_protects_privileged_and_completion_capacity() {
     assert_eq!(
         count(
             &db,
-            "SELECT count(*) FROM audit_events WHERE broker_request_id IN ('protected','completion')"
+            "SELECT count(*) FROM audit_events WHERE broker_request_id IN ('protected','completion','token-release')"
         ),
-        2
+        3
     );
     assert_eq!(
         count(

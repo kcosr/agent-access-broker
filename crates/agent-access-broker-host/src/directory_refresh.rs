@@ -701,5 +701,5 @@ fn audit_directory(
         },
         provider_audit: Some(json!({"microsoftDirectory":details})),
     };
-    snapshot.runtime.submit_audit_record(&record);
+    snapshot.runtime.submit_privileged_audit_record(&record);
 }
