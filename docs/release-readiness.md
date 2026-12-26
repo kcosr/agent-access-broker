@@ -70,8 +70,9 @@ that UTC date and fails the gate on the following day. Review the rationale
 and dates with dependency changes.
 
 Before installing portal dependencies, the required `portal-advisories`
-check runs `npm audit` against `apps/portal/package-lock.json`. It includes
-development, optional and peer dependencies even in production environments.
+check runs `npm audit` against `apps/portal/package-lock.json`. The command overrides
+npm's offline mode and includes development, optional and peer dependencies
+even in production environments.
 A finding of low severity or higher, or a failed registry request, blocks
 qualification. Review affected packages, update the lockfile in a PR and
 rerun both audits. GitHub Actions runs both audits on pushes, pull requests
@@ -151,7 +152,7 @@ artifact paths. Running individual checks does not create the passing
 ```bash
 cargo fmt --check
 python3 -B scripts/check-advisories.py
-npm --prefix apps/portal audit --package-lock-only --ignore-scripts \
+npm --prefix apps/portal audit --offline=false --package-lock-only --ignore-scripts \
   --include=dev --include=optional --include=peer --audit-level=low
 cargo nextest run --locked --workspace --profile ci --test-threads 16 --retries 0 --no-fail-fast --no-tests fail --ignore-default-filter
 cargo test --locked --workspace --doc --no-fail-fast -- --test-threads=4

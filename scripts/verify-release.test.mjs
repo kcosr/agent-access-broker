@@ -60,8 +60,10 @@ test("advisory qualification fetches current findings and is mandatory for publi
 });
 
 test("portal audit includes development tools and runs before installation on every platform", (t) => {
-  const args = ["npm", "--prefix", "apps/portal", "audit", "--package-lock-only", "--ignore-scripts",
+  const args = ["npm", "--prefix", "apps/portal", "audit", "--offline=false", "--package-lock-only", "--ignore-scripts",
     "--include=dev", "--include=optional", "--include=peer", "--audit-level=low"];
+  const workflow = readFileSync(path.join(root, ".github/workflows/advisories.yml"), "utf8");
+  assert.ok(workflow.replace(/\s+/g, " ").includes(args.join(" ")));
   for (const platform of ["linux", "darwin", "win32"]) {
     const plan = qualificationPlan({ root, outputDir: temporary(t), commit, target: nativeTarget, platform });
     const index = plan.findIndex((check) => check.id === "portal-advisories");

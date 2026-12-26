@@ -35,5 +35,5 @@ jobs:
           package-manager-cache: false
       - name: Audit the portal lockfile
         run: >-
-          npm --prefix apps/portal audit --package-lock-only --ignore-scripts
+          npm --prefix apps/portal audit --offline=false --package-lock-only --ignore-scripts
           --include=dev --include=optional --include=peer --audit-level=low

@@ -736,7 +736,7 @@ schema and integrity checks, and workspace crates retain debug assertions.
 ```bash
 cargo fmt --check
 python3 -B scripts/check-advisories.py
-npm --prefix apps/portal audit --package-lock-only --ignore-scripts \
+npm --prefix apps/portal audit --offline=false --package-lock-only --ignore-scripts \
   --include=dev --include=optional --include=peer --audit-level=low
 cargo nextest run --locked --workspace
 cargo test --locked --workspace --doc --no-fail-fast
