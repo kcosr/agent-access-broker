@@ -12043,26 +12043,35 @@ async fn browser_login_issues_a_usable_session_despite_audit_failure() {
     }
     std::fs::create_dir_all(&audit_dir).unwrap();
 
-    let login = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/auth/local/login")
-                .extension(ConnectInfo(
-                    "127.0.0.1:40121".parse::<SocketAddr>().unwrap(),
-                ))
-                .header(REQUEST_ID_HEADER, "browser-login-audit-failure")
-                .header("Host", "localhost")
-                .header("Origin", "http://localhost")
-                .header("Content-Type", "application/json")
-                .body(Body::from(
-                    r#"{"principalId":"alice","password":"alice-password"}"#,
-                ))
-                .unwrap(),
-        )
+    let login_request = |password: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/auth/local/login")
+            .extension(ConnectInfo(
+                "127.0.0.1:40121".parse::<SocketAddr>().unwrap(),
+            ))
+            .header(REQUEST_ID_HEADER, "browser-login-audit-failure")
+            .header("Host", "localhost")
+            .header("Origin", "http://localhost")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                json!({"principalId":"alice","password":password}).to_string(),
+            ))
+            .unwrap()
+    };
+    // The same name is untrusted on failure and verified after sign-in.
+    let denied = app
+        .clone()
+        .oneshot(login_request("incorrect-password"))
         .await
         .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    runtime.flush_audit_for_tests().await;
+    let denied_delivery = runtime.audit_delivery_status();
+    assert_eq!(denied_delivery["droppedRefusals"], 1);
+    assert_eq!(denied_delivery["droppedPrivileged"], 0);
 
+    let login = app.oneshot(login_request("alice-password")).await.unwrap();
     assert_eq!(login.status(), StatusCode::OK);
     let token = login.headers()["set-cookie"]
         .to_str()
@@ -12081,7 +12090,9 @@ async fn browser_login_issues_a_usable_session_despite_audit_failure() {
     assert_eq!(body["result"]["authenticated"], true);
     assert!(!body.to_string().contains("alice-password"));
     runtime.flush_audit_for_tests().await;
-    assert!(runtime.audit_delivery_status()["dropped"].as_u64().unwrap() > 0);
+    let delivery = runtime.audit_delivery_status();
+    assert_eq!(delivery["droppedRefusals"], 1);
+    assert_eq!(delivery["droppedPrivileged"], 1);
 }
 
 /// Resolve the actual cookie against the managed store to check the persisted
