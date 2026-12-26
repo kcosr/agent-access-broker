@@ -95,6 +95,8 @@ impl Site {
 struct ManagedProcess {
     app: Router,
     first: Arc<agent_access_core::postgresql::ownership::Term>,
+    first_locks: std::sync::Weak<StateLockSet>,
+    reload: tokio::sync::mpsc::UnboundedSender<crate::lifecycle::ReloadRequest>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<anyhow::Result<crate::lifecycle::DrainReport>>,
 }
@@ -122,7 +124,7 @@ impl ManagedProcess {
             .await
             .unwrap();
         let (shutdown, stop) = tokio::sync::oneshot::channel();
-        let (_, reload) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, reload) = tokio::sync::mpsc::unbounded_channel();
         let (listening, started) = tokio::sync::oneshot::channel();
         let control = ServeControl {
             signals: SignalSource::controlled(stop, reload),
@@ -148,9 +150,31 @@ impl ManagedProcess {
         Self {
             app: served.public_app,
             first,
+            first_locks: Arc::downgrade(&served.state.current().state_locks),
+            reload: requests,
             shutdown,
             task,
         }
+    }
+
+    async fn stage(&self) {
+        let (outcome, result) = tokio::sync::oneshot::channel();
+        assert!(
+            self.reload
+                .send(crate::lifecycle::ReloadRequest {
+                    outcome: Some(outcome)
+                })
+                .is_ok()
+        );
+        let response = tokio::time::timeout(Duration::from_secs(10), result)
+            .await
+            .expect("standby reload completes")
+            .unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert!(
+            response.result.is_null(),
+            "the standby only stages the change"
+        );
     }
 
     async fn stop(self) {
@@ -162,6 +186,74 @@ impl ManagedProcess {
             .unwrap();
         assert!(report.is_clean(), "{report:?}");
     }
+}
+
+#[tokio::test]
+async fn standby_reload_reuses_the_parked_audit_lock_after_staging_another_path() {
+    use agent_access_core::postgresql::test_support::test_client;
+
+    let site = Site::new().await;
+    let broker = ManagedProcess::start(&site).await;
+    wait_ready(&broker.app).await;
+    let observer = test_client(site.db.config()).await;
+    broker.first.withdraw();
+    // Lock only the surrendered row. A fresh claim cannot race either
+    // standby reload, even when staging the local files takes a long time.
+    observer.batch_execute("BEGIN").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            if observer.query_opt(
+                "SELECT generation FROM main.broker_ownership WHERE holder_id IS NULL FOR UPDATE", &[]
+            ).await.unwrap().is_some() { break; }
+        }
+    }).await.expect("the first owner surrenders its lease");
+    let other = temp_path("standby-other.audit.sqlite");
+    let original = std::fs::read_to_string(&site.config_path).unwrap();
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace(site.audit.to_str().unwrap(), other.to_str().unwrap())
+    });
+    broker.stage().await;
+    assert!(!other.exists());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while broker.first_locks.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the original snapshot and staged locks have been released");
+    // Only the parked writer can retain the first path's exclusive lock.
+    let first = fake_config(site.audit.to_str().unwrap());
+    let conflict =
+        StateLockSet::acquire_audit_for_config(&first, &site.config_path, &TEST_LOCK_HOLDER)
+            .unwrap_err();
+    assert_eq!(conflict.kind(), StateLockFailureKind::Held);
+    std::fs::write(&site.config_path, original).unwrap();
+    broker.stage().await;
+    assert_eq!(
+        probe(&broker.app, "/v1/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    observer.batch_execute("ROLLBACK").await.unwrap();
+
+    wait_ready(&broker.app).await;
+    let reply = invoke_fake_project(
+        broker.app.clone(),
+        "127.0.0.1:41010",
+        "restaged-audit",
+        "TEST",
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    drop(reply);
+    assert_eq!(
+        require_audit_request(&site.audit, "restaged-audit", "fake", "echo").len(),
+        1
+    );
+    assert!(!other.exists());
+    broker.stop().await;
+    StateLockSet::acquire_audit_for_config(&first, &site.config_path, &TEST_LOCK_HOLDER).unwrap();
 }
 
 #[tokio::test]
