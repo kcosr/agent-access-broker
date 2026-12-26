@@ -1520,9 +1520,19 @@ async fn audit_options_are_canonical_before_history_and_obey_audit_visibility() 
     assert!(!actions.contains(&json!("admin.config.status")));
     assert!(!actions.contains(&json!("admin.principals.agent_tokens.issue")));
     // Activity can show failed admin calls and records from a previous role.
+    // The writer's own gap reports are visible only in the global view.
+    let mut expected_self = global["result"].clone();
+    let self_actions = expected_self["services"][0]["actions"]
+        .as_array_mut()
+        .unwrap();
+    let gap = self_actions
+        .iter()
+        .position(|action| action == "audit.gap")
+        .unwrap();
+    self_actions.remove(gap);
     let (status, own) = fixture.get(&fixture.alice, SELF_OPTIONS).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(own["result"], global["result"]);
+    assert_eq!(own["result"], expected_self);
     let (status, managed) = fixture.get(&fixture.bob, ADMIN_OPTIONS).await;
     assert_eq!(status, StatusCode::OK);
     let managed_actions = managed["result"]["services"][0]["actions"]
@@ -1538,6 +1548,7 @@ async fn audit_options_are_canonical_before_history_and_obey_audit_visibility() 
         assert!(managed_actions.contains(&json!(expected)), "{expected}");
     }
     for hidden in [
+        "audit.gap",
         "auth.local.login",
         "tokens.issue",
         "config.status",

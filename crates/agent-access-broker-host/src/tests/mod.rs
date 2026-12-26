@@ -348,7 +348,7 @@ async fn fake_provider_smoke_exercises_discovery_invoke_and_audit() {
 async fn broker_status_does_not_append_to_configured_audit_sink() {
     let audit_path = temp_path("broker-status-no-audit.audit.jsonl");
     let initial_audit = b"{\"sentinel\":\"preexisting\"}\n";
-    std::fs::write(&audit_path, initial_audit).unwrap();
+    crate::test_support::write_private_file(&audit_path, initial_audit).unwrap();
     let broker = TestBroker::start_config(&fake_config(audit_path.to_str().unwrap())).await;
     let app = broker.app();
 
