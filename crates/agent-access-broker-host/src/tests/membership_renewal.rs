@@ -895,12 +895,26 @@ async fn renewal_overage_withdraws_access_and_recovers_using_the_rotated_token()
     f.clock.advance_seconds(61);
     f.expires_in(method, 3600);
     let before = f.renewal(method).unwrap();
+    // Keep the renewal in flight through the first request's final identity
+    // check. A completed overage must revoke even unexpired evidence.
+    let gate = gate();
+    f.provider
+        .push_refresh(FakeRefresh::Gate(Arc::clone(&gate)));
     f.provider
         .push_refresh(token(|t| t.claims.groups = FakeGroupClaims::Overage));
     assert_eq!(
         f.invoke("renewal-overage-ahead").await.status(),
         StatusCode::OK
     );
+    eventually("the speculative renewal arrives", || {
+        f.provider.refresh_arrivals() == 1
+    })
+    .await;
+    assert_eq!(
+        f.renewal(method).unwrap().token_version,
+        before.token_version
+    );
+    gate.add_permits(1);
     f.state().membership_renewals.wait_idle().await;
     assert_eq!(membership().groups_received, Some(false));
     assert_eq!(membership().valid_until, None);
@@ -2277,7 +2291,7 @@ async fn renewal_logs_and_audit_never_carry_tokens_or_microsoft_text() {
     assert_eq!(ended["error"], "invalid_grant");
     assert_eq!(ended["errorCodes"], "[70008, 50173]");
     let logs = serde_json::to_string(&events).unwrap();
-    let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&f.audit_path);
     let mut sentinels = vec![
         "SENTINEL".to_string(),
         CLIENT_SECRET.to_string(),

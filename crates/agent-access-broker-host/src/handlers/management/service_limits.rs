@@ -154,11 +154,7 @@ pub(crate) async fn set(
         "requests": limit.requests(),
         "windowSeconds": limit.window_seconds(),
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let request = PrincipalServiceLimitWriteRequest {
         principal_id: principal,
         service: service.clone(),
@@ -236,11 +232,7 @@ pub(crate) async fn clear(
     {
         return *response;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal_for_store = principal.clone();
     let service_for_store = service.clone();
     let Some(owner) = state.reloadable.admission_owners.register() else {

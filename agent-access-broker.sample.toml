@@ -1160,11 +1160,8 @@ path = "target/agent-access-broker-audit/audit.sqlite"
 # rotate_bytes = 104857600 # default
 retention_days = 30
 queue_capacity = 1024
-# terminal_queue_capacity defaults to limits.max_concurrent_requests. If set
-# explicitly, it must be at least that limit so each accepted streaming
-# response has reserved capacity for its terminal audit.
+# Dedicated completion slots default to limits.max_concurrent_requests.
 # terminal_queue_capacity = 100
-enqueue_timeout_ms = 1000
 durability = "write" # write | sync_data | sync_all
 
 # Trusted callers authenticate attesters separately from end principals.

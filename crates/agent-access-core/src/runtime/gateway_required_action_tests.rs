@@ -378,13 +378,10 @@ async fn gateway_required_action_audit_survives_started_terminal_and_policy_publ
     withdrawn.generation = 18;
     withdrawn.grants.clear();
     runtime.policy_snapshot.store(Arc::new(withdrawn));
-    runtime
-        .start_prepared_gateway_operation(
-            &mut prepared,
-            json!({"gateway":{},"requiredActions":[{"action":"forged"}]}),
-        )
-        .await
-        .unwrap();
+    runtime.start_prepared_gateway_operation(
+        &mut prepared,
+        json!({"gateway":{},"requiredActions":[{"action":"forged"}]}),
+    );
     runtime
         .complete_prepared_gateway_operation(prepared, 200, 1, json!({"gateway":{}}))
         .await
@@ -460,7 +457,7 @@ fn gateway_supplemental_verification_probe_is_rejected_by_existing_read_only_gua
 }
 
 #[tokio::test]
-async fn gateway_required_action_preserves_ambiguity_and_required_audit_failure() {
+async fn gateway_required_action_preserves_denials_even_when_audit_fails() {
     let (runtime, _directory, identity) = fixture(vec![
         grant(&[PUSH], &["repository-all"], "service", 0),
         grant(&[TAG], &["repository-all"], "service", 0),
@@ -489,8 +486,8 @@ async fn gateway_required_action_preserves_ambiguity_and_required_audit_failure(
 
     let (runtime, directory, identity) =
         fixture(vec![grant(&[PUSH], &["repository-all"], "service", 0)]);
-    // Refusal accounting still depends on the required audit owner. An unusable
-    // sink must win over a missing supplement and a retained protocol refusal.
+    // A missing supplement still takes precedence over the protocol refusal.
+    // An unavailable audit sink must not replace that authorization decision.
     fs::create_dir(directory.path().join("audit.jsonl")).unwrap();
     let denied = runtime
         .reject_gateway_operation_without_credential(
@@ -502,6 +499,6 @@ async fn gateway_required_action_preserves_ambiguity_and_required_audit_failure(
         .await;
     assert_eq!(
         denied.envelope.reason_code,
-        Some(ReasonCode::AuditUnavailable.into())
+        Some(ReasonCode::ServiceActionDenied.into())
     );
 }

@@ -764,7 +764,7 @@ async fn password_change_sanitizes_store_failures_without_losing_validation_mess
 }
 
 #[tokio::test]
-async fn local_password_enable_keeps_committed_success_if_completion_audit_fails() {
+async fn local_password_enable_succeeds_despite_audit_failure_in_either_phase() {
     for failing_phase in ["preflight", "success"] {
         let fixture = browser_rate_fixture(test_limits()).await;
         let snapshot = fixture.state.current();
@@ -798,42 +798,42 @@ async fn local_password_enable_keeps_committed_success_if_completion_audit_fails
         .await;
         let status = response.status();
         let body = response_json(response).await;
-        if failing_phase == "preflight" {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(body["reasonCode"], "audit_unavailable");
-            assert!(store.list_login_methods("bob").unwrap().is_empty());
-        } else {
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["ok"], true);
-            assert_eq!(body["result"]["previousStatus"], "absent");
-            assert_eq!(body["result"]["status"], "active");
-            assert!(
-                store
-                    .verify_local_password(
-                        snapshot.runtime.local_password_hasher().unwrap(),
-                        agent_access_core::LocalPasswordVerifyRequest {
-                            principal_id: "bob".into(),
-                            password: "new-temporary-password".into(),
-                            source: "127.0.0.1".into(),
-                            max_failed_attempts: 3,
-                            lockout_ttl_seconds: 900,
-                        }
-                    )
-                    .is_ok()
-            );
-            let recorded_preflight: i64 = conn.query_row(
-                "SELECT count(*) FROM audit_events WHERE phase = 'preflight' AND json_extract(record_json, '$.providerAudit.management.operation') = 'admin.principals.local_password.enable'", [], |row| row.get(0),
-            ).unwrap();
-            assert_eq!(recorded_preflight, 1);
-            let recorded_completion: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM audit_events WHERE phase = 'success'",
-                    [],
-                    |row| row.get(0),
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["result"]["previousStatus"], "absent");
+        assert_eq!(body["result"]["status"], "active");
+        assert!(
+            store
+                .verify_local_password(
+                    snapshot.runtime.local_password_hasher().unwrap(),
+                    agent_access_core::LocalPasswordVerifyRequest {
+                        principal_id: "bob".into(),
+                        password: "new-temporary-password".into(),
+                        source: "127.0.0.1".into(),
+                        max_failed_attempts: 3,
+                        lockout_ttl_seconds: 900,
+                    }
                 )
-                .unwrap();
-            assert_eq!(recorded_completion, 0);
-        }
+                .is_ok()
+        );
+        let events = read_audit_records(&fixture.audit_path)
+            .into_iter()
+            .filter(|record| record["action"] == "admin.principals.local_password.enable")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]["providerAudit"]["management"]["phase"],
+            if failing_phase == "preflight" {
+                "success"
+            } else {
+                "preflight"
+            }
+        );
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("new-temporary-password")
+        );
         assert!(
             !body
                 .to_string()
@@ -844,7 +844,7 @@ async fn local_password_enable_keeps_committed_success_if_completion_audit_fails
 }
 
 #[tokio::test]
-async fn password_change_requires_preflight_and_preserves_committed_success() {
+async fn password_change_rotates_session_despite_audit_failure_in_either_phase() {
     for failing_phase in ["preflight", "success"] {
         let fixture = browser_rate_fixture(test_limits()).await;
         let conn = rusqlite::Connection::open(&fixture.audit_path).unwrap();
@@ -874,28 +874,17 @@ async fn password_change_requires_preflight_and_preserves_committed_success() {
         let body = response_json(response).await;
         let snapshot = fixture.state.current();
         let store = snapshot.runtime.managed_store().unwrap();
-        let password = if failing_phase == "preflight" {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            assert_eq!(body["reasonCode"], "audit_unavailable");
-            assert!(replacement_cookie.is_none());
-            assert_eq!(
-                session(&fixture, &fixture.cookie).await["authenticated"],
-                true
-            );
-            "alice-password"
-        } else {
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["ok"], true);
-            assert_eq!(
-                session(&fixture, &fixture.cookie).await["authenticated"],
-                false
-            );
-            assert_eq!(
-                session(&fixture, replacement_cookie.as_deref().unwrap()).await["authenticated"],
-                true
-            );
-            "new-secret-password"
-        };
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(
+            session(&fixture, &fixture.cookie).await["authenticated"],
+            false
+        );
+        assert_eq!(
+            session(&fixture, replacement_cookie.as_deref().unwrap()).await["authenticated"],
+            true
+        );
+        let password = "new-secret-password";
         store
             .verify_local_password(
                 snapshot.runtime.local_password_hasher().unwrap(),
@@ -908,20 +897,23 @@ async fn password_change_requires_preflight_and_preserves_committed_success() {
                 },
             )
             .unwrap();
-        let phases: Vec<String> = conn
-            .prepare("SELECT phase FROM audit_events WHERE action = 'auth.local.password.change' ORDER BY id")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let events = read_audit_records(&fixture.audit_path)
+            .into_iter()
+            .filter(|record| record["action"] == "auth.local.password.change")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
         assert_eq!(
-            phases,
+            events[0]["providerAudit"]["auth"]["phase"],
             if failing_phase == "preflight" {
-                vec![]
+                "success"
             } else {
-                vec!["preflight".to_string()]
+                "preflight"
             }
+        );
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("new-secret-password")
         );
         let serialized = body.to_string();
         assert!(!serialized.contains("private-auth-audit-failure"));
@@ -966,6 +958,12 @@ async fn logout_reports_failed_session_lookup_and_allows_retry_after_recovery() 
             "browser session could not be revoked"
         );
         assert!(!body.to_string().contains("private"));
+        fixture
+            .state
+            .current()
+            .runtime
+            .flush_audit_for_tests()
+            .await;
         let audit = rusqlite::Connection::open(&fixture.audit_path).unwrap();
         let failures: i64 = audit.query_row(
             "SELECT count(*) FROM audit_events WHERE action = 'auth.logout' AND decision = 'deny' AND reason_code = 'managed_store_unavailable'", [], |row| row.get(0),
@@ -1030,6 +1028,12 @@ async fn logout_reports_failed_revocation_and_keeps_session_cookie() {
         session(&fixture, &fixture.cookie).await["authenticated"],
         true
     );
+    fixture
+        .state
+        .current()
+        .runtime
+        .flush_audit_for_tests()
+        .await;
     let audit = rusqlite::Connection::open(&fixture.audit_path).unwrap();
     let failures: i64 = audit.query_row(
         "SELECT count(*) FROM audit_events WHERE action = 'auth.logout' AND decision = 'deny' AND reason_code = 'managed_store_unavailable'", [], |row| row.get(0),
@@ -1060,7 +1064,7 @@ async fn logout_reports_failed_revocation_and_keeps_session_cookie() {
 }
 
 #[tokio::test]
-async fn logout_requires_preflight_and_preserves_committed_success() {
+async fn logout_revokes_session_despite_audit_failure_in_either_phase() {
     for failing_phase in ["preflight", "success"] {
         let fixture = browser_rate_fixture(test_limits()).await;
         let conn = rusqlite::Connection::open(&fixture.audit_path).unwrap();
@@ -1076,38 +1080,34 @@ async fn logout_requires_preflight_and_preserves_committed_success() {
             None,
         )
         .await;
-        if failing_phase == "preflight" {
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert!(response.headers().get("set-cookie").is_none());
-            assert_eq!(
-                response_json(response).await["reasonCode"],
-                "audit_unavailable"
-            );
-            assert_eq!(
-                session(&fixture, &fixture.cookie).await["authenticated"],
-                true
-            );
-        } else {
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(
-                response.headers()["set-cookie"]
-                    .to_str()
-                    .unwrap()
-                    .contains("Max-Age=0")
-            );
-            assert_eq!(
-                response_json(response).await["result"]["authenticated"],
-                false
-            );
-            assert_eq!(
-                session(&fixture, &fixture.cookie).await["authenticated"],
-                false
-            );
-            let preflights: i64 = conn.query_row(
-                "SELECT count(*) FROM audit_events WHERE action = 'auth.logout' AND phase = 'preflight'", [], |row| row.get(0),
-            ).unwrap();
-            assert_eq!(preflights, 1);
-        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(
+            response_json(response).await["result"]["authenticated"],
+            false
+        );
+        assert_eq!(
+            session(&fixture, &fixture.cookie).await["authenticated"],
+            false
+        );
+        let events = read_audit_records(&fixture.audit_path)
+            .into_iter()
+            .filter(|record| record["action"] == "auth.logout")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]["providerAudit"]["auth"]["phase"],
+            if failing_phase == "preflight" {
+                "success"
+            } else {
+                "preflight"
+            }
+        );
     }
 }
 

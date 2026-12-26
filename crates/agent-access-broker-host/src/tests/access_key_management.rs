@@ -3536,7 +3536,7 @@ async fn an_administrator_issues_for_a_person_and_the_token_is_the_person_s_own(
 }
 
 #[tokio::test]
-async fn a_mint_whose_success_record_cannot_be_written_withholds_the_secret() {
+async fn a_mint_delivers_one_usable_key_despite_audit_failure() {
     let m = management().await;
     m.admin_ok(
         Method::PUT,
@@ -3560,19 +3560,28 @@ async fn a_mint_whose_success_record_cannot_be_written_withholds_the_secret() {
             issue_body("laptop", &["inference"], 3600),
         )
         .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{envelope}");
-    assert_eq!(envelope["reasonCode"], "audit_unavailable");
-    let text = envelope.to_string();
-    assert!(!text.contains("aab_ak_"), "{text}");
-    assert!(!text.contains("private-audit-failure"), "{text}");
-    // The token was committed and is never revealed: it is listed, so that
-    // its owner can revoke it, and the request is not retried.
-    db.execute_batch("DROP TRIGGER fail_issue_audit;").unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let key = envelope["result"]["key"].as_str().unwrap();
+    assert!(key.starts_with("aab_ak_"));
+    assert!(!envelope.to_string().contains("private-audit-failure"));
+    let records = read_audit_records(&m.fixture.audit_path);
+    assert!(
+        !records
+            .iter()
+            .any(|event| event["agentRequestId"] == "issue-unaudited")
+    );
+    assert!(!serde_json::to_string(&records).unwrap().contains(key));
+    assert_eq!(m.resolve("resolve-unaudited", key).await["active"], true);
     let listed = m
         .alice_ok(Method::GET, "/v1/access-keys", "list", None)
         .await;
     assert_eq!(listed["keys"].as_array().unwrap().len(), 1);
     assert_eq!(listed["keys"][0]["name"], "laptop");
+    assert_eq!(
+        listed["keys"][0]["keyId"],
+        envelope["result"]["record"]["keyId"]
+    );
+    assert!(!listed.to_string().contains(key));
 }
 
 /// The JSON pointers of every string in `value` that holds an access key.
@@ -3891,9 +3900,7 @@ async fn a_cancelled_name_change_stays_in_the_shutdown_drain_until_it_is_audited
     )
     .await
     .unwrap();
-    management_write_audit_preflight(&context, operation, None)
-        .await
-        .unwrap();
+    management_write_audit_preflight(&context, operation, None).await;
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let waiter = tokio::spawn(committed_identity_mutation(
@@ -3966,9 +3973,7 @@ async fn a_cancelled_access_key_type_change_stays_in_the_shutdown_drain_until_it
         )
         .await
         .unwrap();
-        management_write_audit_preflight(&context, operation, None)
-            .await
-            .unwrap();
+        management_write_audit_preflight(&context, operation, None).await;
         context
     };
     let runtime = m.fixture.state.current().runtime.clone();

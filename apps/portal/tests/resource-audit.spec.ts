@@ -154,8 +154,23 @@ function management(record: AuditRecord) {
   return record.providerAudit?.management as { phase?: string; target?: Record<string, unknown>; change?: Record<string, unknown> } | undefined;
 }
 
+async function recordedTimeline(page: Page, brokerRequestId: string) {
+  let items: AuditRecord[] = [];
+  await expect.poll(async () => {
+    const response = await page.request.get(`${baseUrl}/v1/admin/audit/requests/${encodeURIComponent(brokerRequestId)}`, {
+      headers: { "X-Agent-Access-Request-Id": randomUUID() },
+    });
+    const envelope = await response.json();
+    if (response.status() === 404 && envelope.reasonCode === "audit_request_not_found") return false;
+    expect(envelope).toMatchObject({ ok: true });
+    items = envelope.result.items;
+    return items.some(record => management(record)?.phase !== "preflight");
+  }).toBe(true);
+  return { items };
+}
+
 async function completedAudit(page: Page, brokerRequestId: string, operation: string) {
-  const timeline = await browserRead<{ items: AuditRecord[] }>(page, `/v1/admin/audit/requests/${encodeURIComponent(brokerRequestId)}`);
+  const timeline = await recordedTimeline(page, brokerRequestId);
   expect(timeline.items.map(record => management(record)?.phase)).toEqual(["preflight", "success"]);
   const completion = timeline.items[1];
   expect(completion).toMatchObject({ action: operation, decision: "allow", brokerRequestId });
@@ -298,7 +313,7 @@ test("repository and membership audit shows committed names, historical changes,
   await expect(existing).toHaveAttribute("href", `/ui/admin/catalog/resources?item=${resourceId}`);
   await existing.click();
   await expect(page.getByRole("complementary", { name: `Resource ${renamedResource}`, exact: true })).toBeVisible();
-  const failedTimeline = await browserRead<{ items: AuditRecord[] }>(page, `/v1/admin/audit/requests/${encodeURIComponent(conflict.brokerRequestId)}`);
+  const failedTimeline = await recordedTimeline(page, conflict.brokerRequestId);
   expect(failedTimeline.items.some(record => management(record)?.phase === "success")).toBe(false);
   // The resource management route requires CSRF even for its catalog GET.
   const session = await browserRead<{ csrfHeader: string; csrfToken: string }>(page, "/v1/auth/session");

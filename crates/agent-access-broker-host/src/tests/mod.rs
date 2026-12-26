@@ -66,6 +66,7 @@ mod application_identity;
 mod applications;
 mod atlassian_connections;
 mod audit_query;
+mod audit_reload;
 mod body_admission;
 mod broker;
 mod cloudbees_plain_schemas;
@@ -348,13 +349,14 @@ async fn fake_provider_smoke_exercises_discovery_invoke_and_audit() {
 async fn broker_status_does_not_append_to_configured_audit_sink() {
     let audit_path = temp_path("broker-status-no-audit.audit.jsonl");
     let initial_audit = b"{\"sentinel\":\"preexisting\"}\n";
-    std::fs::write(&audit_path, initial_audit).unwrap();
+    crate::test_support::write_private_file(&audit_path, initial_audit).unwrap();
     let broker = TestBroker::start_config(&fake_config(audit_path.to_str().unwrap())).await;
     let app = broker.app();
 
     let response = governed_get(app, "/v1/broker/status", "broker-status-no-audit", &[]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+    broker.runtime().flush_audit_for_tests().await;
     assert_eq!(std::fs::read(&audit_path).unwrap(), initial_audit);
 }
 
@@ -2529,21 +2531,18 @@ async fn gateway_response_stream_completes_terminal_audit_with_byte_count() {
         )
         .await
         .unwrap();
-    runtime
-        .start_prepared_gateway_operation(
-            &mut prepared,
-            json!({
-                "gateway": {
-                    "kind": "git_http",
-                    "method": "GET",
-                    "upstreamOrigin": "https://gitlab.example.com",
-                    "upstreamPath": "/sip/service.git/info/refs",
-                    "responseBytes": 0
-                }
-            }),
-        )
-        .await
-        .unwrap();
+    runtime.start_prepared_gateway_operation(
+        &mut prepared,
+        json!({
+            "gateway": {
+                "kind": "git_http",
+                "method": "GET",
+                "upstreamOrigin": "https://gitlab.example.com",
+                "upstreamPath": "/sip/service.git/info/refs",
+                "responseBytes": 0
+            }
+        }),
+    );
 
     let chunks: Vec<Bytes> = gateway_response_body_stream(GatewayResponseStreamInput {
         runtime: runtime.clone(),
@@ -2681,21 +2680,18 @@ async fn gateway_response_stream_drop_records_partial_cancel_audit() {
         )
         .await
         .unwrap();
-    runtime
-        .start_prepared_gateway_operation(
-            &mut prepared,
-            json!({
-                "gateway": {
-                    "kind": "git_http",
-                    "method": "GET",
-                    "upstreamOrigin": "https://gitlab.example.com",
-                    "upstreamPath": "/sip/service.git/info/refs",
-                    "responseBytes": 0
-                }
-            }),
-        )
-        .await
-        .unwrap();
+    runtime.start_prepared_gateway_operation(
+        &mut prepared,
+        json!({
+            "gateway": {
+                "kind": "git_http",
+                "method": "GET",
+                "upstreamOrigin": "https://gitlab.example.com",
+                "upstreamPath": "/sip/service.git/info/refs",
+                "responseBytes": 0
+            }
+        }),
+    );
 
     let mut response_stream = Box::pin(gateway_response_body_stream(GatewayResponseStreamInput {
         runtime: runtime.clone(),
@@ -3166,7 +3162,7 @@ async fn failed_parse_and_missing_secret_reloads_report_hash_and_keep_active_sna
 
 #[cfg(unix)]
 #[tokio::test]
-async fn failed_http_reload_returns_audit_unavailable_when_failure_audit_cannot_append() {
+async fn failed_http_reload_preserves_the_parse_error_when_audit_cannot_append() {
     use std::os::unix::fs::PermissionsExt;
 
     let config_path = temp_path("reload-failure-audit-unavailable.toml");
@@ -3200,13 +3196,19 @@ async fn failed_http_reload_returns_audit_unavailable_when_failure_audit_cannot_
         Some("admin-token"),
     )
     .await;
+    state_broker.runtime().flush_audit_for_tests().await;
     std::fs::set_permissions(audit_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response_json(response).await;
     assert_eq!(body["operation"], "config.reload");
-    assert_eq!(body["decision"], "error");
-    assert_eq!(body["reasonCode"], "audit_unavailable");
+    assert_eq!(body["decision"], "deny");
+    assert_eq!(body["reasonCode"], "config_parse_failed");
+    assert_eq!(state_broker.state().current().generation, 1);
+    assert!(
+        !read_audit_records(&audit_path)
+            .iter()
+            .any(|record| record["agentRequestId"] == "agent-req-admin-parse-audit-unavailable")
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3761,7 +3763,8 @@ async fn startup_opens_the_sqlite_audit_database_and_reload_keeps_its_database_i
     .await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    // A reload of the same database opens its own writer without migrating.
+    // An unchanged destination keeps the writer and database identity.
+    let original_runtime = state_broker.runtime();
     write_reload_config(
         &config_path,
         "NEXT",
@@ -3780,6 +3783,7 @@ async fn startup_opens_the_sqlite_audit_database_and_reload_keeps_its_database_i
     .await;
     assert_eq!(reload.status(), StatusCode::OK);
     assert_eq!(state.current().generation, 2);
+    assert!(original_runtime.shares_audit_writer(&state_broker.runtime()));
     assert_eq!(
         state
             .current()
@@ -4808,7 +4812,7 @@ async fn missing_required_download_stream_is_audited_as_error() {
     assert_eq!(value["reasonCode"], "upstream_protocol_failed");
     assert_eq!(invocations.load(Ordering::SeqCst), 1);
 
-    let audit = std::fs::read_to_string(audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     assert!(audit.contains("\"decision\":\"error\""));
     assert!(audit.contains("\"reasonCode\":\"upstream_protocol_failed\""));
     assert!(!audit.contains("\"decision\":\"allow\""));
@@ -4986,7 +4990,7 @@ async fn malformed_invoke_body_returns_envelope_and_audit() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["decision"], "deny");
     assert_eq!(value["reasonCode"], "input_invalid");
-    let audit = std::fs::read_to_string(audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     assert!(audit.contains("\"reasonCode\":\"input_invalid\""));
 }
 
@@ -9601,7 +9605,7 @@ async fn managed_store_admin_and_user_token_smoke() {
         "principal_disabled"
     );
 
-    let audit = std::fs::read_to_string(audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     assert!(audit.contains("\"service\":\"broker\""));
     assert!(audit.contains("\"action\":\"admin.credentials.put\""));
     assert!(audit.contains("\"action\":\"admin.tokens.issue\""));
@@ -11940,7 +11944,7 @@ async fn auth_logout_is_disabled_when_browser_auth_is_disabled() {
 }
 
 #[tokio::test]
-async fn browser_login_audit_failure_does_not_issue_cookie() {
+async fn browser_login_issues_a_usable_session_despite_audit_failure() {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -12034,35 +12038,61 @@ async fn browser_login_audit_failure_does_not_issue_cookie() {
     let app = broker.app();
     // Startup refuses an unwritable audit store, so the store becomes a
     // directory while the broker serves.
-    std::fs::remove_file(&audit_dir).unwrap();
+    if audit_dir.is_file() {
+        std::fs::remove_file(&audit_dir).unwrap();
+    }
     std::fs::create_dir_all(&audit_dir).unwrap();
 
-    let login = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/auth/local/login")
-                .extension(ConnectInfo(
-                    "127.0.0.1:40121".parse::<SocketAddr>().unwrap(),
-                ))
-                .header(REQUEST_ID_HEADER, "browser-login-audit-failure")
-                .header("Host", "localhost")
-                .header("Origin", "http://localhost")
-                .header("Content-Type", "application/json")
-                .body(Body::from(
-                    r#"{"principalId":"alice","password":"alice-password"}"#,
-                ))
-                .unwrap(),
-        )
+    let login_request = |password: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/auth/local/login")
+            .extension(ConnectInfo(
+                "127.0.0.1:40121".parse::<SocketAddr>().unwrap(),
+            ))
+            .header(REQUEST_ID_HEADER, "browser-login-audit-failure")
+            .header("Host", "localhost")
+            .header("Origin", "http://localhost")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                json!({"principalId":"alice","password":password}).to_string(),
+            ))
+            .unwrap()
+    };
+    // The same name is untrusted on failure and verified after sign-in.
+    let denied = app
+        .clone()
+        .oneshot(login_request("incorrect-password"))
         .await
         .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    runtime.flush_audit_for_tests().await;
+    let denied_delivery = runtime.audit_delivery_status();
+    assert_eq!(denied_delivery["droppedRefusals"], 1);
+    assert_eq!(denied_delivery["droppedPrivileged"], 0);
 
-    assert_eq!(login.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(login.headers().get("set-cookie").is_none());
-    assert_eq!(
-        response_json(login).await["reasonCode"],
-        "audit_unavailable"
+    let login = app.oneshot(login_request("alice-password")).await.unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let token = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("aab_session=")
+        .unwrap()
+        .split_once(';')
+        .unwrap()
+        .0;
+    assert!(
+        store
+            .resolve_browser_session(runtime.broker_token_hasher().unwrap(), token)
+            .is_ok()
     );
+    let body = response_json(login).await;
+    assert_eq!(body["result"]["authenticated"], true);
+    assert!(!body.to_string().contains("alice-password"));
+    runtime.flush_audit_for_tests().await;
+    let delivery = runtime.audit_delivery_status();
+    assert_eq!(delivery["droppedRefusals"], 1);
+    assert_eq!(delivery["droppedPrivileged"], 1);
 }
 
 /// Resolve the actual cookie against the managed store to check the persisted
@@ -12968,7 +12998,7 @@ async fn managed_jira_verify_marks_upstream_verified_after_provider_probe() {
     assert_eq!(body["result"]["verificationStatus"], "upstream_verified");
     assert!(body["result"]["lastVerifiedAt"].is_string());
 
-    let audit = std::fs::read_to_string(audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     let records = audit
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -13871,7 +13901,7 @@ async fn jira_read_formats_transform_success_and_allow_with_result_without_obser
     ] {
         require_audit_request(&audit_path, request_id, "jira", action);
     }
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     assert!(!audit.contains(JIRA_READ_NATIVE_SENTINEL));
     for record in read_audit_records(&audit_path) {
         assert!(
@@ -13999,7 +14029,7 @@ async fn jira_normalized_write_content_is_absent_from_tracing_and_audit() {
     ] {
         require_audit_request(&audit_path, request_id, "jira", "issue.create");
     }
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     for sentinel in [
         JIRA_WRITE_SOURCE_SENTINEL,
         JIRA_WRITE_INVALID_SOURCE_SENTINEL,
@@ -14177,7 +14207,7 @@ async fn confluence_normalized_write_content_is_absent_from_tracing_and_audit() 
     ] {
         require_audit_request(&audit_path, request_id, "confluence", "page.create");
     }
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     for sentinel in [
         CONFLUENCE_WRITE_SOURCE_SENTINEL,
         CONFLUENCE_WRITE_OVERSIZED_SOURCE_SENTINEL,
@@ -14349,7 +14379,7 @@ async fn gitlab_normalized_write_content_is_absent_from_tracing_and_audit() {
     ] {
         require_audit_request(&audit_path, request_id, "gitlab", "issue.create");
     }
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     for sentinel in [
         GITLAB_WRITE_SOURCE_SENTINEL,
         GITLAB_WRITE_OVERSIZED_SOURCE_SENTINEL,
@@ -14447,7 +14477,7 @@ async fn gitlab_review_failures_preserve_exact_http_contract_without_echoing_con
             "merge_request.discussion.inline.add",
         );
     }
-    let audit = std::fs::read_to_string(audit_path).unwrap();
+    let audit = read_existing_audit_text(&audit_path);
     for secret in [
         GITLAB_REVIEW_MUTATION_SECRET_SENTINEL,
         GITLAB_REVIEW_COORDINATES_SECRET_SENTINEL,
@@ -14861,7 +14891,7 @@ fn concurrency_guards_fail_closed_at_configured_limits() {
 }
 
 #[tokio::test]
-async fn health_and_readiness_report_liveness_and_audit_failures() {
+async fn health_and_readiness_stay_available_when_audit_delivery_fails() {
     let not_dir = temp_path("audit-parent-file");
     create_private_dir(&not_dir);
     let audit_path = not_dir.join("audit.jsonl");
@@ -14870,12 +14900,29 @@ async fn health_and_readiness_report_liveness_and_audit_failures() {
         agent_access_core::AuditStoreType::Jsonl,
         audit_path.display().to_string(),
     ));
+    let service_token = temp_path("ready-service-token");
+    std::fs::write(&service_token, "synthetic-service-token").unwrap();
+    config
+        .credentials
+        .service
+        .get_mut("fake")
+        .unwrap()
+        .token_ref = Some(format!("file:{}", service_token.display()));
     let broker = TestBroker::start_config(&config).await;
+    broker.runtime().readiness().await.unwrap();
     let app = broker.app();
     // Startup refuses an unwritable audit store, so the store's directory
     // becomes a file while the broker serves.
     std::fs::remove_dir_all(&not_dir).unwrap();
     std::fs::write(&not_dir, "not a directory").unwrap();
+
+    let invocation = invoke_fake(app.clone(), "127.0.0.1:41005", "broken-audit", &[]).await;
+    assert_eq!(invocation.status(), StatusCode::OK);
+    let runtime = broker.runtime();
+    runtime.flush_audit_for_tests().await;
+    let delivery = runtime.audit_delivery_status();
+    assert_eq!(delivery["healthy"], false);
+    assert!(delivery["dropped"].as_u64().unwrap() > 0);
 
     let health = app
         .clone()
@@ -14900,9 +14947,9 @@ async fn health_and_readiness_report_liveness_and_audit_failures() {
         )
         .await
         .unwrap();
-    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready.status(), StatusCode::OK);
     let value = response_json(ready).await;
-    assert_eq!(value["status"], "not_ready");
+    assert_eq!(value["status"], "ready");
 }
 
 #[tokio::test]
@@ -14952,6 +14999,7 @@ async fn audit_sink_rotates_and_prunes_retained_files() {
     let second = invoke_fake(app, "127.0.0.1:41005", "agent-req-audit-2", &[]).await;
     assert_eq!(second.status(), StatusCode::OK);
 
+    broker.runtime().flush_audit_for_tests().await;
     wait_for_path_absent(&old_rotated).await;
     let rotated_count = std::fs::read_dir(&dir)
         .unwrap()
@@ -15698,7 +15746,7 @@ async fn native_completed_body_failures_deliver_safe_receipts_over_http_and_http
                 serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap())
                     .unwrap();
             assert_eq!(&text_receipt, mcp);
-            let audit = std::fs::read_to_string(&fixture.audit_path).unwrap();
+            let audit = read_existing_audit_text(&fixture.audit_path);
             assert!(!audit.contains(JIRA_READ_NATIVE_SENTINEL));
         }
     }
@@ -19727,6 +19775,14 @@ fn read_audit_records(path: &Path) -> Vec<Value> {
 /// The stored records as JSONL text, whichever backend `path` selects.
 fn read_audit_text(path: &Path) -> String {
     agent_access_core::test_support::read_audit_text(audit_store_type_for(path), path)
+}
+
+/// Synchronize the writer before inspecting raw JSONL. A missing file must
+/// still fail tests checking that secrets never reached the destination.
+fn read_existing_audit_text(path: &Path) -> String {
+    let text = read_audit_text(path);
+    assert!(path.is_file(), "missing audit file {}", path.display());
+    text
 }
 
 /// Whether `record` is the audit record of a configuration reload, which a

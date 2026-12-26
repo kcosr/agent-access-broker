@@ -841,27 +841,20 @@ impl PreDispatchFailure {
             }
             ReasonCode::RateLimited
             | ReasonCode::ConcurrencyLimited
-            | ReasonCode::IdentityUnavailable
-            | ReasonCode::AuditUnavailable => Self::Admission,
+            | ReasonCode::IdentityUnavailable => Self::Admission,
             _ => return None,
         })
     }
     pub(super) fn apply(self, mut response: BrokerResponse<Value>) -> BrokerResponse<Value> {
-        // Required admission audit failure supersedes the initial denial.
-        let stage = if response.envelope.reason_code == Some(ReasonCode::AuditUnavailable.into()) {
-            Self::Admission
-        } else {
-            self
-        };
         response.envelope.service = "broker".into();
-        response.envelope.action = match stage {
+        response.envelope.action = match self {
             Self::Caller => "caller.authenticate",
             Self::Identity => "identity.authenticate",
             Self::Context => "context.authorize",
             Self::Admission => "request.admit",
         }
         .into();
-        response.envelope.decision = if matches!(stage, Self::Admission) {
+        response.envelope.decision = if matches!(self, Self::Admission) {
             Decision::Error
         } else {
             Decision::Deny
@@ -896,7 +889,7 @@ impl BrokerRuntime {
         )
     }
 
-    /// Report a host rate/concurrency/audit admission failure before dispatch.
+    /// Report a host rate or concurrency admission failure before dispatch.
     pub async fn admission_limit_error_response(
         &self,
         context: OperationContext,
@@ -904,11 +897,7 @@ impl BrokerRuntime {
     ) -> BrokerResponse<Value> {
         let reserved = matches!(
             error.reason_code().standard(),
-            Some(
-                ReasonCode::RateLimited
-                    | ReasonCode::ConcurrencyLimited
-                    | ReasonCode::AuditUnavailable
-            )
+            Some(ReasonCode::RateLimited | ReasonCode::ConcurrencyLimited)
         );
         let response = self.operation_error_response(context, error).await;
         if reserved {
@@ -926,11 +915,7 @@ impl BrokerRuntime {
     ) -> BrokerResponse<Value> {
         let reserved = matches!(
             error.reason_code().standard(),
-            Some(
-                ReasonCode::RateLimited
-                    | ReasonCode::ConcurrencyLimited
-                    | ReasonCode::AuditUnavailable
-            )
+            Some(ReasonCode::RateLimited | ReasonCode::ConcurrencyLimited)
         );
         let response = self.governed_operation_error_response(context, error).await;
         if reserved {
@@ -958,7 +943,7 @@ impl BrokerRuntime {
         }
     }
 
-    pub(super) async fn finalize_pre_dispatch(
+    pub(super) fn finalize_pre_dispatch(
         &self,
         context: FinalizeContext,
         result: Result<ProviderResult, ProviderError>,
@@ -968,12 +953,7 @@ impl BrokerRuntime {
             .err()
             .and_then(|error| error.reason_code().standard())
             .and_then(PreDispatchFailure::for_reason);
-        let response = self.finalize(context, result).await;
-        let stage = if response.envelope.reason_code == Some(ReasonCode::AuditUnavailable.into()) {
-            Some(PreDispatchFailure::Admission)
-        } else {
-            stage
-        };
+        let response = self.finalize(context, result);
         match stage {
             Some(stage) => stage.apply(response),
             None => response,

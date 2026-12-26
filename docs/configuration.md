@@ -142,9 +142,9 @@ not require `[broker_tokens]`; without it, the identity mode must still meet the
 reload that changes the effective path, operations or refused accounts is
 refused. `--local-socket` remains in force through reloads, so editing a TOML
 path that it overrides does not change the effective listener.
-Configure `[audit]` to use the operation: requests return 503 `unavailable`
-when no audit sink is configured or the required record cannot be written.
-This is a runtime delivery requirement, not an extra configuration prerequisite.
+The local operation requires a configured `[audit]` destination. Without one
+it returns 503 `unavailable`. Once configured, authorized releases continue
+during delivery failures. Monitor [delivery and privileged losses](operator-guide.md#writer-health-and-recovery).
 See [local socket operation](operator-guide.md#local-peer-credential-socket)
 for filesystem permissions and account lifecycle, and the
 [wire contract](http-api.md#local-identity-token).
@@ -2805,7 +2805,6 @@ path = "/var/lib/agent-access-broker/audit/audit.sqlite"   # required
 retention_days = 30            # default
 queue_capacity = 1024          # default
 # terminal_queue_capacity = 100 # default = limits.max_concurrent_requests
-enqueue_timeout_ms = 1000      # default
 durability = "write"           # write | sync_data | sync_all; default
 
 # JSONL only:
@@ -2814,6 +2813,12 @@ durability = "write"           # write | sync_data | sync_all; default
 
 - Audit is disabled when `[audit]` is absent. When it is present, `type` and
   `path` are required. Unknown fields are rejected.
+- Delivery is deferred and best effort. Ordinary operations never wait for
+  storage or capacity. Only administrative plaintext reveals of identity
+  tokens and resource attributes must confirm an attempt before decryption.
+  They share the same one-second limit per request and return 503
+  `audit_unavailable` on failure or uncertainty. See
+  [audit operations](operator-guide.md#audit-operations).
 - `type = "jsonl"` writes one JSON line per record to `path`, rotates it to
   `<path>.<UTC timestamp>Z.<uuid>` at `rotate_bytes`, and deletes rotated files
   older than `retention_days`. Retention deletes only files whose names match
@@ -2829,9 +2834,8 @@ durability = "write"           # write | sync_data | sync_all; default
   audit data. Opening checks only the catalog (migration ledger, schema,
   `journal_mode = wal`, `auto_vacuum = incremental`, and the database's
   `database_id`), never a full scan. Records are committed in batches of at
-  most 256 records and 16 MiB, and each request's acknowledgement waits for
-  the commit that contains its record. A record whose serialized JSON plus
-  full-text text exceeds 16 MiB fails only its own append. Retention deletes
+  most 256 records and 16 MiB. The writer rejects a record whose serialized
+  JSON plus full-text search text exceeds the batch limit. Retention deletes
   expired rows in bounded slices at most once an hour, between queued audit
   work; optional compaction slices (full-text merge, incremental vacuum,
   `PRAGMA optimize`, and a passive WAL checkpoint) never affect readiness.
@@ -2845,23 +2849,21 @@ durability = "write"           # write | sync_data | sync_all; default
   startup, and it must not resolve to the `managed_store.path` database.
 - `rotate_bytes` is valid only with `type = "jsonl"`, where it defaults to
   100 MiB; setting it with `type = "sqlite"` fails validation.
-- `rotate_bytes`, `retention_days`, `queue_capacity`, and
-  `enqueue_timeout_ms` must be non-zero. If `terminal_queue_capacity` is set, it
-  must also be non-zero.
-- `queue_capacity` bounds normal audit append and readiness probe work queued
-  or awaiting acknowledgement from the dedicated audit writer.
-  `enqueue_timeout_ms` bounds how long a request may wait for writer capacity
-  before failing closed with `audit_unavailable`.
-- `terminal_queue_capacity` reserves writer capacity for streamed-response
-  terminal audit records. When audit is enabled, an explicit value must be at
-  least `limits.max_concurrent_requests`; when omitted, the effective value is
-  exactly `limits.max_concurrent_requests`.
-- A separate internal stream-start reservation pool has the same size as the
-  effective `terminal_queue_capacity`. Command downloads reserve a slot after
-  preparation and before provider dispatch, retaining it through command-budget
-  waiting, execution, response validation and acknowledgement of the required
-  started record. The writer channel includes this pool in addition to ordinary
-  and terminal capacity; command execution does not hold `queue_capacity` slots.
+- `rotate_bytes`, `retention_days`, `queue_capacity` and
+  `terminal_queue_capacity` must be positive when set.
+- `queue_capacity` bounds ordinary writer work. `terminal_queue_capacity`
+  protects completion records and defaults to `limits.max_concurrent_requests`.
+  It can be set below that value. No request reserves a slot for its lifetime.
+  A smaller queue can increase losses when many requests finish at once.
+- The writer also protects capacity for privileged events and plaintext
+  reveal attempts and limits refusal traffic separately. The process has a
+  shared 64 MiB budget for pending record bytes, divided by class, covering
+  queued work, in-flight batches and retries. Count and byte limits both
+  apply. The writer can drop a record immediately when either limit is hit.
+  Monitor [writer health and losses](operator-guide.md#writer-health-and-recovery)
+  independently of readiness.
+- Durability applies only to written records. Even the strongest setting can
+  lose pending events on a crash.
 - `durability = "write"` performs normal OS writes only: it is page-cache-only
   and is not crash-durable across an OS or host failure. For JSONL, `sync_data`
   calls `fsync`-equivalent data sync after each record and durable rotation
@@ -2875,14 +2877,14 @@ durability = "write"           # write | sync_data | sync_all; default
   before the audit writer can write records.
 - Reload rejects a change of `type`, including adding or removing `[audit]`,
   with `config_admission_failed`; that change requires a restart. A new `path`
-  with the same `type` is opened and validated before activation, and the
-  reload record is written to the new store (required) and the old store (best
-  effort). Reload never creates or migrates a SQLite audit database, so a new
-  SQLite `path` must name a database that a broker startup already created.
-  Other settings apply to the new generation's writer.
-- Every record carries `auditId` (a UUIDv7 unique to that record) and `nodeId`
-  (the effective `deployment.node_id`), assigned by the writer when it accepts
-  the record.
+  with the same `type` is opened and validated before activation. The broker
+  offers the reload record to both stores on a best-effort basis. Existing
+  queued work stays with its original destination. Reload never creates or
+  migrates a SQLite audit database, so a new SQLite `path` must name a
+  database that a broker startup already created. Unchanged settings share
+  the process writer.
+- Every event carries a stable `auditId` (UUIDv7) and the effective
+  `deployment.node_id` as `nodeId`. Storage retries keep the same ID.
 
 `agent-access-broker --config <file> audit verify` runs offline against a
 `type = "sqlite"` audit database. It takes the audit state lock (so the broker

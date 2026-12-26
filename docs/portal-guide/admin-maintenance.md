@@ -293,7 +293,11 @@ For the full sequence, see
 1. Open **Admin > System** using the gear.
 2. Inspect **Runtime**, including **Generation**, **Loaded**, **Config hash**,
    **Identity authority**, and **Policy authority**.
-3. After an operator prepares a validated configuration change, use
+3. When auditing is enabled, inspect **Audit delivery**. Use **Refresh** to
+   check the backlog, writer health and loss counts. A healthy writer can
+   have earlier losses. Escalate privileged drops or uncertain writes to the
+   operator using the [recovery guide](../operator-guide.md#writer-health-and-recovery).
+4. After an operator prepares a validated configuration change, use
    **Reload config** and inspect **Last reload** for **Applied** or **Rejected**.
    When the new configuration narrows or removes a registered
    [application](../applications.md#registering-an-application), the reload

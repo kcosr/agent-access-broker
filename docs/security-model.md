@@ -33,10 +33,12 @@ and deny other local users service. Its admitted requests can also produce audit
 across those UIDs. Review host UID delegation and socket reachability; these
 bounds do not isolate actors with multiple UIDs. Global connection-pool and
 UID-table saturation each emit at most one fixed-text warning per minute,
-without peer, account, request or token values. Admitted
-complete operations are audited without the secret; incomplete intake and
-rate-limit refusals do not write operation audits. The separate fingerprint-resolution
-capability discloses ownership and groups to a dedicated resolving service; knowledge of a
+without peer, account, request or token values. Admitted complete operations
+submit a redacted outcome. Incomplete intake and rate-limit refusals produce
+no operation record. A local release requires a configured audit destination.
+An authorized token can still be released during a delivery outage. Monitor
+[privileged losses](operator-guide.md#writer-health-and-recovery).
+The separate fingerprint-resolution capability discloses ownership and groups to a dedicated resolving service. Knowledge of a
 fingerprint is sufficient for that lookup, so its caller credential must remain
 private. Neither mechanism changes ordinary Broker invocation authorization.
 
@@ -895,8 +897,9 @@ Agent Access Broker applies these controls in the request path:
   operation completed and must not be repeated. Client selected-body validation
   similarly withholds malformed received content while retaining known completion
   in a `response_content_invalid` receipt. No failure triggers automatic replay.
-- **Audit and redaction**: allow, deny, and error outcomes are audited with
-  identity, service, action, scope, decision, reason, and sanitized provider
+- **Audit and redaction.** When configured, audit submissions for allowed,
+  denied and failed operations include identity, service, action, scope,
+  decision, reason and sanitized provider
   metadata; caller rich content, provider-native read content, selected rich-text
   values, arbitrary property values, pagination
   tokens, converted provider-native content, mutation readback bodies, parser
@@ -914,19 +917,33 @@ Agent Access Broker applies these controls in the request path:
   redaction, and a query or title can contain confidential text. Actions never
   opt in content bodies, descriptions, comments, messages, file contents,
   credentials or pagination tokens, and an input whose schema is marked
-  sensitive cannot be opted in. Every management call is audited, including denials and
-  failures, except successful read-only operations (see Unaudited management
-  reads). Password change and authenticated logout require a durable preflight
-  before mutation. If their supplemental completion record fails after commit,
-  the broker preserves success and normal cookie handling, reports the audit
-  sink fault through readiness, and logs a correlated
-  `auth_committed_write_audit_append_failed` event. Logout store failures retain
-  the cookie and return a sanitized error; all auth envelopes are `no-store`.
+  sensitive cannot be opted in. Management calls submit records for denials,
+  failures and all successes except the plain reads listed below.
+- **Delivery and gaps.** A bounded, best-effort writer isolates ordinary
+  requests from audit overload and storage outages. An attacker who exhausts
+  capacity can cause missing records. Refusal traffic is capped separately
+  and completion and privileged work have protected capacity. A crash can
+  lose pending events and evidence of loss. Monitor
+  [writer health and losses](operator-guide.md#writer-health-and-recovery)
+  independently of readiness. A successful response can precede a searchable
+  event. Audit failures leave authentication, cookie handling, revocation,
+  credential issuance and operation results unchanged. A logout store
+  failure retains the cookie and returns a sanitized error. All authentication
+  envelopes are `no-store`.
+- **Plaintext reveals.** When auditing is configured, exactly two admin
+  operations require confirmation of an attempt after authorization and
+  CSRF checks, before decryption. Identity-token and private resource
+  attribute reveals return 503 `audit_unavailable` without plaintext on
+  failure, uncertainty or timeout. Known unavailability fails immediately.
+  The entire wait is limited to one second. An attempt may become visible
+  after timeout and alone proves no release. Without auditing, these reads
+  still enforce authorization and CSRF.
 - **Audit visibility**: with a SQLite audit store, audit records can be read
   through `/v1/admin/audit/*`, `/v1/audit/*`, the matching CLI commands, and the
   portal. Records contain principal IDs, groups, source addresses, grant
   details, and resource identifiers, and every reader sees complete records;
-  tiers differ only in which records they see. Global admins and auditors see every record.
+  tiers differ only in which records they see. Global admins and auditors see
+  every stored record. Only that tier can query `audit.gap` summaries.
   Service policy managers see the full records of every principal for the
   services they manage at request time, including admin actions on those
   services (manager assignments, credential and service-limit changes), never
@@ -942,16 +959,13 @@ Agent Access Broker applies these controls in the request path:
   connection reads, status reads, principal, group, right, token, and credential
   lists and inspections, policy reads, the effective-access and grant
   validation dry runs, and audit queries; [http-api.md](http-api.md#management-audit)
-  lists them. Portal page loads therefore do not fill the audit store, and
-  these reads, the audit viewer included, keep working when audit writes fail.
-  The broker keeps one explicit list of unaudited operations; anything not on
-  it, including a new route, is audited. Reads that disclose or move secrets,
-  or complete a connection, stay audited on success: identity-token and
-  private-attribute reveals (audited before decryption), the whole-policy
-  export, credential verification, and the OAuth callback. The live Microsoft directory searches and members read are also audited. Denied and failed
-  reads are audited like other management errors, so probing for data the
-  caller may not see remains visible. Cursors carry the caller's own filters
-  (including any search text) and a position, and no scope or secrets; they
+  lists them. Portal page loads therefore do not fill the audit store. The
+  broker classifies new operations as audited by default. Successful reveals,
+  whole-policy export, credential verification, OAuth callbacks, Microsoft
+  directory searches and live member reads submit records. Denied and failed
+  reads submit events like other management errors. Delivery gaps can hide
+  probing. Cursors carry the caller's own filters (including any search text)
+  and a position, and no scope or secrets. They
   are bound to the caller, the route, and the audit database, visibility is
   re-resolved on every page, and cursors are not recorded in audit.
 - **Audit store integrity**: the SQLite audit database has the same guarantees
@@ -1204,7 +1218,7 @@ an administrator reduces its memberships.
 | First-use admin password is exposed before reset. | Run initial bootstrap only in a controlled deployment window, require immediate password change, and do not expose a fresh broker to untrusted networks. |
 | Admin browser account is compromised. | Use short session TTLs, protect administrator workstations, monitor management audit records, disable the compromised principal, and rotate affected credentials or tokens. |
 | A service policy manager reads other principals' audit records for their services. | This is intended: managers need the full records to operate the service. Assign service management deliberately and revoke it when no longer needed; visibility follows current assignments on every page. Records without a service scope remain visible to administrators, auditors, and their owner with self-service enabled. |
-| Successful management reads, such as an administrator listing principals or credential metadata, or a user reading audit records, are not in the audit store, so who viewed what cannot be reconstructed from audit. | These reads return only data the caller is already authorized to see and no secret material; denials and failures are audited, and reveals, the policy export, and credential verification stay audited. Protect and monitor administrator sessions and tokens, and keep access logs at the fronting proxy where per-read records are required. |
+| Audit records may arrive late or be lost. Successful plain management reads intentionally leave no record. | Monitor delivery lag, drops and uncertain writes. Correlate available records with external evidence. Protect administrator sessions and tokens and keep fronting proxy logs if per-read history is required. |
 | A user is removed from a mapped Microsoft group after a successful login. | With directory integration on, a successful mapping refresh withdraws the membership and any dependent access key permission. A failed read keeps confirmed membership. With integration off, a finite lifetime bounds access after Microsoft reflects the removal. With `"never"`, a removed group can keep granting access indefinitely until another sign-in or administrative intervention. Local memberships remain independent. Disable the principal directly for immediate denial. |
 | The Broker's store or a backup is stolen together with its credential key ring and the Entra client secret while membership renewal is enabled. | The stored Microsoft refresh tokens can then obtain ID tokens, and tokens for the app's other delegated permissions, for those people until Microsoft revokes them. Protect the store, keys and secret like other credential material, keep delegated Graph data permissions absent, rotate the client secret, and use Entra **Revoke sessions** for affected users; deleting Broker rows does not revoke tokens at Microsoft. |
 | A tenant relies on Conditional Access sign-in frequency to force periodic interactive sign-in. | Renewal is a non-interactive confidential-client refresh, and Microsoft defers sign-in frequency to the next interactive sign-in. To require periodic Microsoft sign-in for group access, use a finite `external_membership_ttl`, set `membership_renewal = false` and keep directory integration off. |
@@ -1327,9 +1341,10 @@ read the URL. Immediately before dispatch, the broker revalidates the admitted
 resource and secret versions plus enabled/context state. Broad grants cannot bypass
 the requirement for a configured exact destination.
 
-Only explicit admin reveal discloses the URL after authorization, browser CSRF,
-and audit preflight, with `Cache-Control: no-store`. Exact nonsecret Microsoft
-environment origins constrain outbound requests; signed paths/queries, request
+Explicit admin reveal discloses the URL only after authorization, browser CSRF
+and, when auditing is configured, a confirmed audit attempt. Responses carry
+`Cache-Control: no-store`. Exact nonsecret Microsoft environment origins
+constrain outbound requests. Signed paths/queries, request
 objects, response bodies, and arbitrary upstream errors are excluded from output
 and logs. Redirects and automatic POST retries are disabled. A Workflow owner can
 change its downstream channel or behavior independently: the Broker authorizes

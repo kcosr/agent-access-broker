@@ -626,6 +626,7 @@ impl RuntimeSnapshot {
         runtime: BrokerRuntime,
         state_locks: Arc<StateLockSet>,
     ) -> Arc<Self> {
+        runtime.retain_audit_lock(&state_locks);
         Arc::new(Self {
             generation,
             caller_security_epoch: 1,
@@ -760,18 +761,11 @@ impl RuntimeSnapshot {
             }
             None => None,
         };
-        Ok(Arc::new(Self {
-            generation,
-            caller_security_epoch: 1,
-            loaded_at: Utc::now().to_rfc3339(),
-            config_hash,
-            source_resolver: Arc::new(SourceResolver::new(runtime.trusted_proxies())),
-            readiness_cache: Arc::new(ReadinessCache::new(READINESS_CACHE_TTL)),
-            runtime,
-            state_locks,
-            microsoft_oidc,
-            listener_tls: ListenerTlsIdentities::default(),
-        }))
+        // Startup and reload must attach the same writer-owned state lock,
+        // including when Microsoft sign-in is disabled.
+        let mut snapshot = Self::new(generation, config_hash, runtime, state_locks);
+        Arc::make_mut(&mut snapshot).microsoft_oidc = microsoft_oidc;
+        Ok(snapshot)
     }
 
     /// Ends the live application-minted tokens that this generation's
@@ -1261,6 +1255,10 @@ impl ReloadableState {
             }
         }
         *history = live.iter().map(Arc::downgrade).collect();
+        drop(history);
+        // A retired writer may still be draining after all references to
+        // its snapshot and the snapshot's other state locks have gone.
+        live.extend(self.audit_registry.live_audit_locks());
         live
     }
 

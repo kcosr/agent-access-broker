@@ -284,11 +284,7 @@ pub(crate) async fn authorization_decide(
         return hasher_unavailable(&context, operation).await;
     };
     let target = Some(json!({"decision": decision}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     // The reload fence keeps these registrations current for the decision,
     // which the store checks the request's application and redirect URI
     // against before it approves or returns anything.
@@ -430,11 +426,7 @@ pub(crate) async fn remove_own(
     };
     let principal = context.identity.principal.clone();
     let target = Some(json!({"principal": principal, "accessId": access}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     committed_identity_mutation(state, context, operation, target, move |store| {
         // The person ends their consent. A row an administrator restricted
         // stays, disconnected, so removing it cannot lift the restriction.
@@ -564,11 +556,7 @@ pub(crate) async fn admin_patch(
         )
         .await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let applications = context.snapshot.runtime.applications().clone();
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
@@ -629,11 +617,7 @@ pub(crate) async fn admin_delete(
         )
         .await;
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
         let removed =
@@ -693,11 +677,7 @@ async fn remove_grant(
         target["principal"] = json!(principal);
     }
     let target = Some(target);
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
         let removed = store.remove_application_grant(&principal, &access, &grant, &actor)?;

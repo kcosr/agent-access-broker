@@ -117,9 +117,11 @@ impl core::panic::unwind_safe::UnwindSafe for agent_access_broker_host::test_sup
 pub struct agent_access_broker_host::test_support::RunningBroker
 impl agent_access_broker_host::test_support::RunningBroker
 pub fn agent_access_broker_host::test_support::RunningBroker::audit(&self) -> core::option::Option<agent_access_broker_host::test_support::AuditStoreView>
+pub fn agent_access_broker_host::test_support::RunningBroker::audit_delivery_status(&self) -> serde_json::value::Value
 pub fn agent_access_broker_host::test_support::RunningBroker::config_generation(&self) -> u64
 pub fn agent_access_broker_host::test_support::RunningBroker::config_path(&self) -> &std::path::Path
 pub fn agent_access_broker_host::test_support::RunningBroker::directory(&self) -> &agent_access_broker_host::test_support::FixtureDir
+pub async fn agent_access_broker_host::test_support::RunningBroker::flush_audit_for_tests(&self)
 pub fn agent_access_broker_host::test_support::RunningBroker::gateway_addr(&self) -> core::option::Option<core::net::socket_addr::SocketAddr>
 pub async fn agent_access_broker_host::test_support::RunningBroker::join(self) -> anyhow::Result<agent_access_broker_host::test_support::ShutdownReport>
 pub fn agent_access_broker_host::test_support::RunningBroker::managed_store(&self) -> core::option::Option<agent_access_broker_host::test_support::ManagedStoreView>

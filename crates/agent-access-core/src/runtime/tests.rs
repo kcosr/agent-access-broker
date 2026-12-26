@@ -603,7 +603,7 @@ async fn durable_append_waits_for_sync_before_ack(durability: AuditDurability) {
 
     let mut append = tokio::spawn({
         let sink = sink.clone();
-        async move { sink.append_required(test_audit_record()).await }
+        async move { sink.append_for_test(test_audit_record()).await }
     });
     let event = tokio::time::timeout(Duration::from_secs(1), event_rx)
         .await
@@ -656,8 +656,8 @@ async fn durable_rotation_syncs_parent_directory() {
         ..jsonl_audit_config(audit_path.display().to_string())
     });
 
-    sink.append_required(test_audit_record()).await.unwrap();
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
     sink.shutdown_and_drain(Duration::from_secs(1))
         .await
         .unwrap();
@@ -700,7 +700,7 @@ async fn retention_prune_runs_after_triggering_append_ack() {
 
     let append = tokio::spawn({
         let sink = sink.clone();
-        async move { sink.append_required(test_audit_record()).await }
+        async move { sink.append_for_test(test_audit_record()).await }
     });
     let event = tokio::time::timeout(Duration::from_secs(1), event_rx)
         .await
@@ -735,12 +735,39 @@ pub(super) fn audit_config_for(
 }
 
 #[tokio::test]
-async fn audit_queue_saturation_fails_closed() {
+async fn a_torn_jsonl_tail_is_preserved_without_corrupting_the_next_record() {
+    let directory = TempDir::new().unwrap();
+    let parent = directory.path().join("audit");
+    fs_permissions::ensure_private_dir(&parent).unwrap();
+    let path = parent.join("events.jsonl");
+    let partial = b"{\"auditId\":\"unfinished";
+    fs_permissions::open_private_create_new(&path)
+        .unwrap()
+        .write_all(partial)
+        .unwrap();
+    let sink = test_audit_sink(jsonl_audit_config(path.display().to_string()));
+    sink.submit(test_audit_record());
+    sink.shutdown_and_drain(Duration::from_secs(2))
+        .await
+        .unwrap();
+    let mut files = fs::read_dir(&parent)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect::<Vec<_>>();
+    files.retain(|entry| entry != &path);
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read(&files[0]).unwrap(), partial);
+    let records = audit_records(&path);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["action"], test_audit_record().action);
+}
+
+#[tokio::test]
+async fn saturated_queue_reports_drops_and_preserves_completion_capacity() {
     for kind in AUDIT_STORE_TYPES {
         let (config, _) = audit_config_for(kind, "audit-queue-saturation");
         let sink = test_audit_sink(crate::AuditConfig {
             queue_capacity: 1,
-            enqueue_timeout_ms: 10,
             ..config
         });
         let writer = sink.writer.as_ref().unwrap();
@@ -751,9 +778,11 @@ async fn audit_queue_saturation_fails_closed() {
             .await
             .unwrap();
 
-        let error = sink.append_required(test_audit_record()).await.unwrap_err();
-
-        assert!(matches!(error, RuntimeError::Audit { .. }), "{kind:?}");
+        sink.submit(test_audit_record());
+        assert_eq!(writer.delivery.losses(), (1, 0));
+        sink.terminal().send(test_audit_record());
+        writer.flush_for_tests();
+        assert_eq!(writer.delivery.losses(), (1, 0));
     }
 }
 
@@ -761,24 +790,24 @@ async fn audit_queue_saturation_fails_closed() {
 async fn append_failure_recovers_after_permissions_are_fixed() {
     let temp = TempDir::new().unwrap();
     let audit_parent = temp.path().join("audit-parent");
-    fs::write(&audit_parent, b"not a directory").unwrap();
     let audit_path = audit_parent.join("audit.jsonl");
     let sink = test_audit_sink(jsonl_audit_config(audit_path.display().to_string()));
 
-    let error = sink.append_required(test_audit_record()).await.unwrap_err();
+    fs::write(&audit_parent, b"not a directory").unwrap();
+    let error = sink.append_for_test(test_audit_record()).await.unwrap_err();
     assert!(matches!(error, RuntimeError::Audit { .. }));
     fs::remove_file(&audit_parent).unwrap();
     fs::create_dir(&audit_parent).unwrap();
     #[cfg(unix)]
     fs::set_permissions(&audit_parent, fs::Permissions::from_mode(0o700)).unwrap();
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
     sink.shutdown_and_drain(Duration::from_secs(1))
         .await
         .unwrap();
 }
 
 #[tokio::test]
-async fn writer_exit_fails_readiness_and_appends_closed() {
+async fn writer_exit_is_visible_and_refuses_confirmed_appends() {
     for kind in AUDIT_STORE_TYPES {
         let (config, _) = audit_config_for(kind, "writer-exit");
         let sink = test_audit_sink(config);
@@ -788,7 +817,7 @@ async fn writer_exit_fails_readiness_and_appends_closed() {
         join.join().unwrap();
 
         assert!(sink.check_writable().await.is_err(), "{kind:?}");
-        assert!(sink.append_required(test_audit_record()).await.is_err());
+        assert!(sink.append_for_test(test_audit_record()).await.is_err());
         assert!(
             writer
                 .health
@@ -890,6 +919,11 @@ impl AuditStorage for ScriptedAuditStorage {
         let entries = entries
             .iter()
             .map(|entry| {
+                if entry.record.record.action == "audit.gap" {
+                    // Loss summaries get their own commit after recovery.
+                    assert_eq!(entries.len(), 1);
+                    return scripted_outcome(Ok(()), &[], &[]);
+                }
                 self.appended_ids
                     .lock()
                     .unwrap()
@@ -950,19 +984,21 @@ async fn shared_writer_applies_backend_health_changes_without_overwriting_classe
             node_id: TEST_NODE_ID.to_string(),
             queue_capacity: 4,
             terminal_queue_capacity: 4,
-            enqueue_timeout: Duration::from_secs(1),
+            source: None,
+            store: None,
+            budget: Arc::default(),
             lock: Arc::new(Mutex::new(())),
         },
         Box::new(storage),
     );
 
     let error = writer
-        .append_required(test_audit_record())
+        .append_for_test(test_audit_record())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("database full"), "{error}");
     assert_eq!(writer.health.recorded(), AuditFailureSet::of(&[Append]));
-    writer.append_required(test_audit_record()).await.unwrap();
+    writer.append_for_test(test_audit_record()).await.unwrap();
     assert_eq!(writer.health.recorded(), AuditFailureSet::of(&[Append]));
     assert!(writer.check_writable().await.is_err());
     assert_eq!(writer.health.recorded(), AuditFailureSet::of(&[Append]));
@@ -980,42 +1016,69 @@ async fn shared_writer_applies_backend_health_changes_without_overwriting_classe
     assert!(closed.load(Ordering::SeqCst));
 }
 
-/// Holds the audit writer where it reports a failed terminal append until
-/// `gate` is released or [`GATE_HOLD_LIMIT`] passes, and counts the reports.
-struct HoldTerminalAppendFailureReports {
-    gate: Arc<(Mutex<bool>, Condvar)>,
-    reports: Arc<AtomicUsize>,
+#[tokio::test]
+async fn a_blocked_audit_diagnostic_does_not_delay_delivery_or_shutdown() {
+    for event in ["audit_event_lost", "audit_delivery_lag"] {
+        check_blocked_diagnostic(event).await;
+    }
 }
 
-impl<S> tracing_subscriber::Layer<S> for HoldTerminalAppendFailureReports
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_event(&self, event: &Event<'_>, _ctx: TracingLayerContext<'_, S>) {
-        let mut fields = BTreeMap::new();
-        event.record(&mut JsonVisitor(&mut fields));
-        if fields.get("event").and_then(Value::as_str) == Some("audit_terminal_append_failed") {
-            self.reports.fetch_add(1, Ordering::SeqCst);
-            wait_at_gate(&self.gate);
+async fn check_blocked_diagnostic(event: &'static str) {
+    struct Held(
+        Arc<(Mutex<bool>, Condvar)>,
+        std::sync::mpsc::SyncSender<()>,
+        &'static str,
+    );
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for Held {
+        fn on_event(&self, event: &Event<'_>, _: TracingLayerContext<'_, S>) {
+            let mut fields = BTreeMap::new();
+            event.record(&mut JsonVisitor(&mut fields));
+            if fields.get("event").and_then(Value::as_str) == Some(self.2) {
+                let _ = self.1.try_send(());
+                wait_at_gate(&self.0);
+            }
         }
     }
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release = GateRelease(gate.clone());
+    let (start, started) = std::sync::mpsc::sync_channel(1);
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(Held(gate, start, event)),
+    );
+    let (config, _) = audit_config_for(crate::AuditStoreType::Jsonl, "blocked-diagnostic");
+    let sink = test_audit_sink(crate::AuditConfig {
+        queue_capacity: 1,
+        ..config
+    });
+    let writer = sink.writer.as_ref().unwrap();
+    let held = writer
+        .normal_capacity
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    sink.submit(test_audit_record());
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the diagnostic is blocked");
+    drop(held);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        sink.append_for_test(test_audit_record()),
+    )
+    .await
+    .expect("delivery blocked by diagnostic")
+    .unwrap();
+    sink.shutdown_and_drain(Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(writer.delivery.losses(), (1, 0));
 }
 
 #[tokio::test]
 async fn shared_writer_records_batch_health_before_acknowledging_its_records() {
     use AuditFailureClass::*;
     use futures_util::FutureExt;
-    // The writer reports a batch's failed terminal append after it has
-    // acknowledged the batch's earlier records, and is held there while the
-    // test reads health after such an acknowledgement.
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let reports = Arc::new(AtomicUsize::new(0));
-    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(
-        HoldTerminalAppendFailureReports {
-            gate: Arc::clone(&gate),
-            reports: Arc::clone(&reports),
-        },
-    ));
     let storage = ScriptedAuditStorage {
         appends: [
             scripted_outcome(Err(std::io::Error::other("database full")), &[Append], &[]),
@@ -1050,24 +1113,25 @@ async fn shared_writer_records_batch_health_before_acknowledging_its_records() {
             node_id: TEST_NODE_ID.to_string(),
             queue_capacity: 4,
             terminal_queue_capacity: 4,
-            enqueue_timeout: Duration::from_secs(1),
+            source: None,
+            store: None,
+            budget: Arc::default(),
             lock: Arc::clone(&lock),
         },
         Box::new(storage),
     );
-    let _release = GateRelease(Arc::clone(&gate));
 
-    assert!(writer.append_required(test_audit_record()).await.is_err());
+    assert!(writer.append_for_test(test_audit_record()).await.is_err());
     assert_eq!(writer.health.recorded(), AuditFailureSet::of(&[Append]));
 
     // A probe parks the writer on the held lock, so the required and the
     // terminal record queued behind it are written as one batch.
-    let terminal = writer.reserve_terminal().await.unwrap();
+    let terminal = TerminalAuditPermit::Writer(writer.clone());
     let held = lock.lock().unwrap();
     let mut probe = Box::pin(tokio::task::unconstrained(writer.probe_storage()));
     assert!((&mut probe).now_or_never().is_none());
     let mut recovering = Box::pin(tokio::task::unconstrained(
-        writer.append_required(test_audit_record()),
+        writer.append_for_test(test_audit_record()),
     ));
     assert!((&mut recovering).now_or_never().is_none());
     terminal.send(test_audit_record());
@@ -1077,9 +1141,8 @@ async fn shared_writer_records_batch_health_before_acknowledging_its_records() {
     // The acknowledgement follows the recovery the batch's commit triggered.
     recovering.await.unwrap();
     assert_eq!(writer.health.recorded(), AuditFailureSet::EMPTY);
-    release_gate(&gate);
     writer.shutdown_and_drain().await.unwrap();
-    assert_eq!(reports.load(Ordering::SeqCst), 1);
+    assert_eq!(writer.delivery.losses(), (2, 0));
     assert_eq!(appended_ids.lock().unwrap().len(), 3);
 }
 
@@ -1101,8 +1164,17 @@ async fn failed_jsonl_probe_adds_probe_without_replacing_prune() {
     });
     let writer = sink.writer.as_ref().unwrap();
 
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
     fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    // An append is acknowledged before the maintenance slice runs. A
+    // queued probe can otherwise overtake the prune this test must preserve.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !writer.health.recorded().contains(AuditFailureClass::Prune) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first retention pass must have recorded its failure");
     assert!(sink.check_writable().await.is_err());
     assert_eq!(
         writer.health.recorded(),
@@ -1120,7 +1192,7 @@ async fn failed_jsonl_probe_adds_probe_without_replacing_prune() {
 }
 
 #[tokio::test]
-async fn terminal_reservations_do_not_consume_normal_audit_capacity() {
+async fn terminal_handle_does_not_consume_audit_capacity() {
     for kind in AUDIT_STORE_TYPES {
         let (config, path) = audit_config_for(kind, "terminal-capacity-normal");
         let limits = crate::LimitsConfig {
@@ -1131,14 +1203,13 @@ async fn terminal_reservations_do_not_consume_normal_audit_capacity() {
             crate::AuditConfig {
                 queue_capacity: 1,
                 terminal_queue_capacity: Some(1),
-                enqueue_timeout_ms: 25,
                 ..config
             },
             limits,
         );
-        let _terminal = sink.reserve_terminal().await.unwrap();
+        let _terminal = sink.terminal();
 
-        sink.append_required(test_audit_record()).await.unwrap();
+        sink.append_for_test(test_audit_record()).await.unwrap();
         sink.shutdown_and_drain(Duration::from_secs(1))
             .await
             .unwrap();
@@ -1157,7 +1228,7 @@ async fn terminal_audit_queued_before_shutdown_is_drained() {
             terminal_queue_capacity: Some(test_limits().max_concurrent_requests),
             ..config
         });
-        let permit = sink.reserve_terminal().await.unwrap();
+        let permit = sink.terminal();
         let mut record = test_audit_record();
         record.agent_request_id = "agent-req-terminal-before-shutdown".to_string();
 
@@ -1184,7 +1255,7 @@ async fn terminal_audit_after_shutdown_is_rejected_not_silently_accepted() {
             terminal_queue_capacity: Some(test_limits().max_concurrent_requests),
             ..config
         });
-        let permit = sink.reserve_terminal().await.unwrap();
+        let permit = sink.terminal();
 
         sink.shutdown_and_drain(Duration::from_secs(1))
             .await
@@ -1200,14 +1271,7 @@ async fn terminal_audit_after_shutdown_is_rejected_not_silently_accepted() {
                 .any(|record| record["agentRequestId"] == "agent-req-terminal-after-shutdown"),
             "{kind:?}"
         );
-        assert!(
-            sink.writer
-                .as_ref()
-                .unwrap()
-                .health
-                .recorded()
-                .contains(AuditFailureClass::TerminalWrite)
-        );
+        assert_eq!(sink.writer.as_ref().unwrap().delivery.losses(), (1, 0));
     }
 }
 
@@ -1228,7 +1292,7 @@ async fn terminal_audit_prunes_retained_files() {
         terminal_queue_capacity: Some(test_limits().max_concurrent_requests),
         ..jsonl_audit_config(audit_path.display().to_string())
     });
-    let permit = sink.reserve_terminal().await.unwrap();
+    let permit = sink.terminal();
     let mut record = test_audit_record();
     record.agent_request_id = "agent-req-terminal-retention-prune".to_string();
 
@@ -1259,7 +1323,7 @@ async fn retention_prune_failure_does_not_fail_successful_append() {
         ..jsonl_audit_config(audit_path.display().to_string())
     });
 
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
 
     sink.shutdown_and_drain(Duration::from_secs(1))
         .await
@@ -1319,7 +1383,7 @@ async fn retention_prune_deletes_only_rotated_files() {
     }
     let sink = test_audit_sink(config.audit.clone().unwrap());
 
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
     sink.shutdown_and_drain(Duration::from_secs(1))
         .await
         .unwrap();
@@ -1353,9 +1417,9 @@ async fn writer_stamps_every_record_with_a_fresh_uuid_v7_and_the_node_id() {
         });
         let record = test_audit_record();
 
-        sink.append_required(record.clone()).await.unwrap();
-        sink.append_required(record.clone()).await.unwrap();
-        sink.reserve_terminal().await.unwrap().send(record.clone());
+        sink.append_for_test(record.clone()).await.unwrap();
+        sink.append_for_test(record.clone()).await.unwrap();
+        sink.terminal().send(record.clone());
         sink.shutdown_and_drain(Duration::from_secs(1))
             .await
             .unwrap();
@@ -1410,6 +1474,55 @@ fn command_registry_is_shared_across_generations_but_not_brokers() {
             .command_registry()
             .ptr_eq(another_broker.command_registry())
     );
+}
+
+#[tokio::test]
+async fn draining_writer_keeps_only_its_audit_lock_reusable_after_the_last_sender_drops() {
+    use crate::{StateLockDomain, StateLockFailureKind, StateLockHolder, StateLockSet};
+
+    for kind in AUDIT_STORE_TYPES {
+        let (audit, path) = audit_config_for(kind, "draining-writer");
+        let mut config = base_fake_config();
+        config.audit = Some(audit);
+        let config_path = temp_path("broker.toml");
+        let holder = StateLockHolder::new("example-broker", "1", TEST_NODE_ID);
+        let locks = StateLockSet::acquire_for_config(&config, &config_path, &holder, None).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        runtime.retain_audit_lock(&locks);
+        let registry = runtime.audit_registry();
+        let sender = Arc::downgrade(runtime.audit.writer.as_ref().unwrap());
+        let gate = test_audit_sink_lock(&runtime.audit);
+        {
+            let _blocked = gate.lock().unwrap();
+            runtime.submit_audit_record(&test_audit_record());
+            drop(locks);
+            drop(runtime);
+            assert!(sender.upgrade().is_none());
+            let retained = registry.live_audit_locks();
+            assert_eq!(retained.len(), 1);
+            let infos = retained[0].infos();
+            assert_eq!(infos.len(), 1);
+            assert_eq!(infos[0].domains, [StateLockDomain::Audit]);
+            let conflict =
+                StateLockSet::acquire_audit_for_config(&config, &config_path, &holder).unwrap_err();
+            assert_eq!(conflict.kind(), StateLockFailureKind::Held);
+            let back =
+                StateLockSet::acquire_for_config_reusing(&config, &config_path, &holder, &retained)
+                    .unwrap();
+            assert!(back.shares_identity_handle_with(&retained[0], &infos[0].identity));
+        }
+        registry
+            .shutdown_and_drain(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(registry.live_audit_locks().is_empty());
+        let _released =
+            StateLockSet::acquire_for_config(&config, &config_path, &holder, None).unwrap();
+        assert_eq!(
+            crate::test_support::read_audit_records(kind, &path).len(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -1662,49 +1775,13 @@ fn invoke_completed_event_uses_scope_keys_and_optional_credential_mode() {
     assert!(!second.contains_key("admissionOutcome"));
 }
 
-#[test]
-fn audit_append_failed_event_carries_private_diagnostic_and_correlation() {
-    let captured = CapturedEvents::default();
-    let subscriber = tracing_subscriber::registry().with(EventCaptureLayer {
-        events: captured.clone(),
-    });
-    let _guard = tracing::subscriber::set_default(subscriber);
+#[tokio::test]
+async fn only_admin_plaintext_reveals_can_request_confirmation() {
+    let runtime = BrokerRuntime::new(base_fake_config()).unwrap();
     let record = test_audit_record();
-    let error = RuntimeError::Audit {
-        path: "/tmp/redacted-audit.jsonl".to_string(),
-        source: std::io::Error::other("unavailable"),
-    };
-
-    emit_audit_append_failed(
-        &record,
-        "node-a",
-        ReasonCode::AuditUnavailable.http_status(),
-        &error,
-        Some("draft_position_shape_invalid"),
-    );
-
-    let events = captured.take();
-    let event = events
-        .iter()
-        .find(|event| string_field(event, "event") == Some("audit_append_failed"))
-        .expect("audit failure event is captured");
-    assert_eq!(
-        string_field(event, "diagnosticCode"),
-        Some("draft_position_shape_invalid")
-    );
-    assert_eq!(string_field(event, "nodeId"), Some("node-a"));
-    assert_eq!(
-        string_field(event, "agentRequestId"),
-        Some("agent-req-test")
-    );
-    assert_eq!(
-        string_field(event, "brokerRequestId"),
-        Some("broker-req-test")
-    );
+    let error = runtime.confirm_reveal_audit(&record).await.unwrap_err();
     assert!(
-        !serde_json::to_string(&record)
-            .unwrap()
-            .contains("draft_position_shape_invalid")
+        matches!(error,RuntimeError::Audit { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput)
     );
 }
 
@@ -1742,37 +1819,39 @@ async fn malformed_gitlab_draft_readback_diagnostic_reaches_invoke_completion_on
 
 #[cfg(unix)]
 #[tokio::test]
-async fn malformed_gitlab_draft_readback_diagnostic_survives_mandatory_audit_failure() {
+async fn malformed_gitlab_draft_readback_diagnostic_survives_deferred_audit_failure() {
     let (response, events) = invoke_malformed_gitlab_draft_readback(true).await;
 
-    assert_eq!(response.status, 503);
+    assert_eq!(response.status, 409);
     assert_eq!(response.envelope.decision, Decision::Error);
     assert_eq!(
         response.envelope.reason_code,
-        Some(ReasonCode::AuditUnavailable.into())
+        Some(ReasonCode::MutationVerificationFailed.into())
     );
-    let failed = events
+    let result = response.envelope.result.as_ref().unwrap();
+    assert_eq!(result["mutationStatus"], "applied_unverified");
+    assert_eq!(result["retrySafe"], false);
+    assert_eq!(result["verificationStage"], "mutation_readback");
+    assert_eq!(result["safeLocators"]["draftNoteIds"], json!([11963]));
+
+    let completed = events
         .iter()
         .find(|event| {
-            string_field(event, "event") == Some("audit_append_failed")
+            string_field(event, "event") == Some("invoke_completed")
                 && string_field(event, "brokerRequestId") == Some("broker-gitlab-malformed-draft")
         })
-        .expect("mandatory audit failure is captured");
-    assert_eq!(string_field(failed, "level"), Some("ERROR"));
-    assert_eq!(number_field(failed, "http.statusCode"), Some(503));
+        .expect("GitLab invocation completion is captured");
+    assert_eq!(string_field(completed, "level"), Some("ERROR"));
+    assert_eq!(number_field(completed, "http.statusCode"), Some(409));
     assert_eq!(
-        string_field(failed, "diagnosticCode"),
+        string_field(completed, "diagnosticCode"),
         Some("draft_position_shape_invalid")
     );
-    assert!(!events.iter().any(|event| {
-        string_field(event, "event") == Some("invoke_completed")
-            && string_field(event, "brokerRequestId") == Some("broker-gitlab-malformed-draft")
-    }));
     assert_private_gitlab_diagnostic_values_absent(&response, &events);
 }
 
 async fn invoke_malformed_gitlab_draft_readback(
-    fail_mandatory_audit: bool,
+    break_audit_storage: bool,
 ) -> (BrokerResponse<Value>, Vec<BTreeMap<String, Value>>) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1883,7 +1962,7 @@ async fn invoke_malformed_gitlab_draft_readback(
         priority: None,
     });
     let audit_path =
-        fail_mandatory_audit.then(|| temp_path("gitlab-malformed-draft-readback.audit.jsonl"));
+        break_audit_storage.then(|| temp_path("gitlab-malformed-draft-readback.audit.jsonl"));
     if let Some(audit_path) = &audit_path {
         config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     }
@@ -2070,7 +2149,7 @@ async fn audit_sink_creates_parent_and_file_owner_only() {
     let audit_dir = temp.path().join("audit");
     let audit_path = audit_dir.join("audit.jsonl");
     let sink = test_audit_sink(jsonl_audit_config(audit_path.display().to_string()));
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
 
     assert_eq!(mode(&audit_dir), 0o700);
     assert_eq!(mode(&audit_path), 0o600);
@@ -2104,7 +2183,7 @@ async fn audit_sink_revalidates_parent_before_retention_prune() {
         retention_days: 0,
         ..jsonl_audit_config(audit_path.display().to_string())
     });
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), started_rx)
         .await
         .expect("the first append starts a retention prune")
@@ -2118,7 +2197,7 @@ async fn audit_sink_revalidates_parent_before_retention_prune() {
     release_gate(&gate);
 
     // The writer answers this append only after the held prune has finished.
-    let error = sink.append_required(test_audit_record()).await.unwrap_err();
+    let error = sink.append_for_test(test_audit_record()).await.unwrap_err();
 
     assert!(matches!(error, RuntimeError::Audit { .. }));
     assert!(old_rotated.exists());
@@ -2142,10 +2221,10 @@ async fn audit_sink_revalidates_parent_before_rotation() {
         rotate_bytes: Some(1),
         ..jsonl_audit_config(audit_path.display().to_string())
     });
-    sink.append_required(test_audit_record()).await.unwrap();
+    sink.append_for_test(test_audit_record()).await.unwrap();
     fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let error = sink.append_required(test_audit_record()).await.unwrap_err();
+    let error = sink.append_for_test(test_audit_record()).await.unwrap_err();
 
     assert!(matches!(error, RuntimeError::Audit { .. }));
     assert!(audit_path.exists());
@@ -4219,6 +4298,7 @@ async fn required_stream_rejects_missing_provider_stream_before_allowed_audit() 
         Some(ReasonCode::UpstreamProtocolFailed.into())
     );
     assert!(response.stream.is_none());
+    audit_delivery::flush_for_tests(&audit_path);
     let audit = fs::read_to_string(audit_path).unwrap();
     assert!(audit.contains("\"decision\":\"error\""));
     assert!(audit.contains("\"reasonCode\":\"upstream_protocol_failed\""));
@@ -4658,6 +4738,7 @@ async fn required_static_identity_selects_policy_and_credentials() {
         response.envelope.result.unwrap()["credentialMode"],
         json!("service")
     );
+    audit_delivery::flush_for_tests(&audit_path);
     let audit = fs::read_to_string(audit_path).unwrap();
     assert!(audit.contains("\"credentialMode\":\"service\""));
     assert!(audit.contains("\"principal\":\"agent-one\""));
@@ -5672,6 +5753,7 @@ async fn identity_failure_for_operation_is_audited() {
     assert_eq!(response.envelope.action, "identity.authenticate");
     assert!(response.envelope.resource_scopes.is_empty());
     assert!(response.envelope.result.is_none());
+    audit_delivery::flush_for_tests(&audit_path);
     let audit = fs::read_to_string(audit_path).unwrap();
     assert!(audit.contains("\"decision\":\"deny\""));
     assert!(audit.contains("\"reasonCode\":\"identity_required\""));
@@ -6484,21 +6566,18 @@ async fn gateway_operation_preparation_authorizes_policy_and_resolves_credential
     assert_eq!(*credential, bearer_credential("git-token"));
     assert_eq!(prepared.matched_grant.subject, "user:agent-one");
 
-    runtime
-        .start_prepared_gateway_operation(
-            &mut prepared,
-            json!({
-                "gateway": {
-                    "kind": "git_http",
-                    "method": "GET",
-                    "upstreamOrigin": "https://gitlab.example.com",
-                    "upstreamPath": "/sip/service.git/info/refs",
-                    "responseBytes": 0
-                }
-            }),
-        )
-        .await
-        .unwrap();
+    runtime.start_prepared_gateway_operation(
+        &mut prepared,
+        json!({
+            "gateway": {
+                "kind": "git_http",
+                "method": "GET",
+                "upstreamOrigin": "https://gitlab.example.com",
+                "upstreamPath": "/sip/service.git/info/refs",
+                "responseBytes": 0
+            }
+        }),
+    );
     runtime
         .complete_prepared_gateway_operation(
             prepared,
@@ -6627,21 +6706,18 @@ async fn started_gateway_operation_drop_appends_canceled_terminal_audit() {
         )
         .await
         .unwrap();
-    runtime
-        .start_prepared_gateway_operation(
-            &mut prepared,
-            json!({
-                "gateway": {
-                    "kind": "git_http",
-                    "method": "GET",
-                    "upstreamOrigin": "https://gitlab.example.com",
-                    "upstreamPath": "/sip/service.git/info/refs",
-                    "responseBytes": 0
-                }
-            }),
-        )
-        .await
-        .unwrap();
+    runtime.start_prepared_gateway_operation(
+        &mut prepared,
+        json!({
+            "gateway": {
+                "kind": "git_http",
+                "method": "GET",
+                "upstreamOrigin": "https://gitlab.example.com",
+                "upstreamPath": "/sip/service.git/info/refs",
+                "responseBytes": 0
+            }
+        }),
+    );
     prepared.observe_gateway_response_progress(
         206,
         json!({
@@ -6711,12 +6787,9 @@ async fn gateway_terminal_audit_joins_response_upload_and_disposal() {
             "gateway": { "phase": "started", "responseBytes": 0, "requestBytes": 0 },
             "admission": { "waited": true, "waitedMilliseconds": 17, "outcome": "admitted" },
         }));
-        sink.append_required(started.clone()).await.unwrap();
-        let terminal = GatewayTerminalAuditGuard::new(
-            started.clone(),
-            sink.reserve_terminal().await.unwrap(),
-            registry.clone(),
-        );
+        sink.append_for_test(started.clone()).await.unwrap();
+        let terminal =
+            GatewayTerminalAuditGuard::new(started.clone(), sink.terminal(), registry.clone());
         let retain = || {
             assert!(terminal.state.retain_request_body());
             GatewayRequestBodyAudit {
@@ -7363,6 +7436,7 @@ async fn managed_policy_authority_loads_db_grants_and_audits_ids() {
         response.envelope.result.unwrap()["credentialMode"],
         json!("service")
     );
+    audit_delivery::flush_for_tests(&audit_path);
     let audit = fs::read_to_string(audit_path).unwrap();
     assert!(audit.contains("\"grantId\":\"grant-active\""));
     assert!(audit.contains("\"grantVersion\":2"));
@@ -8046,6 +8120,7 @@ async fn policy_denies_scope_outside_grant_before_credential_selection() {
     );
     assert_eq!(response.envelope.resource_scopes["project"], vec!["OTHER"]);
     assert!(response.envelope.result.is_none());
+    audit_delivery::flush_for_tests(&audit_path);
     let audit = fs::read_to_string(audit_path).unwrap();
     assert!(audit.contains("\"reasonCode\":\"service_action_denied\""));
     assert!(!audit.contains("credentialMode"));
@@ -8527,6 +8602,7 @@ async fn fake_input_schema_is_enforced_before_credential_selection() {
         response.envelope.reason_code,
         Some(ReasonCode::InputInvalid.into())
     );
+    audit_delivery::flush_for_tests(&audit_path);
     let audit = fs::read_to_string(audit_path).unwrap();
     assert!(audit.contains("\"reasonCode\":\"input_invalid\""));
     assert!(!audit.contains("credentialMode"));

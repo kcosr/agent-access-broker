@@ -269,7 +269,7 @@ async fn managed_mcp_distinguishes_token_outages_from_class_denials_and_revocati
         send(&app, request(call(7))).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    let records = std::fs::read_to_string(audit_path).unwrap();
+    let records = crate::tests::read_existing_audit_text(&audit_path);
     assert!(!records.contains("private-token-lookup-failure"));
     let provider_calls = records
         .lines()

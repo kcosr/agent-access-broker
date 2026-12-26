@@ -388,7 +388,7 @@ struct LocalContext {
     lookups: Arc<Semaphore>,
     #[cfg(test)]
     accounts: Arc<dyn Accounts>,
-    // Held through every detached lookup and its required audit.
+    // Held through every detached lookup and its audit submission.
     _permit: OwnedSemaphorePermit,
     user: UidPermit,
 }
@@ -425,7 +425,7 @@ impl LocalContext {
 
     fn own_request(self: Arc<Self>, malformed: bool) -> tokio::task::JoinHandle<Response<Body>> {
         // The context has held its shutdown lease since accept, including
-        // header intake. The owner retains it and capacity through final audit.
+        // header intake. The owner retains it and capacity through audit submission.
         tokio::spawn(
             async move {
                 if malformed {
@@ -435,18 +435,18 @@ impl LocalContext {
                         name: None,
                         refusal: None,
                     };
-                    return finish(&self.snapshot, &peer, None, Err("request_invalid")).await;
+                    return finish(&self.snapshot, &peer, None, Err("request_invalid"));
                 }
                 let peer = self.identify().await;
                 if let Some(reason) = peer.refusal {
-                    return finish(&self.snapshot, &peer, None, Err(reason)).await;
+                    return finish(&self.snapshot, &peer, None, Err(reason));
                 }
                 let name = peer
                     .name
                     .clone()
                     .expect("identified peer has an account name");
                 let Some(ring) = self.snapshot.runtime.credential_key_ring().cloned() else {
-                    return finish(&self.snapshot, &peer, None, Err("unavailable")).await;
+                    return finish(&self.snapshot, &peer, None, Err("unavailable"));
                 };
                 let lookup = self
                     .snapshot
@@ -457,14 +457,13 @@ impl LocalContext {
                         principal_id,
                         token,
                     }) => {
-                        return finish(&self.snapshot, &peer, Some(&principal_id), Ok(token)).await;
+                        return finish(&self.snapshot, &peer, Some(&principal_id), Ok(token));
                     }
                     Ok(LocalIdentityToken::Refused {
                         principal_id,
                         reason,
                     }) => {
-                        return finish(&self.snapshot, &peer, principal_id.as_deref(), Err(reason))
-                            .await;
+                        return finish(&self.snapshot, &peer, principal_id.as_deref(), Err(reason));
                     }
                     Ok(LocalIdentityToken::Unavailable {
                         principal_id,
@@ -484,7 +483,6 @@ impl LocalContext {
                     principal_id.as_deref(),
                     Err("unavailable"),
                 )
-                .await
             }
             .with_current_subscriber(),
         )
@@ -519,8 +517,8 @@ async fn serve_connection(
         refusal("rate_limited")
     };
     // A slow or disconnected reader cannot hold connection capacity forever.
-    // An admitted operation has already been audited. Rate refusals deliberately
-    // bypass account/store work and operation audit.
+    // Admitted operations have submitted their records. Rate refusals bypass
+    // account/store work and operation audit.
     tokio::select! {
         _ = tokio::time::timeout(REQUEST_TIMEOUT, write_response(&mut stream, response)) => {},
         () = force.cancelled() => {},
@@ -603,23 +601,19 @@ async fn write_response(stream: &mut UnixStream, response: Response<Body>) -> st
     stream.shutdown().await
 }
 
-async fn finish(
+fn finish(
     snapshot: &RuntimeSnapshot,
     peer: &Peer,
     principal: Option<&str>,
     result: Result<zeroize::Zeroizing<String>, &'static str>,
 ) -> Response<Body> {
     let outcome = result.as_ref().err().copied().unwrap_or("success");
-    if snapshot.runtime.audit_store().is_none()
-        || audit(snapshot, peer, principal, outcome).await.is_err()
-    {
-        tracing::error!(
-            event = "local_operation_audit_failed",
-            operation = "identity_token",
-            outcome
-        );
+    // Local token release requires a configured destination even when the
+    // writer is temporarily unable to deliver records.
+    if snapshot.runtime.config().audit.is_none() {
         return refusal("unavailable");
     }
+    submit_audit(snapshot, peer, principal, outcome);
     match result {
         Ok(token) => json_response(StatusCode::OK, json!({"identityToken": token.as_str()})),
         Err(reason) => refusal(reason),
@@ -657,12 +651,12 @@ fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body>
         .unwrap()
 }
 
-async fn audit(
+fn submit_audit(
     snapshot: &RuntimeSnapshot,
     peer: &Peer,
     principal: Option<&str>,
     outcome: &'static str,
-) -> Result<(), agent_access_core::RuntimeError> {
+) {
     let request_id = agent_access_core::new_broker_request_id();
     let record = AuditRecord {
         required_actions: Vec::new(),
@@ -708,7 +702,11 @@ async fn audit(
             json!({"localOperation": {"uid": peer.uid, "accountName": peer.name, "principalId": principal, "outcome": outcome}}),
         ),
     };
-    snapshot.runtime.append_audit_record(&record).await
+    if outcome == "success" {
+        snapshot.runtime.submit_privileged_audit_record(&record);
+    } else {
+        snapshot.runtime.submit_audit_record(&record);
+    }
 }
 
 #[cfg(test)]

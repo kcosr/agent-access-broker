@@ -21,8 +21,7 @@ const OIDC_ERRORS: Record<string, string> = {
   oidc_identity_invalid: "Microsoft returned an identity the broker cannot accept.",
   oidc_group_claims_incomplete: "Microsoft did not return complete group membership. Ask an administrator to check the app registration.",
   oidc_admission_denied: "This Microsoft account is not allowed to sign in to the broker.",
-  oidc_login_method_conflict: "This Microsoft account is linked to a different broker principal.",
-  audit_unavailable: "The sign-in could not be recorded in the audit log. Try again later."
+  oidc_login_method_conflict: "This Microsoft account is linked to a different broker principal."
 };
 
 const SAFE_CODE = /^[a-z0-9_]{1,64}$/;

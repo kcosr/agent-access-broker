@@ -289,8 +289,9 @@ including at shutdown, and reload do not synthesize explicit cancellation for
 already admitted work. Runtime publication and shutdown do remove pending rate
 admission without dispatch; ordinary session preservation does not preserve a
 queued call across publication.
-Once dispatched, execution and audit remain owned by the broker until completion or the bounded
-deadline; losing the HTTP response does not prove a mutation failed. An oversized
+Once dispatched, the broker owns execution until completion or the bounded
+deadline. It submits a terminal record without waiting for storage. A lost
+HTTP response or missing record leaves the outcome uncertain. An oversized
 result returns `mcp_response_too_large` with correlation IDs, broker outcome,
 execution state, and `retrySafe: false`. It does not rerun or retain the result.
 The exact [delivery failure schema](../schemas/mcp/delivery-failure.v1.schema.json)

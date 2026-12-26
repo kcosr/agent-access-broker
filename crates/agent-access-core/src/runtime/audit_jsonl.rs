@@ -51,21 +51,36 @@ impl JsonlAuditStorage {
     fn append_record(
         &mut self,
         entry: &AuditAppendEntry<'_>,
+        check_tail: bool,
     ) -> Result<(bool, bool), JsonlAppendError> {
         self.ensure_parent_once().map_err(JsonlAppendError::Write)?;
         self.validate_parent().map_err(JsonlAppendError::Write)?;
         fs_permissions::restrict_existing_file(&self.config.path)
             .map_err(JsonlAppendError::Write)?;
-        let line = serde_json::to_string(entry.record)
+        let mut line = serde_json::to_vec(entry.record)
             .map_err(|error| JsonlAppendError::Write(std::io::Error::other(error)))?;
-        let rotated = self.rotate_if_needed(line.len() as u64 + 1)?;
-        let write = || -> std::io::Result<()> {
-            let mut file = fs_permissions::open_private_append(&self.config.path)?;
-            file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
-            self.apply_file_durability(&file)
-        };
-        write().map_err(JsonlAppendError::Write)?;
+        line.push(b'\n');
+        let rotated = self.rotate_if_needed(line.len() as u64, check_tail)?;
+        let mut file = fs_permissions::open_private_append(&self.config.path)
+            .map_err(JsonlAppendError::Write)?;
+        let offset = file.metadata().map_err(JsonlAppendError::Write)?.len();
+        if let Err(error) = file.write_all(&line) {
+            // The path lock and state lock serialize all writes. Never join the
+            // next record to a torn line or retry an ambiguous durability error.
+            if file.set_len(offset).is_err() {
+                return Err(JsonlAppendError::Write(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    error,
+                )));
+            }
+            return Err(JsonlAppendError::Write(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                error,
+            )));
+        }
+        self.apply_file_durability(&file).map_err(|e| {
+            JsonlAppendError::Write(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, e))
+        })?;
         Ok((rotated, self.mark_prune_due_if_due()))
     }
 
@@ -82,12 +97,42 @@ impl JsonlAuditStorage {
         Ok(())
     }
 
-    fn rotate_if_needed(&mut self, next_bytes: u64) -> Result<bool, JsonlAppendError> {
-        let Ok(metadata) = fs::metadata(&self.config.path) else {
-            return Ok(false);
+    fn rotate_if_needed(
+        &self,
+        next_bytes: u64,
+        check_tail: bool,
+    ) -> Result<bool, JsonlAppendError> {
+        let metadata = match fs::metadata(&self.config.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(JsonlAppendError::Rotation(error)),
         };
-        if metadata.len() == 0 || metadata.len().saturating_add(next_bytes) <= self.rotate_bytes {
+        if metadata.len() == 0 {
             return Ok(false);
+        }
+        if metadata.len().saturating_add(next_bytes) <= self.rotate_bytes {
+            if !check_tail {
+                return Ok(false);
+            }
+            // Preserve a partial line as evidence in the rotated file.
+            use std::io::{Read, Seek, SeekFrom};
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options
+                .open(&self.config.path)
+                .map_err(JsonlAppendError::Rotation)?;
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1))
+                .and_then(|_| file.read_exact(&mut last))
+                .map_err(JsonlAppendError::Rotation)?;
+            if last[0] == b'\n' {
+                return Ok(false);
+            }
         }
         if self.config.durability != AuditDurability::Write {
             let file = fs_permissions::open_private_append(&self.config.path)
@@ -248,24 +293,32 @@ impl AuditStorage for JsonlAuditStorage {
         _recorded: AuditFailureSet,
     ) -> AuditAppendOutcome {
         let mut maintenance_due = false;
+        // The path lock covers one batch. Between batches a writer from
+        // another generation may have left a partial line after a failed
+        // truncate. Only trust our own successful append under this lock.
+        let mut check_tail = true;
         let entries = entries
             .iter()
-            .map(|entry| match self.append_record(entry) {
-                Ok((rotated, prune_due)) => {
-                    maintenance_due |= prune_due;
-                    AuditStorageOutcome {
-                        result: Ok(()),
-                        health: append_success_change(entry.kind, rotated),
+            .map(|entry| {
+                let append = self.append_record(entry, check_tail);
+                check_tail = append.is_err();
+                match append {
+                    Ok((rotated, prune_due)) => {
+                        maintenance_due |= prune_due;
+                        AuditStorageOutcome {
+                            result: Ok(()),
+                            health: append_success_change(entry.kind, rotated),
+                        }
                     }
+                    Err(JsonlAppendError::Rotation(error)) => AuditStorageOutcome {
+                        result: Err(error),
+                        health: append_failure_change(entry.kind, true),
+                    },
+                    Err(JsonlAppendError::Write(error)) => AuditStorageOutcome {
+                        result: Err(error),
+                        health: append_failure_change(entry.kind, false),
+                    },
                 }
-                Err(JsonlAppendError::Rotation(error)) => AuditStorageOutcome {
-                    result: Err(error),
-                    health: append_failure_change(entry.kind, true),
-                },
-                Err(JsonlAppendError::Write(error)) => AuditStorageOutcome {
-                    result: Err(error),
-                    health: append_failure_change(entry.kind, false),
-                },
             })
             .collect();
         AuditAppendOutcome {
@@ -320,12 +373,12 @@ impl AuditStorage for JsonlAuditStorage {
     }
 }
 
-/// A successful required append clears `Append` and `TerminalWrite`; a
+/// A successful regular append clears `Append` and `TerminalWrite`; a
 /// successful terminal append clears `TerminalWrite`. Either also clears
 /// `Rotation` when it rotated the file.
 fn append_success_change(kind: AuditAppendKind, rotated: bool) -> AuditHealthChange {
     let mut clear = AuditFailureSet::of(&[AuditFailureClass::TerminalWrite]);
-    if kind == AuditAppendKind::Required {
+    if kind == AuditAppendKind::Regular {
         clear = clear.with(AuditFailureClass::Append);
     }
     if rotated {
@@ -337,12 +390,12 @@ fn append_success_change(kind: AuditAppendKind, rotated: bool) -> AuditHealthCha
     }
 }
 
-/// A failed rotation records `Rotation` (for a required append, instead of
+/// A failed rotation records `Rotation` (for a regular append, instead of
 /// `Append`); any failed terminal append records `TerminalWrite`.
 fn append_failure_change(kind: AuditAppendKind, rotation: bool) -> AuditHealthChange {
     let mark = match (kind, rotation) {
-        (AuditAppendKind::Required, true) => AuditFailureSet::of(&[AuditFailureClass::Rotation]),
-        (AuditAppendKind::Required, false) => AuditFailureSet::of(&[AuditFailureClass::Append]),
+        (AuditAppendKind::Regular, true) => AuditFailureSet::of(&[AuditFailureClass::Rotation]),
+        (AuditAppendKind::Regular, false) => AuditFailureSet::of(&[AuditFailureClass::Append]),
         (AuditAppendKind::Terminal, true) => AuditFailureSet::of(&[
             AuditFailureClass::Rotation,
             AuditFailureClass::TerminalWrite,
@@ -408,6 +461,74 @@ fn is_rotated_audit_file_name(file_name: &str, candidate: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn overlapping_writers_recheck_the_tail_before_confirming_an_append() {
+        use crate::runtime::{
+            AuditOpenMode, AuditRuntimeRegistry, AuditSink,
+            tests::{TEST_NODE_ID, test_audit_record, test_audit_sink_lock, test_limits},
+        };
+        use std::sync::Arc;
+
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("audit");
+        fs_permissions::ensure_private_dir(&parent).unwrap();
+        let path = parent.join("events.jsonl");
+        let registry = Arc::new(AuditRuntimeRegistry::new());
+        let open = |config: &crate::AuditConfig, mode| {
+            AuditSink::new(
+                Some(config),
+                &test_limits(),
+                registry.clone(),
+                TEST_NODE_ID,
+                mode,
+            )
+            .unwrap()
+        };
+        let mut config =
+            crate::AuditConfig::new(crate::AuditStoreType::Jsonl, path.display().to_string());
+        let old = open(&config, AuditOpenMode::Startup);
+        config.queue_capacity += 1;
+        let current = open(&config, AuditOpenMode::Reload);
+        assert!(!Arc::ptr_eq(
+            old.writer.as_ref().unwrap(),
+            current.writer.as_ref().unwrap()
+        ));
+        current.append_for_test(test_audit_record()).await.unwrap();
+        old.append_for_test(test_audit_record()).await.unwrap();
+
+        // Simulate an old-generation write whose partial line could not be
+        // truncated. The new writer has already seen a clean tail.
+        let lock = test_audit_sink_lock(&old);
+        let torn = {
+            let _guard = lock.lock().unwrap();
+            fs_permissions::open_private_append(&path)
+                .unwrap()
+                .write_all(b"{\"auditId\":\"unfinished")
+                .unwrap();
+            fs::read(&path).unwrap()
+        };
+        let mut reveal = test_audit_record();
+        reveal.service = "broker".into();
+        reveal.action = "admin.principals.identity_token.reveal".into();
+        current.append_required(reveal.clone()).await.unwrap();
+        registry
+            .shutdown_and_drain(Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let line = fs::read_to_string(&path).unwrap();
+        assert!(line.ends_with('\n'));
+        let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["action"], reveal.action);
+        let rotated = fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| entry != &path)
+            .collect::<Vec<_>>();
+        assert_eq!(rotated.len(), 1);
+        assert_eq!(fs::read(&rotated[0]).unwrap(), torn);
+    }
+
     #[test]
     fn rotated_names_round_trip_through_the_prune_pattern() {
         let path = Path::new("/var/log/agent-access/audit.jsonl");
@@ -459,11 +580,11 @@ mod tests {
         let set = |classes: &[AuditFailureClass]| AuditFailureSet::of(classes);
 
         assert_eq!(
-            append_success_change(AuditAppendKind::Required, false).clear,
+            append_success_change(AuditAppendKind::Regular, false).clear,
             set(&[Append, TerminalWrite])
         );
         assert_eq!(
-            append_success_change(AuditAppendKind::Required, true).clear,
+            append_success_change(AuditAppendKind::Regular, true).clear,
             set(&[Append, TerminalWrite, Rotation])
         );
         assert_eq!(
@@ -475,11 +596,11 @@ mod tests {
             set(&[TerminalWrite, Rotation])
         );
         assert_eq!(
-            append_failure_change(AuditAppendKind::Required, false).mark,
+            append_failure_change(AuditAppendKind::Regular, false).mark,
             set(&[Append])
         );
         assert_eq!(
-            append_failure_change(AuditAppendKind::Required, true).mark,
+            append_failure_change(AuditAppendKind::Regular, true).mark,
             set(&[Rotation])
         );
         assert_eq!(

@@ -390,7 +390,7 @@ their original generation and must pass its dispatch fence before forwarding;
 refresh never rebinds an old request to a replacement action or destination.
 
 The host revalidates the original caller identity against current authority after
-awaited preparation and audit work. Changing the managed database retires the
+awaited preparation. Changing the managed database retires the
 original import generation; publication during the asynchronous identity read
 also refuses the request before sending. Personal selection atomically captures credential material with its
 row ID and material version, then checks metadata again before sending. Removal,
@@ -1114,13 +1114,13 @@ and existing compact receipts preserve their separate contracts.
 
 ## Request lifecycle
 
-Invocation preparation runs a fixed sequence. Each failure point produces one
-terminal audit record and response. Ordinary JSON HTTP and HTTP MCP calls use a
-shared supervised operation owner; preparation itself does not append a record,
+Invocation preparation runs a fixed sequence. Each failure point yields one
+response and one terminal audit submission. Ordinary JSON HTTP and HTTP MCP
+calls use a shared supervised owner. Preparation itself does not submit a record,
 so cancellation cannot race preparation failure into duplicate finalization.
 
 The operation owner retains the admitted runtime snapshot and concurrency permits
-through preparation, provider execution, verification and acknowledged audit.
+through preparation, provider execution, verification and audit submission.
 Response delivery is separate: dropping the HTTP/MCP response waiter does not drop
 the provider future. Explicit MCP cancellation has an atomic gate before provider
 execution. Once execution starts, cancellation is advisory and bounded completion
@@ -1132,9 +1132,9 @@ automatically replayed.
 HTTP MCP adds its own absolute `mcp.operation_timeout_ms` deadline shared by
 rate waiting and execution. The existing
 `limits.request_timeout_ms` still bounds individual upstream requests; HTTP request bodies, including multipart uploads, also have the independent
-`limits.request_body_timeout_ms` total receive deadline. Final audit
-acknowledgement is outside cancellation selection so a queued terminal append
-cannot be abandoned and then retried as a second terminal outcome.
+`limits.request_body_timeout_ms` total receive deadline. Finalization submits
+the terminal record once. A delayed or failed write never changes the response
+or causes a second dispatch.
 
 Imported MCP passes the host deadline into its operation context and marks session
 cleanup only after capturing the provider outcome. If the ordinary HTTP MCP
@@ -1155,7 +1155,7 @@ sequenceDiagram
     participant A as Policy
     participant R as Credential resolver
     participant U as Upstream service
-    participant L as Audit sink
+    participant L as Audit writer
 
     C->>B: Invoke service/action with structured inputs
     B->>B: Resolve attested execution context
@@ -1170,7 +1170,7 @@ sequenceDiagram
     B->>P: Execute provider invocation
     P->>U: Provider-owned upstream request
     U-->>P: Upstream response
-    B->>L: Append redacted audit record
+    B->>L: Offer redacted event without waiting for storage
     B-->>C: Response envelope or approved raw stream
 ```
 
@@ -1185,7 +1185,7 @@ sequenceDiagram
    `(principal, service)` rolling window and any configured shared service
    window allow it. Personal FIFOs take fair turns among eligible callers (see
    [operational limits](#operational-limits)). A rejection is `rate_limited`
-   (429) with retry guidance and one audit record; it performs no policy,
+   (429) with retry guidance and one audit submission; it performs no policy,
    lookup, credential, or upstream work. Requests later denied by policy still
    count. Unknown services skip the charge and fail at the next step.
 3. **Provider lookup.** An unknown service denies with `ServiceActionDenied`
@@ -1409,11 +1409,9 @@ delivery fails. Local login and membership renewal do not trigger assignment.
 The transaction returns the enrolled IDs for the successful login audit's
 `autoEnrolledGroupIds`, plus `jitCreated`, consumed `enrollmentId` when present,
 and `displayNameUpdated` for changes to an existing principal. Group flag changes
-use mandatory audit preflight plus a
-supplemental `success` record under the existing group operation, with old/new
-values captured in the mutation transaction. Audit is a separate store;
-completion emission is not crash-atomic with the managed write, and a completion
-audit failure does not undo or report failure for a committed group mutation.
+submit a preflight and a separate `success` record under the group operation,
+with old/new values captured in the mutation transaction. Completion delivery
+is independent of the committed group mutation.
 
 ### Microsoft directory account refresh
 
@@ -1528,8 +1526,7 @@ provider enabled at the flight's configuration generation, the method active,
 the principal an enabled `user`, the record not ended, `next_attempt_after`
 passed, the last attempt at least 60 seconds ago and the evidence still inside
 `ahead`. It records `last_attempt_at`, which nothing clears, and decrypts the
-payload. An audit preflight follows; without a writable audit store Microsoft is
-not contacted. The redemption posts `grant_type=refresh_token` with
+payload. Audit delivery does not gate renewal. The redemption posts `grant_type=refresh_token` with
 `client_secret_post` and the sign-in scopes to the discovered token endpoint over
 `MicrosoftOidcHttpClient`, whose token request keeps the HTTP status and
 `Retry-After` even when the body fails or exceeds its bound
@@ -1560,17 +1557,15 @@ the same principal and subject, an enabled `user`, and the token version read at
 attempt start. A failed fence writes nothing, so a sign-in, unlink, disable,
 reload or configuration change during a renewal supersedes it. Once submitted,
 the write runs to completion in its independent owner, and the same tracked task
-appends the supplemental `oidc.membership.renewed` or
-`oidc.membership.renewal_failed` record. Like other supplemental audit, that
-append follows the commit and can fail without undoing it.
+submits the `oidc.membership.renewed` or `oidc.membership.renewal_failed`
+record after the commit.
 
 **Shutdown.** When drain begins, the registry stops new flights and cancels
 flights that have not submitted their outcome write; they write nothing more.
 After operations drain, shutdown waits within the remaining budget (at least
-100 ms) for submitted writes and their audit records before the audit store
-closes, and logs `oidc_membership_renewal_unfinished` with the login method and
-phase of each renewal still running, since one that commits afterwards has no
-audit record. Like every blocking managed-store write, each outcome write
+100 ms) for submitted writes and logs `oidc_membership_renewal_unfinished`
+with the login method and phase of each renewal still running. The writer
+drains separately. Like every blocking managed-store write, each outcome write
 holds its snapshot's state locks until it returns, even when runtime shutdown
 drops the task waiting for it (see
 [Single-node deployment contract](#single-node-deployment-contract)).
@@ -1587,8 +1582,10 @@ identity headers and cookies. Blocking account-database lookups run off async
 workers under a small concurrency cap. UID 0, the Broker’s own UID and configured
 refused accounts cannot use it. A UID-to-name-to-UID round trip must agree before
 an exact stored username can select a human. Account standing is checked before
-reading the existing encrypted token; no token is created or replaced. Every
-outcome is audited without the token, and audit success precedes delivery.
+reading the existing encrypted token. No token is created or replaced. A
+configured audit destination is required for release. The Broker submits
+admitted outcomes without token material. An authorized release proceeds
+even if delivery fails.
 `agent-access identity-token` provides the bounded local credential-helper
 interface, with credential-only stdout and plain failure messages on stderr.
 
@@ -1682,7 +1679,7 @@ retirement; switching back validates them before publication. See
 
 Personal issuance resolves one current membership and the complete context policy
 inside the immediate insertion transaction after obtaining its write lock and
-after ordinary validation, audit preflight and active-account/self-service checks.
+after ordinary validation and active-account/self-service checks.
 Every requested context must permit issuance; false `readOnly` requires all of
 them to permit writes. It never coerces the Boolean, trims the set or splits the
 token. Unrequested contexts do not affect the decision. The runtime snapshot and
@@ -1725,9 +1722,9 @@ complete pairs in their mutation transaction; principal creation captures its
 initial pair, including defaults. Account access and group edits keep the
 best-effort completion attempt in the same cancellation-resistant owner as the
 mutation. These management receipts are globally scoped; context names do not
-supply a service scope. Completion failure retains the committed row
-and returns the existing audit-unavailable error without the secret; issuance
-is never retried automatically. See [storage and recovery](database.md#agent-token-issuance-storage-and-upgrade)
+supply a service scope. A committed issuance returns its secret regardless of
+audit delivery. Issuance is never retried automatically. See
+[storage and recovery](database.md#agent-token-issuance-storage-and-upgrade)
 and [account settings](roles.md#agent-token-issuance).
 
 ## Application access
@@ -1791,11 +1788,11 @@ trusted callers (`applications_config.rs`). The managed store owns sign-in state
   and `readOnly` when the application's level is `read_only` or the access is
   read-only. The host runs it through the reload fence used for token issuance
   (`token_store_call_from_snapshot`), so the registration it was admitted with
-  is the current one, in an owner task that also writes the completion audit
+  is the current one, in an owner task that submits the completion event
   and keeps the request's admission permit until it has finished, whether or
   not the response waiter is still there. An installed application's exchange
-  and refresh require a successful attempt audit before the store transaction.
-  A failed completion audit withholds the committed token.
+  and refresh submit an attempt before the store transaction. Delivery cannot
+  prevent the transaction or withhold its resulting token.
 - **Rotation.** An installed application's refresh token has a fixed
   handle and rotating secret. The transaction classifies the token before
   checking whether the grant can mint. A successful refresh using the
@@ -1827,7 +1824,7 @@ trusted callers (`applications_config.rs`). The managed store owns sign-in state
   and can no longer be rejected, revoke the live Broker tokens the generation's registrations would no
   longer mint, so an operator's narrowing never waits for token expiry. The
   reload hands its mutation fence and admission permit to an owner task for
-  this step, so it completes with its audit when the reload's waiter is
+  this step, so it submits its outcome even when the reload's waiter is
   cancelled and no mint or reload interleaves; mint re-checks the published
   registration, so nothing is minted under the old one meanwhile. A failure
   is reported in the reload result, logged and audited, and retried by the
@@ -2046,8 +2043,9 @@ resolver uses that bare form for malformed values too, while malformed HTTP
 requests are refused with 400. Resolution identifies a key; it decides nothing
 about a request. No outcome writes an audit record, including caller or input
 refusals, limits and failed lookups. The resolving service logs every decision
-and refusal itself. Audit-store availability never changes an answer; issue,
-revoke, settings and username changes retain their audits. A resolution reads
+and refusal itself. Audit-store availability never changes an answer. Issue,
+revoke, settings and username changes still submit deferred audit records.
+A resolution reads
 current state every time and writes nothing but a coarse last-used time, at
 most once in five minutes per key, whose failure never fails it. An answer
 never returns fewer groups than the subject holds: beyond 256 the key is
@@ -2789,8 +2787,9 @@ admission, management rights, and managed credentials.
 
 ## Audit and redaction model
 
-The broker writes one redacted `AuditRecord` per outcome to the audit store
-configured by `[audit]`. The record is camelCase and carries: `auditId`,
+With `[audit]` configured, the broker submits one redacted `AuditRecord`
+per ordinary outcome and separate records for paired events. The record
+uses camelCase fields including `auditId`,
 `nodeId`, `timestamp`, `agentRequestId`, `brokerRequestId`,
 `configGeneration`, `policyGeneration`, `principal`, `principalSubject`,
 `groups`, `service`, `action`, `resourceScopes`, `matchedGrant`,
@@ -2819,16 +2818,11 @@ Username source name/kind is `trusted_user`, with `tokenHeader: "x-agent-access-
 Its token ID is absent. Raw failed usernames and private identity proofs never
 appear in audit or ordinary traces.
 
-**Record identity.** The audit writer assigns `auditId`, a UUIDv7 unique to the
-record, and `nodeId`, the broker's effective node ID (`deployment.node_id`, or
-the host name when unset), when it accepts a record for writing, not where the
-record is built. Records of one request (a stream or gateway started record and
-its terminal record, a management or auth preflight record and its outcome, and a
-path-changing reload's records in the new and the old store) share
-`brokerRequestId` but each has its own `auditId`. Together the two fields keep
-records from several brokers distinguishable and safe to de-duplicate. Both
-storage backends hold the same JSON: a SQLite row stores the record exactly as
-the JSONL backend writes the line.
+**Record identity.** Each audit submission gets a stable UUIDv7 `auditId`
+and the effective `nodeId` (`deployment.node_id`, defaulting to the host name).
+Storage retries preserve the ID. Separate phases of one operation share
+`brokerRequestId` and have distinct audit IDs. The SQLite row and JSONL line
+use the same record JSON.
 
 `auditInputs` lists the supplied values of the inputs an invocation's action
 opts into audit (`ActionDescriptor::audit_input` for native providers, a command
@@ -2853,40 +2847,47 @@ status: a standard reason's fixed status or a domain reason's declared one. Iden
 `principal = "unknown"`. A failed `auth.local.login` records the submitted
 principal ID only when it passes the principal key check; otherwise `principal`
 is `anonymous`, `providerAudit.auth.claimedPrincipalInvalid` is `true`, and the
-submitted value is not recorded. Mandatory audit admission is **fail-closed**,
-whichever backend is configured: a required preflight append failure returns
-`audit_unavailable` before mutation. A failure after an irreversible commit
-must preserve the actual outcome rather than invite a retry. Password change
-and authenticated logout persist `providerAudit.auth.phase = "preflight"` before
-the store change and then append `phase = "success"`. If that supplemental
-completion append fails, the successful response and normal replacement/cleared
-cookie are preserved, the sink fault affects readiness, and a correlated
-`auth_committed_write_audit_append_failed` event reports the missing completion.
-Logout storage failure returns a sanitized error and leaves the cookie intact.
-Streamed downloads append a started record before the response is returned and a
-terminal record after the stream completes, fails, is dropped, or is canceled by
-shutdown.
+submitted value is not recorded.
 
-Credentialed gateway forwarding also uses paired audit records. A started record
-with `decision = allow` and `providerAudit.gateway.phase = "started"` is
-durably appended before upstream credentials are sent. The terminal record is
-queued through reserved terminal-audit capacity and carries the upstream status,
-duration, and gateway response-byte metadata. Audit consumers that count
-completed gateway operations must distinguish the started phase from terminal
-records. Matched-host classifier denials use synthetic
+**Delivery.** Without `[audit]`, auditing is disabled. With a destination
+configured, ordinary operations offer their redacted records immediately.
+Success, refusal, service errors, returned credentials and cookie changes are
+independent of queue pressure, write failures and writer health. Provider
+dispatch and store changes never wait for or repeat because of delivery.
+For password changes and authenticated logout, the broker submits
+`providerAudit.auth.phase = "preflight"` before the change and a separate
+`phase = "success"` after commit. Logout storage failure still returns a
+sanitized error and leaves the cookie intact.
+
+Only the administrative identity-token and resource-attribute plaintext
+reveals require confirmation when audit is configured. The host checks
+authorization and CSRF, then allows one second total for the writer to
+confirm an attempt at configured durability before decryption. Known
+unavailability fails immediately. Failure, uncertainty or timeout returns
+503 `audit_unavailable` without plaintext. The writer skips expired attempts
+before dispatch. An already dispatched write may complete after timeout.
+It documents an attempt only. Local socket token release still requires
+a configured destination and proceeds independently of writer health.
+
+Streamed downloads submit a start before returning the response. Credentialed
+gateway forwarding submits `decision = allow` with
+`providerAudit.gateway.phase = "started"` before sending credentials upstream.
+Each path separately submits the terminal outcome after completion, error,
+drop or cancellation, even if the start was lost. Gateway terminal records
+carry upstream status, duration and response-byte metadata. Consumers count
+completed operations using terminal evidence. Matched-host classifier denials use synthetic
 `action = "gateway.classify"`; that action is not policy-grantable and exists
 only to classify pre-auth gateway denials.
 
-**Management records.** Every management call is audited, including denials and
-failures, except successful read-only operations. A successful plain read of
+**Management records.** Management calls submit records for denials,
+failures and successes except successful plain reads. A successful plain read of
 data the caller may see (no secret material returned, no upstream call, no
 state change) writes no audit record and no replacement log event: session,
 token, credential, and OAuth connection reads, status reads, principal, group,
 right, token, and credential lists and inspections, policy status, catalog,
 grant, resource, and service-manager reads, the effective-access and grant
 validation dry runs, and audit queries. Auditing them would add records for
-every portal page load and refresh, and because audit is fail-closed these
-reads would stop working exactly when audit writes fail. The broker keeps one
+every portal page load and refresh. The broker keeps one
 explicit list of these operations, consulted by the shared success path, so
 every other operation, including a new route, is audited until it is classified.
 Some reads stay audited when they succeed: secret reveals
@@ -2896,12 +2897,12 @@ Some reads stay audited when they succeed: secret reveals
 secrets upstream (`credentials.verify`, `admin.credentials.verify`), and the
 OAuth callback, which completes a connection. Microsoft directory searches and live member reads also contact an upstream and are audited. Denied and failed reads are
 audited like other management errors, and mutations, logins, logouts, password
-changes, OIDC, configuration reloads, and invocations are audited as before.
+changes, OIDC, configuration reloads and invocations submit events as well.
 [http-api.md](http-api.md#management-audit) lists the unaudited operations.
 
-Resource and resource-group create, update, and delete operations retain a
-mandatory management preflight and append a supplemental `success` record after
-the managed change commits and its policy is published. Their mutation owner
+Resource and resource-group create, update and delete operations submit a
+management preflight and a separate `success` after the managed change
+commits and its policy is published. Their mutation owner
 continues through completion emission after a client disconnect. The managed
 transaction captures an allowlisted before/after snapshot, recorded names,
 entity versions, policy revisions, and actual included/excluded membership
@@ -2910,41 +2911,35 @@ projection. Bounded labels and member lists expose truncation flags and full
 counts; see the
 [change-record contract](http-api.md#resource-and-resource-group-change-records).
 
-An allowed preflight is evidence of an attempt, not proof of mutation success.
-Completion append failure preserves a committed HTTP success and emits the
-correlated `management_committed_write_audit_append_failed` diagnostic. The
-managed store and audit store commit separately; a process crash between them
-can leave only preflight evidence. There is no transactional outbox or eventual
-delivery guarantee for this supplemental record.
+An allowed preflight records an attempt. The managed store and audit store
+commit separately. A delayed write, exhausted capacity or a crash can leave
+either phase missing. The caller still receives the actual outcome.
 
 Portal labels remain historical; authorized catalog readers can follow them to
 current objects at the ID. The existing audit JSON and full-text projection
 accommodate these safe labels without a database migration or visibility change.
 
-Audit storage I/O is isolated behind a dedicated writer thread, one per runtime
-generation; writers for the same path in one process are serialized. Async
-request handlers, stream polling, and stream `Drop` paths enqueue work and never
-perform blocking audit storage calls directly. Normal audit appends wait for
-writer acknowledgement and report writer errors, queue pressure, or enqueue
-timeout. Mandatory preflights fail closed before dispatch or store mutation;
-supplemental completion failures cannot undo a committed authentication or
-resource-catalog change. Supervised JSON invocations probe audit readiness and reserve terminal
-capacity before preparation/provider dispatch; their reserved append also waits
-for acknowledgement. If finalization fails after execution, the error preserves
-safe completion evidence and explicitly denies retry safety. Streaming responses
-and credentialed gateway forwarding reserve terminal-audit queue capacity before the started audit record is accepted, so
-terminal records have bounded writer capacity even when shutdown begins.
-After preparation and before provider dispatch, command downloads also reserve
-a dedicated stream-start audit slot. That reservation spans command-budget
-waiting, process execution and response validation through acknowledgement of
-the required started record; the terminal reservation stays with delivery. The
-internal start pool equals the effective `audit.terminal_queue_capacity`, and
-the writer channel includes its capacity alongside ordinary and terminal work.
-Ordinary `audit.queue_capacity` covers queued work through acknowledgement and
-is not held through command execution.
-`audit.durability` controls whether records are ordinary page-cache-only writes,
-`sync_data`, or `sync_all`; `write` is not crash-durable across an OS or host
-failure. For JSONL the sync modes sync each record and also make rotation and
+A process-owned writer handles storage on a dedicated thread. Unchanged
+reloads share it. Ordinary requests, stream polling and stream drop paths
+never block on storage. The writer caps work by count and charges pending bytes against
+a shared 64 MiB process budget split across ordinary events, completions,
+refusals, privileged events and priority reveal attempts. A permit stays
+with an event during batch preparation, writes and retries. In particular,
+a flood of refusals cannot consume completion, privileged or reveal capacity.
+Only broker code handling admitted actions or verified changes can submit
+privileged records. A submitted username or requested service name cannot
+select this class. Public sign-in and token attempts use ordinary capacity
+until verified. A refused exchange that revokes an existing grant still
+gets privileged capacity for that change. Reveal confirmations run separately,
+with a maximum of 16 consecutive attempts when ordinary work is waiting.
+A SQLite retention failure remains visible in status and allows new inserts.
+`audit.queue_capacity` bounds ordinary work. `audit.terminal_queue_capacity`
+protects completion submissions. Neither a provider nor a stream holds a
+reservation across execution.
+
+`audit.durability` applies to written events. Pending work can be lost on
+a crash. `write` can lose recently written records on host failure. For
+JSONL the sync modes sync each record and also make rotation and
 retained-file deletion metadata durable; for SQLite `write` maps to
 `synchronous = NORMAL` and the sync modes to `synchronous = FULL`, which syncs
 each batch commit.
@@ -2962,9 +2957,9 @@ appear in `identitySource`.
 ### Audit storage backends
 
 `audit.type` selects one backend for the process; changing it requires a
-restart. Only the storage step differs per backend: writing records, the health
-probe, and retention. Queueing, acknowledgement, terminal capacity, and shutdown
-drain are shared.
+restart. The backends share admission, delivery accounting, reveal
+acknowledgment, completion capacity and bounded shutdown. They implement
+storage, recovery and retention separately.
 
 - **`jsonl`** appends one line per record to `audit.path`, rotates it to
   `<path>.<UTC timestamp>Z.<uuid>` at `rotate_bytes`, and at most once an hour
@@ -2978,9 +2973,8 @@ drain are shared.
   does. Each record is stored as its JSON plus derived query columns and a
   contentless full-text index entry. The writer commits batches of at most 256
   records and 16 MiB of prepared data (record JSON plus full-text text) in one
-  transaction and acknowledges each record only after the commit that contains
-  it. A record whose prepared size exceeds 16 MiB fails only its own append and
-  logs `audit_record_too_large`; nothing is truncated. Retention deletes
+  transaction. A plaintext attempt requires commit confirmation. A prepared
+  record larger than 16 MiB is dropped without truncation. Retention deletes
   expired rows in slices of at most 2,000, followed by optional full-text merge,
   incremental vacuum, `PRAGMA optimize`, and a passive WAL checkpoint, each run
   as a bounded slice only when no audit work is queued. Optional slice failures
@@ -2988,24 +2982,26 @@ drain are shared.
   `config.status`; they never affect readiness. The table-level schema is in
   [docs/database.md](database.md#audit-database).
 
-**Writer health.** The writer records each failure class separately (append,
-terminal write, JSONL rotation, retention prune, probe, and the sticky writer
-exit) and readiness fails while any class is recorded. For JSONL, a successful
-append clears append and terminal-write failures (and a rotation failure when
-it rotates), a successful prune clears a prune failure, and a successful probe
-clears every class except writer exit. For SQLite, a probe with nothing
-recorded checks only file permissions, file identity, and the open connection,
-and writes nothing. With a failure recorded, probes and successful commits
-trigger a recovery attempt, at most once a second, and only the evidence for a
-class clears it: append and terminal-write failures clear after a transaction
-that re-inserts the largest failed batch inside a rolled-back savepoint and
-then commits and syncs padding of the same size; a prune failure clears after
-its delete slice succeeds on retry. A failed recovery attempt leaves the
-recorded classes unchanged, and probes between attempts fail, so supervised
-invocations are not dispatched. Failed records are never committed later,
-because their requests have already failed.
+**Storage retries.** The writer can retry a transient failure with bounded
+backoff while retaining the record's ID and budget. SQLite checks any
+existing row with the same `auditId` against the entire record JSON. An
+identical row satisfies the retry without a second search index entry.
+Different content fails the write. The [recovery transaction](database.md#writing-retention-and-maintenance)
+checks the event and search tables with a synthetic row inside a rolled-back
+savepoint, then commits only a small probe. It retains no abandoned batch.
+
+**Writer health.** A timer drives recovery independently of request traffic
+and readiness probes. Bounded retries retain each event's identity. The
+writer reports health, backlog, retries, known drops and uncertain writes via
+`config.status` and emits rate-limited delivery diagnostics. It can submit
+a redacted `audit.gap` summary on recovery. The process can lose queued work
+and gap evidence together. See [writer health and recovery](operator-guide.md#writer-health-and-recovery).
 
 ### Audit queries
+
+Results describe stored, visible records. Restart a search or refresh a
+timeline to catch late writes. A missing phase leaves that part of the
+outcome unknown.
 
 With `audit.type = "sqlite"` and management enabled, the audit store is also
 queryable through `/v1/admin/audit/*` (admins, auditors, and service policy managers) and
@@ -3028,13 +3024,14 @@ every query, and filters cannot widen it:
   scope service. Records
   without a scope service, such as users' own token, credential, and login
   activity, are never visible to this tier;
-- managed users see records whose `principal` is their own, including records
-  made with their agent tokens, whatever the scope service.
+- managed users see their personal records, including records made with
+  their agent tokens, whatever the scope service. Global `audit.gap` summaries
+  are excluded from personal and service-scoped queries.
 
-Agent-invoke tokens can use neither route family. Queries run on a
-per-generation pool of read-only connections separate from the writer
-connection, with bounded admission and a per-query deadline; in WAL mode they do
-not block audit writes, although a long read can defer a WAL checkpoint.
+Agent-invoke tokens can use neither route family. The store has a read-only
+query pool separate from its writer connection. An unchanged reload shares
+both. Queries have bounded admission and a deadline. In WAL mode a long
+read can defer a checkpoint.
 Paging uses opaque cursors that carry the first request's normalized filters
 and absolute time bounds and are bound to the route, the caller, and the audit
 `database_id`; visibility is resolved again on every page. JSONL backends and
@@ -3073,7 +3070,7 @@ reload/status events use `listener = "public"`; Unix `SIGUSR2` reload events use
 
 Stable structured events are emitted for startup/listener/shutdown, invokes,
 stream start/terminal state, gateway forwarding, reload admission/outcome, audit
-append failures, audit writer and maintenance problems, audit query failures
+delivery lag and recovery, maintenance problems, audit query failures
 (`audit_query_failed`), ingress rate/concurrency rejections
 (`request_limited`), and upstream HTTP outcomes. The `broker_listening`,
 `config_reload_completed`, audit writer, and audit query failure events carry
@@ -3105,9 +3102,8 @@ dispatch.
 
 `InternalDiagnosticCode` is a closed, log-only classification for bounded
 operator diagnostics. When present it is emitted as `diagnosticCode` only on
-the terminal `invoke_completed` event, or on `audit_append_failed` when the
-mandatory audit append prevents that completion event. It is correlated by the
-same request-ID pair. The code is never serialized into a `ResponseEnvelope`,
+the terminal `invoke_completed` event, correlated by the same request-ID
+pair. The code is never serialized into a `ResponseEnvelope`,
 provider result, HTTP header, request span, or durable audit record. Diagnostic
 codes classify a parser or protocol stage without logging the rejected body,
 locator, position values, credential, or other sensitive source data.
@@ -3399,12 +3395,10 @@ not exceed `limits.max_upstream_response_bytes`.
 **Audit limits.** `[audit]` is optional (absent means audit is disabled); when
 present, `type` (`sqlite` or `jsonl`) and `path` are required. `rotate_bytes`
 is valid only for `jsonl` and defaults to 104857600 (100 MiB) there;
-`retention_days` defaults to 30; `queue_capacity` defaults to 1024;
-`terminal_queue_capacity` defaults to `limits.max_concurrent_requests`;
-`enqueue_timeout_ms` defaults to 1000; and `durability` defaults to `write`.
-Numeric audit limits must be non-zero, and an explicit terminal queue capacity
-must be at least `limits.max_concurrent_requests` when audit is enabled. The full limits and
-audit config tables are in [docs/configuration.md](configuration.md).
+`retention_days` defaults to 30, `queue_capacity` to 1024,
+`terminal_queue_capacity` to `limits.max_concurrent_requests` and
+`durability` to `write`. Numeric audit limits must be positive. The full
+limits and audit config tables are in [docs/configuration.md](configuration.md).
 
 ### Single-node deployment contract
 
@@ -3535,7 +3529,7 @@ response shapes are in [docs/http-api.md](http-api.md).
 Both triggers reread every configured listener certificate/key pair, including
 when the configuration hash is unchanged. The prepared TLS identities live in
 the candidate host snapshot and publish at the same commit point as the runtime,
-after required pre-publication admission, audit and reconciliation. A rejected
+after required pre-publication admission and reconciliation. A rejected
 candidate leaves both active identities unchanged. Other snapshot publications
 preserve the current TLS identities. Post-publication housekeeping keeps its
 existing failure semantics and does not roll back a published identity.
@@ -3553,11 +3547,11 @@ The audit backend and node identity are fixed for the process. Reload rejects a
 change of `audit.type` (including adding or removing `[audit]`) or of the
 effective node ID with `config_admission_failed`; those changes require a
 restart. A new `audit.path` with the same type is opened and validated before
-activation, and the reload record is written to the new store (required) and
-the old store (best effort). Reload never creates or migrates a SQLite audit
-database, so a new SQLite path must name a current database that a broker
-startup created. Other `[audit]` settings apply to the new generation's writer.
-Audit queries use the reader pool of the generation that admitted the request.
+activation. Both stores receive a best-effort reload submission. Pending
+events stay with the original destination. Reload never creates or migrates a
+SQLite audit database, so a new SQLite path must name a current database
+that a broker startup created. Unchanged settings share the writer.
+Queries use the store selected when the broker admitted the request.
 
 ## Process shutdown
 
@@ -3568,13 +3562,9 @@ within `--shutdown-timeout-ms`, and `SIGUSR2` reload handling exits. Pending rat
 admission closes at drain start: no further rate grants occur, queued tickets
 are removed without dispatch, and tracked admission owners finalize before the
 audit writer closes. Already-admitted operation draining is unchanged. If listener
-drain exceeds the timeout, open streaming downloads are marked canceled so their
-writer-backed terminal audit records are queued when the stream wrappers drop,
-and the connections still open are cut off: each listener cancels its connection
-tasks and waits for them to end. The audit writer registry then receives the
-remaining shutdown budget to drain and join its writer threads; terminal audit
-durability after a forced timeout is best-effort if that final writer drain also
-expires.
+drain exceeds the timeout, open streaming downloads are marked canceled and
+the stream wrappers submit terminal records when dropped. Each listener
+cancels remaining connection tasks and waits for them to end.
 The JSON-operation supervisor preserves operation admission for requests already
 rate-admitted before shutdown while the listeners drain, including requests still
 reading their bodies.
@@ -3592,15 +3582,12 @@ least 100 ms) until each has reaped its process and returned its concurrency
 permit, reporting those that have not. Microsoft
 [membership renewals](#microsoft-membership-renewal) stop starting when drain
 begins; shutdown then waits within the remaining budget (at least 100 ms) for
-submitted renewal writes and their audit records, logging each one that does
-not finish. The application token mint and revocation owners and a reload's
-token reconciliation owner have no preflight record, so each holds a lease in
-a drain from before it can outlive its caller; shutdown waits for those leases
-within the remaining budget (at least 100 ms) and reports the owners still
-running. The audit writer shuts
-down after that. Unfinished finalization is reported explicitly;
-process kill, host loss, or unavailable audit storage cannot be made durable by
-an in-memory supervisor.
+submitted renewal writes, logging each one that does not finish. Application
+token mint, revocation and reload reconciliation owners each hold a drain lease
+before they can outlive their caller. Shutdown waits for those leases within
+the remaining budget (at least 100 ms) and reports the owners still running.
+The audit writer has its own bounded drain. Pending events can be lost when
+the budget expires, storage is unavailable or the process stops abruptly.
 
 HTTP MCP sessions outlive the connections that use them, and each holds the
 broker state. Once the listeners have ended, so in-flight MCP responses have been

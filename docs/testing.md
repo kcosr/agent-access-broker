@@ -101,8 +101,8 @@ each write, deadline handling and per-account receipts. The `jira_smoke`
 watcher and comment-body tests share the local Atlassian gateway fixture in
 `jira_smoke/gateway.rs`. The watcher smoke drives an isolated Broker through
 typed CLI, HTTP, JSON send and MCP to check grants, partial results, a move
-out of the granted project, and the compact receipt after terminal audit
-failure. It runs a ten-account batch at 750 ms per Jira request through both
+out of the granted project, and preservation of the provider result during
+an audit outage. It runs a ten-account batch at 750 ms per Jira request through both
 typed CLI and stdio MCP under the default 30-second client timeout. The
 host OAuth fixture exercises a missing candidate-search scope and recovery
 for a concurrent Jira read. Run these tests from the repository root.
@@ -262,12 +262,11 @@ an administrator issuing for a service account only where its access allows,
 and listing and revoking any token; an administrator issuing for a person a
 type people cannot create themselves, with the administrator as audit actor
 and the person as owner, the token in the person's own list and revoked by
-them, each refusal, and the three facts a person's options carry; a mint whose success record cannot be
-written, which withholds the secret; a cancelled mint still committed and
-audited by its owner; shutdown waiting for a cancelled mint's owner, whose
-token and only audit record are both written before the audit store closes,
-and a cancelled name change staying in the shutdown drain until it is
-audited; a mint held across a reload, refused; and what the
+them, each refusal, and the three facts a person's options carry. Check that
+a mint returns one usable key when its record cannot be written. A cancelled
+mint still commits and submits its outcome. Shutdown waits for the mutation
+owners, including a cancelled name change, before the bounded writer drain.
+The tests also check a mint held across a reload and refused, what the
 catalog lists for an administrator, an auditor and a person, with the
 personal routes offered only while an access key type is configured; and every
 route that reads a body refusing the positional array form without changing
@@ -314,7 +313,7 @@ response carries the key; both issue routes refusing an account whose keys
 could not resolve, with the code principal detail and the person's options
 report, while the keys already held stay as they are; and the shutdown
 drain of a cancelled access key type change. Username-fill shutdown tests stop
-between batches and retain the already committed batch's audit. Resolution
+between batches and check the committed batch's record after drain. Resolution
 failure telemetry asserts the store cause and absence of key material. Host `tests::access_key_types` starts a stopped Broker on a
 configuration without a type that settings name, through the production
 startup. Host `tests::access_key_resolve` also resolves an administrator's
@@ -671,11 +670,13 @@ configuration configures, built for each generation, while configuration
 validation, admission and generation ownership still apply.
 `RunningBroker::audit` and `managed_store` give read-only views of the
 fixture's stores; the views keep the fixture directory and stay readable after
-`join`. Startup creates an empty audit store, so a test that checks that a
-value is absent from the audit first requires the exercised request's records
+`join`. A response does not flush the audit writer. For eventual assertions,
+wait with a bounded deadline for the specific operation, request ID and
+expected phases, or inspect the store after a successful drain. Before a
+negative assertion on sensitive fields, require the exercised request's records
 with `AuditStoreView::require_request` or `require_action` (host unit tests use
-`require_audit_request` and `require_audit_action`); otherwise the check would
-pass if nothing were audited. `portal_service_catalog` exports the grant catalog that the portal
+`require_audit_request` and `require_audit_action`). This avoids a false pass
+when nothing was recorded. `portal_service_catalog` exports the grant catalog that the portal
 conformance fixture records. The feature adds construction and control APIs
 only. Release builds must not enable it, and test binaries into which Cargo
 unifies it keep production semantics.
@@ -1643,8 +1644,8 @@ paused-provider preparation, configuration metadata, audit boundaries and
 conflicts. Principal creation tests require ID omission for Microsoft enrollment
 (including rejecting explicit null/empty IDs) and explicit IDs otherwise. They
 check UUIDv4 generation, response/store/audit ID agreement, identity rows,
-authorization/CSRF, rollback, preflight refusal and committed-state retention
-after completion-audit failure. The API test
+authorization, CSRF, rollback and preservation of the committed outcome
+when audit delivery fails. The API test
 `principal_creation_id_contract_projects_into_catalog_openapi_and_send` checks
 the same conditional input contract across all three projections.
 Application access is covered at four levels. Core
@@ -1658,7 +1659,7 @@ revocation endpoints and the consent, personal and administrative routes
 through the router, including the RFC 6749 error contract for refusals made
 before the handlers, expired requests and codes, levels `none` and
 `read_only`, a person without self-service or issuance permission, reloads
-that remove and restore a registration, and a failed mint audit. CLI
+that remove and restore a registration, and mint success during an audit outage. CLI
 `tests/application_access.rs` runs the whole flow over HTTP against the real
 assembly, invokes a service with the minted token through the `agent-access`
 binary and administers the access with
@@ -1689,7 +1690,7 @@ identification, local return matching, issuer and state, MCP resources,
 one-use code exchange, and separate grants for MCP addresses.
 `tests/applications_installed_lifecycle.rs` covers refresh classification,
 concurrent renewal, the retry window, reuse, the per-grant token bound,
-refusals before and after a commit when audit is unavailable, and revocation
+one rotation despite attempt or completion delivery failure, and revocation
 by the client that owns the grant. `tests/application_lapse_tests.rs` covers
 the effect of idle expiry on connection status and the grant limit, and
 exchange of outstanding codes after existing grants lapse. These use
@@ -1720,8 +1721,8 @@ independent key caps under concurrent inserts, lifecycle and retention,
 client-owned status and revocation, and fingerprints only on Broker-tools
 keys. Host `tests/application_keys.rs` checks the resource and status wire
 contracts through the production router, all username/group standing failures
-without invalidating the refresh connection, failed mint audits that withhold
-the committed secret, the combined live credential count on personal and
+without invalidating the refresh connection, delivery of the committed key
+despite audit failure, the combined live credential count on personal and
 administrator reads, reload changes and the consent type list. Core
 `managed_store/application_key_identity_tests.rs` checks identity-token-first lookup,
 full active-state revalidation and proof identity. Host
@@ -1840,36 +1841,54 @@ Account test in `tests/local-sign-in.spec.ts` checks the upgrade reminder at
 
 ### Audit store and viewer matrix
 
-Audit storage and query coverage is deterministic and uses temporary audit
-databases and files:
+Use temporary databases and files. For delivery changes, exercise both
+SQLite and JSONL under a blocked writer, full queues, broken storage and
+blocked diagnostics. Verify the following independently of query timing.
+
+- Compare provider invocation counts, response bodies, errors, cookies and
+  stored state with healthy delivery. Include sign-in, logout, token and key
+  issuance, local release, gateway forwarding and streams. Confirm the local
+  operation still refuses an absent destination. Force a lost start and check
+  that completion is still submitted.
+- For each administrative plaintext reveal, check authorization and CSRF
+  first, confirmation before decryption, immediate failure during known
+  outages and a single one-second budget. Exercise an expired queued attempt
+  and a late in-flight write. Verify 503 `audit_unavailable` without plaintext
+  and that any late attempt cannot be mistaken for a release. Also cover
+  disabled auditing.
+- Check readiness independently from delivery health. Verify pending bytes,
+  class and cause counters, uncertain writes, retry IDs and redacted recovery
+  summaries. Restore storage without issuing traffic or probes. Exercise
+  writer reuse on reload, path changes with queued work, a bounded shutdown
+  and loss of pending records on abrupt termination. Rehearse upgrade and
+  rollback with existing SQLite history.
+- In the portal, refresh a partial timeline after a delayed completion.
+  Preserve visibility checks on every read.
+
+The audit store and viewer suites cover these components.
 
 - Core config tests (`lib_tests.rs`) cover `[audit]` `type`/`path`, unknown-field
   rejection, `rotate_bytes` only for JSONL, an audit path equal to the
   managed-store database, and offline `deployment.node_id` validation;
   `node_identity.rs` covers the host-name default.
-- Backend-neutral writer tests in `runtime/tests.rs` run against both backends:
-  queue saturation, terminal capacity, shutdown drain, readiness, per-class
-  failure tracking, and a fresh UUIDv7 `auditId` plus `nodeId` on every record.
-  A scripted backend checks that the writer records a batch's health changes,
-  including a recovery its commit triggered, before acknowledging its records.
-  JSONL retention tests keep the state lock file and other non-rotated files.
+- Backend-neutral writer tests in `runtime/tests.rs` exercise capacity,
+  shutdown, health tracking, UUIDv7 `auditId` and `nodeId`. JSONL retention
+  tests keep the state lock file and other non-rotated files.
 - `runtime/audit_sqlite/tests.rs` covers file and sidecar permissions, symlink
   refusal, migration from empty, unknown migrations, catalog-only open checks,
   `database_id` persistence, batching limits (257 records, the 16 MiB split, an
-  oversized record), acknowledgement after commit, and `audit verify`. A lock
+  oversized record), commit behavior, and `audit verify`. A lock
   probe (`sqlite_support/lock_probe.rs`) re-runs the test binary to read SQLite's
   `-shm` dead-man-switch and database shared locks with `fcntl(F_GETLK)` from
   another process, proving that startup, reload admission beside a live
   generation, and recovery's permission repair keep them; the same probe covers
   managed-store startup and reload opens and `restrict_sqlite_files`. An online
   backup from another process while the writer appends leaves the live database
-  intact and every acknowledged record in a later backup. Fault
-  injection (a test-only commit-failure hook and `max_page_count` for a full
-  database) proves fail-closed appends, blocked supervised dispatch, independent
-  failure classes, the one-per-second recovery rate, and recovery without a
-  restart. Maintenance tests cover chunked deletes with their full-text rows,
-  appends acknowledged between slices, a checkpoint deferred by a reader, and
-  persistent optional-slice failures that never affect readiness.
+  intact. Use commit-failure injection and `max_page_count` to simulate
+  storage failures and verify that ordinary dispatch continues. Maintenance
+  tests cover chunked deletes with their full-text rows, writes between
+  slices, a checkpoint deferred by a reader and persistent optional-slice
+  failures that leave readiness unchanged.
 - `runtime/audit_sqlite/query_tests.rs` covers each filter, action prefixes,
   time bounds, literal full-text terms, phrases, and prefixes, ordering and
   cursor paging, query plans that use each filter's index, and the reader

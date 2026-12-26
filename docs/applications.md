@@ -443,15 +443,15 @@ Errors use RFC 6749 section 5.2 JSON, `{"error": "..."}`.
 | 429 | `token_limit` | The access already has 256 live application keys. Nothing is evicted; the client treats this as not retryable. |
 | 400 | `unsupported_grant_type` | Any other `grant_type`. |
 | 503 | `temporarily_unavailable` | Rate limited, a reload in progress, the store unavailable, or a confidential client's access already holds 256 live Broker tokens. Retry later. The Broker passes through a `Retry-After` header when it has one. |
-| 500, 503 | `server_error` | An internal failure, including an unavailable audit log. Retry later. |
+| 500 | `server_error` | An internal failure. |
 
 After request validation, the store consumes a code on its first presentation
 by the client to which it was issued. A wrong return address or PKCE verifier
 from that client still spends the code. Presentation by another client
 returns `invalid_grant` and leaves the code available to its owner.
-An installed application's exchange or renewal requires a successful
-attempt audit before the store work. If it fails, the endpoint returns
-503 `server_error` and leaves the code and refresh state untouched.
+An installed application's exchange or renewal submits an attempt before
+store work. Audit delivery never changes code consumption, grant state,
+rotation or the response.
 
 ### Access key minting
 
@@ -808,11 +808,11 @@ audit and the error page. Values beginning with `aab_`, `aac_` or `aar_`
 are ineligible as typed IDs. Client
 secrets, codes, PKCE verifiers, authorization request
 IDs, refresh tokens and their handles, raw keys and their fingerprints, and
-access tokens stay out of audit records, logs, errors and diagnostics. The
-Broker releases issued credentials only after the completion audit succeeds.
-A failed completion audit returns `server_error` and keeps the committed
-result. An installed application can recover the current refresh token by
-retrying a committed rotation within its original 60-second window.
+access tokens stay out of audit records, logs, errors and diagnostics.
+The Broker returns issued credentials even if the completion record is
+delayed or lost. If the response itself is lost, an installed application
+can recover the current refresh token by retrying a committed rotation
+within its original 60-second window.
 
 ## Security notes
 

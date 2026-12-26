@@ -229,12 +229,9 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
       blocker.reset?.();
       navigate(destination, { replace: true });
     } catch (failure) {
-      // A refused mint carries the reason; a key committed without its audit
-      // record is never shown, so the list is the place to look.
       const refusal = failure instanceof ApiError ? accessKeyRefusalMessage(failure.details?.refusal, !subject.administered) : null;
-      const unavailable = failure instanceof ApiError && failure.reasonCode === "audit_unavailable";
       setError({
-        message: unavailable ? "The broker could not record the issue, so the key is not shown. Check the access key list before trying again." : refusal ?? errorMessage(failure),
+        message: refusal ?? errorMessage(failure),
         ...(failure instanceof ApiError && failure.details?.refusal === "lifetime_not_offered" ? { lifetime: request.body.lifetime } : {})
       });
       actions.refresh();

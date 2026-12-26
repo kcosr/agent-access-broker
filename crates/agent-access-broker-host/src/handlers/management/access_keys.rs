@@ -401,14 +401,10 @@ pub(crate) async fn options_own(
     }
 }
 
-/// Owns a mint and its success record together, whatever becomes of the
-/// request: the secret is given only after the record is written, and a
-/// record that cannot be written leaves the committed token without ever
-/// revealing it. The mint runs under the reload fence, so the access key types
-/// and username settings it applies are those of the generation in force.
-/// The success record is the mint's only audit record, so the owner holds a
-/// shutdown-drain lease from before it is spawned until that record is
-/// written: shutdown waits for it before the audit writers close.
+/// Keep the mint and its success record together past HTTP cancellation.
+/// The mint runs under the reload fence, so it uses the access key types and
+/// username settings in force. The owner holds its shutdown-drain lease through
+/// submission of the success record, which never includes the key.
 async fn committed_issuance<F>(
     state: AppState,
     context: ManagementContext,
@@ -504,7 +500,7 @@ where
     let success_target = Some(success_target);
     let record =
         management_success_envelope(context, operation, success_target.clone(), Value::Null);
-    if let Err(error) = append_management_audit_with_phase(
+    submit_management_audit_with_phase(
         &context.snapshot,
         &context.request_id,
         &context.broker_request_id,
@@ -517,16 +513,7 @@ where
             verification: None,
         },
     )
-    .await
-    {
-        return management_audit_unavailable_response(
-            &context.request_id,
-            &context.broker_request_id,
-            operation,
-            &context.identity.principal,
-            error,
-        );
-    }
+    .await;
     management_response(
         StatusCode::OK,
         management_success_envelope(
@@ -619,11 +606,7 @@ async fn revoke(
         .await;
     }
     let target = Some(json!({"keyId": token}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
         let revocation = store

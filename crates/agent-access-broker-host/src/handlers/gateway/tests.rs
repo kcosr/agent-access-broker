@@ -1609,10 +1609,7 @@ async fn unsubmitted_upload_drop_preserves_final_fence_denial() {
         )
         .await
         .unwrap();
-    runtime
-        .start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}))
-        .await
-        .unwrap();
+    runtime.start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}));
     let progress = Arc::new(GatewayRequestUploadProgress::new());
     progress.audit.lock().unwrap().lease = prepared.retain_gateway_request_body();
     drop(GatewayUploadOwner {
@@ -2009,7 +2006,7 @@ async fn shared_cache_cannot_replay_git_discovery_between_broker_tokens() {
 }
 
 #[tokio::test]
-async fn gateway_forwarding_sanitizes_headers_and_audits_before_upstream_response() {
+async fn gateway_forwarding_sanitizes_headers_and_submits_start_before_upstream_response() {
     let temp = test_temp_dir();
     let token_path = temp.join("gateway-token");
     let identity_token_path = temp.join("identity-token");
@@ -2333,6 +2330,114 @@ async fn gateway_forwarding_holds_permits_until_response_body_finishes() {
     upstream.await.unwrap();
 }
 
+async fn forward_discovery(
+    runtime: &BrokerRuntime,
+    upstream_addr: SocketAddr,
+    request_id: &str,
+) -> Response<Body> {
+    let identity = runtime.identity_from_principal_groups(
+        "gateway-user".to_string(),
+        None,
+        Some("gateway-user".to_string()),
+        vec!["gateway-users".to_string()],
+        None,
+        None,
+    );
+    let mut gateway = test_gateway_config();
+    gateway.upstream_base_url = format!("http://{upstream_addr}");
+    gateway.allowed_upstream_hosts = vec![format!("http://{upstream_addr}/**")];
+    let prepared = runtime
+        .prepare_gateway_operation(
+            test_governed_operation(OperationContext {
+                agent_request_id: request_id.to_owned(),
+                broker_request_id: format!("broker-{request_id}"),
+                identity,
+                service: "gitlab_git".to_string(),
+                action: "repo.fetch".to_string(),
+                source: agent_access_core::SourceContext::unknown(),
+            }),
+            ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    forward_prepared_git_http(
+        runtime.clone(),
+        gateway,
+        GatewayForwardRequest {
+            git_request_kind: GitRequestKind::UploadPackDiscovery,
+            headers: HeaderMap::new(),
+            body: Body::empty(),
+            content_encoding: None,
+            receive_pack: None,
+        },
+        prepared,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn closed_audit_writer_preserves_gateway_success_and_failure_without_replay() {
+    let temp = test_temp_dir();
+    let token = temp.join("gateway-token");
+    let identity_token = temp.join("identity-token");
+    let audit = temp.join("gateway.audit.jsonl");
+    std::fs::write(&token, "upstream-token").unwrap();
+    std::fs::write(&identity_token, "identity-token").unwrap();
+    let runtime =
+        BrokerRuntime::new(test_forwarding_config(&token, &identity_token, &audit)).unwrap();
+    drain_gateway_test_audit(&runtime).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, mut stopped) = oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let mut calls = 0;
+        loop {
+            let (mut stream, _) = tokio::select! {
+                biased;
+                next = listener.accept() => next.unwrap(),
+                _ = &mut stopped => return calls,
+            };
+            read_http_request_headers(&mut stream).await;
+            calls += 1;
+            let reply: &[u8] = if calls == 1 {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000"
+            } else {
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 30\r\nContent-Length: 10\r\nConnection: close\r\n\r\nslow down\n"
+            };
+            stream.write_all(reply).await.unwrap();
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let success = forward_discovery(&runtime, address, "closed-audit-success").await;
+        assert_eq!(success.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(success.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"0000");
+
+        let limited = forward_discovery(&runtime, address, "closed-audit-limited").await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[axum::http::header::RETRY_AFTER], "30");
+        let body = axum::body::to_bytes(limited.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"slow down\n");
+        stop.send(()).unwrap();
+        assert_eq!(upstream.await.unwrap(), 2);
+    })
+    .await
+    .expect("gateway must complete with an unavailable audit writer");
+    let delivery = runtime.audit_delivery_status();
+    assert_eq!(delivery["dropped"], 4);
+    assert_eq!(delivery["droppedCompletions"], 2);
+    assert!(audit_records(&audit).is_empty());
+}
+
 #[tokio::test]
 async fn gateway_upstream_429_passes_through_and_is_audited_as_upstream_rate_limited() {
     let temp = test_temp_dir();
@@ -2361,47 +2466,7 @@ async fn gateway_upstream_429_passes_through_and_is_audited_as_upstream_rate_lim
         &audit_path,
     ))
     .unwrap();
-    let identity = runtime.identity_from_principal_groups(
-        "gateway-user".to_string(),
-        None,
-        Some("gateway-user".to_string()),
-        vec!["gateway-users".to_string()],
-        None,
-        None,
-    );
-    let mut gateway = test_gateway_config();
-    gateway.upstream_base_url = format!("http://{upstream_addr}");
-    gateway.allowed_upstream_hosts = vec![format!("http://{upstream_addr}/**")];
-    let prepared = runtime
-        .prepare_gateway_operation(
-            test_governed_operation(OperationContext {
-                agent_request_id: "gateway-upstream-429".to_string(),
-                broker_request_id: "broker-upstream-429".to_string(),
-                identity,
-                service: "gitlab_git".to_string(),
-                action: "repo.fetch".to_string(),
-                source: agent_access_core::SourceContext::unknown(),
-            }),
-            ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
-            &[],
-        )
-        .await
-        .unwrap();
-
-    let response = forward_prepared_git_http(
-        runtime.clone(),
-        gateway,
-        GatewayForwardRequest {
-            git_request_kind: GitRequestKind::UploadPackDiscovery,
-            headers: HeaderMap::new(),
-            body: Body::empty(),
-            content_encoding: None,
-            receive_pack: None,
-        },
-        prepared,
-        None,
-    )
-    .await;
+    let response = forward_discovery(&runtime, upstream_addr, "gateway-upstream-429").await;
     // The Git client sees the upstream throttling unchanged, with a
     // bounded whole-second Retry-After.
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -3575,9 +3640,8 @@ pub(super) fn test_forwarding_config(
 }
 
 async fn drain_gateway_test_audit(runtime: &BrokerRuntime) {
-    // JSONL retention enumerates the audit directory before draining
-    // terminal writes. Shared filesystems can stall that cleanup without
-    // changing any gateway response or streaming idle deadline.
+    // Wait for deferred JSONL delivery separately from gateway response
+    // and streaming idle deadlines.
     let started = Instant::now();
     runtime
         .shutdown_audit(Duration::from_secs(5))
@@ -4076,9 +4140,7 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
             .await
             .unwrap();
         runtime
-            .start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}))
-            .await
-            .unwrap();
+            .start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}));
         let progress = Arc::new(GatewayRequestUploadProgress::new());
         {
             let mut audit = progress.audit.lock().unwrap();

@@ -306,7 +306,7 @@ async fn successful_reads_work_while_audit_writes_fail() {
     blocker.busy_timeout(Duration::from_secs(10)).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
 
-    // A failed read is still audited, so it fails closed.
+    // An invalid query keeps its own error while audit writes are blocked.
     let audited = tokio::spawn(cookie_get(
         fixture.app.clone(),
         fixture.cookie.clone(),
@@ -341,9 +341,18 @@ async fn successful_reads_work_while_audit_writes_fail() {
     assert!(started.elapsed() < Duration::from_secs(4));
 
     let (status, body) = audited.await.unwrap();
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["reasonCode"], "audit_unavailable");
-    // Reads keep working once the audit failure is known.
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["reasonCode"], "input_invalid");
+    // Observe the failed delivery before exercising reads a second time.
+    let snapshot = fixture.state.current();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        while snapshot.runtime.audit_delivery_status()["healthy"] != false {
+            poll.tick().await;
+        }
+    })
+    .await
+    .expect("the locked audit database must report a delivery failure");
     reads().await;
     blocker.execute_batch("ROLLBACK").unwrap();
 }

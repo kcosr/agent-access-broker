@@ -1578,8 +1578,8 @@ Success acknowledges the operation with `issue`, `worklogId` and
 `adjustEstimate`. Read again for current values. A rejected preflight sends
 no write. A lost response can mean `unknown`, and an invalid or unreadable
 success gives `applied_unverified`. Only `not_applied` indicates a safe retry.
-If the response is lost, including after a disconnect, size limit or terminal
-audit failure, reconcile before repeating. Check for duplicate adds by
+If a disconnect or size limit leaves the response unavailable, reconcile
+before repeating. Check for duplicate adds by
 author, start, duration and note. For updates and deletes check the ID and
 visibility. An invisible entry alone does not establish deletion.
 
@@ -1719,11 +1719,10 @@ A receipt's `mutationStatus` and `retrySafe` apply to the **whole batch**.
 A first 429 carries the bounded retry wait when supplied. A throttle after
 an accepted account yields `mutation_verification_failed` and
 `retrySafe: false`. Reconcile uncertain rows using a roster that reveals the
-account or an administrator who can see it. If terminal audit fails after the
-provider completes, the HTTP 503 `audit_unavailable` result contains only
-`executionState: "completed"` and `retrySafe: false`. Use the original list
-to reconcile in that case, or when a disconnect or compact MCP delivery
-error leaves no rows. Replaying an earlier add can reverse a later removal.
+account or an administrator who can see it. Audit delivery never changes
+the receipt. Use the original list to reconcile when a disconnect or compact
+MCP delivery error leaves no rows. Replaying an earlier add can reverse a
+later removal.
 
 Audits identify the caller, action, credential mode, issue and available
 outcome counts. Account IDs, names and search terms are excluded. A caller
@@ -2306,11 +2305,11 @@ which reflects narrowing by explicit `projects`. Returned issues are checked
 against the authorization boundary in `searchAuthorization.scope`.
 
 After deploying a diagnostic build, reproduce once through the same identity
-and context. Collect the matching `invoke_completed` event and raw audit record
-using `brokerRequestId`, plus the deployed build commit. No debug log level is
-needed. If audit persistence fails, the internal code appears instead on
-`audit_append_failed`. These diagnostics do not change validation, query scope,
-pagination, or which results are returned.
+and context. Collect the matching `invoke_completed` event and any available
+audit record using `brokerRequestId`, plus the deployed build commit. No
+debug log level is needed. Deferred audit delivery leaves the event and
+provider result unchanged. These diagnostics do not change
+validation, query scope, pagination or which results are returned.
 
 ### Upstream search transport
 

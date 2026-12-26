@@ -14,6 +14,24 @@ actions and exposes typed wrappers for supported services.
 
 ## Ground Rules
 
+- Preserve deferred audit delivery for SQLite and JSONL. Submit redacted
+  records immediately to the shared bounded writer. Ordinary work must never
+  wait for capacity, probe the writer, withhold a result or replay an action
+  for audit. Submit each existing phase independently, including completions
+  whose start was dropped. Keep retry IDs stable, protect completion and
+  privileged capacity, bound refusals and account for pending bytes, known
+  losses and uncertain writes. Monitor delivery independently of readiness.
+- Only `admin.principals.identity_token.reveal` and
+  `admin.policy.resources.attribute.reveal` require a confirmed attempt when
+  auditing is configured. Check authorization and CSRF first, then confirm
+  before decryption within one second total. On failure or uncertainty return
+  503 `audit_unavailable` without plaintext. Never interpret an attempt as
+  proof of release.
+- Keep destination safety, schema checks and state locks at admission.
+  Exercise stalled writers, recovery without requests, shutdown, reload and
+  history visibility. Tests that inspect eventual records should wait for the
+  expected event with a deadline. Never assume a response flushes the writer.
+
 - Keep repository documentation focused on implemented behavior: current
   architecture, supported interfaces, operational runbooks, and contributor
   instructions. Capture implemented content in those references before moving
@@ -455,9 +473,9 @@ and token `brokerToken.readOnly` provenance distinct. Migration `033` backfills
 false once; the current parser has no old-shape fallback. Preserve collision
 refusal and revoked-row recovery described in `docs/operator-guide.md`.
 
-Token commit and completion audit belong to the cancellation-resistant mutation
-owner. A failed completion returns the existing audit-unavailable error without
-the secret while retaining the committed row; never retry issuance automatically.
+Token commit and completion submission belong to the cancellation-resistant
+mutation owner. Return a committed secret even when audit delivery fails.
+Never retry issuance automatically.
 
 ## Application access
 
@@ -617,12 +635,11 @@ if the access or person is disabled or the registration cannot mint.
 Keep installed grants at 16 live Broker tokens each. A further mint ends
 that grant's oldest live Broker token and succeeds in the same transaction.
 
-Mint and revocation run in owners that keep the
-request's admission permit through store completion and audit; mint also
-holds the token-issuance reload fence. Require an attempt audit record
-before the store work for an installed application's exchange or renewal.
-A failed attempt audit leaves the code unspent and rotation untouched. A
-failed completion audit keeps the committed result and withholds the secret.
+Mint and revocation run in owners that keep the request's admission permit
+through store completion and record submission. Mint also holds the
+token-issuance reload fence. Submit an attempt before the store work for
+an installed application's exchange or renewal. Audit delivery cannot
+prevent redemption, change rotation or withhold the resulting secret.
 The client can recover a committed rotation within its original retry window.
 Never retry a mint automatically. Audit client identification failures and
 request refusals with fixed reasons and the permitted client IDs below.
@@ -662,10 +679,10 @@ keys. Resolution independently checks the current registration, including
 after a failed reconciliation.
 A reload reconciles only after its generation is published, in an
 owner that keeps the mutation fence and admission permit through the store
-work and audit, with no await between publication and that owner: a rejected
-or abandoned candidate never revokes, and every committed reconciliation is
-audited. A failure there is reported, logged and audited, never a rejected
-reload, and retried by the next reload or startup; startup itself must not
+work and audit submission. Allow no await between publication and that owner.
+Rejected or abandoned candidates never revoke. Submit each committed outcome.
+Report, log and submit a record for reconciliation failure, preserve the
+published reload and retry at the next reload or startup. Startup must not
 serve when its reconciliation fails. The mint, revocation and reconciliation
 owners take an `OwnerDrain` lease before they can outlive their caller, and
 shutdown drains those leases before the audit writers close. The consent
@@ -1061,20 +1078,17 @@ with the one `accountUsernameChange` shape, and principal detail carries
 lists. An administrator issues for a
 person or a service account under administrator authority, with the
 administrator as audit actor and the account as owner, and lists and
-revokes non-application keys; auditors read. A mint and its
-success record belong to one owner under the reload fence
-(`committed_issuance`): return the secret only after the record is written,
-leave a committed token whose record failed without revealing it, and never
-retry a mint. Every other change runs through `committed_identity_mutation`
-with a preflight record and a success record whose target was read in the
-transaction; reads are unaudited. Both owners take an `OwnerDrain` lease
-before they are spawned and keep it through store completion and audit, so
-that shutdown drains them before the audit writers close, and so do the
-owners of the principal and group writes that carry a derived username or
-an access key type setting (`committed_principal_mutation`,
-`committed_group_mutation`): never spawn a
-mutation owner whose audit record could be written after shutdown began
-without one. A confirmation names the name it acts on.
+revokes non-application keys. Auditors read. A mint and its success submission
+belong to one owner under the reload fence (`committed_issuance`). Return the
+committed secret independently of delivery and never retry a mint. Every
+other change runs through `committed_identity_mutation` with a preflight and
+a success record whose target was read in the transaction. Reads are
+unaudited. Both owners take an `OwnerDrain` lease before they are spawned
+and keep it through store completion and record submission. Apply the same
+rule to owners of principal and group writes that carry a derived username
+or access key type setting (`committed_principal_mutation`,
+`committed_group_mutation`). Drain the owners before closing writers. A
+confirmation names the name it acts on.
 Typed refusals are store errors (`AccountUsernameRefused`, `AccessKeyRefused`)
 mapped to the SDK's `broker_account_username_*` and `broker_access_key_*` codes
 with the cause in `details.refusal`: keep one code per family. A listed
@@ -1138,7 +1152,7 @@ and a failure is logged and audited and never stops startup, the reload or
 serving. There is no administrator command that names accounts in bulk and
 no bulk confirmation; do not add one.
 
-A successful sign-in's store completion and its audit record belong to one
+A successful sign-in's store completion and audit submission belong to one
 owner task that keeps the request's permits and an `OwnerDrain` lease, and
 the local sign-in's completing transaction runs under the reload fence
 (`token_store_call_from_snapshot`) with password hashing before it, so a
@@ -1174,14 +1188,14 @@ state and no peer, account, request or secret fields. Per-UID budgets do not
 isolate an actor with multiple host UIDs, including delegated subordinate-UID
 ranges. Incomplete, disconnected or timed-out heads are not operations and
 produce no audit record.
-Audit every admitted complete operation, including root and own-UID refusals,
-with UID, account name, person and outcome when known, never token material, and
-require audit success before release. Retry connection-level accept errors
-immediately; log other accept errors and retry with a bounded, shutdown-aware
-backoff. An absent audit sink or failed append
-returns 503 `unavailable` and withholds the token, without adding a configuration
-validation prerequisite. Keep socket request parsing and admission
-bounded. Tests use the process’s current OS account dynamically, never a real
+Submit each admitted complete operation, including root and own-UID
+refusals, with UID, account name, person and outcome when known. Never
+include token material. Without a configured audit destination, return
+503 `unavailable` and withhold the token. With a destination configured,
+release authorized tokens even during a delivery outage and surface any
+losses. Retry connection-level accept errors immediately, log other accept
+errors and retry with a bounded, shutdown-aware backoff. Keep socket request
+parsing and admission bounded. Tests use the current OS account dynamically, never a real
 account name in source. The helper `agent-access identity-token` reads no input
 and uses `--socket` or `/run/agent-access-broker/local.sock`, independently of
 ordinary CLI credentials/config. Success emits only the token and one newline;
@@ -2221,12 +2235,11 @@ CLI/catalog/OpenAPI/send projections and current docs aligned. See
 
 ## Private resource configuration
 
-Resource and resource-group mutations keep mandatory preflight and supplemental
-success audit distinct. Capture allowlisted before/after names and membership
-deltas inside the managed transaction, never from a later catalog lookup or raw
-request body. Keep completion emission in the mutation owner so disconnects do
-not cancel it; completion failure must preserve the committed response. Managed
-and audit stores are separate, so do not claim crash-atomic completion. Audit
+Keep resource and resource-group mutation attempts and outcomes distinct.
+Capture allowlisted before/after names and membership deltas inside the
+managed transaction, never from a later catalog lookup or raw request body.
+Keep completion submission in the mutation owner so disconnects do not cancel
+it. Managed and audit stores commit separately. Audit
 names are historical; portal links explicitly open current state at the ID and
 must be gated by catalog read capability. Never infer service visibility from a
 global resource/group change.
@@ -2237,7 +2250,8 @@ imports are the exception: the Broker passes them to the approved command on
 stdin only and never adds them to results or audit itself, but it checks the
 command's messages, stages and locators for credentials and proxy secrets
 only, so a command's own reply may carry an attribute value. Only explicit
-admin reveal returns plaintext, after authorization/CSRF and audit preflight, with
+admin reveal returns plaintext, after authorization, CSRF and, when enabled,
+confirmation of the audit attempt, with
 `Cache-Control: no-store`. Store changes are atomic with resource versions and
 policy publication. At dispatch, revalidate the admitted resource identity, alias,
 versions, enabled state, and context before decrypting; never refresh a stale
@@ -2279,8 +2293,8 @@ bounded Retry-After, completion and permits. Response media declarations accept
 concrete names, `*/*` and `type/*` as review metadata; keep response validation
 separate from request-body admission and never infer response negotiation or
 payload matching from those declarations. Recheck the original caller proof,
-publication and selected personal material version after awaited preparation and
-audit work, immediately before sending; never resolve replacement credentials for
+publication and selected personal material version after awaited preparation,
+immediately before sending. Never resolve replacement credentials for
 a prepared request. Rewrap preserves material identity. Strip selected credential
 and configured identity-source headers before protocol hooks and reject module
 replacements. The adapter declares request headers through its core interface;

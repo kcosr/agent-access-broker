@@ -350,8 +350,7 @@ async fn group_enrollment_browser_edits_require_csrf() {
 }
 
 #[tokio::test]
-async fn group_enrollment_preflight_failure_prevents_write_and_completion_failure_preserves_commit()
-{
+async fn group_enrollment_commits_once_despite_audit_failure_in_either_phase() {
     for operation in ["admin.groups.create", "admin.groups.patch"] {
         for phase in ["preflight", "success"] {
             let fixture = audit_fixture(Backend::Sqlite).await;
@@ -403,35 +402,24 @@ async fn group_enrollment_preflight_failure_prevents_write_and_completion_failur
                     "enrollment-audit-failure",
                 )
                 .await;
-            if phase == "preflight" {
-                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
-                assert_eq!(result["reasonCode"], "audit_unavailable");
-                if is_create {
-                    assert!(store.group("onboarding").is_err());
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["result"]["autoEnrollNewMicrosoftUsers"], true);
+            assert!(
+                store
+                    .group("onboarding")
+                    .unwrap()
+                    .auto_enroll_new_microsoft_users
+            );
+            let audit = events(&fixture, "enrollment-audit-failure");
+            assert_eq!(audit.len(), 1);
+            assert_eq!(
+                audit[0]["providerAudit"]["management"]["phase"],
+                if phase == "preflight" {
+                    "success"
                 } else {
-                    assert!(
-                        !store
-                            .group("onboarding")
-                            .unwrap()
-                            .auto_enroll_new_microsoft_users
-                    );
-                }
-            } else {
-                assert_eq!(status, StatusCode::OK, "{result}");
-                assert_eq!(result["result"]["autoEnrollNewMicrosoftUsers"], true);
-                assert!(
-                    store
-                        .group("onboarding")
-                        .unwrap()
-                        .auto_enroll_new_microsoft_users
-                );
-                let audit = events(&fixture, "enrollment-audit-failure");
-                assert_eq!(audit.len(), 1);
-                assert_eq!(
-                    audit[0]["providerAudit"]["management"]["phase"],
                     "preflight"
-                );
-            }
+                }
+            );
             assert!(!result.to_string().contains("private-audit-failure"));
         }
     }
@@ -466,9 +454,7 @@ async fn group_enrollment_mutation_owner_completes_audit_after_waiter_cancellati
     .await
     .unwrap();
     let target = Some(json!({"group":"onboarding","autoEnrollNewMicrosoftUsers":true}));
-    management_write_audit_preflight(&context, operation, target.clone())
-        .await
-        .unwrap();
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let waiter = tokio::spawn(committed_group_mutation(

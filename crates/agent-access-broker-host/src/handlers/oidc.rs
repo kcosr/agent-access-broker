@@ -199,8 +199,7 @@ pub(crate) async fn microsoft_oidc_start(
                 &source,
                 status,
                 reason_code,
-            )
-            .await;
+            );
         }
     };
     let (Some(provider), Some(config)) = (
@@ -215,8 +214,7 @@ pub(crate) async fn microsoft_oidc_start(
             &source,
             StatusCode::SERVICE_UNAVAILABLE,
             ReasonCode::OidcUnavailable,
-        )
-        .await;
+        );
     };
     let provider_generation = provider.provider_generation();
     if provider_generation == 0 {
@@ -228,8 +226,7 @@ pub(crate) async fn microsoft_oidc_start(
             &source,
             StatusCode::SERVICE_UNAVAILABLE,
             ReasonCode::OidcUnavailable,
-        )
-        .await;
+        );
     }
     let return_to = match parse_start_return_to(raw_query.as_deref()) {
         Ok(return_to) => sanitize_return_to(snapshot.runtime.config(), return_to.as_deref()),
@@ -242,8 +239,7 @@ pub(crate) async fn microsoft_oidc_start(
                 &source,
                 StatusCode::BAD_REQUEST,
                 ReasonCode::OidcFlowInvalid,
-            )
-            .await;
+            );
         }
     };
     let metadata = match provider.metadata_for_start().await {
@@ -257,8 +253,7 @@ pub(crate) async fn microsoft_oidc_start(
                 &source,
                 StatusCode::SERVICE_UNAVAILABLE,
                 ReasonCode::OidcUnavailable,
-            )
-            .await;
+            );
         }
     };
     if snapshot.runtime.managed_store().is_none() {
@@ -270,8 +265,7 @@ pub(crate) async fn microsoft_oidc_start(
             &source,
             StatusCode::SERVICE_UNAVAILABLE,
             ReasonCode::OidcUnavailable,
-        )
-        .await;
+        );
     }
 
     let state_secret = random_secret();
@@ -302,8 +296,7 @@ pub(crate) async fn microsoft_oidc_start(
                 &source,
                 StatusCode::SERVICE_UNAVAILABLE,
                 ReasonCode::OidcUnavailable,
-            )
-            .await;
+            );
         }
     };
     let expires_at = (provider.clock().now()
@@ -324,21 +317,17 @@ pub(crate) async fn microsoft_oidc_start(
             })
         })
         .await;
-    let created = match created {
-        Ok(created) => created,
-        Err(_) => {
-            return oidc_direct_error(
-                &snapshot,
-                &request_id,
-                &broker_request_id,
-                operation,
-                &source,
-                StatusCode::SERVICE_UNAVAILABLE,
-                ReasonCode::OidcUnavailable,
-            )
-            .await;
-        }
-    };
+    if created.is_err() {
+        return oidc_direct_error(
+            &snapshot,
+            &request_id,
+            &broker_request_id,
+            operation,
+            &source,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ReasonCode::OidcUnavailable,
+        );
+    }
 
     let verifier = PkceCodeVerifier::new(verifier_secret);
     let challenge = PkceCodeChallenge::from_code_verifier_sha256(&verifier);
@@ -368,7 +357,7 @@ pub(crate) async fn microsoft_oidc_start(
         .set_pkce_challenge(challenge)
         .url();
 
-    if append_oidc_audit(
+    submit_oidc_audit(
         &snapshot,
         &request_id,
         &broker_request_id,
@@ -378,28 +367,7 @@ pub(crate) async fn microsoft_oidc_start(
         Decision::Allow,
         None,
         json!({"provider": "microsoft"}),
-    )
-    .await
-    .is_err()
-    {
-        let _ = snapshot
-            .managed_store_call(move |store| {
-                store.claim_oidc_flow(OidcFlowClaimRequest {
-                    state_hash: created.state_hash,
-                    browser_binding_hash: created.browser_binding_hash,
-                    provider_generation,
-                    outcome_code: "audit_failed".to_string(),
-                })
-            })
-            .await;
-        return oidc_direct_error_without_audit(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &request_id,
-            &broker_request_id,
-            operation,
-            ReasonCode::AuditUnavailable,
-        );
-    }
+    );
 
     let binding_cookie = format!(
         "{OIDC_BINDING_COOKIE}={binding_secret}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
@@ -445,8 +413,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 reason_code,
                 None,
-            )
-            .await;
+            );
         }
     };
     let Some(provider) = snapshot.microsoft_oidc.as_ref() else {
@@ -458,8 +425,7 @@ pub(crate) async fn microsoft_oidc_callback(
             &source,
             ReasonCode::OidcUnavailable,
             None,
-        )
-        .await;
+        );
     };
     let query = match parse_callback_query(raw_query.as_deref()) {
         Ok(query) => query,
@@ -472,8 +438,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcFlowInvalid,
                 None,
-            )
-            .await;
+            );
         }
     };
     let Some(binding_secret) = oidc_binding_cookie(&headers).filter(|value| valid_secret(value))
@@ -486,8 +451,7 @@ pub(crate) async fn microsoft_oidc_callback(
             &source,
             ReasonCode::OidcFlowInvalid,
             None,
-        )
-        .await;
+        );
     };
     if snapshot.runtime.managed_store().is_none() {
         return oidc_callback_error(
@@ -498,8 +462,7 @@ pub(crate) async fn microsoft_oidc_callback(
             &source,
             ReasonCode::OidcUnavailable,
             None,
-        )
-        .await;
+        );
     }
     let provider_generation = provider.provider_generation();
     let state_hash = hash_secret(&query.state);
@@ -530,8 +493,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcFlowExpired,
                 None,
-            )
-            .await;
+            );
         }
         Err(_) => {
             return oidc_callback_error(
@@ -542,8 +504,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcFlowInvalid,
                 None,
-            )
-            .await;
+            );
         }
     };
     if matches!(query.outcome, CallbackOutcome::ProviderError) {
@@ -555,8 +516,7 @@ pub(crate) async fn microsoft_oidc_callback(
             &source,
             ReasonCode::OidcProviderDenied,
             None,
-        )
-        .await;
+        );
     }
     let CallbackOutcome::Code(code) = query.outcome else {
         unreachable!()
@@ -572,8 +532,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcFlowInvalid,
                 None,
-            )
-            .await;
+            );
         }
     };
     let metadata = match provider.metadata_for_token_validation().await {
@@ -587,8 +546,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcUnavailable,
                 None,
-            )
-            .await;
+            );
         }
     };
     let client = CoreClient::from_provider_metadata(
@@ -617,8 +575,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcUnavailable,
                 None,
-            )
-            .await;
+            );
         }
         Err(_) => {
             return oidc_callback_error(
@@ -629,8 +586,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcIdentityInvalid,
                 None,
-            )
-            .await;
+            );
         }
     };
     let Some(raw_id_token) = token_response.id_token().map(ToString::to_string) else {
@@ -642,8 +598,7 @@ pub(crate) async fn microsoft_oidc_callback(
             &source,
             ReasonCode::OidcIdentityInvalid,
             None,
-        )
-        .await;
+        );
     };
     let validated = match validate_microsoft_id_token(
         provider,
@@ -666,8 +621,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcUnavailable,
                 None,
-            )
-            .await;
+            );
         }
         Err(IdTokenRejection::Invalid | IdTokenRejection::IdentityMismatch) => {
             return oidc_callback_error(
@@ -678,8 +632,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcIdentityInvalid,
                 None,
-            )
-            .await;
+            );
         }
     };
     let claims = &validated.claims;
@@ -716,8 +669,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcIdentityInvalid,
                 None,
-            )
-            .await;
+            );
         };
         Some((
             usable_refresh_token(
@@ -799,8 +751,7 @@ pub(crate) async fn microsoft_oidc_callback(
                         &source,
                         ReasonCode::OidcFlowInvalid,
                         None,
-                    )
-                    .await;
+                    );
                 }
                 Err(_) => {
                     claims_debug.observed(
@@ -819,8 +770,7 @@ pub(crate) async fn microsoft_oidc_callback(
                         &source,
                         ReasonCode::OidcUnavailable,
                         None,
-                    )
-                    .await;
+                    );
                 }
             }
             claims_debug.observed(
@@ -839,8 +789,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 &source,
                 ReasonCode::OidcGroupClaimsIncomplete,
                 None,
-            )
-            .await;
+            );
         }
     };
     let directory = if directory_on {
@@ -873,8 +822,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             &source,
                             ReasonCode::DirectoryUnavailable,
                             Some((&identity.user_object_id, failure)),
-                        )
-                        .await;
+                        );
                     }
                 }
             }
@@ -888,8 +836,7 @@ pub(crate) async fn microsoft_oidc_callback(
                     &source,
                     ReasonCode::OidcUnavailable,
                     None,
-                )
-                .await;
+                );
             }
         }
     } else {
@@ -910,8 +857,7 @@ pub(crate) async fn microsoft_oidc_callback(
             &source,
             ReasonCode::OidcUnavailable,
             None,
-        )
-        .await;
+        );
     };
     let jit_provisioning = provider.config().jit_provisioning();
     let external_subject = identity.external_subject.clone();
@@ -972,7 +918,11 @@ pub(crate) async fn microsoft_oidc_callback(
                         // First attachment and the refresh start use the same mutation fence.
                         // The Graph read and token validation run outside it.
                         let method_created_at = method_clock.now();
-                        let callback_now = if directory_on { method_created_at.to_rfc3339_opts(SecondsFormat::Secs,true) } else {callback_now};
+                        let callback_now = if directory_on {
+                            method_created_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+                        } else {
+                            callback_now
+                        };
                         store.complete_oidc_login(
                             &token_hasher,
                             OidcCompleteLoginRequest {
@@ -1024,8 +974,7 @@ pub(crate) async fn microsoft_oidc_callback(
                                 ReasonCode::OidcAdmissionDenied
                             },
                             None,
-                        )
-                        .await;
+                        );
                     }
                     Ok(OidcCompletionOutcome::Superseded) => {
                         claims_debug.observed(
@@ -1044,8 +993,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             &source,
                             ReasonCode::OidcFlowInvalid,
                             None,
-                        )
-                        .await;
+                        );
                     }
                     Err(ManagedStoreError::OidcLoginMethodConflict) => {
                         claims_debug.observed(
@@ -1064,8 +1012,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             &source,
                             ReasonCode::OidcLoginMethodConflict,
                             None,
-                        )
-                        .await;
+                        );
                     }
                     Err(_) => {
                         claims_debug.observed(
@@ -1084,8 +1031,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             &source,
                             ReasonCode::OidcUnavailable,
                             None,
-                        )
-                        .await;
+                        );
                     }
                 };
                 let (result, jit_created) = result;
@@ -1140,7 +1086,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 if let Some(name) = &result.derived_account_username {
                     login_details["derivedAccountUsername"] = name.audit_details();
                 }
-                let audit = append_oidc_audit(
+                submit_oidc_audit(
                     &snapshot,
                     &request_id,
                     &broker_request_id,
@@ -1150,46 +1096,7 @@ pub(crate) async fn microsoft_oidc_callback(
                     Decision::Allow,
                     None,
                     login_details,
-                )
-                .await;
-                if audit.is_err() {
-                    if let Some(change) = &result.account_username_change
-                        && change.changed()
-                    {
-                        tracing::error!(
-                            event = "oidc_account_username_audit_failed",
-                            agentRequestId = %request_id,
-                            brokerRequestId = %broker_request_id,
-                            accountUsername = %change.audit_details(),
-                            "Microsoft sign-in committed a username change and its audit write failed"
-                        );
-                    }
-                    claims_debug.observed(
-                        &request_id,
-                        &broker_request_id,
-                        "audit_unavailable",
-                        Some(result.principal.principal_id.as_str()),
-                        Some(jit_created),
-                        Some(OidcAdmissionDebugGroups {
-                            matched_external_group_ids: &matched_external_group_ids,
-                            mapped_broker_group_ids: &mapped_broker_group_ids,
-                            effective_group_ids: &result.membership.groups,
-                            policy_group_ids: &result.membership.policy_groups,
-                        }),
-                    );
-                    let token_id = result.session.record.token_id.clone();
-                    let actor = result.principal.principal_id.clone();
-                    let _ = snapshot
-                        .managed_store_call(move |store| {
-                            store.revoke_browser_session(&token_id, &actor)
-                        })
-                        .await;
-                    return oidc_callback_error_without_audit(
-                        &request_id,
-                        &broker_request_id,
-                        ReasonCode::AuditUnavailable,
-                    );
-                }
+                );
                 claims_debug.observed(
                     &request_id,
                     &broker_request_id,
@@ -1446,7 +1353,7 @@ fn sanitized_email_claim(value: &str) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn append_oidc_audit(
+fn submit_oidc_audit(
     snapshot: &RuntimeSnapshot,
     request_id: &str,
     broker_request_id: &str,
@@ -1456,7 +1363,7 @@ async fn append_oidc_audit(
     decision: Decision,
     reason_code: Option<ReasonCode>,
     details: Value,
-) -> Result<(), ()> {
+) {
     let record = AuditRecord {
         required_actions: Vec::new(),
         caller_id: identity.caller_id.clone(),
@@ -1486,14 +1393,14 @@ async fn append_oidc_audit(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({"oidc": details})),
     };
-    snapshot
-        .runtime
-        .append_audit_record(&record)
-        .await
-        .map_err(|_| ())
+    if identity.authenticated && record.decision == Decision::Allow {
+        snapshot.runtime.submit_privileged_audit_record(&record);
+    } else {
+        snapshot.runtime.submit_audit_record(&record);
+    }
 }
 
-async fn oidc_direct_error(
+fn oidc_direct_error(
     snapshot: &RuntimeSnapshot,
     request_id: &str,
     broker_request_id: &str,
@@ -1502,7 +1409,7 @@ async fn oidc_direct_error(
     status: StatusCode,
     reason_code: ReasonCode,
 ) -> Response {
-    let _ = append_oidc_audit(
+    submit_oidc_audit(
         snapshot,
         request_id,
         broker_request_id,
@@ -1512,24 +1419,7 @@ async fn oidc_direct_error(
         Decision::Deny,
         Some(reason_code),
         json!({"provider": "microsoft", "reasonCode": reason_code}),
-    )
-    .await;
-    oidc_direct_error_without_audit(
-        status,
-        request_id,
-        broker_request_id,
-        operation,
-        reason_code,
-    )
-}
-
-fn oidc_direct_error_without_audit(
-    status: StatusCode,
-    request_id: &str,
-    broker_request_id: &str,
-    operation: &str,
-    reason_code: ReasonCode,
-) -> Response {
+    );
     observability::record_request_ids(request_id, broker_request_id);
     observability::record_operation(operation);
     observability::record_decision(Decision::Deny.as_str());
@@ -1552,7 +1442,7 @@ fn oidc_direct_error_without_audit(
     response
 }
 
-async fn oidc_callback_error(
+fn oidc_callback_error(
     snapshot: &RuntimeSnapshot,
     request_id: &str,
     broker_request_id: &str,
@@ -1566,7 +1456,7 @@ async fn oidc_callback_error(
         details["userObjectId"] = json!(id);
         failure.mark_capacity_refusal(&mut details);
     }
-    let _ = append_oidc_audit(
+    submit_oidc_audit(
         snapshot,
         request_id,
         broker_request_id,
@@ -1576,8 +1466,7 @@ async fn oidc_callback_error(
         Decision::Deny,
         Some(reason_code),
         details,
-    )
-    .await;
+    );
     observability::record_request_ids(request_id, broker_request_id);
     observability::record_operation(operation);
     observability::record_decision(Decision::Deny.as_str());

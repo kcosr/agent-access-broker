@@ -374,13 +374,21 @@ async fn installed_refresh_accepts_scope_and_local_mcp_resources_without_retarge
 }
 
 #[tokio::test]
-async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit() {
+async fn an_installed_refresh_rotates_once_per_request_despite_attempt_or_completion_audit_failure()
+{
     let apps = installed_apps().await;
     let first = sign_in(&apps, CLIENT_ADDRESS, None).await;
     let original = refresh_token(&first);
     let grant = issued_grant(&apps, &first);
     let audit = Connection::open(&apps.fixture.audit_path).unwrap();
     let traces = install_trace_capture().start();
+    let refresh_count = |action: &str| {
+        application_audit(&apps, action)
+            .iter()
+            .filter(|event| event["grantType"] == "refresh_token")
+            .count()
+    };
+    assert_eq!(refresh_count("applications.token.attempted"), 0);
 
     audit
         .execute_batch(
@@ -389,24 +397,14 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
          BEGIN SELECT RAISE(ABORT, 'synthetic-refresh-attempt-audit-failure'); END;",
         )
         .unwrap();
-    let (status, error) = traces
-        .run(refresh(&apps, CLIENT_ADDRESS, original, &[]))
-        .await;
-    assert_eq!(
-        (status, error),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": "server_error"})
-        )
-    );
-    assert_eq!(issued_grant(&apps, &first), grant);
-    assert_eq!(live_tokens(&apps, &grant.id), 1);
-    assert!(retired_tokens(&apps, &grant.id).is_empty());
+    let rotated = traces.run(renew(&apps, CLIENT_ADDRESS, original)).await;
+    assert_eq!(live_tokens(&apps, &grant.id), 2);
+    assert_eq!(retired_tokens(&apps, &grant.id).len(), 1);
+    assert_eq!(refresh_count("applications.token.attempted"), 0);
+    assert_eq!(refresh_count("applications.token.issued"), 1);
     audit
         .execute_batch("DROP TRIGGER fail_refresh_attempt")
         .unwrap();
-
-    let rotated = traces.run(renew(&apps, CLIENT_ADDRESS, original)).await;
     let current = refresh_token(&rotated);
     assert_rotated(original, current);
     let before = issued_grant(&apps, &rotated);
@@ -418,18 +416,17 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
          BEGIN SELECT RAISE(ABORT, 'synthetic-refresh-completion-audit-failure'); END;",
         )
         .unwrap();
-    let (status, error) = traces
-        .run(refresh(&apps, CLIENT_ADDRESS, current, &[]))
-        .await;
-    assert_eq!(
-        (status, error),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": "server_error"})
-        )
-    );
+    let next = traces.run(renew(&apps, CLIENT_ADDRESS, current)).await;
+    assert_rotated(current, refresh_token(&next));
+    assert_eq!(apps.invoke(credential(&next)).await, StatusCode::OK);
+    assert_eq!(refresh_count("applications.token.attempted"), 1);
+    assert_eq!(refresh_count("applications.token.issued"), 1);
     let committed = issued_grant(&apps, &rotated);
     assert_ne!(committed.refresh_token_hash, before.refresh_token_hash);
+    assert_eq!(
+        token_hash(&apps, refresh_token(&next)),
+        committed.refresh_token_hash
+    );
     assert_eq!(live_tokens(&apps, &grant.id), 3);
     let retired = retired_tokens(&apps, &grant.id);
     assert!(retired.iter().any(|row| {
@@ -449,38 +446,18 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
     );
     assert_eq!(retired_tokens(&apps, &grant.id), retired);
     assert_eq!(live_tokens(&apps, &grant.id), 4);
-    // Required audit appends can succeed before the writer's health probe
-    // clears an earlier failure. Invocation also requires writer health.
-    let snapshot = apps.fixture.state.current();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while snapshot.runtime.check_audit_writable().await.is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the audit writer recovered after the trigger was removed");
     assert_eq!(apps.invoke(credential(&retried)).await, StatusCode::OK);
-    let attempts = application_audit(&apps, "applications.token.attempted");
-    assert_eq!(
-        attempts
-            .iter()
-            .filter(|event| event["grantType"] == "refresh_token")
-            .count(),
-        3
-    );
+    assert_eq!(refresh_count("applications.token.attempted"), 2);
+    assert_eq!(refresh_count("applications.token.issued"), 2);
     let captured = traces.take_events();
-    for expected in [
-        "application_token_attempt_audit_failed",
-        "application_token_audit_append_failed",
-    ] {
-        assert!(
-            captured.iter().any(|event| event["event"] == expected),
-            "missing trace event {expected}"
-        );
-    }
     let logged = serde_json::to_string(&captured).unwrap();
     let persisted = read_audit_text(&apps.fixture.audit_path);
-    for secret in [original, current, refresh_token(&retried)] {
+    for secret in [
+        original,
+        current,
+        refresh_token(&next),
+        refresh_token(&retried),
+    ] {
         let handle = URL_SAFE_NO_PAD.encode(&refresh_bytes(secret)[..16]);
         for value in [secret, handle.as_str()] {
             assert!(
@@ -496,7 +473,7 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
 }
 
 #[tokio::test]
-async fn reuse_commits_grant_revocation_and_logs_an_error_when_its_audit_append_fails() {
+async fn reuse_still_revokes_the_grant_once_when_its_audit_append_fails() {
     let apps = installed_apps().await;
     let first = sign_in(&apps, EDITOR, None).await;
     let grant = issued_grant(&apps, &first);
@@ -521,19 +498,18 @@ async fn reuse_commits_grant_revocation_and_logs_an_error_when_its_audit_append_
     assert!(reuse_records(&apps).is_empty());
 
     let captured = traces.take_events();
-    assert!(
-        captured.iter().any(|event| {
-            event["event"] == "application_refresh_reuse_audit_append_failed"
-                && event["level"] == "ERROR"
-                && event["reasonCode"] == "audit_unavailable"
-                && event["applicationId"] == EDITOR
-                && event["grantId"] == grant.id
-        }),
-        "the committed reuse must produce an audit failure error event"
+    assert_eq!(
+        apps.invoke(credential(&renewed)).await,
+        StatusCode::UNAUTHORIZED
     );
+    let persisted = read_audit_text(&apps.fixture.audit_path);
     let serialized = serde_json::to_string(&captured).unwrap();
     let handle = URL_SAFE_NO_PAD.encode(&refresh_bytes(original)[..16]);
     for secret in [original, refresh_token(&renewed), handle.as_str()] {
+        assert!(
+            !persisted.contains(secret),
+            "the audit contains refresh material"
+        );
         assert!(
             !serialized.contains(secret),
             "the trace contains refresh material"

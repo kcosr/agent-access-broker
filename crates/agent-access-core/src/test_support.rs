@@ -129,6 +129,7 @@ pub fn override_audit_query_limits(path: &Path, limits: AuditQueryLimits) {
 /// live file only, not rotated files; for SQLite it reads `record_json` in
 /// insertion order.
 pub fn read_audit_records(kind: AuditStoreType, path: &Path) -> Vec<Value> {
+    crate::runtime::audit_delivery::flush_for_tests(path);
     match kind {
         AuditStoreType::Jsonl => read_jsonl_audit_records(path),
         AuditStoreType::Sqlite => read_sqlite_audit_records(path),
@@ -179,6 +180,7 @@ pub fn require_audit_records(
 /// the file itself for JSONL, and each stored `record_json` (exactly the line
 /// JSONL would write) followed by a newline for SQLite.
 pub fn read_audit_text(kind: AuditStoreType, path: &Path) -> String {
+    crate::runtime::audit_delivery::flush_for_tests(path);
     match kind {
         AuditStoreType::Jsonl => match std::fs::read_to_string(path) {
             Ok(contents) => contents,
