@@ -1550,6 +1550,35 @@ pub(super) async fn management_pending_audit_preflight(
     context.snapshot.runtime.submit_audit_record(&record);
 }
 
+/// Move this submission into the existing store task. The HTTP waiter
+/// can disappear while the task still owns the transaction. Only a
+/// committed result invokes the callback, with no access to the result.
+pub(super) async fn personal_write_audit(
+    state: &AppState,
+    context: &ManagementContext,
+    operation: &str,
+    target: Option<Value>,
+) -> impl FnOnce() + Send + 'static {
+    management_pending_audit_preflight(context, operation, target.clone()).await;
+    let envelope = management_success_envelope(context, operation, target, Value::Null);
+    let (mut record, _) = management_context_audit_record(
+        context,
+        &envelope,
+        ManagementAuditExtra {
+            phase: Some("success"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let runtime = context.snapshot.runtime.clone();
+    let lease = state.reloadable.application_owners.register();
+    move || {
+        let _lease = lease;
+        record.timestamp = Utc::now().to_rfc3339();
+        runtime.submit_privileged_audit_record(&record);
+    }
+}
+
 /// Only the two administrator reveal operations require confirmation before
 /// decryption. Record a refusal through the normal deferred path.
 pub(super) async fn confirm_reveal_preflight(

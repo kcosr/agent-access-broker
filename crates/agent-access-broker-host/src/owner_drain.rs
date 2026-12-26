@@ -1,7 +1,8 @@
 //! Detached owners whose store work must not commit after the audit writers
 //! close: the application token mint and revocation owners, a reload's token
-//! reconciliation, a successful sign-in, an access key mint, and the
-//! local peer-credential reads through required audit, and the
+//! reconciliation, a successful sign-in, an access key mint, personal
+//! token transitions and retained credential deletion, local
+//! peer-credential reads through audit submission, and the
 //! management mutations that run through `committed_identity_mutation`
 //! (usernames, access key revocation, identity access and bindings,
 //! application access). Each holds a lease from before it can
