@@ -708,15 +708,14 @@ async fn introspection_reports_only_current_client_owned_status_and_writes_no_us
         .set_identity_access_paused("alice", false, version, "admin")
         .unwrap();
     assert_eq!(introspect(&apps, key).await["active"], true);
-    assert_eq!(apps.revoke(key).await, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(apps.revoke(key).await, StatusCode::OK);
+    }
     assert_eq!(introspect(&apps, key).await, json!({"active": false}));
     assert_eq!(introspect(&apps, broker).await["active"], true);
-    assert_eq!(
-        application_audit(&apps, "applications.token.revoked")
-            .last()
-            .unwrap()["revoked"],
-        "access_key"
-    );
+    let revocations = application_audit(&apps, "applications.token.revoked");
+    assert_eq!(revocations.len(), 1, "{revocations:?}");
+    assert_eq!(revocations[0]["revoked"], "access_key");
 }
 
 #[tokio::test]

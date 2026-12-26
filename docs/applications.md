@@ -548,7 +548,9 @@ request returns 200 with `{}` for known and unknown tokens alike.
   See [managing access](#managing-access).
 
 An unknown token or one minted through another client has no effect.
-Revocation is final and safe to repeat. The Broker ignores `token_type_hint`.
+Revocation is final and safe to repeat. Only the request that revokes a
+credential or ends a grant produces a revocation event. The Broker ignores
+`token_type_hint`.
 
 ### Token status
 
