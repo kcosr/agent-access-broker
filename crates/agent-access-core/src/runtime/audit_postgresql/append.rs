@@ -218,7 +218,18 @@ pub(super) async fn write(
     };
     tx.commit_if(|| Deadline::now() < deadline)
         .await
-        .map_err(|err| failure(err.into()))?;
+        .map_err(|err| {
+            // The driver can decline dispatch at the final deadline check.
+            // Preserve a lost COMMIT reply as an uncertain outcome.
+            if err.outcome() == Outcome::NotApplied
+                && err.code().is_none()
+                && Deadline::now() >= deadline
+            {
+                attempt.expired()
+            } else {
+                failure(err.into())
+            }
+        })?;
     Ok(matches)
 }
 
