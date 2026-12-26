@@ -6,6 +6,11 @@ the ignored Cargo live-smoke tests in `docs/testing.md` by covering the operator
 steps around daemon startup, managed grants, token setup, attribution config,
 and targeted CLI commands.
 
+Audit records can appear after a response. When checking a request, allow
+a bounded wait, refresh its timeline and preserve request IDs if evidence is
+missing. Check [writer health](operator-guide.md#writer-health-and-recovery)
+separately from readiness. Never repeat an upstream write to recreate a record.
+
 Keep environment-specific paths, tenant URLs, resource IDs, raw token values,
 credential files, managed-store databases, and copied upstream responses out of
 tracked docs. Store concrete run artifacts outside the repository or under an

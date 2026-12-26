@@ -178,13 +178,17 @@ impl Apps {
     }
 
     async fn revoke(&self, token: &str) -> StatusCode {
-        self.form(
-            "/v1/applications/revoke",
-            Some(&basic(APP, SECRET)),
-            &format!("token={token}"),
-        )
-        .await
-        .0
+        let (status, _, body) = self
+            .form(
+                "/v1/applications/revoke",
+                Some(&basic(APP, SECRET)),
+                &format!("token={token}"),
+            )
+            .await;
+        if status == StatusCode::OK {
+            assert_eq!(body, json!({}));
+        }
+        status
     }
 
     /// Sends the browser to the authorization endpoint and returns the
@@ -477,7 +481,9 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
 
     // Revocation: an access token alone, then the refresh token.
     assert_eq!(apps.revoke("unknown-token").await, StatusCode::OK);
-    assert_eq!(apps.revoke(&access_token).await, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(apps.revoke(&access_token).await, StatusCode::OK);
+    }
     assert_eq!(apps.invoke(&access_token).await, StatusCode::UNAUTHORIZED);
     assert_eq!(apps.invoke(&second_token).await, StatusCode::OK);
     assert_eq!(apps.revoke(&refresh_token).await, StatusCode::OK);
@@ -504,7 +510,14 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
     }
     let issued = application_audit(&apps, "applications.token.issued");
     let grant_id = issued[0]["grantId"].as_str().unwrap();
-    let revoked = application_audit(&apps, "applications.token.revoked")
+    let revocations = application_audit(&apps, "applications.token.revoked");
+    assert_eq!(revocations.len(), 2, "{revocations:?}");
+    assert!(
+        revocations
+            .iter()
+            .any(|event| event["revoked"] == "access_token")
+    );
+    let revoked = revocations
         .into_iter()
         .find(|event| event["revoked"] == "refresh_token")
         .unwrap();
@@ -1310,12 +1323,14 @@ async fn connecting_again_replaces_the_refresh_token_and_ends_earlier_tokens() {
 }
 
 #[tokio::test]
-async fn a_failed_mint_audit_keeps_the_committed_token_and_withholds_its_secret() {
+async fn a_mint_returns_one_usable_application_token_despite_failed_audit() {
     let apps = apps_fixture(ApplicationConnectLevel::ReadWrite).await;
     let refresh_token = apps.connect().await["refresh_token"]
         .as_str()
         .unwrap()
         .to_string();
+    let first = application_audit(&apps, "applications.token.issued");
+    assert_eq!(first.len(), 1);
     let audit = rusqlite::Connection::open(&apps.fixture.audit_path).unwrap();
     audit
         .execute_batch(
@@ -1325,10 +1340,17 @@ async fn a_failed_mint_audit_keeps_the_committed_token_and_withholds_its_secret(
         )
         .unwrap();
     let (status, body) = apps.refresh(&refresh_token).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body, json!({"error": "server_error"}));
-    // The token was committed; the Broker never retries or reveals it.
+    assert_eq!(status, StatusCode::OK);
+    let token = body["access_token"].as_str().unwrap();
+    assert!(
+        !body
+            .to_string()
+            .contains("private-application-audit-failure")
+    );
+    assert_eq!(apps.invoke(token).await, StatusCode::OK);
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 2);
+    assert_eq!(application_audit(&apps, "applications.token.issued"), first);
+    assert!(!read_audit_text(&apps.fixture.audit_path).contains(token));
     audit
         .execute_batch("DROP TRIGGER fail_application_audit")
         .unwrap();
@@ -1738,7 +1760,6 @@ async fn mutation_owners_keep_their_admitted_capacity_after_the_waiter_is_cancel
         &axum::body::Bytes::new(),
         "applications.token",
     )
-    .await
     .unwrap_or_else(|_| panic!("the client authenticates"));
     assert_eq!(ingress.global_in_flight_requests(), 1);
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -1769,7 +1790,7 @@ async fn mutation_owners_keep_their_admitted_capacity_after_the_waiter_is_cancel
     assert!(waiter.await.unwrap_err().is_cancelled());
     // The cancelled request still counts against the global limit.
     assert_eq!(ingress.global_in_flight_requests(), 1);
-    // It is also in the shutdown drain until its audit is written.
+    // Shutdown tracks the owner through submission of the audit event.
     let owners = apps.fixture.state.application_owners.clone();
     assert_eq!(owners.drain(Duration::from_millis(20)).await, 1);
     assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 1);
@@ -1788,7 +1809,6 @@ async fn mutation_owners_keep_their_admitted_capacity_after_the_waiter_is_cancel
         &axum::body::Bytes::new(),
         "applications.revoke",
     )
-    .await
     .unwrap_or_else(|_| panic!("the client authenticates"));
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -2039,7 +2059,7 @@ async fn reconciliation_keeps_the_reload_fence_after_the_waiter_is_cancelled() {
 }
 
 #[tokio::test]
-async fn a_rejected_reload_ends_no_tokens() {
+async fn reload_reconciles_tokens_only_if_activated_even_when_audit_fails() {
     let apps = apps_fixture(ApplicationConnectLevel::ReadWrite).await;
     let minted = apps.connect().await;
     let access_token = minted["access_token"].as_str().unwrap().to_string();
@@ -2081,7 +2101,7 @@ async fn a_rejected_reload_ends_no_tokens() {
     );
     untouched("activation failure").await;
 
-    // The same when its success record cannot be written.
+    // Loss of the reload audit cannot block a valid activation or token revocation.
     let audit = rusqlite::Connection::open(&apps.fixture.audit_path).unwrap();
     audit
         .execute_batch(
@@ -2091,16 +2111,8 @@ async fn a_rejected_reload_ends_no_tokens() {
         )
         .unwrap();
     let outcome = apps.fixture._broker.running().reload().await.unwrap();
-    assert!(!outcome.is_success(), "{outcome:?}");
-    assert_eq!(outcome.reason_code(), Some("config_admission_failed"));
-    untouched("audit failure").await;
-
-    // Accepted, the same candidate ends them, with its audit record.
-    audit
-        .execute_batch("DROP TRIGGER fail_reload_audit")
-        .unwrap();
-    let outcome = apps.fixture._broker.running().reload().await.unwrap();
     assert!(outcome.is_success(), "{outcome:?}");
+    assert_eq!(apps.fixture.state.current().generation, generation + 1);
     assert_eq!(
         outcome.result()["applicationTokens"],
         json!({"status": "reconciled", "applications": [
@@ -2111,6 +2123,13 @@ async fn a_rejected_reload_ends_no_tokens() {
     assert_eq!(
         application_audit(&apps, "applications.tokens.reconciled").len(),
         1
+    );
+    assert!(
+        !read_audit_records(&apps.fixture.audit_path)
+            .iter()
+            .any(|record| record["action"] == "config.reload"
+                && record["decision"] == "allow"
+                && record["configGeneration"] == generation + 1)
     );
 }
 

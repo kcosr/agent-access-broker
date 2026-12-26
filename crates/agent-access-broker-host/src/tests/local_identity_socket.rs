@@ -193,7 +193,7 @@ async fn own_uid_is_refused_even_with_forged_broker_authentication_headers() {
 }
 
 #[tokio::test]
-async fn successful_local_token_is_audited_before_release_and_audit_failure_withholds_it() {
+async fn authorized_local_token_is_delivered_even_if_the_configured_audit_fails() {
     let socket = SocketFixture::start(true).await;
     let (status, body) = socket
         .raw(b"POST /v1/local/identity-token HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -220,10 +220,16 @@ async fn successful_local_token_is_audited_before_release_and_audit_failure_with
     let (status, body) = socket
         .raw(b"POST /v1/local/identity-token HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await;
-    assert_eq!(status, 503);
-    assert_eq!(body, wire_fixture("unavailable.json"));
-    assert!(body.get("identityToken").is_none());
-    conn.execute_batch("DROP TRIGGER fail_local_audit").unwrap();
+    assert_eq!(status, 200);
+    assert!(body == wire_fixture("success.json"));
+    assert_eq!(socket.records(), records);
+    let delivery = socket
+        .fixture
+        .state
+        .current()
+        .runtime
+        .audit_delivery_status();
+    assert_eq!(delivery["droppedPrivileged"], 1);
     socket.stop().await;
 }
 

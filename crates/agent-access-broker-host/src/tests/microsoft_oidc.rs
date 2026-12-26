@@ -1644,17 +1644,17 @@ async fn microsoft_oidc_browser_audit_failure_does_not_repeat_committed_enrollme
     )).unwrap();
     let pending = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &pending, "oidc-enrollment-audit-failure").await;
-    assert_callback_error(
-        &response,
-        "audit_unavailable",
-        "oidc-enrollment-audit-failure",
-    );
+    assert_signed_in(&response);
+    assert_eq!(fixture.provider.request_counts(), (1, 1, 1));
+    assert!(!super::read_audit_records(&fixture.audit_path).iter().any(
+        |record| record["agentRequestId"] == "oidc-enrollment-audit-failure"
+            && record["action"] == crate::handlers::management::audit_actions::OIDC_LOGIN_SUCCEEDED
+    ));
     let principals = fixture.store.list_principals().unwrap();
     assert_eq!(principals.len(), 1);
     let principal_id = &principals[0].principal_id;
     assert_eq!(fixture.store.group_members("baseline").unwrap().len(), 1);
-    // Administrative removal after creation is respected even though the
-    // first login never delivered a browser session cookie.
+    // The next login must respect administrative removal after creation.
     fixture
         .store
         .remove_group(principal_id, "baseline")

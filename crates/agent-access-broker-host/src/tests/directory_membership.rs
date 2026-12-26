@@ -89,7 +89,7 @@ async fn microsoft_directory_timer_resolves_enabled_disagreements_before_committ
         list(&f, &ids[1], vec![member(USER_OBJECT_ID, true)]);
         assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
         assert_eq!(evidence(&f, "person"), [ids[1].clone()]);
-        let before = std::fs::read(&f.audit_path).unwrap();
+        let before = crate::tests::read_existing_audit_text(&f.audit_path);
         list(&f, &ids[0], vec![member(USER_OBJECT_ID, true)]);
         list(&f, &ids[1], vec![member(USER_OBJECT_ID, false)]);
         if let Some(enabled) = decision {
@@ -114,7 +114,10 @@ async fn microsoft_directory_timer_resolves_enabled_disagreements_before_committ
         );
         assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 9);
         if decision.is_none() {
-            assert_eq!(std::fs::read(&f.audit_path).unwrap(), before);
+            assert_eq!(
+                crate::tests::read_existing_audit_text(&f.audit_path),
+                before
+            );
         }
     }
 }
@@ -238,7 +241,7 @@ async fn microsoft_directory_timer_honors_agreed_disable_without_using_a_dispute
             (before.display_name, before.email)
         );
         assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 9);
-        let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+        let audit = crate::tests::read_existing_audit_text(&f.audit_path);
         let block = audit
             .lines()
             .rev()
@@ -1750,7 +1753,7 @@ async fn microsoft_directory_refresh_now_records_token_failure_for_every_active_
             assert_eq!(new.directory_error, old.directory_error);
         }
     }
-    let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&f.audit_path);
     let refresh_record = audit
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -2333,8 +2336,7 @@ async fn microsoft_directory_verified_group_creation_and_reenable_refresh_immedi
     );
     assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
     let create_audits = || {
-        std::fs::read_to_string(&f.audit_path)
-            .unwrap()
+        crate::tests::read_existing_audit_text(&f.audit_path)
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|row| row["action"] == "admin.groups.create")
@@ -2493,8 +2495,7 @@ async fn post_during_initial_refresh(
             "{field} in {response}"
         );
     }
-    let decisions: Vec<_> = std::fs::read_to_string(&f.audit_path)
-        .unwrap()
+    let decisions: Vec<_> = crate::tests::read_existing_audit_text(&f.audit_path)
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .filter(|row| row["action"] == action)
@@ -2774,7 +2775,7 @@ async fn microsoft_directory_audit_caps_preserve_totals_and_every_http_outcome()
     let (status, body) = refresh(&f, &admin).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["result"].as_array().unwrap().len(), 11);
-    let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&f.audit_path);
     let rows: Vec<Value> = audit
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -2881,8 +2882,7 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
     let start = f.store.list_principals().unwrap().len();
     let audit = |body: &Value| {
         let broker_id = body["brokerRequestId"].as_str().unwrap();
-        std::fs::read_to_string(&f.audit_path)
-            .unwrap()
+        crate::tests::read_existing_audit_text(&f.audit_path)
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|record| record["brokerRequestId"] == broker_id)
@@ -3147,8 +3147,7 @@ async fn microsoft_directory_busy_sign_in_add_and_link_audit_the_validated_perso
         held.push((gate, task));
     }
     let audit_records = || {
-        std::fs::read_to_string(&f.audit_path)
-            .unwrap()
+        crate::tests::read_existing_audit_text(&f.audit_path)
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>()

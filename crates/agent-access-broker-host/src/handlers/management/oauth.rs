@@ -468,11 +468,7 @@ pub(crate) async fn admin_disconnect(
     if !manager.config().registrations.contains_key(&registration) {
         return targeted_error(&context, operation, OAuthError::Configuration, target).await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return private_response(*response);
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     // The core transaction leaves a pending initial consent unchanged when no
     // connection exists. A concurrent disable has already ended local access.
     // Use the owner's state inside the disconnect transaction: an earlier
@@ -569,9 +565,7 @@ pub(crate) async fn connect(
     if let Some(service) = &body.imported_service {
         target["importedService"] = json!(service);
     }
-    if let Err(r) = management_write_audit_preflight(&context, operation, Some(target)).await {
-        return *r;
-    }
+    management_write_audit_preflight(&context, operation, Some(target)).await;
     match manager
         .connect(
             &context.identity.principal,
@@ -614,15 +608,12 @@ pub(crate) async fn disconnect(
         Ok(connection) => connection.connection_id.is_some(),
         Err(failure) => return error(&context, operation, failure).await,
     };
-    if let Err(r) = management_write_audit_preflight(
+    management_write_audit_preflight(
         &context,
         operation,
         Some(json!({"registration": registration})),
     )
-    .await
-    {
-        return *r;
-    }
+    .await;
     // Disconnect fences the connection locally first and keeps its family
     // for remote revocation, then makes one revocation pass; the answer
     // reports every revocation of the owner's families for the registration.
@@ -725,15 +716,12 @@ pub(crate) async fn callback(
         Ok(path) => path,
         Err(oauth_error) => return error(&context, operation, oauth_error).await,
     };
-    if let Err(r) = management_write_audit_preflight(
+    management_write_audit_preflight(
         &context,
         operation,
         Some(json!({"registration":registration})),
     )
-    .await
-    {
-        return *r;
-    }
+    .await;
     // Code exchange and discovery carry this callback's request IDs upstream.
     let correlation = CorrelationContext::new(
         context.request_id.clone(),

@@ -441,6 +441,7 @@ async fn imported_downloads_cross_real_cli_http_and_stdio_boundaries() {
         assert!(!request.contains("outputPath"));
         assert!(!request.contains("metadataOutput"));
     }
+    fixture.broker.flush_audit_for_tests().await;
     let audit = std::fs::read_to_string(fixture.directory.join("audit.jsonl")).unwrap();
     no_payload(&audit);
     assert!(!audit.contains(WARNING));

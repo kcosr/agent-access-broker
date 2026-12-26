@@ -200,11 +200,7 @@ pub(crate) async fn admin_set(
         )
         .await;
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
         let change = store
@@ -253,11 +249,7 @@ pub(crate) async fn admin_confirm(
         )
         .await;
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
         let change = store
@@ -275,11 +267,11 @@ pub(crate) async fn admin_confirm(
 /// is first configured, and accounts whose domain a reload added.
 ///
 /// It runs in its own owner, which holds a shutdown-drain lease from before
-/// it is spawned until its last batch is audited. Each batch is one store
+/// it is spawned through its last audit submission. Each batch is one store
 /// transaction under the reload fence and examines a bounded number of
 /// accounts, named or not; the fence and the store are free between
 /// batches. Shutdown stops the fill before its next batch, after the current
-/// batch's audit. A later reload stops the fill, and that reload's own fill
+/// batch's submission. A later reload stops the fill, and that reload's own fill
 /// starts over. A snapshot published meanwhile for the same configuration
 /// generation, as a change to an imported service publishes, starts no fill
 /// of its own: this one goes on under it. A failure is logged and audited
@@ -376,30 +368,28 @@ async fn fill_missing(
                     reasonCode = error.reason_code().as_str(),
                     "filling in missing usernames failed; it runs again at the next reload or startup"
                 );
-                append_fill_record(
+                submit_fill_record(
                     &snapshot,
                     &broker_request_id,
                     trigger,
                     Decision::Error,
                     Some(error.reason_code()),
                     json!({"trigger": trigger, "reason": "fill_failed"}),
-                )
-                .await;
+                );
                 return;
             }
         };
         examined += batch.examined;
         assigned += batch.assigned.len();
         if !batch.assigned.is_empty() {
-            append_fill_record(
+            submit_fill_record(
                 &snapshot,
                 &broker_request_id,
                 trigger,
                 Decision::Allow,
                 None,
                 fill_details(trigger, &batch),
-            )
-            .await;
+            );
         }
         match batch.next {
             Some(next) => after = Some(next),
@@ -431,9 +421,8 @@ fn fill_details(trigger: &str, batch: &AccountUsernameFillBatch) -> Value {
     })
 }
 
-/// The names are committed (or the failure is final for this attempt), so a
-/// failed append is logged.
-async fn append_fill_record(
+/// Submit the final outcome of this batch after the store call returns.
+fn submit_fill_record(
     snapshot: &RuntimeSnapshot,
     broker_request_id: &str,
     trigger: &str,
@@ -475,13 +464,5 @@ async fn append_fill_record(
         audit_inputs: Vec::new(),
         provider_audit: Some(json!({ "accountUsernames": details })),
     };
-    if let Err(error) = snapshot.runtime.append_audit_record(&record).await {
-        tracing::error!(
-            event = "account_username_fill_audit_append_failed",
-            brokerRequestId = broker_request_id,
-            reasonCode = ReasonCode::AuditUnavailable.as_str(),
-            error = %error,
-            "usernames were filled in but the audit record is unavailable"
-        );
-    }
+    snapshot.runtime.submit_privileged_audit_record(&record);
 }

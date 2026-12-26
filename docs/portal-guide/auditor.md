@@ -17,7 +17,7 @@ read-only invocation grants do not make an account an auditor.
 1. Open the broker's `/ui` address.
 2. Enter the auditor's **Principal** and **Password**, or use the configured
    Microsoft sign-in method. Change a temporary password if prompted.
-3. Open **Admin > Audit**. The scope sentence reads **Every broker audit record.**
+3. Open **Admin > Audit**. The scope sentence reads **Stored records for all services and principals.**
 
 ![The portal sign-in page.](../images/portal/guide-annotated/login-light.png)
 
@@ -81,12 +81,19 @@ loads current results; **Load more** continues through older matching records.
 
 *Synthetic audit fixture illustrating several records for one request.*
 
-Expected result: the timeline connects records for the same broker request. A
-single request can produce several audit records; a list row is one record, not
-necessarily the whole request. Use the operator's
+To review known gaps, filter **Service** to `broker` and **Action** to
+`audit.gap`. Open **Raw** for counts of dropped and uncertain writes. A crash
+can erase the evidence of a gap, so the absence of summaries cannot establish
+that the history is complete.
+
+The timeline shows the visible records for one broker request. **first**
+marks the earliest visible record. A request can finish before its records
+are searchable. Use **Refresh timeline** to check for delayed phases, or
+refresh the list to restart a search. Either an attempt or a completion
+can be missing. An attempt alone leaves the outcome unknown, including
+whether an administrator received a plaintext secret. Use the operator's
 [service-log correlation procedure](../operator-guide.md#service-logs-and-correlation)
-to join these IDs to logs. Missing phases do not establish that an upstream
-operation never happened; preserve the available evidence for investigation.
+to join the request IDs to logs.
 
 ### Follow resource and resource-group changes
 
@@ -94,9 +101,8 @@ Resource and group changes show readable summaries using names recorded when
 the change committed. An unnamed resource uses its recorded selector as its
 label; the snapshot's name field shows **Not set**. Open a success record to
 inspect its before/after state and the included members or exclusions added
-and removed. A preflight is labeled
-as an attempt: **Allowed** means admission passed, not that the resource was
-created or the group changed. Use **Timeline** to check for completion; the list
+and removed. The portal labels a preflight as an attempt. **Allowed**
+means admission passed. Use **Timeline** to check for completion. The list
 keeps one row per stored record.
 
 Summaries of combined edits identify the rename and accompanying coverage,
@@ -114,11 +120,10 @@ object. A missing destination shows **Resource unavailable** or **Resource group
 unavailable**; it may have been deleted. Service policy managers and personal
 Activity viewers receive no links to catalog pages they cannot read.
 
-Failure to find a completion does not establish that a change failed. The
-managed and audit stores commit separately; an audit failure or process crash
-can leave only the preflight. Preserve the request IDs and follow
-[audit operations](../operator-guide.md#audit-operations) before repeating a
-mutation.
+**Completion unavailable** means the outcome is unknown. The operation
+may still be running, or the record may be delayed or lost. Preserve the
+request IDs and follow [audit operations](../operator-guide.md#audit-operations)
+before repeating a mutation.
 
 ## Investigate a denied request
 

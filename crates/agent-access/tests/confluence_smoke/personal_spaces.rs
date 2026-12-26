@@ -452,6 +452,7 @@ async fn cli_personal_space_exact_grant_uses_per_user_credentials_and_contains_w
                 "alice-upstream-token"
             )));
     }
+    broker.flush_audit_for_tests().await;
     let audit = std::fs::read_to_string(broker.directory().join("audit.jsonl")).unwrap();
     assert!(audit.contains("\"credentialMode\":\"per_user\""));
     assert!(!audit.contains("alice-upstream-token"));

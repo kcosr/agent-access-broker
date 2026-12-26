@@ -64,7 +64,7 @@ impl Fixture {
     }
 
     async fn append(&self, record: AuditRecord) {
-        self.sink.append_required(record).await.unwrap();
+        self.sink.append_for_test(record).await.unwrap();
     }
 
     /// A pool on this database with explicit limits.
@@ -1001,7 +1001,7 @@ async fn queries_work_while_audit_writes_fail() {
         record.provider_audit =
             Some(json!({ "payload": "p".repeat(((free + 4) * page_size) as usize) }));
     });
-    assert!(fixture.sink.append_required(large).await.is_err());
+    assert!(fixture.sink.append_for_test(large).await.is_err());
 
     assert_eq!(fixture.global("").await, names(&["before"]));
     assert_eq!(
@@ -1259,4 +1259,26 @@ async fn audit_query_scale() {
     println!("worst filtered first page {worst_filtered:?}; worst search {worst_search:?}");
     assert!(worst_filtered < Duration::from_millis(250));
     assert!(worst_search < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn only_global_readers_can_see_delivery_gaps() {
+    let fixture = Fixture::new("audit-gaps.audit.sqlite");
+    fixture
+        .append(record("gap", 1, "broker", "broker", "audit.gap"))
+        .await;
+    fixture
+        .append(record("regular", 2, "broker", "fake", "audit.gap"))
+        .await;
+    assert_eq!(fixture.global("").await, names(&["regular", "gap"]));
+    assert_eq!(
+        fixture
+            .ids(AuditVisibility::Principal("broker".into()), "")
+            .await,
+        names(&["regular"])
+    );
+    assert_eq!(
+        fixture.ids(services(&["fake"]), "").await,
+        names(&["regular"])
+    );
 }

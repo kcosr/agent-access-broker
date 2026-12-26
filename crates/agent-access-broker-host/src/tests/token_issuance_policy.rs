@@ -419,6 +419,131 @@ fn issue_body(read_only: bool) -> Value {
 }
 
 #[tokio::test]
+async fn personal_resume_submits_success_after_the_http_waiter_disconnects() {
+    let fixture = Fixture::new().await;
+    fixture.grant("fake", &["echo"], "project-test").await;
+    fixture.policy("read_only").await;
+    let token = fixture.issue(true).await;
+    let id = token["record"]["tokenId"].as_str().unwrap();
+    fixture
+        .ok(
+            &fixture.alice,
+            Method::POST,
+            &format!("/v1/tokens/{id}/pause"),
+            None,
+        )
+        .await;
+
+    let state = fixture.broker.state();
+    let waiting = Arc::new(crate::state::McpAdmissionBarrier {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    *state.before_token_store_lock.lock().unwrap() = Some(waiting.clone());
+    let path = format!("/v1/tokens/{id}/resume");
+    {
+        let request = fixture.request(&fixture.alice, Method::POST, &path, None);
+        tokio::select! {
+            () = waiting.reached.notified() => {}
+            result = request => panic!("resume did not reach its store task: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("resume never reached the barrier"),
+        }
+    }
+    // The HTTP future has been dropped before the store could commit.
+    assert_eq!(state.application_owners.count(), 1);
+    waiting.release.add_permits(1);
+    assert_eq!(
+        state
+            .application_owners
+            .drain(Duration::from_secs(10))
+            .await,
+        0
+    );
+    let records = read_audit_records(&fixture._directory.path().join("audit.jsonl"));
+    let phases: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record["action"] == "tokens.resume"
+                && record["providerAudit"]["management"]["target"]["tokenId"] == id
+        })
+        .map(|record| {
+            record["providerAudit"]["management"]["phase"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(phases, ["preflight", "success"]);
+}
+
+#[tokio::test]
+async fn personal_audit_capacity_is_protected_until_the_store_checks_authority() {
+    let fixture = Fixture::new().await;
+    fixture.grant("fake", &["echo"], "project-test").await;
+    fixture.policy("disabled").await;
+    let runtime = fixture.broker.runtime();
+    runtime.flush_audit_for_tests().await;
+    let path = fixture._directory.path().join("audit.jsonl");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let (status, denied) = fixture
+        .request(
+            &fixture.alice,
+            Method::POST,
+            "/v1/tokens",
+            Some(issue_body(true)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["reasonCode"], "token_issuance_denied");
+    let (status, hidden) = fixture
+        .request(
+            &fixture.alice,
+            Method::DELETE,
+            &format!("/v1/credentials/retained/{}", uuid::Uuid::new_v4()),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
+    runtime.flush_audit_for_tests().await;
+    let denied = runtime.audit_delivery_status();
+    assert_eq!(denied["dropped"], 4, "{denied}");
+    assert_eq!(denied["droppedPrivileged"], 0, "{denied}");
+    assert_eq!(denied["droppedRefusals"], 2, "{denied}");
+
+    fixture.policy("read_only").await;
+    runtime.flush_audit_for_tests().await;
+    let before = runtime.audit_delivery_status()["droppedPrivileged"]
+        .as_u64()
+        .unwrap();
+    let issued = fixture.issue(true).await;
+    assert!(issued["token"].is_string());
+    runtime.flush_audit_for_tests().await;
+    let after = runtime.audit_delivery_status();
+    assert_eq!(after["droppedPrivileged"], before + 1, "{after}");
+
+    let id = issued["record"]["tokenId"].as_str().unwrap();
+    let token = format!("/v1/tokens/{id}");
+    for (i, (method, path)) in [
+        (Method::POST, format!("{token}/pause")),
+        (Method::POST, format!("{token}/resume")),
+        (Method::DELETE, token),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.ok(&fixture.alice, method, &path, None).await;
+        runtime.flush_audit_for_tests().await;
+        let status = runtime.audit_delivery_status();
+        assert_eq!(
+            status["droppedPrivileged"],
+            before + 2 + i as u64,
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn mixed_context_groups_keep_authority_paired_and_admin_routes_bypass_personal_limits() {
     let fixture = Fixture::configured(&["external", "internal", "unused", "default"], false).await;
     fixture

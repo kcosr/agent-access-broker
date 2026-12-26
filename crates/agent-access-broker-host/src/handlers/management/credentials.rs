@@ -510,11 +510,7 @@ pub(super) async fn put_connection_credential(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let write = CredentialWriteRequest {
         owner_principal_id: request.principal.clone(),
         service: request.connection.clone(),
@@ -743,11 +739,7 @@ pub(super) async fn verify_connection_credential(
         )
         .await;
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal = request.principal.clone();
     let connection = request.connection.clone();
     let profiles = admitted.profile_names();
@@ -846,6 +838,7 @@ pub(super) async fn verify_connection_credential(
     let verification = match outcome {
         Ok(verification) => verification,
         Err(error) => {
+            let mut failure_recorded = false;
             if verification_error_records_failure(&error) {
                 let failure_target = candidate.target.clone();
                 let provider_reason_code = error.reason_code().as_str();
@@ -859,7 +852,8 @@ pub(super) async fn verify_connection_credential(
                 })
                 .await
                 {
-                    Ok(_) | Err(ManagedStoreError::VersionConflict) => {}
+                    Ok(_) => failure_recorded = true,
+                    Err(ManagedStoreError::VersionConflict) => {}
                     Err(store_error) => {
                         tracing::warn!(
                             event = "credential_verification_failure_persist_failed",
@@ -875,25 +869,25 @@ pub(super) async fn verify_connection_credential(
                     }
                 }
             }
-            // A command's failed run keeps its process facts in audit.
-            return if command {
-                management_verification_error_response(&context, operation, target, error).await
-            } else {
-                management_provider_error_response(&context, operation, target, error).await
-            };
+            return management_verification_error_response(
+                &context,
+                operation,
+                target,
+                error,
+                command,
+                failure_recorded,
+            )
+            .await;
         }
     };
     let verification_status = if let Some(verification) = &verification {
-        if let Err(response) = management_write_audit_upstream_verification(
+        management_write_audit_upstream_verification(
             &context,
             operation,
             target.clone(),
             VerificationAudit::verified(verification, command),
         )
-        .await
-        {
-            return *response;
-        }
+        .await;
         "upstream_verified"
     } else {
         "local_verified"
@@ -930,11 +924,7 @@ pub(super) async fn delete_connection_credential(
         Ok(admitted) => admitted,
         Err(response) => return *response,
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal = request.principal.clone();
     let connection = request.connection.clone();
     let profiles = admitted.profile_names();

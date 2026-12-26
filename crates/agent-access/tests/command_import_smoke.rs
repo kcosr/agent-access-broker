@@ -386,22 +386,15 @@ async fn offered(base: &str, token: &str, action: &str, value: &str) -> bool {
     })
 }
 
-/// The audit records of one Broker request, waiting briefly for the audit
-/// writer to append them.
+/// Read the audit records after the broker has drained submitted events.
 fn audited(directory: &Path, broker_request_id: &str) -> Vec<Value> {
-    for _ in 0..100 {
-        let records = std::fs::read_to_string(directory.join("audit.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|record| record["brokerRequestId"] == broker_request_id)
-            .collect::<Vec<_>>();
-        if !records.is_empty() {
-            return records;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Vec::new()
+    agent_access_core::test_support::read_audit_records(
+        agent_access_core::AuditStoreType::Jsonl,
+        &directory.join("audit.jsonl"),
+    )
+    .into_iter()
+    .filter(|record| record["brokerRequestId"] == broker_request_id)
+    .collect()
 }
 
 /// Whether a request's audit shows that the command process started.
@@ -1336,6 +1329,7 @@ async fn reference_command_imports_invokes_in_both_modes_verifies_and_lists_over
             "ticketing_project_list"
         ]
     );
+    broker.flush_audit_for_tests().await;
     let audit = std::fs::read_to_string(files.join("audit.jsonl")).unwrap();
     assert_no_secret(&audit, "the audit log");
     stop(broker).await;

@@ -755,9 +755,15 @@ Queries the calling principal's own audit records: every record whose
 takes the same callers as `tokens` (`user_manage` tokens of active managed
 principals); agent-invoke and admin-class tokens get
 `broker_token_class_denied`. All `audit` subcommands reject `--token-value`.
-The routes need `audit.type = "sqlite"`; otherwise they return 404
-`audit_query_unavailable` (exit `3`). See "Audit queries" in
-[http-api.md](http-api.md) for filter semantics, visibility, and limits.
+The routes need `audit.type = "sqlite"`. Otherwise they return 404
+`audit_query_unavailable` (exit `3`). See [audit queries](http-api.md#audit-queries)
+for filter semantics, visibility and limits.
+
+Records can arrive after the operation returns or be missing entirely.
+Repeat a list from the first page or inspect the request again to check
+for delayed phases. A missing event or an attempt alone leaves the outcome
+unknown. Administrators can check `admin config status` for
+[delivery health and losses](operator-guide.md#writer-health-and-recovery).
 
 - `audit events list [--from <RFC3339> | --since <DURATION>] [--to <RFC3339>] [--service <NAME>] [--scope-service <NAME>] [--action <NAME|PREFIX.*>] [--decision allow|deny|error] [--reason-code <CODE>] [--phase <PHASE>] [--token-id <ID>] [--grant-id <ID>] [--node <ID>] [--request-id <ID>] [--query <TEXT>] [--limit <N>] [--cursor <CURSOR>]`
   — `GET /v1/audit/events`. Prints one page of records, newest first, in the
@@ -960,7 +966,9 @@ commands described below. All `admin` subcommands reject `--token-value`.
 
 - `admin store status` — `GET /v1/admin/store/status`.
 - `admin config status | reload` — `GET /v1/admin/config/status` or
-  `POST /v1/admin/config/reload`.
+  `POST /v1/admin/config/reload`. When auditing is configured, inspect
+  [`result.audit.delivery`](http-api.md#admin-config-reload-and-status) for
+  writer health, pending work, retries, known losses and uncertain writes.
 - `admin principals list | inspect <principal> | create [<principal>] [--kind <KIND>] [--display-name ...] [--email ...] [--microsoft-enrollment-email ... | --microsoft-user-object-id <UUID>] [--external-subject ...] [--role ...] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] | update <principal> [--display-name ... | --clear-display-name] [--email ... | --clear-email] | enable <principal> | disable <principal> | access set <principal> [--role user|auditor|service_policy_manager|admin] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...] [--access-key-type-deny <ACCESS_KEY_TYPE> ...]] | groups add <principal> <group> | groups delete <principal> <group> | login-methods list <principal> | login-methods oidc link <principal> --user-object-id <UUID> | login-methods oidc unlink <principal>`.
 - With Microsoft directory integration on, `agent-access admin principals create
   --microsoft-user-object-id <UUID>` verifies the Microsoft user and returns

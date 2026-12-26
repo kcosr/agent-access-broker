@@ -398,15 +398,12 @@ pub(crate) async fn refresh(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    if let Err(response) = super::common::management_write_audit_preflight(
+    super::common::management_write_audit_preflight(
         &context,
         operation,
         Some(pass.audit_target(&group)),
     )
-    .await
-    {
-        return *response;
-    }
+    .await;
     match crate::directory_refresh::apply_mappings(
         &state.reloadable,
         &context.snapshot,

@@ -125,10 +125,10 @@ entry, whole-space key editing and conditional overlap behavior.
 
 ### Catalog change history
 
-Resource and resource-group create, edit, and delete operations require a
-successful audit preflight before changing the managed store. A preflight is
-evidence of an attempt. A separate success record describes the committed
-change using safe names, before/after state, and included/excluded member changes
+Resource and resource-group create, edit and delete operations submit an
+audit preflight before changing the managed store. A preflight documents an
+attempt. A separate success record describes the committed change using
+safe names, before/after state and included/excluded member changes
 captured in the transaction. No-op edits do not invent membership changes.
 
 The portal shows those recorded names and changes in Audit and Activity. If a
@@ -137,8 +137,8 @@ portal derives its label from the recorded selector. Names remain as recorded
 after subsequent renames or deletion. Links available to
 administrators and auditors open the current object at that ID; a deleted ID
 can be reused, so the link does not establish historical object identity.
-Older records cannot supply details never recorded. A missing completion does
-not prove failure: see [audit operations](operator-guide.md#audit-operations)
+Older records cannot supply details never recorded. Delivery is deferred
+and either phase can be missing. Check [audit operations](operator-guide.md#audit-operations)
 for investigation and [management audit](http-api.md#resource-and-resource-group-change-records)
 for the record contract and separate-store durability limits.
 

@@ -75,14 +75,15 @@ async fn execute(
         return *response;
     }
     let target = Some(json!({"principal":principal}));
-    // Changes and reveal are audited before they run (reveal before plaintext
-    // is decrypted), using only the principal target. The metadata inspect is
-    // an unaudited read: only its failures are recorded.
+    // Only reveal needs confirmation before decryption. Inspection has no
+    // successful-read audit and other changes submit their preflights.
     let preflight = !is_unaudited_read(operation);
-    if preflight
-        && let Err(r) = management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *r;
+    if action == "reveal" {
+        if let Err(response) = confirm_reveal_preflight(&context, operation, target.clone()).await {
+            return *response;
+        }
+    } else if preflight {
+        management_write_audit_preflight(&context, operation, target.clone()).await;
     }
     let key_ring = context.snapshot.runtime.credential_key_ring().cloned();
     if matches!(action, "set" | "generate" | "remove") {
@@ -226,11 +227,7 @@ pub(crate) async fn patch(
         )
         .await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     committed_identity_mutation(state, context, operation, target, move |store| {
         let update = IdentityTokenSettingsUpdate {
             enabled: body.enabled,

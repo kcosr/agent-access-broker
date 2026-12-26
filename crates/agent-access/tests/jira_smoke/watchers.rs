@@ -504,7 +504,14 @@ async fn watcher_read_only_token_and_terminal_audit_failure() {
     stop(broker).await;
 
     let broker = gateway::start(&server, &[ADD], None).await;
-    let audit = broker.directory().join("audit.jsonl");
+    let audit = broker.audit().unwrap().path().to_path_buf();
+    // The first ordinary audit can be deferred until after the provider
+    // responds. Ensure the test has an actual file to move at that point.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&audit)
+        .unwrap();
     let saved = broker.directory().join("saved-audit.jsonl");
     let (path_to_break, backup) = (audit.clone(), saved.clone());
     Mock::given(method("POST"))
@@ -518,23 +525,34 @@ async fn watcher_read_only_token_and_terminal_audit_failure() {
         .expect(1)
         .mount(&server)
         .await;
-    let (status, lost) = http(
+    let (status, delivered) = http(
         &broker,
         "agent-token",
         ADD,
         json!({"issue":"PROJ-1","accountIds":[ACCOUNT]}),
     )
     .await;
+    broker.flush_audit_for_tests().await;
     std::fs::remove_dir(&audit).unwrap();
     std::fs::rename(&saved, &audit).unwrap();
-    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{lost}");
-    assert_eq!(lost["reasonCode"], "audit_unavailable");
+    assert_eq!(broker.audit_delivery_status()["dropped"], 1);
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(delivered["result"]["status"], "complete");
     assert_eq!(
-        lost["result"],
-        json!({"executionState":"completed","retrySafe":false}),
-        "{lost}"
+        delivered["result"]["items"],
+        json!([{"accountId":ACCOUNT,"status":"accepted"}])
     );
-    assert!(!lost.to_string().contains(ACCOUNT));
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count(),
+        1
+    );
+    assert!(!broker.audit().unwrap().text().contains(ACCOUNT));
     stop(broker).await;
 }
 

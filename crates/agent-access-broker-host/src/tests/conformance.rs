@@ -1807,6 +1807,24 @@ async fn conformance_private_attributes_reach_only_the_authorized_invocation() {
     assert_eq!(fixture.ping("alerts").await["result"]["receipt"], "r-2");
     fixture.server.verify().await;
 
+    // Include both credentials' invocations and the denied call in the
+    // persisted bytes inspected below, even with deferred audit delivery.
+    let probes = require_audit_request(
+        &fixture.dir.path().join("audit.jsonl"),
+        "managed-conformance",
+        "conformance",
+        "endpoint.ping",
+    );
+    assert_eq!(probes.len(), 3);
+    let count = |decision: &str| {
+        probes
+            .iter()
+            .filter(|event| event["decision"] == decision)
+            .count()
+    };
+    assert_eq!(count("allow"), 2);
+    assert_eq!(count("deny"), 1);
+
     // Keys are encrypted at rest and never audited.
     let persisted = fixture.persisted();
     assert!(!persisted.is_empty());

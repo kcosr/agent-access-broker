@@ -288,11 +288,18 @@ async fn service_write_grants_fail_startup_and_read_only_tokens_cannot_write() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn accepted_add_with_lost_terminal_audit_is_not_retried_or_disclosed() {
+async fn accepted_add_with_lost_terminal_audit_returns_the_acknowledgment_once() {
     let server = MockServer::start().await;
     mount(&server).await;
     let broker = gateway::start(&server, &[LIST], Some(WRITES)).await;
-    let audit = broker.directory().join("audit.jsonl");
+    let audit = broker.audit().unwrap().path().to_path_buf();
+    // The first ordinary audit can be deferred until after the provider
+    // responds. Ensure the test has an actual file to move at that point.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&audit)
+        .unwrap();
     let saved = broker.directory().join("saved-audit.jsonl");
     let (original, backup) = (audit.clone(), saved.clone());
     Mock::given(method("POST"))
@@ -306,16 +313,15 @@ async fn accepted_add_with_lost_terminal_audit_is_not_retried_or_disclosed() {
         .mount(&server)
         .await;
     let response = invoke(&broker, "agent-token", ADD, add_inputs()).await;
+    broker.flush_audit_for_tests().await;
     std::fs::remove_dir(&audit).unwrap();
     std::fs::rename(&saved, &audit).unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    let lost = response.json::<Value>().await.unwrap();
-    assert_eq!(lost["reasonCode"], "audit_unavailable");
-    assert_eq!(
-        lost["result"],
-        json!({"executionState":"completed","retrySafe":false})
-    );
-    assert!(!lost.to_string().contains(NOTE));
+    assert_eq!(broker.audit_delivery_status()["dropped"], 1);
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let delivered = response.json::<Value>().await.unwrap();
+    assert_eq!(delivered["result"], acknowledgment(ADD, "leave"));
+    assert!(!delivered.to_string().contains(NOTE));
+    assert!(!broker.audit().unwrap().text().contains(NOTE));
     assert_requests(
         &server.received_requests().await.unwrap(),
         &[LOOKUP, LOOKUP, CONFIRM, "POST /issue/10001/worklog"],

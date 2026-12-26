@@ -1,6 +1,6 @@
-//! Owned invocation phases. Preparation never finalizes; finalization is
-//! deliberately outside cancellation/deadline selection so an audit cannot be
-//! abandoned or repeated after its write has been queued.
+//! Owned invocation phases. Preparation never finalizes. Once a provider
+//! outcome is known, preserve it and submit one audit event outside the
+//! cancellation and deadline checks.
 use super::*;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
@@ -144,25 +144,6 @@ impl BrokerRuntime {
                 .unwrap_or_default(),
             started: Instant::now(),
         };
-        // Reserve terminal capacity before provider preparation/dispatch. A health
-        // probe enforces the same fail-closed durable audit boundary as existing work.
-        let admission = async {
-            self.audit.check_writable().await?;
-            self.audit.reserve_terminal().await
-        };
-        let permit = tokio::select! {
-            biased;
-            message = control.interrupted(true) => {
-                return self.finalize(fallback, Err(interrupted_error(message, false))).await;
-            }
-            result = admission => match result {
-                Ok(permit) => permit,
-                Err(error) => return trusted_callers::PreDispatchFailure::Admission.apply(audit_unavailable_response(
-                    fallback.agent_request_id, fallback.broker_request_id, fallback.service,
-                    fallback.action, fallback.resource_scopes, error,
-                )),
-            }
-        };
         let preparation = AssertUnwindSafe(self.prepare_invoke(context, request)).catch_unwind();
         let prepared = tokio::select! {
             biased;
@@ -172,38 +153,14 @@ impl BrokerRuntime {
                 Err(_) => Err(Box::new(PreparationFailure::new(fallback, Err(interrupted_error((ReasonCode::OperationFailed, "operation failed during preparation"), false))))),
             }
         };
-        // Reserve the stream's started record after preparation, before the
-        // provider can make changes. Its dedicated pool leaves ordinary audit
-        // capacity available throughout command waits and execution.
-        let mut started_permit = None;
-        let prepared = match prepared {
-            Ok(prepared) if require_stream => {
-                let reservation = tokio::select! {
-                    biased;
-                    message = control.interrupted(true) => Err(interrupted_error(message, false)),
-                    result = self.audit.reserve_stream_start() => result.map_err(|_| {
-                        ProviderError::error(ReasonCode::AuditUnavailable, "audit sink unavailable")
-                            .with_audit(json!({"executionState":"not_dispatched", "retrySafe":false}))
-                    }),
-                };
-                match reservation {
-                    Ok(permit) => {
-                        started_permit = Some(permit);
-                        Ok(prepared)
-                    }
-                    Err(error) => Err(Box::new(PreparationFailure::new(
-                        prepared.finalize_context,
-                        Err(error),
-                    ))),
-                }
-            }
-            prepared => prepared,
-        };
         let (finalize_context, result) = match prepared {
             Err(failure) => (failure.context, failure.result),
             Ok(mut prepared) => {
                 let finalize_context = prepared.finalize_context.clone();
-                if !control.dispatch() {
+                // Preserve the last interruption check before a raw write.
+                if require_stream && let Some(message) = control.interrupted(true).now_or_never() {
+                    (finalize_context, Err(interrupted_error(message, false)))
+                } else if !control.dispatch() {
                     (
                         finalize_context,
                         Err(interrupted_error(
@@ -263,51 +220,11 @@ impl BrokerRuntime {
                 }
             }
         };
-        // No cancellation select around finalization: the reserved required
-        // append is acknowledged before success and cannot race another outcome.
-        let applied_unverified = result.as_ref().err().is_some_and(|error| {
-            error.reason_code() == ReasonCode::MutationVerificationFailed
-                && error
-                    .result
-                    .as_ref()
-                    .and_then(|value| value.get("mutationStatus"))
-                    .and_then(Value::as_str)
-                    == Some("applied_unverified")
-        });
-        let mut response = self
-            .finalize_with_append_mode(
-                finalize_context,
-                result,
-                AuditAppendMode::Owned {
-                    terminal: permit,
-                    started: started_permit,
-                },
-            )
-            .await;
-        if response.envelope.reason_code == Some(ReasonCode::AuditUnavailable.into()) {
-            // A failure to acknowledge audit is not proof that the provider did
-            // nothing. Preserve safe completion evidence without copying results.
-            let mut evidence = json!({
-                "executionState": if control.completed() { "completed" }
-                    else if control.dispatched() { "unknown" } else { "not_dispatched" },
-                "retrySafe": false,
-            });
-            if applied_unverified {
-                evidence["mutationStatus"] = json!("applied_unverified");
-            }
-            response.envelope.result = Some(evidence);
+        if control.dispatched() {
+            self.finalize(finalize_context, result)
+        } else {
+            self.finalize_pre_dispatch(finalize_context, result)
         }
-        if !control.dispatched()
-            && let Some(stage) = response
-                .envelope
-                .reason_code
-                .as_ref()
-                .and_then(ReasonCodeId::standard)
-                .and_then(trusted_callers::PreDispatchFailure::for_reason)
-        {
-            response = stage.apply(response);
-        }
-        response
     }
 }
 
@@ -336,7 +253,6 @@ mod tests {
         calls: AtomicUsize,
         panic_invoke: bool,
         raw_write: bool,
-        preparation_audit: Mutex<Option<AuditSink>>,
         finalization: Option<FinalizationMode>,
         cleanup_started: Semaphore,
         cleanup_polls: AtomicUsize,
@@ -352,7 +268,6 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 panic_invoke,
                 raw_write: false,
-                preparation_audit: Mutex::new(None),
                 finalization: None,
                 cleanup_started: Semaphore::new(0),
                 cleanup_polls: AtomicUsize::new(0),
@@ -394,10 +309,6 @@ mod tests {
         ) -> Result<ScopeResolution, ProviderError> {
             self.lookup_started.add_permits(1);
             self.lookup_continue.acquire().await.unwrap().forget();
-            let preparation_audit = self.preparation_audit.lock().unwrap().clone();
-            if let Some(audit) = preparation_audit {
-                audit.check_writable().await.unwrap();
-            }
             agent_access_fake::FakeProvider
                 .echo_scopes(request.action(), request.inputs())
                 .map(ScopeResolution::resources)
@@ -471,6 +382,9 @@ mod tests {
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let mut config = super::super::tests::base_fake_config();
+        if provider.raw_write {
+            config.policy.grants[0].subjects = vec!["group:agents".into()];
+        }
         config.audit = Some(crate::AuditConfig::new(
             crate::AuditStoreType::Jsonl,
             dir.path().join("audit.jsonl").display().to_string(),
@@ -509,7 +423,8 @@ mod tests {
     fn audit_inputs() -> Value {
         json!([{"input": "project", "label": "Project", "value": "TEST"}])
     }
-    fn audit(dir: &TempDir) -> Value {
+    async fn audit(runtime: &BrokerRuntime, dir: &TempDir) -> Value {
+        runtime.flush_audit_for_tests().await;
         let mut records = crate::test_support::read_audit_records(
             crate::AuditStoreType::Jsonl,
             &dir.path().join("audit.jsonl"),
@@ -538,12 +453,13 @@ mod tests {
                 .await;
             assert_eq!(response.status, if action == "echo" { 200 } else { 403 });
             // An unserved action has no descriptor declaring inputs.
+            let record = audit(&runtime, &dir).await;
             assert_eq!(
-                audit(&dir).get("auditInputs"),
+                record.get("auditInputs"),
                 (action == "echo").then(audit_inputs).as_ref()
             );
             assert_eq!(
-                audit(&dir)["providerAudit"]["admission"],
+                record["providerAudit"]["admission"],
                 json!({
                     "waited":true, "waitedMilliseconds":19, "outcome":"admitted"
                 })
@@ -590,7 +506,7 @@ mod tests {
                 }
             );
             assert_eq!(
-                audit(&dir)["providerAudit"]["admission"],
+                audit(&runtime, &dir).await["providerAudit"]["admission"],
                 json!({
                     "waited":true, "waitedMilliseconds":23, "outcome":outcome
                 })
@@ -604,6 +520,7 @@ mod tests {
         let (runtime, dir) = fixture(provider.clone());
         let control = InvocationControl::default();
         let operation = {
+            let runtime = runtime.clone();
             let control = control.clone();
             tokio::spawn(async move {
                 runtime
@@ -623,9 +540,10 @@ mod tests {
         control.cancel();
         let response = operation.await.unwrap();
         // Preparation had consumed the request: the fallback captured them.
-        assert_eq!(audit(&dir)["auditInputs"], audit_inputs());
+        let record = audit(&runtime, &dir).await;
+        assert_eq!(record["auditInputs"], audit_inputs());
         assert_eq!(
-            audit(&dir)["providerAudit"]["admission"],
+            record["providerAudit"]["admission"],
             json!({
                 "waited":true, "waitedMilliseconds":13, "outcome":"admitted"
             })
@@ -636,10 +554,7 @@ mod tests {
             response.envelope.result.unwrap()["executionState"],
             "not_dispatched"
         );
-        assert_eq!(
-            audit(&dir)["providerAudit"]["executionState"],
-            "not_dispatched"
-        );
+        assert_eq!(record["providerAudit"]["executionState"], "not_dispatched");
     }
     #[tokio::test]
     async fn deadline_includes_preparation_and_prevents_provider_dispatch() {
@@ -647,6 +562,7 @@ mod tests {
         let (runtime, dir) = fixture(provider.clone());
         let control = InvocationControl::new(Some(Duration::from_secs(5)));
         let operation = {
+            let runtime = runtime.clone();
             let control = control.clone();
             tokio::spawn(async move {
                 runtime
@@ -667,11 +583,9 @@ mod tests {
             response.envelope.result.unwrap()["executionState"],
             "not_dispatched"
         );
-        assert_eq!(
-            audit(&dir)["providerAudit"]["executionState"],
-            "not_dispatched"
-        );
-        assert_eq!(audit(&dir)["auditInputs"], audit_inputs());
+        let record = audit(&runtime, &dir).await;
+        assert_eq!(record["providerAudit"]["executionState"], "not_dispatched");
+        assert_eq!(record["auditInputs"], audit_inputs());
     }
     #[tokio::test]
     async fn cancellation_after_dispatch_preserves_completion_and_terminal_audit() {
@@ -679,6 +593,7 @@ mod tests {
         let (runtime, dir) = fixture(provider.clone());
         let control = InvocationControl::default();
         let operation = {
+            let runtime = runtime.clone();
             let control = control.clone();
             tokio::spawn(async move {
                 runtime
@@ -695,7 +610,7 @@ mod tests {
         assert_eq!(response.status, 200);
         assert!(control.completed());
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(audit(&dir)["decision"], "allow");
+        assert_eq!(audit(&runtime, &dir).await["decision"], "allow");
     }
     #[tokio::test]
     async fn deadline_after_dispatch_reports_unknown_and_audits_once() {
@@ -703,6 +618,7 @@ mod tests {
         let (runtime, dir) = fixture(provider.clone());
         let control = InvocationControl::new(Some(Duration::from_secs(5)));
         let operation = {
+            let runtime = runtime.clone();
             let control = control.clone();
             tokio::spawn(async move {
                 runtime
@@ -719,8 +635,9 @@ mod tests {
             response.envelope.result.unwrap()["executionState"],
             "unknown"
         );
-        assert_eq!(audit(&dir)["providerAudit"]["retrySafe"], false);
-        assert_eq!(audit(&dir)["auditInputs"], audit_inputs());
+        let record = audit(&runtime, &dir).await;
+        assert_eq!(record["providerAudit"]["retrySafe"], false);
+        assert_eq!(record["auditInputs"], audit_inputs());
     }
 
     #[tokio::test]
@@ -730,6 +647,7 @@ mod tests {
             let (runtime, dir) = fixture(provider.clone());
             let control = InvocationControl::new(Some(Duration::from_secs(1)));
             let operation = {
+                let runtime = runtime.clone();
                 let control = control.clone();
                 tokio::spawn(async move {
                     runtime
@@ -752,7 +670,7 @@ mod tests {
                     .unwrap()
                     .is_finalizing()
             );
-            let record = audit(&dir);
+            let record = audit(&runtime, &dir).await;
             assert_eq!(record["auditInputs"], audit_inputs());
             if matches!(mode, FinalizationMode::Success) {
                 assert_eq!(response.status, 200);
@@ -780,6 +698,7 @@ mod tests {
             let (runtime, dir) = fixture(provider.clone());
             let control = InvocationControl::new(Some(Duration::from_secs(1)));
             let operation = {
+                let runtime = runtime.clone();
                 let control = control.clone();
                 tokio::spawn(async move {
                     runtime
@@ -813,7 +732,10 @@ mod tests {
                     .unwrap()
                     .is_finalizing()
             );
-            assert_eq!(audit(&dir)["providerAudit"]["executionState"], "unknown");
+            assert_eq!(
+                audit(&runtime, &dir).await["providerAudit"]["executionState"],
+                "unknown"
+            );
         }
     }
 
@@ -823,6 +745,7 @@ mod tests {
         let (runtime, dir) = fixture(provider.clone());
         let control = InvocationControl::new(Some(Duration::from_secs(60)));
         let operation = {
+            let runtime = runtime.clone();
             let control = control.clone();
             tokio::spawn(async move {
                 runtime
@@ -853,7 +776,10 @@ mod tests {
                 .unwrap()
                 .is_finalizing()
         );
-        assert_eq!(audit(&dir)["providerAudit"]["executionState"], "unknown");
+        assert_eq!(
+            audit(&runtime, &dir).await["providerAudit"]["executionState"],
+            "unknown"
+        );
     }
     #[tokio::test]
     async fn provider_panic_is_owned_and_finalized_without_replay() {
@@ -873,124 +799,133 @@ mod tests {
             "unknown"
         );
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-        audit(&dir);
+        audit(&runtime, &dir).await;
     }
+
+    fn reveal_attempt() -> AuditRecord {
+        let mut record = super::super::tests::test_audit_record();
+        record.service = "broker".into();
+        record.action = "admin.principals.identity_token.reveal".into();
+        record.provider_audit = Some(json!({"management":{"phase":"preflight"}}));
+        record
+    }
+
     #[tokio::test]
-    async fn audit_admission_failure_proves_zero_provider_dispatch() {
-        let provider = ControlledProvider::new(false, false);
-        let (runtime, dir) = fixture(provider.clone());
-        runtime.local_state_readiness().await.unwrap();
+    async fn only_the_two_administrative_reveals_can_request_confirmation() {
+        let (runtime, dir) = fixture(ControlledProvider::new(false, false));
+        let mut record = reveal_attempt();
+        record.action = "admin.principals.identity_token.generate".into();
+        assert!(runtime.confirm_reveal_audit(&record).await.is_err());
+        let actions = [
+            "admin.principals.identity_token.reveal",
+            "admin.policy.resources.attribute.reveal",
+        ];
+        for action in actions {
+            record.action = action.into();
+            runtime.confirm_reveal_audit(&record).await.unwrap();
+        }
+        // Acknowledged records are already visible without a test flush.
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        let records = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["action"], actions[0]);
+        assert_eq!(records[1]["action"], actions[1]);
+    }
+
+    async fn break_audit(runtime: &BrokerRuntime, dir: &TempDir) {
         let path = dir.path().join("audit.jsonl");
-        std::fs::remove_file(&path).unwrap();
+        if path.exists() {
+            std::fs::remove_file(&path).unwrap();
+        }
         std::fs::create_dir(&path).unwrap();
+        // Confirm the writer actually observed the fault before the test proceeds.
+        assert!(
+            runtime
+                .confirm_reveal_audit(&reveal_attempt())
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime
+                .audit
+                .writer
+                .as_ref()
+                .unwrap()
+                .health
+                .check()
+                .is_err()
+        );
+        runtime.local_state_readiness().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn known_audit_outage_preserves_owned_provider_errors_and_dispatch_count() {
+        let provider = ControlledProvider::finalizing(FinalizationMode::Failure);
+        let (runtime, dir) = fixture(provider.clone());
+        break_audit(&runtime, &dir).await;
+        let control = InvocationControl::new(Some(Duration::from_secs(1)));
         let response = runtime
-            .invoke_owned(context(), request(), InvocationControl::default(), false)
+            .invoke_owned(context(), request(), control.clone(), false)
             .await;
-        assert_eq!(response.status, 503);
-        assert_eq!(response.envelope.service, "broker");
-        assert_eq!(response.envelope.action, "request.admit");
+        assert!(control.dispatched());
+        assert!(control.completed());
+        assert_eq!(response.status, ReasonCode::UpstreamFailed.http_status());
+        assert_eq!(response.envelope.service, "fake");
+        assert_eq!(response.envelope.action, "echo");
         assert_eq!(response.envelope.decision, Decision::Error);
         assert_eq!(
             response.envelope.reason_code,
-            Some(ReasonCode::AuditUnavailable.into())
+            Some(ReasonCode::UpstreamFailed.into())
         );
-        assert!(response.envelope.resource_scopes.is_empty());
-        assert!(response.envelope.result.is_none());
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn audit_failure_after_execution_does_not_erase_completion_evidence() {
-        let provider = ControlledProvider::new(false, false);
-        let (runtime, dir) = fixture(provider.clone());
-        let operation = tokio::spawn(async move {
-            runtime
-                .invoke_owned(context(), request(), InvocationControl::default(), false)
-                .await
-        });
-        entered(&provider.invoked).await;
-        let audit_path = dir.path().join("audit.jsonl");
-        std::fs::remove_file(&audit_path).unwrap();
-        std::fs::create_dir(&audit_path).unwrap();
-        provider.complete.add_permits(1);
-        let response = operation.await.unwrap();
         assert_eq!(
-            response.envelope.reason_code,
-            Some(ReasonCode::AuditUnavailable.into())
+            response.envelope.result.unwrap(),
+            json!({"knownOutcome":true})
         );
-        assert_ne!(response.envelope.service, "broker");
-        let result = response.envelope.result.unwrap();
-        assert_eq!(result["executionState"], "completed");
-        assert_eq!(result["retrySafe"], false);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn raw_write_start_reservation_preserves_ordinary_audit_capacity() {
-        let provider = ControlledProvider::raw_write(true);
-        let (runtime, dir) = fixture_with_audit_capacity(provider.clone(), Some(1));
-        // Preparation can probe audit before the start reservation is acquired.
-        *provider.preparation_audit.lock().unwrap() = Some(runtime.audit.clone());
-        let control = InvocationControl::default();
+    async fn audit_outage_after_dispatch_preserves_the_complete_provider_outcome() {
+        let provider = ControlledProvider::new(false, false);
+        let (runtime, dir) = fixture(provider.clone());
         let operation = {
             let runtime = runtime.clone();
-            let control = control.clone();
             tokio::spawn(async move {
                 runtime
-                    .invoke_owned(
-                        GovernedOperationContext {
-                            admission: Some(InvocationAdmissionAudit::admitted(true, 29)),
-                            ..context()
-                        },
-                        request(),
-                        control,
-                        true,
-                    )
+                    .invoke_owned(context(), request(), InvocationControl::default(), false)
                     .await
             })
         };
-        entered(&provider.lookup_started).await;
-        let writer = runtime.audit.writer.as_ref().unwrap();
-        assert_eq!(writer.stream_start_capacity.available_permits(), 1);
-        provider.lookup_continue.add_permits(1);
         entered(&provider.invoked).await;
-        assert_eq!(writer.stream_start_capacity.available_permits(), 0);
-        assert_eq!(writer.terminal_capacity.available_permits(), 0);
-        assert_eq!(writer.normal_capacity.available_permits(), 1);
-        // The raw write is still paused with every stream-start and terminal
-        // slot reserved. Unrelated readiness and required audit must progress.
-        tokio::time::timeout(Duration::from_secs(2), runtime.check_audit_writable())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut unrelated = super::super::tests::test_audit_record();
-        unrelated.broker_request_id = "unrelated-audit".into();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            runtime.append_audit_record(&unrelated),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(!control.completed());
-        assert_eq!(writer.stream_start_capacity.available_permits(), 0);
-        // Also keep ordinary capacity exhausted during the response and body:
-        // neither of the reserved lifecycle records may depend on that pool.
-        let pressure = writer
-            .normal_capacity
-            .clone()
-            .acquire_owned()
-            .await
-            .unwrap();
+        break_audit(&runtime, &dir).await;
         provider.complete.add_permits(1);
-        let mut response = tokio::time::timeout(Duration::from_secs(10), operation)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(response.status, 200, "{:?}", response.envelope);
-        assert!(control.dispatched());
-        assert!(control.completed());
+        let response = operation.await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.envelope.decision, Decision::Allow);
+        assert_eq!(response.envelope.service, "fake");
+        assert_eq!(response.envelope.action, "echo");
+        assert_eq!(response.envelope.reason_code, None);
+        assert_eq!(response.envelope.result.unwrap()["message"], "hello");
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn raw_context() -> GovernedOperationContext {
+        let mut context = context();
+        context.operation.identity = IdentityContext {
+            principal: "test-agent".into(),
+            authenticated: true,
+            groups: vec!["agents".into()],
+            policy_groups: vec!["agents".into()],
+            ..IdentityContext::anonymous()
+        };
+        context
+    }
+
+    async fn read_raw_write(mut response: BrokerResponse<Value>) {
+        assert_eq!(response.status, 200, "{:?}", response.envelope);
         let result = response.envelope.result.as_ref().unwrap();
         assert_eq!(result["mutationStatus"], "applied_unverified");
         assert_eq!(result["retrySafe"], false);
@@ -1010,7 +945,48 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(body, b"raw");
-        assert_eq!(writer.normal_capacity.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn paused_raw_write_holds_no_audit_capacity_and_records_both_phases() {
+        let provider = ControlledProvider::raw_write(false);
+        let (runtime, dir) = fixture_with_audit_capacity(provider.clone(), Some(1));
+        let control = InvocationControl::default();
+        let operation = {
+            let runtime = runtime.clone();
+            let control = control.clone();
+            tokio::spawn(async move {
+                runtime
+                    .invoke_owned(
+                        GovernedOperationContext {
+                            admission: Some(InvocationAdmissionAudit::admitted(true, 29)),
+                            ..raw_context()
+                        },
+                        request(),
+                        control,
+                        true,
+                    )
+                    .await
+            })
+        };
+        entered(&provider.invoked).await;
+        let writer = runtime.audit.writer.as_ref().unwrap();
+        assert_eq!(writer.terminal_capacity.available_permits(), 1);
+        assert_eq!(writer.normal_capacity.available_permits(), 1);
+        let mut unrelated = super::super::tests::test_audit_record();
+        unrelated.broker_request_id = "unrelated-audit".into();
+        runtime.submit_audit_record(&unrelated);
+        runtime.flush_audit_for_tests().await;
+        assert!(!control.completed());
+        provider.complete.add_permits(1);
+        let response = tokio::time::timeout(Duration::from_secs(10), operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(control.dispatched());
+        assert!(control.completed());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        read_raw_write(response).await;
         runtime
             .shutdown_audit(Duration::from_secs(2))
             .await
@@ -1033,11 +1009,10 @@ mod tests {
             );
         }
         assert_eq!(records[1]["brokerRequestId"], records[2]["brokerRequestId"]);
-        drop(pressure);
     }
 
     #[tokio::test]
-    async fn raw_write_start_capacity_failure_after_preparation_prevents_dispatch() {
+    async fn saturated_start_queue_preserves_raw_write_and_independent_completion() {
         let provider = ControlledProvider::raw_write(true);
         let (runtime, dir) = fixture_with_audit_capacity(provider.clone(), Some(1));
         let control = InvocationControl::default();
@@ -1046,53 +1021,51 @@ mod tests {
             let control = control.clone();
             tokio::spawn(async move {
                 runtime
-                    .invoke_owned(context(), request(), control, true)
+                    .invoke_owned(raw_context(), request(), control, true)
                     .await
             })
         };
         entered(&provider.lookup_started).await;
         let writer = runtime.audit.writer.as_ref().unwrap();
-        // Initial audit admission has succeeded. Exhaust stream-start capacity
-        // while preparation is paused to exercise the dispatch reservation.
         let pressure = writer
-            .stream_start_capacity
+            .normal_capacity
             .clone()
-            .acquire_owned()
-            .await
+            .try_acquire_many_owned(writer.config.queue_capacity as u32)
             .unwrap();
         provider.complete.add_permits(1);
         provider.lookup_continue.add_permits(1);
-        let response = tokio::time::timeout(Duration::from_secs(10), operation)
+        let response = tokio::time::timeout(Duration::from_secs(2), operation)
             .await
             .unwrap()
             .unwrap();
-        assert!(!control.dispatched());
-        assert!(!control.completed());
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(response.status, 503);
-        assert_eq!(response.envelope.service, "broker");
-        assert_eq!(response.envelope.action, "request.admit");
-        assert_eq!(
-            response.envelope.reason_code,
-            Some(ReasonCode::AuditUnavailable.into())
-        );
-        assert_eq!(
-            response.envelope.reason.as_deref(),
-            Some("audit sink unavailable")
-        );
-        assert_eq!(
-            response.envelope.error.as_ref().unwrap().message,
-            "audit sink unavailable"
-        );
-        let public = serde_json::to_string(&response.envelope).unwrap();
-        assert!(!public.contains(&dir.path().display().to_string()));
-        assert!(!public.contains("audit.jsonl"));
-        assert!(response.envelope.result.is_none());
-        assert!(response.stream.is_none());
-        let record = audit(&dir);
-        assert_eq!(record["reasonCode"], "audit_unavailable");
-        assert_eq!(record["providerAudit"]["executionState"], "not_dispatched");
-        assert_eq!(writer.terminal_capacity.available_permits(), 1);
+        assert!(control.dispatched());
+        assert!(control.completed());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        read_raw_write(response).await;
+        assert_eq!(writer.normal_capacity.available_permits(), 0);
+        let status = runtime.audit_delivery_status();
+        assert_eq!(status["droppedOverload"], 1);
+        assert_eq!(status["droppedCompletions"], 0);
         drop(pressure);
+        runtime
+            .shutdown_audit(Duration::from_secs(2))
+            .await
+            .unwrap();
+        let records = crate::test_support::read_audit_records(
+            crate::AuditStoreType::Jsonl,
+            &dir.path().join("audit.jsonl"),
+        );
+        // A recovery summary may be present too. Only the terminal record
+        // should name this request.
+        let request_records = records
+            .iter()
+            .filter(|record| record["brokerRequestId"] == "owned-test-broker")
+            .collect::<Vec<_>>();
+        assert_eq!(request_records.len(), 1, "{records:?}");
+        assert_eq!(
+            request_records[0]["providerAudit"]["streamPhase"],
+            "completed"
+        );
+        assert_eq!(request_records[0]["providerAudit"]["streamBytes"], 3);
     }
 }

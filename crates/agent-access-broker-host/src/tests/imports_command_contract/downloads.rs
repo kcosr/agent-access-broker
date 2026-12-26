@@ -437,7 +437,7 @@ async fn broker_download_rate_exhaustion_is_refused_without_spawning() {
 }
 
 #[tokio::test]
-async fn unavailable_download_audit_is_refused_without_spawning() {
+async fn unavailable_download_audit_still_delivers_the_file_with_one_invocation() {
     let contract = contract();
     let broker = import_broker(&contract.fixture.config).await;
     let app = broker.app();
@@ -453,20 +453,18 @@ async fn unavailable_download_audit_is_refused_without_spawning() {
     std::fs::rename(&audit, &saved).unwrap();
     create_private_dir(&audit);
     let before = contract.started("invoke").len();
-    let response = raw(&app, &token, "files", "download-audit-unavailable").await;
-    // Restore the sink before assertions so teardown can flush normally even
-    // if a response assertion fails.
+    successful_file(&app, &token, "download-audit-unavailable").await;
+    assert_eq!(contract.started("invoke").len(), before + 1);
+    broker.runtime().flush_audit_for_tests().await;
     std::fs::remove_dir(&audit).unwrap();
     std::fs::rename(&saved, &audit).unwrap();
-    json_download_failure(
-        response,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "audit_unavailable",
-    )
-    .await;
-    assert_eq!(contract.started("invoke").len(), before);
+    assert!(contract.audited("download-audit-unavailable").is_empty());
     successful_file(&app, &token, "download-audit-restored").await;
-    assert_eq!(contract.started("invoke").len(), before + 1);
+    assert_eq!(contract.started("invoke").len(), before + 2);
+    wait_until("restored download terminal audit", || {
+        contract.audited("download-audit-restored").len() == 2
+    })
+    .await;
     drop(app);
     assert!(broker.stop().await.is_clean());
 }

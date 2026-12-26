@@ -371,8 +371,8 @@ function RequestTimeline({ records, selectedId, onSelect }: { records: AuditReco
                   ) : null}
                 </span>
               </span>
-              <span className="pt-timeline-gap" title={gap === null ? "First record of the request" : "Time since the previous record"}>
-                {gap === null ? "start" : formatAuditGap(gap)}
+              <span className="pt-timeline-gap" title={gap === null ? "First visible record" : "Time since the previous visible record"}>
+                {gap === null ? "first" : formatAuditGap(gap)}
               </span>
             </button>
           </li>
@@ -432,10 +432,12 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
   if (!record) {
     const missing = timeline.notFound;
     return (
-      <Drawer label="Audit record" title={missing ? "Request not found" : timeline.query.isError ? "Record unavailable" : "Loading record…"} onClose={onClose} returnFocus={returnFocus} resetKey={open.request}>
+      <Drawer label="Audit record" title={missing ? "No visible records" : timeline.query.isError ? "Record unavailable" : "Loading record…"} onClose={onClose} returnFocus={returnFocus} resetKey={open.request}>
         {missing ? (
-          <EmptyState compact icon="search" title="No records to show">
-            {timeline.valid ? "No audit records you can see have this request ID." : "This is not a broker request ID."}
+          <EmptyState compact icon="search" title="No records to show" actions={timeline.valid && (
+            <Button size="sm" icon="refresh" onClick={() => void timeline.query.refetch()} pending={timeline.query.isFetching}>Refresh timeline</Button>
+          )}>
+            {timeline.valid ? "No records are visible for this request. Records can arrive late or be missing." : "This is not a broker request ID."}
           </EmptyState>
         ) : timeline.timedOut ? (
           <div className="pt-audit-drawer-pad">
@@ -560,7 +562,7 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
         </>
       }
     >
-      {missingCompletion ? <div className="pt-audit-drawer-pad"><Banner tone="warning" title="Completion not recorded">No completion or failure is present in the visible request timeline. The operation may still be running, or its final record may be unavailable; its outcome is unknown.</Banner></div> : null}
+      {missingCompletion ? <div className="pt-audit-drawer-pad"><Banner tone="warning" title="Completion unavailable">The outcome is unknown. The operation may still be running, or its final record may be delayed or missing.</Banner></div> : null}
       <Tabs
         label="Record details"
         value={tab}
@@ -574,8 +576,10 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
         {tab === "summary" ? (
           <RecordSummary record={record} principalNames={principalNames} groupNames={groupNames} tokenNames={tokenNames} tokenHref={tokenHref} canOpenGrant={canOpenGrant} />
         ) : tab === "timeline" ? (
-          <DrawerSection title="Request timeline" count={timeline.query.isSuccess ? records.length : undefined}>
-            <p className="pt-prose pt-audit-note">Every record of this broker request that you can see, oldest first.</p>
+          <DrawerSection title="Request timeline" count={timeline.query.isSuccess ? records.length : undefined} action={
+            <Button size="sm" icon="refresh" onClick={() => void timeline.query.refetch()} pending={timeline.query.isFetching}>Refresh timeline</Button>
+          }>
+            <p className="pt-prose pt-audit-note">Visible records, oldest first. A phase may arrive late or never appear. An attempt alone leaves the outcome unknown.</p>
             {timeline.timedOut ? (
               <Banner tone="warning" live>
                 {AUDIT_TIMEOUT_MESSAGE}

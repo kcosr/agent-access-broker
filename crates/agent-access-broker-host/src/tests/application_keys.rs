@@ -390,7 +390,7 @@ async fn every_username_and_group_standing_refusal_leaves_the_connection_usable(
 }
 
 #[tokio::test]
-async fn a_failed_key_mint_audit_keeps_one_committed_key_and_withholds_its_secret() {
+async fn a_failed_key_mint_audit_returns_one_committed_key_without_retry() {
     let apps = key_apps().await;
     let connected = apps.connect().await;
     let refresh = connected["refresh_token"].as_str().unwrap();
@@ -404,6 +404,8 @@ async fn a_failed_key_mint_audit_keeps_one_committed_key_and_withholds_its_secre
             .unwrap()
     };
     assert!(key_ids().is_empty());
+    let before = application_audit(&apps, "applications.token.issued");
+    assert_eq!(before.len(), 1);
     let audit = rusqlite::Connection::open(&apps.fixture.audit_path).unwrap();
     audit
         .execute_batch(
@@ -414,15 +416,34 @@ async fn a_failed_key_mint_audit_keeps_one_committed_key_and_withholds_its_secre
         .unwrap();
     let (status, body) =
         mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body, json!({"error": "server_error"}));
+    assert_eq!(status, StatusCode::OK);
+    let key = body["access_token"].as_str().unwrap();
+    assert!(agent_access_core::is_access_key(key));
+    assert!(
+        !body
+            .to_string()
+            .contains("private-application-key-audit-failure")
+    );
     let committed = key_ids();
     assert_eq!(committed.len(), 1);
+    assert!(
+        apps.fixture
+            .state
+            .current()
+            .runtime
+            .resolve_access_key(key)
+            .unwrap()
+            .is_active()
+    );
+    assert_eq!(
+        application_audit(&apps, "applications.token.issued"),
+        before
+    );
+    assert!(!read_audit_text(&apps.fixture.audit_path).contains(key));
     audit
         .execute_batch("DROP TRIGGER fail_application_key_audit")
         .unwrap();
-    // A new explicit mint creates exactly one other key; the failed response
-    // neither deletes its committed row nor causes a retry of that mint.
+    // Only a new explicit mint creates another key.
     let (status, body) =
         mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -687,15 +708,14 @@ async fn introspection_reports_only_current_client_owned_status_and_writes_no_us
         .set_identity_access_paused("alice", false, version, "admin")
         .unwrap();
     assert_eq!(introspect(&apps, key).await["active"], true);
-    assert_eq!(apps.revoke(key).await, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(apps.revoke(key).await, StatusCode::OK);
+    }
     assert_eq!(introspect(&apps, key).await, json!({"active": false}));
     assert_eq!(introspect(&apps, broker).await["active"], true);
-    assert_eq!(
-        application_audit(&apps, "applications.token.revoked")
-            .last()
-            .unwrap()["revoked"],
-        "access_key"
-    );
+    let revocations = application_audit(&apps, "applications.token.revoked");
+    assert_eq!(revocations.len(), 1, "{revocations:?}");
+    assert_eq!(revocations[0]["revoked"], "access_key");
 }
 
 #[tokio::test]

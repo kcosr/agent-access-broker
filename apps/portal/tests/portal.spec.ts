@@ -1376,6 +1376,8 @@ test("local browser login supports administration, self-service credentials, tok
     await page.getByRole("link", { name: "System", exact: true }).click();
     await expect(page).toHaveURL(/\/ui\/admin\/system$/);
     await expect(page.getByRole("heading", { name: "System", exact: true })).toBeVisible();
+    await expect(page.getByText("Audit delivery", { exact: true })).toBeVisible();
+    await expect(page.getByText("Uncertain writes", { exact: true })).toBeVisible();
     await expect(page.getByRole("main").getByText("managed", { exact: true })).toHaveCount(2);
     const refreshedSession = page.waitForResponse((response) => response.request().method() === "GET" && new URL(response.url()).pathname === "/v1/auth/session");
     await page.getByRole("button", { name: "Reload config", exact: true }).click();
@@ -2450,10 +2452,15 @@ test("audit and activity show real broker records by visibility tier", async ({ 
     await page.context().clearCookies();
     await signInAsAdmin(page);
     await page.goto(`${baseUrl}/ui`);
+    await expect.poll(async () => {
+      const query = new URLSearchParams({ principal: userId, decision: "deny", limit: "100" });
+      const results = await browserManagementRequest<{ items: unknown[] }>(page, `/v1/admin/audit/events?${query}`);
+      return results.items.length;
+    }).toBe(jiraCalls + confluenceCalls);
     await adminNav.getByRole("link", { name: "Audit", exact: true }).click();
     await expect(page).toHaveURL(/\/ui\/admin\/audit$/);
     await expect(page.getByRole("main", { name: "Audit", exact: true })).toBeVisible();
-    await expect(page.getByText("Every broker audit record.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Stored records for all services and principals.", { exact: true })).toBeVisible();
     await expect(page.getByTestId("audit-range")).toContainText("from");
     await expect(rows.filter({ hasText: "issue.view on jira" }).first()).toBeVisible();
     expect((await comboboxOptions(page, "Service"))[0]).toMatch(/^broker/);
@@ -2533,7 +2540,7 @@ test("audit and activity show real broker records by visibility tier", async ({ 
     const timeline = issued.getByRole("list", { name: "Request timeline", exact: true }).getByRole("button");
     await expect(timeline).toHaveCount(2);
     await expect(timeline.nth(0)).toContainText("preflight");
-    await expect(timeline.nth(0)).toContainText("start");
+    await expect(timeline.nth(0)).toContainText("first");
     await expect(timeline.nth(1)).toContainText("success");
     await expect(timeline.nth(1)).toContainText(/\+\d/);
     // The open record is a deep link.
@@ -2588,7 +2595,7 @@ test("audit and activity show real broker records by visibility tier", async ({ 
     await search.press("Enter");
     await expect(page.getByText("No matching records", { exact: true })).toBeVisible();
     await page.goto(`${baseUrl}/ui/admin/audit?request=${confluenceRequestId}`);
-    await expect(page.getByText("No audit records you can see have this request ID.")).toBeVisible();
+    await expect(page.getByText("No records are visible for this request. Records can arrive late or be missing.")).toBeVisible();
     await page.getByRole("navigation", { name: "Space", exact: true }).getByRole("link", { name: "My access", exact: true }).click();
     await expect(page.getByRole("navigation", { name: "My access", exact: true }).getByRole("link", { name: "Activity", exact: true })).toBeVisible();
   });

@@ -1,6 +1,6 @@
 use crate::handlers::management::common::{
     Id, ManagementAccess, check_ids, management_context, management_context_error_response,
-    management_pre_audited_success_response, management_store_call,
+    management_pre_audited_success_response, management_preflight_record, management_store_call,
     management_store_error_response, management_success_response, management_write_audit_preflight,
 };
 use crate::state::AppState;
@@ -746,11 +746,7 @@ pub(crate) async fn admin_policy_service_manager_grant(
         "service": service,
         "principalId": principal_id,
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     if context.snapshot.runtime.config().identity.authority != "managed"
         || context.snapshot.runtime.config().policy.authority != "managed"
     {
@@ -827,11 +823,7 @@ pub(crate) async fn admin_policy_service_manager_revoke(
         "service": service,
         "principalId": principal_id,
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     if context.snapshot.runtime.config().identity.authority != "managed"
         || context.snapshot.runtime.config().policy.authority != "managed"
     {
@@ -970,11 +962,6 @@ pub(crate) async fn admin_policy_grants_create(
             Err(response) => return *response,
         };
     let target = Some(json!({"subjects": body.subjects.clone(), "service": body.service.clone()}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
     if !policy_write_scope(&context).authorizes_service(&body.service) {
         return management_context_error_response(
             &context,
@@ -986,6 +973,7 @@ pub(crate) async fn admin_policy_grants_create(
         )
         .await;
     }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let request = ManagedPolicyGrantCreateRequest {
         grant_id: body.grant_id,
@@ -1011,6 +999,31 @@ pub(crate) async fn admin_policy_grants_create(
             management_pre_audited_success_response(&context, operation, target, json!(result))
         }
         Err(error) => management_store_error_response(&context, operation, target, error).await,
+    }
+}
+
+// Reuse the service already looked up for the audit record. This only
+// selects queue capacity. The transaction still checks the current grant.
+async fn grant_write_preflight(
+    context: &crate::handlers::management::common::ManagementContext,
+    operation: &str,
+    target: Option<Value>,
+    proposed_service: Option<&str>,
+) {
+    let (record, service) = management_preflight_record(context, operation, target).await;
+    let scope = policy_write_scope(context);
+    let in_scope = matches!(scope, PolicyWriteScope::Global)
+        || service.as_deref().is_some_and(|current| {
+            scope.authorizes_service(current)
+                && proposed_service.is_none_or(|proposed| proposed == current)
+        });
+    if in_scope {
+        context
+            .snapshot
+            .runtime
+            .submit_privileged_audit_record(&record);
+    } else {
+        context.snapshot.runtime.submit_audit_record(&record);
     }
 }
 
@@ -1066,11 +1079,7 @@ pub(crate) async fn admin_policy_grants_patch(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    grant_write_preflight(&context, operation, target.clone(), body.service.as_deref()).await;
     let actor = context.identity.principal.clone();
     let scope = policy_write_scope(&context).clone();
     match state
@@ -1142,11 +1151,7 @@ pub(crate) async fn admin_policy_grants_subject_add(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    grant_write_preflight(&context, operation, target.clone(), None).await;
     let actor = context.identity.principal.clone();
     let scope = policy_write_scope(&context).clone();
     match state
@@ -1215,11 +1220,7 @@ pub(crate) async fn admin_policy_grants_subject_remove(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    grant_write_preflight(&context, operation, target.clone(), None).await;
     let actor = context.identity.principal.clone();
     let scope = policy_write_scope(&context).clone();
     match state
@@ -1311,11 +1312,7 @@ pub(crate) async fn admin_policy_grants_delete(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    grant_write_preflight(&context, operation, target.clone(), None).await;
     let actor = context.identity.principal.clone();
     let scope = policy_write_scope(&context).clone();
     match state
@@ -1561,11 +1558,7 @@ async fn policy_grant_status_change(
                 return management_store_error_response(&context, operation, target, error).await;
             }
         };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    grant_write_preflight(&context, operation, target.clone(), None).await;
     let actor = context.identity.principal.clone();
     let scope = policy_write_scope(&context).clone();
     let result = state

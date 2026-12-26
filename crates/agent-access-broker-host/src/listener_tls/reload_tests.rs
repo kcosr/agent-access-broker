@@ -280,6 +280,42 @@ async fn audit_failure_preserves_identities(trigger: Trigger) {
     fixture.finish().await;
 }
 
+#[tokio::test]
+async fn an_outage_of_the_unchanged_writer_allows_both_tls_identities_to_rotate() {
+    for trigger in [Trigger::Http, Trigger::Signal] {
+        let mut fixture = Fixture::new(WAIT).await;
+        let original = fixture.state.current();
+        fixture.rotate();
+        let task = tokio::spawn(reload(fixture.state.clone(), trigger));
+        fixture.entered().await;
+        assert_unchanged(&fixture.state, &original);
+        // Admission has checked the existing destination. Break delivery
+        // before publication, while both listener identities are still old.
+        original.runtime.flush_audit_for_tests().await;
+        let path = fixture.directory.join("active.jsonl");
+        if path.is_file() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        fixture.release();
+        let (status, body) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["decision"], "allow");
+        let current = fixture.state.current();
+        assert_eq!(current.generation, 2);
+        assert!(original.runtime.shares_audit_writer(&current.runtime));
+        assert_identity(&current.listener_tls.public, ROTATED_CHAIN);
+        assert_identity(&current.listener_tls.gateway, ROTATED_CHAIN);
+        current.runtime.flush_audit_for_tests().await;
+        assert_eq!(
+            current.runtime.audit_delivery_status()["droppedPrivileged"],
+            1
+        );
+        std::fs::remove_dir(path).unwrap();
+        fixture.finish().await;
+    }
+}
+
 async fn timeout_preserves_identities(trigger: Trigger) {
     let mut fixture = Fixture::new(RELOAD_TIMEOUT).await;
     let original = fixture.state.current();

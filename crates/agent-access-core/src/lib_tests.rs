@@ -7921,11 +7921,6 @@ fn validates_audit_writer_queue_settings() {
     assert_contains(&errors, "audit.queue_capacity must be non-zero");
 
     let mut config = sample_broker();
-    config.audit.as_mut().unwrap().enqueue_timeout_ms = 0;
-    let errors = validation_errors(validate_broker_config(&config));
-    assert_contains(&errors, "audit.enqueue_timeout_ms must be non-zero");
-
-    let mut config = sample_broker();
     config.audit.as_mut().unwrap().terminal_queue_capacity = Some(0);
     let errors = validation_errors(validate_broker_config(&config));
     assert_contains(
@@ -7940,11 +7935,7 @@ fn validates_audit_writer_queue_settings() {
             terminal_queue_capacity: Some(3),
             ..AuditConfig::new(kind, "target/audit-capacity/audit")
         });
-        let errors = validation_errors(validate_broker_config(&config));
-        assert_contains(
-            &errors,
-            "audit.terminal_queue_capacity must be at least limits.max_concurrent_requests",
-        );
+        validate_broker_config(&config).unwrap();
     }
 
     let mut config = sample_broker();
@@ -8009,7 +8000,10 @@ retention_days = 7
     assert_eq!(audit.retention_days, 7);
     assert_eq!(audit.rotate_bytes, None);
     assert_eq!(audit.queue_capacity, 1024);
-    assert_eq!(audit.enqueue_timeout_ms, 1000);
+    assert!(
+        toml::from_str::<AuditConfig>("type = 'jsonl'\npath = 'log'\nenqueue_timeout_ms = 1")
+            .is_err()
+    );
     assert_eq!(audit.durability, AuditDurability::Write);
     validate_broker_config(&config).unwrap();
 

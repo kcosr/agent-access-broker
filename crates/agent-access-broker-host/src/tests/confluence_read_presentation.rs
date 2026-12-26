@@ -266,7 +266,7 @@ async fn confluence_rendered_content_is_absent_from_tracing_audit_and_errors() {
         "confluence",
         "page.view",
     );
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&audit_path);
     assert!(!audit.contains(NATIVE_SENTINEL));
     for record in read_audit_records(&audit_path) {
         assert!(

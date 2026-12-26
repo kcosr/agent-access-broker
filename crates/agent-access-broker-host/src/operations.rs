@@ -90,7 +90,7 @@ impl OperationRegistry {
             tracing::error!(
                 event = "operation_shutdown_unfinalized",
                 count = unfinished,
-                "operation audit finalization did not finish within shutdown budget"
+                "operation finalization did not finish within shutdown budget"
             );
         }
         unfinished
@@ -162,7 +162,7 @@ fn supervisor_failure(
 ) -> BrokerResponse<Value> {
     BrokerResponse {
         retry_after_seconds: None,
-        status: ReasonCode::AuditUnavailable.http_status(),
+        status: ReasonCode::OperationFailed.http_status(),
         envelope: ResponseEnvelope {
             agent_request_id: context.operation.agent_request_id.clone(),
             broker_request_id: context.operation.broker_request_id.clone(),
@@ -170,7 +170,7 @@ fn supervisor_failure(
             service: context.operation.service.clone(),
             action: context.operation.action.clone(),
             resource_scopes: ResourceScopes::new(),
-            reason_code: Some(ReasonCode::AuditUnavailable.into()),
+            reason_code: Some(ReasonCode::OperationFailed.into()),
             reason: Some("operation finalization failed; outcome must be reconciled".into()),
             result: Some(json!({"executionState":"unknown", "retrySafe":false})),
             error: Some(ErrorBody {
@@ -340,7 +340,7 @@ upload_spool_dir={spool:?}
                 .unwrap()
                 .effective_terminal_queue_capacity(&config.limits),
             1,
-            "owned operations and their streams share one terminal audit slot"
+            "the fixture has room for one pending completion"
         );
         let provider = Arc::new(PausedProvider {
             invoked: tokio::sync::Semaphore::new(0),
@@ -391,8 +391,7 @@ upload_spool_dir={spool:?}
     fn request() -> InvokeRequest {
         serde_json::from_value(json!({"inputs":{"project":"TEST","message":"hello"}})).unwrap()
     }
-    /// Provider startup includes a real audit-writer probe and preparation.
-    /// Give that setup scheduling room without changing the two-second
+    /// Give provider preparation scheduling room without changing the two-second
     /// shutdown/finalization contracts asserted after the provider starts.
     async fn wait_for_provider_start(
         provider: &PausedProvider,
@@ -412,13 +411,13 @@ upload_spool_dir={spool:?}
                 }
             }
             _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                panic!("provider startup did not finish within 10 seconds (including audit admission and preparation)");
+                panic!("provider startup did not finish within 10 seconds");
             }
         }
     }
 
     #[tokio::test]
-    async fn disconnected_waiter_keeps_permits_until_execution_and_audit_finish() {
+    async fn disconnected_waiter_keeps_permits_through_execution_and_audit_submission() {
         let (state, admitted, provider, dir) = fixture().await;
         let owner_state = state.clone();
         let mut waiter = tokio::spawn(async move {
@@ -453,7 +452,10 @@ upload_spool_dir={spool:?}
                 .try_global_concurrency(1)
                 .is_ok()
         );
-        let records = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        let records = agent_access_core::test_support::read_audit_text(
+            agent_access_core::AuditStoreType::Jsonl,
+            &dir.path().join("audit.jsonl"),
+        );
         assert_eq!(records.lines().count(), 1);
         assert_eq!(
             serde_json::from_str::<Value>(records.lines().next().unwrap()).unwrap()["decision"],
@@ -479,8 +481,6 @@ upload_spool_dir={spool:?}
         assert_eq!(
             state
                 .reloadable
-                // Finalization includes the real audit writer and filesystem;
-                // leave the same bounded allowance used by the companion test.
                 .shutdown_operations(Duration::from_secs(2))
                 .await,
             0
@@ -501,7 +501,10 @@ upload_spool_dir={spool:?}
                 .try_global_concurrency(1)
                 .is_ok()
         );
-        let records = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        let records = agent_access_core::test_support::read_audit_text(
+            agent_access_core::AuditStoreType::Jsonl,
+            &dir.path().join("audit.jsonl"),
+        );
         assert_eq!(records.lines().count(), 1);
         assert_eq!(
             serde_json::from_str::<Value>(records.lines().next().unwrap()).unwrap()["providerAudit"]
@@ -511,7 +514,7 @@ upload_spool_dir={spool:?}
     }
 
     #[tokio::test]
-    async fn raw_delivery_reuses_owned_terminal_audit_capacity() {
+    async fn raw_delivery_submits_both_phases_with_one_completion_slot() {
         let (state, admitted, provider, dir) = fixture_with_raw(true).await;
         let control = InvocationControl::default();
         provider.complete.add_permits(1);

@@ -284,7 +284,9 @@ async fn refresh_quarantines_changed_tools_and_accept_requires_grant_confirmatio
     assert_eq!(status, StatusCode::OK, "{body}");
     let preview = &body["result"];
     assert_eq!(preview["service"]["actions"][0]["status"], "quarantined");
-    let audit = std::fs::read_to_string(&fixture.config.audit.as_ref().unwrap().path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(std::path::Path::new(
+        &fixture.config.audit.as_ref().unwrap().path,
+    ));
     let completed = audit
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -444,7 +446,9 @@ async fn import_restoration_requires_confirmation_and_retired_tools_get_new_iden
             StatusCode::FORBIDDEN
         );
     }
-    let audit = std::fs::read_to_string(&fixture.config.audit.as_ref().unwrap().path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(std::path::Path::new(
+        &fixture.config.audit.as_ref().unwrap().path,
+    ));
     let records = audit
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())

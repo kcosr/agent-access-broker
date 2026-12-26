@@ -390,9 +390,12 @@ Follow the [operator guide](operator-guide.md) and
 4. Verify that an auditor can inspect administration and audit but cannot mutate,
    reveal credentials, run credential verification, or discover an import.
    Verify a service policy manager can change only directly assigned services.
-5. Pause or revoke the test token and confirm access stops. Confirm the audit trail
-   contains the intended principal, context, decision, and request identifiers
-   without passwords, execution credentials, or private resource attributes.
+5. Pause or revoke the test token and confirm access stops. Allow a bounded
+   wait for delivery and confirm the records contain the intended principal,
+   context, decision and request IDs without passwords, execution credentials
+   or private resource attributes. Check [audit health](operator-guide.md#writer-health-and-recovery)
+   separately from readiness. Exercise delivery failures in an isolated fixture
+   using the [audit test matrix](testing.md#audit-store-and-viewer-matrix).
 6. Verify a stopped-store backup and restore, audit verification, and restart.
    Confirm recovery retains principals, grants, encrypted credentials, and key
    readiness. Record the recovery owners and retention policy.

@@ -2,9 +2,10 @@ use crate::handlers::management::common::{
     AgentTokenIssueBody, CredentialPutBody, Id, ManagementAccess, ManagementContext,
     agent_token_boundary_audit, agent_token_issue_scopes, agent_token_list_query, check_ids,
     credential_input_schema_query, is_broker_user_manage_context, management_context,
-    management_context_error_response, management_pre_audited_success_response,
-    management_store_call, management_store_error_response, management_success_response,
-    management_write_audit_preflight, self_agent_token_issue_expires_at,
+    management_context_error_response, management_pending_audit_preflight,
+    management_pre_audited_success_response, management_store_call,
+    management_store_error_response, management_success_response, personal_write_audit,
+    self_agent_token_issue_expires_at,
 };
 use crate::handlers::management::connections;
 use crate::handlers::management::credentials::{
@@ -232,11 +233,7 @@ pub(crate) async fn user_token_issue(
         "expiresAt": expires_at.clone(),
         "never": body.never,
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_pending_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = context.identity.principal.clone();
     super::common::committed_token_issuance(
@@ -341,16 +338,14 @@ pub(crate) async fn user_token_revoke(
         "tokenClass": "agent_invoke",
         "tokenId": token_id
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    let on_commit = personal_write_audit(&state, &context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
     match management_store_call(&context, move |store| {
-        store.revoke_self_agent_token(&principal, &token_id_for_store, &actor)
+        store
+            .revoke_self_agent_token(&principal, &token_id_for_store, &actor)
+            .inspect(|_| on_commit())
     })
     .await
     {
@@ -400,21 +395,19 @@ pub(crate) async fn user_token_pause(
         "tokenId": token_id,
         "resultingState": "Paused"
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    let on_commit = personal_write_audit(&state, &context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
     match management_store_call(&context, move |store| {
-        store.pause_principal_agent_token(
-            &principal,
-            &token_id_for_store,
-            &actor,
-            agent_access_core::AgentTokenManagementPurpose::Personal,
-        )
+        store
+            .pause_principal_agent_token(
+                &principal,
+                &token_id_for_store,
+                &actor,
+                agent_access_core::AgentTokenManagementPurpose::Personal,
+            )
+            .inspect(|_| on_commit())
     })
     .await
     {
@@ -464,11 +457,7 @@ pub(crate) async fn user_token_resume(
         "tokenId": token_id,
         "resultingState": "Active"
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    let on_commit = personal_write_audit(&state, &context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
@@ -476,13 +465,15 @@ pub(crate) async fn user_token_resume(
         &state,
         &context,
         move |store, catalog, _environment| {
-            store.resume_principal_agent_token_with_catalog(
-                &principal,
-                &token_id_for_store,
-                &actor,
-                catalog.as_ref(),
-                agent_access_core::AgentTokenManagementPurpose::Personal,
-            )
+            store
+                .resume_principal_agent_token_with_catalog(
+                    &principal,
+                    &token_id_for_store,
+                    &actor,
+                    catalog.as_ref(),
+                    agent_access_core::AgentTokenManagementPurpose::Personal,
+                )
+                .inspect(|_| on_commit())
         },
     )
     .await
@@ -828,16 +819,14 @@ pub(crate) async fn user_retained_credential_delete(
             return management_store_error_response(&context, operation, target, error).await;
         }
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    let on_commit = personal_write_audit(&state, &context, operation, target.clone()).await;
     let active =
         connections::active_token_rows(&context.snapshot.runtime, context.identity.principal_kind);
     let principal = context.identity.principal.clone();
     match management_store_call(&context, move |store| {
-        store.delete_retained_user_credential(&credential_id, &principal, &active, purpose)
+        store
+            .delete_retained_user_credential(&credential_id, &principal, &active, purpose)
+            .inspect(|_| on_commit())
     })
     .await
     {

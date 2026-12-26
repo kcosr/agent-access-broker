@@ -220,7 +220,9 @@ async fn exact_upload_replaces_preview_quarantines_and_rediscovers_after_restart
         replaced["result"]["preview"]["manifest"]
     );
     assert!(api.received_requests().await.unwrap().is_empty());
-    let audit = std::fs::read_to_string(&fixture.config.audit.as_ref().unwrap().path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(std::path::Path::new(
+        &fixture.config.audit.as_ref().unwrap().path,
+    ));
     assert!(!audit.contains(PRIVATE_SOURCE_MARKER));
     let completion = audit
         .lines()

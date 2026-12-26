@@ -456,21 +456,21 @@ async fn identity_management_admin_read_allows_auditors_and_rejects_invalid_writ
 }
 
 #[tokio::test]
-async fn identity_management_audit_preflight_failure_prevents_mutation() {
+async fn identity_management_audit_outage_allows_regular_mutations() {
     let fixture = fixture().await;
     let blocker = rusqlite::Connection::open(fixture.audit_path.as_ref().unwrap()).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (status, read) = admin(&fixture, Method::GET, GATE, None).await;
     assert_eq!(status, StatusCode::OK, "{read}");
-    let (status, failed) = admin(
+    let (status, response) = admin(
         &fixture,
         Method::PATCH,
         GATE,
         Some(r#"{"paused":true,"expectedVersion":1}"#),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
-    assert_eq!(failed["reasonCode"], "audit_unavailable");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["result"]["paused"], true);
     let gate = fixture
         .state
         .current()
@@ -479,17 +479,17 @@ async fn identity_management_audit_preflight_failure_prevents_mutation() {
         .unwrap()
         .identity_access("alice")
         .unwrap();
-    assert!(!gate.paused);
-    assert_eq!(gate.version, 1);
-    let (status, failed) = admin(
+    assert!(gate.paused);
+    assert_eq!(gate.version, 2);
+    let (status, response) = admin(
         &fixture,
         Method::PATCH,
         TOKEN,
         Some(r#"{"readOnly":true,"expectedRevision":1}"#),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
-    assert_eq!(failed["reasonCode"], "audit_unavailable");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["result"]["readOnly"], true);
     let inventory = fixture
         .state
         .current()
@@ -498,9 +498,169 @@ async fn identity_management_audit_preflight_failure_prevents_mutation() {
         .unwrap()
         .identity_token_metadata("alice")
         .unwrap();
-    assert!(!inventory.read_only);
-    assert_eq!(inventory.revision, 1);
+    assert!(inventory.read_only);
+    assert_eq!(inventory.revision, 2);
     blocker.execute_batch("ROLLBACK").unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_reveal_withholds_the_token_while_an_ordinary_write_can_commit() {
+    let fixture = fixture().await;
+    let runtime = fixture.broker.runtime();
+    let secret = "00000000-0000-4000-8000-00000000c0de";
+    runtime
+        .managed_store()
+        .unwrap()
+        .set_identity_token("alice", secret, runtime.credential_key_ring().unwrap())
+        .unwrap();
+    runtime.flush_audit_for_tests().await;
+    let blocker = rusqlite::Connection::open(fixture.audit_path.as_ref().unwrap()).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let reveal = tokio::spawn(authed_json_request(
+        fixture.app.clone(),
+        Method::POST,
+        format!("{TOKEN}/reveal"),
+        "blocked-reveal",
+        "Authorization",
+        format!("Bearer {}", fixture.admin),
+        None,
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(5));
+        while runtime.audit_delivery_status()["pending"] == 0 {
+            assert!(
+                !reveal.is_finished(),
+                "the reveal should wait for confirmation"
+            );
+            poll.tick().await;
+        }
+        let (status, updated) = admin(
+            &fixture,
+            Method::PATCH,
+            GATE,
+            Some(r#"{"paused":true,"expectedVersion":1}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["result"]["version"], 2);
+        assert_eq!(updated["result"]["paused"], true);
+        let response = reveal.await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = response_json(response).await;
+        assert_eq!(body["reasonCode"], "audit_unavailable");
+        assert!(body.get("result").is_none());
+        assert!(!body.to_string().contains(secret));
+    })
+    .await
+    .expect("the ordinary mutation and bounded reveal must finish while SQLite remains locked");
+    blocker.execute_batch("ROLLBACK").unwrap();
+    let records = fixture.records();
+    assert!(!serde_json::to_string(&records).unwrap().contains(secret));
+    let reveal_events = records
+        .iter()
+        .filter(|record| record["agentRequestId"] == "blocked-reveal")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reveal_events
+            .iter()
+            .filter(|record| record["reasonCode"] == "audit_unavailable")
+            .count(),
+        1
+    );
+    assert!(
+        reveal_events
+            .iter()
+            .all(|record| record["decision"] == "deny"
+                || record["providerAudit"]["management"]["phase"] == "preflight")
+    );
+    assert_eq!(
+        phase_records(
+            &fixture,
+            "admin.principals.identity_access.patch",
+            "success"
+        )
+        .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn identity_token_reveal_requires_a_recorded_attempt_before_disclosure() {
+    const ACTION: &str = "admin.principals.identity_token.reveal";
+    let fixture = fixture().await;
+    let secret = "00000000-0000-4000-8000-00000000c0de";
+    let (status, _) = admin(
+        &fixture,
+        Method::PUT,
+        TOKEN,
+        Some(&json!({"token": secret}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let audit = rusqlite::Connection::open(fixture.audit_path.as_ref().unwrap()).unwrap();
+    audit.execute_batch(&format!("CREATE TRIGGER refuse_reveal BEFORE INSERT ON audit_events WHEN NEW.action = '{ACTION}' AND NEW.phase = 'preflight' BEGIN SELECT RAISE(ABORT, 'private-reveal-failure'); END;")).unwrap();
+    let reveal = format!("{TOKEN}/reveal");
+    let (status, response) = admin(&fixture, Method::POST, &reveal, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response["reasonCode"], "audit_unavailable");
+    assert!(response.get("result").is_none());
+    assert!(!response.to_string().contains(secret));
+    assert!(!response.to_string().contains("private-reveal-failure"));
+    let failures = fixture
+        .records()
+        .into_iter()
+        .filter(|record| record["action"] == ACTION)
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["reasonCode"], "audit_unavailable");
+    assert_eq!(failures[0]["decision"], "deny");
+    assert_eq!(failures[0]["brokerRequestId"], response["brokerRequestId"]);
+
+    audit.execute_batch("DROP TRIGGER refuse_reveal").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        while fixture.broker.runtime().audit_delivery_status()["healthy"].as_bool() != Some(true) {
+            poll.tick().await;
+        }
+    })
+    .await
+    .expect("audit delivery should recover without a request");
+    let (status, response) = admin(&fixture, Method::POST, &reveal, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(response["result"]["token"] == secret);
+    let attempts = phase_records(&fixture, ACTION, "preflight");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["brokerRequestId"], response["brokerRequestId"]);
+    assert_eq!(
+        fixture
+            .records()
+            .iter()
+            .filter(|record| record["action"] == ACTION)
+            .count(),
+        2
+    );
+    let records = serde_json::to_string(&fixture.records()).unwrap();
+    assert!(!records.contains(secret));
+    assert!(!records.contains("private-reveal-failure"));
+}
+
+#[tokio::test]
+async fn identity_token_reveal_allows_an_authorized_admin_without_an_audit_destination() {
+    let fixture = super::audit_query::audit_fixture(Backend::Disabled).await;
+    let secret = "00000000-0000-4000-8000-00000000c0de";
+    let (status, _) = admin(
+        &fixture,
+        Method::PUT,
+        TOKEN,
+        Some(&json!({"token": secret}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, response) = admin(&fixture, Method::POST, &format!("{TOKEN}/reveal"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(response["result"]["token"] == secret);
+    assert!(fixture.broker.runtime().audit_delivery_status().is_null());
 }
 
 #[tokio::test]
@@ -704,14 +864,21 @@ async fn identity_management_committed_write_keeps_success_when_completion_audit
         }
     })
     .await
-    .expect("mandatory audit preflight should precede blocked write");
+    .expect("audit preflight should be queued before the blocked write");
     let audit_blocker = rusqlite::Connection::open(fixture.audit_path.as_ref().unwrap()).unwrap();
-    audit_blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    audit_blocker.execute_batch("CREATE TRIGGER refuse_completion BEFORE INSERT ON audit_events WHEN NEW.phase = 'success' BEGIN SELECT RAISE(ABORT, 'private-completion-failure'); END;").unwrap();
     drop(mutation_guard);
     let response = writer.await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response_json(response).await["result"]["paused"], true);
-    audit_blocker.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        fixture
+            .records()
+            .iter()
+            .filter(|record| record["agentRequestId"] == "completion-failure")
+            .count(),
+        1
+    );
     assert!(
         fixture
             .state

@@ -56,6 +56,11 @@ impl Predicate {
             }
             AuditVisibility::Principal(principal) => {
                 self.push("principal = ?", [Self::text(principal)]);
+                // Only the synthetic gap actor can collide with a real user.
+                // Keep other users' pages on the covering principal index.
+                if principal == "broker" {
+                    self.push("NOT (service = 'broker' AND action = 'audit.gap')", []);
+                }
             }
         }
     }

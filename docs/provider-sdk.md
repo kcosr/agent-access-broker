@@ -3089,10 +3089,11 @@ values. Supply a safe path template as the audit target where concrete paths may
 contain secrets. Host progress, byte counts and terminal outcomes cannot be
 replaced by protocol facts. The host retains request permits until response and
 unread-request owners finish, including disconnect and early-response paths.
-The terminal audit also waits for upload, response and bounded unread-body disposal.
-An early successful upstream response cannot establish successful completion of
-an unfinished upload; a later upload failure produces one failed terminal record
-with the observed upstream status and partial or uncertain execution outcome.
+The host submits the terminal record after upload, response and bounded
+unread-body disposal finish. Storage proceeds independently of the request.
+An early successful upstream response cannot establish successful completion
+of an unfinished upload. A later upload failure submits one failed terminal
+record with the observed upstream status and partial or uncertain execution outcome.
 After dispatch, streamed body read and byte-cap failures are errors with HTTP
 502 when response headers have not been sent. Transport timeouts retain HTTP
 504. The terminal audit retains transferred byte counts and states that

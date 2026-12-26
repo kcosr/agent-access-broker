@@ -10,7 +10,7 @@ use agent_access_core::{
     AgentInvokeTokenCaveats, AgentTokenOptions, AuditRecord, BrokerConfig, BrokerRuntime,
     BrokerTokenClass, DEFAULT_MAX_SELF_ISSUED_AGENT_INVOKE_TTL_SECONDS,
     EffectiveServicePolicyManagementAuthority, ManagedManagementAuthority, PolicyReadScope,
-    PolicyWriteScope, PrincipalRole, ResourceSelection, RuntimeError, SourceContext,
+    PolicyWriteScope, PrincipalRole, ResourceSelection, SourceContext,
     broker_token_ttl_options_allow_never, broker_token_ttl_options_allow_ttl,
     new_broker_request_id, parse_ttl_seconds,
 };
@@ -562,7 +562,7 @@ pub(super) async fn agent_token_issuance_policy(
 }
 
 /// Own insertion and its completion audit together, independently of response
-/// delivery. A failed completion still withholds the secret after the commit.
+/// delivery. Only the response includes the issued secret.
 pub(crate) async fn committed_token_issuance<F, R>(
     state: AppState,
     context: ManagementContext,
@@ -614,7 +614,7 @@ where
                         success_target.clone(),
                         Value::Null,
                     );
-                    if let Err(error) = append_management_audit_with_phase(
+                    submit_management_audit_with_phase(
                         &context.snapshot,
                         &context.request_id,
                         &context.broker_request_id,
@@ -627,16 +627,7 @@ where
                             verification: None,
                         },
                     )
-                    .await
-                    {
-                        return management_audit_unavailable_response(
-                            &context.request_id,
-                            &context.broker_request_id,
-                            operation,
-                            &context.identity.principal,
-                            error,
-                        );
-                    }
+                    .await;
                     management_response(
                         StatusCode::OK,
                         management_success_envelope(
@@ -1279,8 +1270,7 @@ pub(crate) fn management_response(
 /// and emit no replacement log event. Each is a plain read of data the
 /// caller may see: it returns no secret material, calls no upstream, and
 /// changes no state. Auditing them would add records for every portal page
-/// load and refresh, and because audit is fail-closed these reads would stop
-/// working exactly when audit writes fail.
+/// load and refresh.
 ///
 /// Only the success is unaudited: denials and failures of these operations
 /// (authorization, invalid input, not found, store errors, and so on) stay on
@@ -1412,10 +1402,8 @@ pub(crate) fn is_unaudited_read(operation: &str) -> bool {
     UNAUDITED_READ_OPERATIONS.contains(&operation)
 }
 
-/// The response of a successful management operation that wrote no
-/// preflight record. An operation in [`UNAUDITED_READ_OPERATIONS`] is
-/// answered without touching the audit writer; any other operation first
-/// appends its success record and fails closed with `audit_unavailable`.
+/// Submit a successful management operation without a preflight unless it
+/// is one of the plain reads in [`UNAUDITED_READ_OPERATIONS`].
 pub(crate) async fn management_success_response<R: Serialize>(
     context: &ManagementContext,
     operation: &str,
@@ -1425,34 +1413,7 @@ pub(crate) async fn management_success_response<R: Serialize>(
     if !is_unaudited_read(operation) {
         // The record carries the operation, decision, and target, never the result.
         let record = management_success_envelope(context, operation, target.clone(), Value::Null);
-        if let Err(error) = append_management_audit_with_details(
-            ManagementAuditContext {
-                snapshot: &context.snapshot,
-                request_id: &context.request_id,
-                broker_request_id: &context.broker_request_id,
-                identity: &context.identity,
-                source: &context.source,
-            },
-            &record,
-            ManagementAuditExtra {
-                catalog_change: None,
-                phase: None,
-                verification: None,
-            },
-            context.policy_management_scope.as_ref(),
-            context.principal_role,
-            &context.policy_management_authorities,
-        )
-        .await
-        {
-            return management_audit_unavailable_response(
-                &context.request_id,
-                &context.broker_request_id,
-                operation,
-                &context.identity.principal,
-                error,
-            );
-        }
+        submit_management_audit(context, &record, ManagementAuditExtra::default()).await;
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -1561,81 +1522,119 @@ pub(crate) async fn management_write_audit_preflight(
     context: &ManagementContext,
     operation: &str,
     target: Option<Value>,
-) -> Result<(), Box<axum::response::Response>> {
-    let envelope = management_success_envelope(context, operation, target, Value::Null);
-    append_management_audit_with_details(
-        ManagementAuditContext {
-            snapshot: &context.snapshot,
-            request_id: &context.request_id,
-            broker_request_id: &context.broker_request_id,
-            identity: &context.identity,
-            source: &context.source,
-        },
-        &envelope,
-        ManagementAuditExtra {
-            catalog_change: None,
-            phase: Some("preflight"),
-            verification: None,
-        },
-        context.policy_management_scope.as_ref(),
-        context.principal_role,
-        &context.policy_management_authorities,
-    )
-    .await
-    .map_err(|error| {
-        Box::new(management_audit_unavailable_response(
-            &context.request_id,
-            &context.broker_request_id,
-            operation,
-            &context.identity.principal,
-            error,
-        ))
-    })
+) {
+    let (record, _) = management_preflight_record(context, operation, target).await;
+    context
+        .snapshot
+        .runtime
+        .submit_privileged_audit_record(&record);
 }
 
-pub(super) async fn management_write_audit_completion(
+/// A personal request still needs an issuance policy or ownership check
+/// in the store. Reserve protected capacity for confirmed changes.
+pub(super) async fn management_pending_audit_preflight(
+    context: &ManagementContext,
+    operation: &str,
+    target: Option<Value>,
+) {
+    let (record, _) = management_preflight_record(context, operation, target).await;
+    context.snapshot.runtime.submit_audit_record(&record);
+}
+
+/// Move this submission into the existing store task. The HTTP waiter
+/// can disappear while the task still owns the transaction. Only a
+/// committed result invokes the callback, with no access to the result.
+pub(super) async fn personal_write_audit(
+    state: &AppState,
+    context: &ManagementContext,
+    operation: &str,
+    target: Option<Value>,
+) -> impl FnOnce() + Send + 'static {
+    management_pending_audit_preflight(context, operation, target.clone()).await;
+    let envelope = management_success_envelope(context, operation, target, Value::Null);
+    let (mut record, _) = management_context_audit_record(
+        context,
+        &envelope,
+        ManagementAuditExtra {
+            phase: Some("success"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let runtime = context.snapshot.runtime.clone();
+    let lease = state.reloadable.application_owners.register();
+    move || {
+        let _lease = lease;
+        record.timestamp = Utc::now().to_rfc3339();
+        runtime.submit_privileged_audit_record(&record);
+    }
+}
+
+/// Only the two administrator reveal operations require confirmation before
+/// decryption. Record a refusal through the normal deferred path.
+pub(super) async fn confirm_reveal_preflight(
     context: &ManagementContext,
     operation: &str,
     target: Option<Value>,
 ) -> Result<(), Box<axum::response::Response>> {
-    append_management_write_completion(context, operation, target)
+    let (record, _) = management_preflight_record(context, operation, target.clone()).await;
+    if context
+        .snapshot
+        .runtime
+        .confirm_reveal_audit(&record)
         .await
-        .map_err(|error| {
-            Box::new(management_audit_unavailable_response(
-                &context.request_id,
-                &context.broker_request_id,
+        .is_err()
+    {
+        return Err(Box::new(
+            management_context_error_response(
+                context,
+                StatusCode::SERVICE_UNAVAILABLE,
                 operation,
-                &context.identity.principal,
-                error,
-            ))
-        })
+                ReasonCode::AuditUnavailable,
+                "audit sink is unavailable",
+                target,
+            )
+            .await,
+        ));
+    }
+    Ok(())
 }
 
-/// An already committed write with a successful mandatory preflight must keep
-/// its truthful success response if the supplemental completion audit fails.
+pub(super) async fn management_preflight_record(
+    context: &ManagementContext,
+    operation: &str,
+    target: Option<Value>,
+) -> (AuditRecord, Option<String>) {
+    let envelope = management_success_envelope(context, operation, target, Value::Null);
+    management_context_audit_record(
+        context,
+        &envelope,
+        ManagementAuditExtra {
+            phase: Some("preflight"),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 pub(super) async fn management_committed_write_audit_completion(
     context: &ManagementContext,
     operation: &str,
     target: Option<Value>,
 ) {
-    if append_management_write_completion(context, operation, target)
-        .await
-        .is_err()
-    {
-        tracing::error!(
-            event = "management_committed_write_audit_append_failed",
-            operation,
-            agentRequestId = context.request_id.as_str(),
-            brokerRequestId = context.broker_request_id.as_str(),
-            reasonCode = ReasonCode::AuditUnavailable.as_str(),
-            "committed management write succeeded; completion audit is unavailable",
-        );
-    }
+    let envelope = management_success_envelope(context, operation, target, Value::Null);
+    submit_management_audit(
+        context,
+        &envelope,
+        ManagementAuditExtra {
+            phase: Some("success"),
+            ..Default::default()
+        },
+    )
+    .await;
 }
 
-/// Append the safe change captured by the managed-store transaction. The caller
-/// owns this future past HTTP cancellation, and never turns a committed write
-/// into a retry-inviting failure when the supplemental audit is unavailable.
+/// Submit the safe change captured by the managed-store transaction.
 pub(super) async fn management_committed_catalog_audit_completion<T>(
     context: &ManagementContext,
     operation: &str,
@@ -1650,63 +1649,16 @@ pub(super) async fn management_committed_catalog_audit_completion<T>(
     let mut change = json!(result.audit);
     change["previousRevision"] = json!(result.previous_revision);
     change["revision"] = json!(result.revision);
-    if append_management_audit_with_details(
-        ManagementAuditContext {
-            snapshot: &context.snapshot,
-            request_id: &context.request_id,
-            broker_request_id: &context.broker_request_id,
-            identity: &context.identity,
-            source: &context.source,
-        },
+    submit_management_audit(
+        context,
         &envelope,
         ManagementAuditExtra {
             catalog_change: Some(&change),
             phase: Some("success"),
             verification: None,
         },
-        context.policy_management_scope.as_ref(),
-        context.principal_role,
-        &context.policy_management_authorities,
     )
-    .await
-    .is_err()
-    {
-        tracing::error!(
-            event = "management_committed_write_audit_append_failed",
-            operation,
-            agentRequestId = context.request_id.as_str(),
-            brokerRequestId = context.broker_request_id.as_str(),
-            reasonCode = ReasonCode::AuditUnavailable.as_str(),
-            "committed management write succeeded; completion audit is unavailable",
-        );
-    }
-}
-
-async fn append_management_write_completion(
-    context: &ManagementContext,
-    operation: &str,
-    target: Option<Value>,
-) -> Result<(), RuntimeError> {
-    let envelope = management_success_envelope(context, operation, target, Value::Null);
-    append_management_audit_with_details(
-        ManagementAuditContext {
-            snapshot: &context.snapshot,
-            request_id: &context.request_id,
-            broker_request_id: &context.broker_request_id,
-            identity: &context.identity,
-            source: &context.source,
-        },
-        &envelope,
-        ManagementAuditExtra {
-            catalog_change: None,
-            phase: Some("success"),
-            verification: None,
-        },
-        context.policy_management_scope.as_ref(),
-        context.principal_role,
-        &context.policy_management_authorities,
-    )
-    .await
+    .await;
 }
 
 /// What a credential verification adds to its audit record: the provider's
@@ -1740,36 +1692,18 @@ pub(super) async fn management_write_audit_upstream_verification(
     operation: &str,
     target: Option<Value>,
     verification: VerificationAudit<'_>,
-) -> Result<(), Box<axum::response::Response>> {
+) {
     let envelope = management_success_envelope(context, operation, target, Value::Null);
-    append_management_audit_with_details(
-        ManagementAuditContext {
-            snapshot: &context.snapshot,
-            request_id: &context.request_id,
-            broker_request_id: &context.broker_request_id,
-            identity: &context.identity,
-            source: &context.source,
-        },
+    submit_management_audit(
+        context,
         &envelope,
         ManagementAuditExtra {
             catalog_change: None,
             phase: Some("upstream_verification"),
             verification: Some(verification),
         },
-        context.policy_management_scope.as_ref(),
-        context.principal_role,
-        &context.policy_management_authorities,
     )
-    .await
-    .map_err(|error| {
-        Box::new(management_audit_unavailable_response(
-            &context.request_id,
-            &context.broker_request_id,
-            operation,
-            &context.identity.principal,
-            error,
-        ))
-    })
+    .await;
 }
 
 pub(super) async fn management_audited_response(
@@ -1777,35 +1711,8 @@ pub(super) async fn management_audited_response(
     status: StatusCode,
     envelope: ManagementEnvelope,
 ) -> axum::response::Response {
-    match append_management_audit_with_details(
-        ManagementAuditContext {
-            snapshot: &context.snapshot,
-            request_id: &context.request_id,
-            broker_request_id: &context.broker_request_id,
-            identity: &context.identity,
-            source: &context.source,
-        },
-        &envelope,
-        ManagementAuditExtra {
-            catalog_change: None,
-            phase: None,
-            verification: None,
-        },
-        context.policy_management_scope.as_ref(),
-        context.principal_role,
-        &context.policy_management_authorities,
-    )
-    .await
-    {
-        Ok(()) => management_response(status, envelope),
-        Err(error) => management_audit_unavailable_response(
-            &context.request_id,
-            &context.broker_request_id,
-            &envelope.operation,
-            &context.identity.principal,
-            error,
-        ),
-    }
+    submit_management_audit(context, &envelope, ManagementAuditExtra::default()).await;
+    management_response(status, envelope)
 }
 
 struct ManagementPreContextError<'a> {
@@ -1832,58 +1739,27 @@ async fn management_pre_context_error_response(
         input.message,
         None,
     );
-    match append_management_audit(
+    submit_management_audit_with_phase(
         input.snapshot,
         input.request_id,
         input.broker_request_id,
         input.identity,
         input.source,
         &envelope,
+        ManagementAuditExtra::default(),
     )
-    .await
-    {
-        Ok(()) => management_response(input.status, envelope),
-        Err(error) => management_audit_unavailable_response(
-            input.request_id,
-            input.broker_request_id,
-            input.operation,
-            &input.identity.principal,
-            error,
-        ),
-    }
+    .await;
+    management_response(input.status, envelope)
 }
 
-pub(super) async fn append_management_audit(
-    snapshot: &RuntimeSnapshot,
-    request_id: &str,
-    broker_request_id: &str,
-    identity: &agent_access_core::IdentityContext,
-    source: &SourceContext,
-    envelope: &ManagementEnvelope,
-) -> Result<(), RuntimeError> {
-    append_management_audit_with_phase(
-        snapshot,
-        request_id,
-        broker_request_id,
-        identity,
-        source,
-        envelope,
-        ManagementAuditExtra {
-            catalog_change: None,
-            phase: None,
-            verification: None,
-        },
-    )
-    .await
-}
-
+#[derive(Default)]
 pub(super) struct ManagementAuditExtra<'a> {
     pub(super) catalog_change: Option<&'a Value>,
     pub(super) phase: Option<&'a str>,
     pub(super) verification: Option<VerificationAudit<'a>>,
 }
 
-pub(super) async fn append_management_audit_with_phase(
+pub(super) async fn submit_management_audit_with_phase(
     snapshot: &RuntimeSnapshot,
     request_id: &str,
     broker_request_id: &str,
@@ -1891,8 +1767,8 @@ pub(super) async fn append_management_audit_with_phase(
     source: &SourceContext,
     envelope: &ManagementEnvelope,
     extra: ManagementAuditExtra<'_>,
-) -> Result<(), RuntimeError> {
-    append_management_audit_with_details(
+) {
+    let (record, _) = management_audit_record(
         ManagementAuditContext {
             snapshot,
             request_id,
@@ -1906,6 +1782,46 @@ pub(super) async fn append_management_audit_with_phase(
         None,
         &[],
     )
+    .await;
+    submit_management_record(snapshot, &record);
+}
+
+fn submit_management_record(snapshot: &RuntimeSnapshot, record: &AuditRecord) {
+    if record.decision == Decision::Allow {
+        snapshot.runtime.submit_privileged_audit_record(record);
+    } else {
+        snapshot.runtime.submit_audit_record(record);
+    }
+}
+
+async fn submit_management_audit(
+    context: &ManagementContext,
+    envelope: &ManagementEnvelope,
+    extra: ManagementAuditExtra<'_>,
+) {
+    let (record, _) = management_context_audit_record(context, envelope, extra).await;
+    submit_management_record(&context.snapshot, &record);
+}
+
+async fn management_context_audit_record(
+    context: &ManagementContext,
+    envelope: &ManagementEnvelope,
+    extra: ManagementAuditExtra<'_>,
+) -> (AuditRecord, Option<String>) {
+    management_audit_record(
+        ManagementAuditContext {
+            snapshot: &context.snapshot,
+            request_id: &context.request_id,
+            broker_request_id: &context.broker_request_id,
+            identity: &context.identity,
+            source: &context.source,
+        },
+        envelope,
+        extra,
+        context.policy_management_scope.as_ref(),
+        context.principal_role,
+        &context.policy_management_authorities,
+    )
     .await
 }
 
@@ -1917,14 +1833,14 @@ struct ManagementAuditContext<'a> {
     source: &'a SourceContext,
 }
 
-async fn append_management_audit_with_details(
+async fn management_audit_record(
     context: ManagementAuditContext<'_>,
     envelope: &ManagementEnvelope,
     extra: ManagementAuditExtra<'_>,
     policy_management_scope: Option<&PolicyReadScope>,
     principal_role: Option<PrincipalRole>,
     policy_management_authorities: &[EffectiveServicePolicyManagementAuthority],
-) -> Result<(), RuntimeError> {
+) -> (AuditRecord, Option<String>) {
     let ManagementAuditContext {
         snapshot,
         request_id,
@@ -1950,6 +1866,7 @@ async fn append_management_audit_with_details(
     if let Some(services) = &connection_services {
         management.insert("targetServices".to_string(), json!(services));
     }
+    let mut policy_service = None;
     if let Some(scope) = policy_management_scope {
         let (target_service, service_specific) = audit_target_service(snapshot, envelope).await;
         for (key, value) in
@@ -1965,6 +1882,7 @@ async fn append_management_audit_with_details(
             service_specific,
         );
         management.insert("authorizationBasis".to_string(), json!(basis));
+        policy_service = target_service;
     } else if let Some(target_service) =
         admin_target_service(envelope, connection_services.as_deref())
     {
@@ -2014,7 +1932,7 @@ async fn append_management_audit_with_details(
         audit_inputs: Vec::new(),
         provider_audit: Some(Value::Object(provider_audit)),
     };
-    snapshot.runtime.append_audit_record(&record).await
+    (record, policy_service)
 }
 
 /// The services consuming the credential connection a management target
@@ -2141,37 +2059,6 @@ fn policy_management_authorization_basis(
     authority
         .map(|authority| format!("direct_assignment:{}", authority.assignment_id))
         .unwrap_or_else(|| "delegated_assignment".to_string())
-}
-
-pub(crate) fn management_audit_unavailable_response(
-    request_id: &str,
-    broker_request_id: &str,
-    operation: &str,
-    principal: &str,
-    error: RuntimeError,
-) -> axum::response::Response {
-    tracing::error!(
-        event = "management_audit_append_failed",
-        operation,
-        agentRequestId = request_id,
-        brokerRequestId = broker_request_id,
-        principal,
-        decision = Decision::Error.as_str(),
-        reasonCode = ReasonCode::AuditUnavailable.as_str(),
-        error = %error,
-    );
-    management_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        management_error_envelope(
-            request_id,
-            broker_request_id,
-            operation,
-            principal,
-            ReasonCode::AuditUnavailable,
-            "audit sink is unavailable",
-            None,
-        ),
-    )
 }
 
 pub(crate) async fn management_context_error_response(
@@ -2445,45 +2332,38 @@ pub(super) async fn management_verification_error_response(
     operation: &str,
     target: Option<Value>,
     error: ProviderError,
+    command: bool,
+    failure_recorded: bool,
 ) -> axum::response::Response {
     let (status, envelope) = provider_error_envelope(context, operation, target, &error);
-    let Some(audit) = error.audit.as_deref() else {
-        return management_audited_response(context, status, envelope).await;
-    };
-    let verification = VerificationAudit {
-        audit,
-        upstream_status: error.upstream_status,
-        upstream_duration_ms: error.upstream_duration_ms,
-    };
-    match append_management_audit_with_details(
-        ManagementAuditContext {
-            snapshot: &context.snapshot,
-            request_id: &context.request_id,
-            broker_request_id: &context.broker_request_id,
-            identity: &context.identity,
-            source: &context.source,
-        },
+    let verification = error
+        .audit
+        .as_deref()
+        .filter(|_| command)
+        .map(|audit| VerificationAudit {
+            audit,
+            upstream_status: error.upstream_status,
+            upstream_duration_ms: error.upstream_duration_ms,
+        });
+    let (record, _) = management_context_audit_record(
+        context,
         &envelope,
         ManagementAuditExtra {
-            catalog_change: None,
-            phase: None,
-            verification: Some(verification),
+            verification,
+            ..Default::default()
         },
-        context.policy_management_scope.as_ref(),
-        context.principal_role,
-        &context.policy_management_authorities,
     )
-    .await
-    {
-        Ok(()) => management_response(status, envelope),
-        Err(error) => management_audit_unavailable_response(
-            &context.request_id,
-            &context.broker_request_id,
-            &envelope.operation,
-            &context.identity.principal,
-            error,
-        ),
+    .await;
+    // The provider can fail while the store commits a verification change.
+    if failure_recorded {
+        context
+            .snapshot
+            .runtime
+            .submit_privileged_audit_record(&record);
+    } else {
+        context.snapshot.runtime.submit_audit_record(&record);
     }
+    management_response(status, envelope)
 }
 
 fn provider_error_envelope(

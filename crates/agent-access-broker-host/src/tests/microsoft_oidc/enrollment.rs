@@ -831,7 +831,7 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn microsoft_sign_in_logs_a_committed_initial_assignment_when_the_audit_write_fails() {
+async fn microsoft_sign_in_keeps_a_committed_initial_assignment_when_the_audit_write_fails() {
     let fixture = oidc_browser_fixture_custom(
         false,
         false,
@@ -842,6 +842,19 @@ async fn microsoft_sign_in_logs_a_committed_initial_assignment_when_the_audit_wr
     let first = start_browser_login(&fixture, None).await;
     assert_signed_in(&finish_browser_login(&fixture, &first, "before-assignment").await);
     let principal = fixture.store.list_principals().unwrap().remove(0);
+    assert!(
+        fixture
+            .store
+            .principal_account_username(&principal.principal_id)
+            .unwrap()
+            .name
+            .is_none()
+    );
+    assert!(
+        login_success_audit(&fixture, "before-assignment")
+            .get("derivedAccountUsername")
+            .is_none()
+    );
     let connection = rusqlite::Connection::open(&fixture.audit_path).unwrap();
     connection.execute_batch(&format!(
         "CREATE TRIGGER refuse_login_audit BEFORE INSERT ON audit_events WHEN NEW.action = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
@@ -859,7 +872,19 @@ async fn microsoft_sign_in_logs_a_committed_initial_assignment_when_the_audit_wr
             "assignment-audit-failure",
         ))
         .await;
-    assert_callback_error(&response, "audit_unavailable", "assignment-audit-failure");
+    assert_signed_in(&response);
+    let username = fixture
+        .store
+        .principal_account_username(&principal.principal_id)
+        .unwrap()
+        .name
+        .unwrap();
+    assert_eq!(username.account_username, "new");
+    let records = super::super::read_audit_records(&fixture.audit_path);
+    assert!(!records.iter().any(
+        |record| record["agentRequestId"] == "assignment-audit-failure"
+            && record["action"] == crate::handlers::management::audit_actions::OIDC_LOGIN_SUCCEEDED
+    ));
     let events = captured.take_events();
     let callback = events
         .iter()
@@ -868,23 +893,16 @@ async fn microsoft_sign_in_logs_a_committed_initial_assignment_when_the_audit_wr
                 && event["agentRequestId"] == "assignment-audit-failure"
         })
         .unwrap();
-    let event = events
-        .iter()
-        .find(|event| event["event"] == "oidc_account_username_audit_failed")
-        .unwrap();
-    assert_eq!(event["level"], "ERROR");
-    assert_eq!(event["agentRequestId"], "assignment-audit-failure");
     assert!(
         callback["brokerRequestId"]
             .as_str()
             .is_some_and(|id| !id.is_empty())
     );
-    assert_eq!(event["brokerRequestId"], callback["brokerRequestId"]);
-    let change: Value = serde_json::from_str(event["accountUsername"].as_str().unwrap()).unwrap();
-    assert_eq!(change["principal"], principal.principal_id);
-    assert_eq!(change["before"], Value::Null);
-    assert_eq!(change["after"]["accountUsername"], "new");
-    assert_eq!(change["endedKeys"], 0);
+    assert_eq!(callback["admissionOutcome"], "succeeded");
+    let cookie = session_cookie(&response).unwrap();
+    let token = cookie.strip_prefix("aab_session=").unwrap();
+    assert!(!serde_json::to_string(&events).unwrap().contains(token));
+    assert!(!serde_json::to_string(&records).unwrap().contains(token));
 }
 
 #[tokio::test]
