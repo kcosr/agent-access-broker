@@ -2224,6 +2224,15 @@ async fn reveal_queue_never_consumes_ordinary_command_capacity() {
     let sink = sink(&sqlite_config(&path));
     let (release, probe) = park_writer(&sink);
     let writer = sink.writer.as_ref().unwrap();
+    // The probe travels through the ordinary queue. Wait until the writer
+    // has taken it and cannot get past the storage lock we still hold.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while writer.sender.capacity() != writer.sender.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer did not dequeue the probe");
     let available = writer.sender.capacity();
     let mut confirmations = Vec::new();
     for _ in 0..REVEAL_SLOTS {
