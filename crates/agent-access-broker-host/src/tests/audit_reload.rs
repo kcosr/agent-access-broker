@@ -102,8 +102,9 @@ async fn returning_to_a_writer_without_its_old_snapshot_reuses_the_audit_lock() 
     assert!(back.is_success(), "{back:?}");
     assert_eq!(broker.state().current().generation, 3);
     assert!(original.shares_audit_writer(&broker.runtime()));
-    drop(original);
+    // A sender retained past a successful drain cannot extend exclusivity.
     broker.stop().await;
     let local = fake_config(first.to_str().unwrap());
     StateLockSet::acquire_audit_for_config(&local, &config, &TEST_LOCK_HOLDER).unwrap();
+    drop(original);
 }

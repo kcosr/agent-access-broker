@@ -2932,7 +2932,7 @@ select this class. Public sign-in and token attempts use ordinary capacity
 until verified. A refused exchange that revokes an existing grant still
 gets privileged capacity for that change. Reveal confirmations run separately,
 with a maximum of 16 consecutive attempts when ordinary work is waiting.
-A retention failure stays visible in status and does not prevent new inserts.
+A SQLite retention failure remains visible in status and allows new inserts.
 `audit.queue_capacity` bounds ordinary work. `audit.terminal_queue_capacity`
 protects completion submissions. Neither a provider nor a stream holds a
 reservation across execution.

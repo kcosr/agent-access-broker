@@ -761,18 +761,11 @@ impl RuntimeSnapshot {
             }
             None => None,
         };
-        Ok(Arc::new(Self {
-            generation,
-            caller_security_epoch: 1,
-            loaded_at: Utc::now().to_rfc3339(),
-            config_hash,
-            source_resolver: Arc::new(SourceResolver::new(runtime.trusted_proxies())),
-            readiness_cache: Arc::new(ReadinessCache::new(READINESS_CACHE_TTL)),
-            runtime,
-            state_locks,
-            microsoft_oidc,
-            listener_tls: ListenerTlsIdentities::default(),
-        }))
+        // Startup and reload must attach the same writer-owned state lock,
+        // including when Microsoft sign-in is disabled.
+        let mut snapshot = Self::new(generation, config_hash, runtime, state_locks);
+        Arc::make_mut(&mut snapshot).microsoft_oidc = microsoft_oidc;
+        Ok(snapshot)
     }
 
     /// Ends the live application-minted tokens that this generation's

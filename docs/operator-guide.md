@@ -1251,7 +1251,9 @@ on each broker, separately from `/v1/readyz`. Alert on the following signals.
   as urgent, including possible unrecorded local token releases. Inspect
   `droppedRefusals`, `droppedCompletions`, `droppedOverload` and
   `droppedOversize` to identify affected work and causes. These breakdowns
-  can overlap. `droppedOversize` counts records rejected while measuring their
+  can overlap. Failed logins and authenticated policy denials share the
+  bounded refusal queue. Heavy login failures can displace other denials.
+  `droppedOversize` counts records rejected while measuring their
   serialized size at admission. Records that exceed the storage limit only
   after search text is added count toward `dropped` and their event class.
 - An increase in `uncertain` means the writer cannot confirm whether a

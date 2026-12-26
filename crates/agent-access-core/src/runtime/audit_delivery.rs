@@ -307,11 +307,13 @@ pub(super) fn gap(node_id: &str, dropped: u64, uncertain: u64) -> StampedAuditRe
 impl BrokerRuntime {
     /// Bind local audit exclusivity to the storage lifetime on this process.
     pub fn retain_audit_lock(&self, locks: &crate::StateLockSet) {
-        if let Some(writer) = &self.audit.writer {
-            writer
-                .config
-                .state_lock
-                .get_or_init(|| self.audit_registry.retain_writer_lock(locks));
+        if let Some(lock) = self
+            .audit
+            .writer
+            .as_ref()
+            .and_then(|writer| writer.state_lock.upgrade())
+        {
+            lock.get_or_init(|| self.audit_registry.retain_writer_lock(locks));
         }
     }
 
