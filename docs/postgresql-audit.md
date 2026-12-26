@@ -144,8 +144,9 @@ ownership. Collect delivery logs on every host. Readiness and ownership
 provide no assurance of audit delivery. Connection or privilege failures
 can surface on use. Ordinary requests continue during an audit outage.
 Bounded queues can lose records and an unanswered commit may have succeeded.
-The two plaintext reveal operations still require confirmation within
-one second or withhold the secret. Check the [delivery guidance](operator-guide.md#writer-health-and-recovery)
+Administrative identity-token and private resource attribute reveals require
+confirmation of an attempt within one second. Otherwise they withhold the
+secret. See [delivery guidance](operator-guide.md#writer-health-and-recovery)
 for recovery counters and the `audit.gap` summary.
 
 A writer uses `synchronous_commit = on` and retries the original event ID.
@@ -176,6 +177,8 @@ a restore with the required roles and grants. Stop all writers, scheduled
 pruning and automatic restarts before schema changes. Audit uses a separate
 transaction lock and refuses conflicting work promptly. For an existing
 store use the owner for migrations, then verify with each service login.
+The current `001_audit` baseline is the only supported version.
+`audit migrate` verifies this baseline without rewriting stored events.
 
 ```sh
 agent-access-broker --config /etc/agent-access/audit-owner.toml audit migrate

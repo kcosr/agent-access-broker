@@ -3104,11 +3104,11 @@ durability = "write"           # write | sync_data | sync_all; default
 - Reload rejects a change of `type` (including adding or removing `[audit]`)
   or `store_id` with `config_admission_failed`. These changes require restart.
   A new local `path` with the same type is opened and validated before activation.
-  offers the reload record to both stores on a best-effort basis. Existing
-  queued work stays with its original destination. Reload never creates or
-  migrates a SQLite audit database, so a new SQLite `path` must name a
-  database that a broker startup already created. Unchanged settings share
-  the process writer.
+  On a local path change the Broker offers the reload record to both
+  stores on a best-effort basis. Queued work stays with its original
+  destination. Reload never creates or migrates a SQLite audit database,
+  so a new SQLite `path` must name a database that a Broker startup
+  already created. Unchanged settings share the process writer.
 - Every event carries a stable `auditId` (UUIDv7) and the effective
   `deployment.node_id` as `nodeId`. Storage retries keep the same ID.
 
