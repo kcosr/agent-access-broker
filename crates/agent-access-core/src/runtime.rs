@@ -9737,7 +9737,6 @@ impl AuditSink {
             source: Some(audit.clone()),
             store: Some(store.clone()),
             budget: registry.inner.budget.clone(),
-            state_lock: OnceLock::new(),
             lock: if audit.kind == crate::AuditStoreType::Postgresql {
                 Arc::new(Mutex::new(()))
             } else {
@@ -10045,7 +10044,6 @@ struct AuditWriterConfig {
     source: Option<crate::AuditConfig>,
     store: Option<AuditStoreInfo>,
     budget: Arc<Budget>,
-    state_lock: OnceLock<Arc<crate::StateLockSet>>,
     /// Serializes appends, probes, and maintenance slices of every writer for
     /// the same path in this process.
     lock: Arc<Mutex<()>>,
@@ -10187,6 +10185,8 @@ struct AuditHealthChange {
 }
 
 struct AuditWriterHandle {
+    // Stale senders must not keep a retired destination locked after drain.
+    state_lock: Weak<OnceLock<Arc<crate::StateLockSet>>>,
     exit: tokio::sync::watch::Receiver<()>,
     sender: mpsc::Sender<AuditCommand>,
     normal_capacity: Arc<Semaphore>,
@@ -10289,6 +10289,8 @@ impl AuditWriterHandle {
         let stopping = Arc::new(AtomicBool::new(false));
         let thread_stopping = stopping.clone();
         let (finish, exit) = tokio::sync::watch::channel(());
+        let thread_lock = Arc::new(OnceLock::new());
+        let state_lock = Arc::downgrade(&thread_lock);
         let join = thread::Builder::new()
             .name("agent-access-audit-writer".to_string())
             .spawn(move || {
@@ -10310,11 +10312,16 @@ impl AuditWriterHandle {
                     };
                     writer.run(receiver);
                     drop(writer);
+                    // The last sender can disappear before the final append.
+                    // Keep the lock through storage close and release it before
+                    // announcing exit, even if callers still have a handle.
+                    drop(thread_lock);
                     drop(finish);
                 })
             })
             .expect("audit writer thread starts");
         let writer = Arc::new(Self {
+            state_lock,
             sender,
             reveals,
             exit,
@@ -11124,8 +11131,6 @@ struct AuditWriterLoop {
     next_probe: Instant,
     reported: (u64, u64),
     gap: Option<(StampedAuditRecord, (u64, u64))>,
-    // Fields drop in declaration order. Close the storage connection
-    // before releasing its final process lock in config.
     storage: Box<dyn AuditStorage>,
     config: Arc<AuditWriterConfig>,
     health: Arc<AuditWriterHealth>,
