@@ -464,6 +464,26 @@ async fn personal_audit_capacity_is_protected_until_the_store_checks_authority()
     runtime.flush_audit_for_tests().await;
     let after = runtime.audit_delivery_status();
     assert_eq!(after["droppedPrivileged"], before + 1, "{after}");
+
+    let id = issued["record"]["tokenId"].as_str().unwrap();
+    let token = format!("/v1/tokens/{id}");
+    for (i, (method, path)) in [
+        (Method::POST, format!("{token}/pause")),
+        (Method::POST, format!("{token}/resume")),
+        (Method::DELETE, token),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.ok(&fixture.alice, method, &path, None).await;
+        runtime.flush_audit_for_tests().await;
+        let status = runtime.audit_delivery_status();
+        assert_eq!(
+            status["droppedPrivileged"],
+            before + 2 + i as u64,
+            "{status}"
+        );
+    }
 }
 
 #[tokio::test]

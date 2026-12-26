@@ -9661,6 +9661,16 @@ struct AuditWriterConfig {
     lock: Arc<Mutex<()>>,
 }
 
+impl AuditWriterConfig {
+    fn lock_storage(&self) -> std::sync::MutexGuard<'_, ()> {
+        // This lock provides exclusion only. A replacement writer opens
+        // its own validated storage even if its predecessor panicked.
+        self.lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Storage settings every backend receives. Backend-specific settings are
 /// passed to the backend's own `open`.
 struct AuditStorageConfig {
@@ -9827,7 +9837,7 @@ enum AuditCommand {
         ack: oneshot::Sender<std::io::Result<()>>,
     },
     #[cfg(test)]
-    ExitForTest,
+    PanicDuringWriteForTest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10741,7 +10751,10 @@ impl AuditWriterLoop {
                     let _ = ack.send(self.probe());
                 }
                 #[cfg(test)]
-                AuditCommand::ExitForTest => break,
+                AuditCommand::PanicDuringWriteForTest => {
+                    let _guard = self.config.lock_storage();
+                    panic!("injected audit writer panic");
+                }
                 AuditCommand::Append(reveal) if reveal.ticket.lane == Lane::Reveal => {
                     self.append_batch(vec![*reveal]);
                 }
@@ -10779,7 +10792,7 @@ impl AuditWriterLoop {
 
     fn probe(&mut self) -> std::io::Result<()> {
         let outcome = {
-            let _guard = self.config.lock.lock().unwrap();
+            let _guard = self.config.lock_storage();
             self.storage.probe(self.health.recorded())
         };
         self.health.apply(outcome.health);
@@ -10824,7 +10837,7 @@ impl AuditWriterLoop {
             )
         });
         let outcome = {
-            let _lock = self.config.lock.lock().unwrap();
+            let _lock = self.config.lock_storage();
             self.storage.append_batch(
                 &[AuditAppendEntry {
                     record,
@@ -10856,7 +10869,7 @@ impl AuditWriterLoop {
         let mut retry = 0;
         loop {
             let outcome = {
-                let _guard = self.config.lock.lock().unwrap();
+                let _guard = self.config.lock_storage();
                 batch.retain(|item| {
                     if item.expired()
                         || (item.deadline.is_some() && self.stopping.load(Ordering::Acquire))
@@ -10938,8 +10951,7 @@ impl AuditWriterLoop {
 
     fn run_maintenance_slice(&mut self) {
         let outcome = {
-            let lock = Arc::clone(&self.config.lock);
-            let _guard = lock.lock().unwrap();
+            let _guard = self.config.lock_storage();
             self.storage.run_maintenance_slice()
         };
         self.health.apply(outcome.health);

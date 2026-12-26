@@ -1,7 +1,8 @@
 use crate::handlers::management::common::{
     AgentTokenIssueBody, CredentialPutBody, Id, ManagementAccess, ManagementContext,
     agent_token_boundary_audit, agent_token_issue_scopes, agent_token_list_query, check_ids,
-    credential_input_schema_query, is_broker_user_manage_context, management_context,
+    credential_input_schema_query, is_broker_user_manage_context,
+    management_committed_write_audit_completion, management_context,
     management_context_error_response, management_pending_audit_preflight,
     management_pre_audited_success_response, management_store_call,
     management_store_error_response, management_success_response,
@@ -348,6 +349,7 @@ pub(crate) async fn user_token_revoke(
     .await
     {
         Ok(token) => {
+            management_committed_write_audit_completion(&context, operation, target.clone()).await;
             management_pre_audited_success_response(&context, operation, target, json!(token))
         }
         Err(agent_access_core::ManagedStoreError::BrokerTokenNotFound) => {
@@ -408,6 +410,7 @@ pub(crate) async fn user_token_pause(
     .await
     {
         Ok(token) => {
+            management_committed_write_audit_completion(&context, operation, target.clone()).await;
             management_pre_audited_success_response(&context, operation, target, json!(token))
         }
         Err(agent_access_core::ManagedStoreError::BrokerTokenNotFound) => {
@@ -473,6 +476,7 @@ pub(crate) async fn user_token_resume(
     .await
     {
         Ok(token) => {
+            management_committed_write_audit_completion(&context, operation, target.clone()).await;
             management_pre_audited_success_response(&context, operation, target, json!(token))
         }
         Err(agent_access_core::ManagedStoreError::BrokerTokenNotFound) => {
@@ -823,6 +827,7 @@ pub(crate) async fn user_retained_credential_delete(
     .await
     {
         Ok(credential) => {
+            management_committed_write_audit_completion(&context, operation, target.clone()).await;
             management_pre_audited_success_response(&context, operation, target, json!(credential))
         }
         Err(error) => management_store_error_response(&context, operation, target, error).await,

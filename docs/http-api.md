@@ -3315,6 +3315,11 @@ and an outcome are separate submissions. Either can arrive late or be lost.
 Audit problems alone never trigger a replay or change the operation result.
 See [audit delivery monitoring](operator-guide.md#writer-health-and-recovery).
 
+For personal token issuance, pause, resume and revocation, and for personal
+deletion of a retained credential, the attempt uses ordinary capacity until
+the store checks the caller's authority. A successful operation submits a
+separate protected `success` event. A refusal cannot claim that capacity.
+
 **Plaintext reveals.** Only `admin.principals.identity_token.reveal` and
 `admin.policy.resources.attribute.reveal` require a confirmed attempt with
 auditing enabled. After authorization and CSRF checks, the broker allows
