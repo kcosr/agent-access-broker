@@ -1713,7 +1713,8 @@ impl ReloadableState {
                     _ => Err("changing managed storage requires a restart"),
                 };
                 if let Err(message) = result {
-                    drop(new_snapshot);
+                    // The reconciliation future may still borrow this snapshot.
+                    // Let both drop on return without draining a shared writer.
                     return self
                         .reload_failure_response(
                             ReloadFailureContext {
