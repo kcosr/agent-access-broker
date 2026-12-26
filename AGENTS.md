@@ -1304,6 +1304,9 @@ Run these before submitting changes:
 
 ```bash
 cargo fmt --check
+python3 -B scripts/check-advisories.py
+npm --prefix apps/portal audit --package-lock-only --ignore-scripts \
+  --include=dev --include=optional --include=peer --audit-level=low
 cargo nextest run --locked --workspace
 cargo test --locked --workspace --doc --no-fail-fast
 cargo build --locked
@@ -2045,7 +2048,9 @@ test gate, and `openssl` on `PATH` for Unix listener TLS. Preflight also require
 and records `cargo-audit` (tested 0.22.2); the online advisory gate runs
 `python3 -B scripts/check-advisories.py`, enforcing the inline `review-by`
 dates in `.cargo/audit.toml` before running `cargo audit --deny warnings`.
-Advisory GitHub Actions run on pushes, pull requests and weekly. The driver records
+The required `portal-advisories` check audits the full npm lockfile before
+installation and fails on findings of low severity or higher. GitHub Actions
+runs both audits on pushes, pull requests and weekly. The driver records
 `openssl version` before any gate starts and rejects Cargo target runners,
 including through configuration includes. The public API gate checks the candidate
 against its own `api/` inventory; for a release on an existing compatible line,
