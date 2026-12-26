@@ -414,7 +414,10 @@ mod tests {
         postgresql::{audit::fixture, test_support::test_client},
         runtime::{
             MatchedGrantAudit, StampedAuditRecord,
-            audit_postgresql::append::{self, Event},
+            audit_postgresql::{
+                Attempt,
+                append::{self, Event},
+            },
             tests::test_audit_record,
         },
     };
@@ -446,9 +449,14 @@ mod tests {
         .await
         .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let matches = append::write(&config.writer_driver(), id, &events, deadline)
-            .await
-            .unwrap();
+        let matches = append::write(
+            &config.writer_driver(),
+            id,
+            &events,
+            Attempt::Deferred(deadline),
+        )
+        .await
+        .unwrap();
         assert_eq!(matches, vec![true; events.len()]);
     }
 

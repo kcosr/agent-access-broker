@@ -7,11 +7,11 @@ use tokio::time::Instant;
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
-use super::{Tokenizer, failure};
+use super::{Attempt, Tokenizer, failure};
 use crate::{
     postgresql::{
         audit::{self, AuditError},
-        driver::{Driver, Transaction},
+        driver::{Driver, DriverError, Outcome, Transaction},
     },
     runtime::{StampedAuditRecord, audit_sqlite::row::PreparedRow},
 };
@@ -149,23 +149,70 @@ pub(super) async fn insert(tx: &Transaction, events: &[Event]) -> Result<Vec<boo
         .collect()
 }
 
+fn stale_session(error: &DriverError) -> bool {
+    matches!(error.outcome(), Outcome::Unavailable | Outcome::NotApplied)
+        && error.transient_connection_failure()
+        && matches!(
+            error.code().map(|state| state.code()),
+            // Closed socket, absent connection, connection failure,
+            // administrator termination or idle session timeout.
+            None | Some("08003" | "08006" | "57P01" | "57P05")
+        )
+}
+
+fn row_rejected(error: &AuditError) -> bool {
+    let AuditError::Driver(error) = error else {
+        return false;
+    };
+    matches!(error.outcome(), Outcome::Failed | Outcome::Refused)
+        // Data exceptions or integrity constraint violations.
+        && error.code().is_some_and(|state| {
+            let code = state.code();
+            code.starts_with("22") || code.starts_with("23")
+        })
+}
+
+/// InvalidData is reserved for a rejected INSERT with confirmed rollback.
 pub(super) async fn write(
     driver: &Driver,
     store_id: Uuid,
     events: &[Event],
-    deadline: Deadline,
+    attempt: Attempt,
 ) -> io::Result<Vec<bool>> {
-    let tx = audit::begin_write(driver, store_id, Instant::from_std(deadline))
-        .await
-        .map_err(failure)?;
+    let deadline = attempt.deadline();
+    if Deadline::now() >= deadline {
+        return Err(attempt.expired());
+    }
+    let epoch = driver.pool_epoch();
+    let begin = || audit::begin_write(driver, store_id, Instant::from_std(deadline));
+    let tx = match begin().await {
+        // The dedicated writer may discover an idle disconnect only on use.
+        // It has sent no event yet. Reconnect once if the driver discarded
+        // the stale connection, repeating every schema and privilege check.
+        Err(AuditError::Driver(error))
+            if matches!(attempt, Attempt::Reveal(_))
+                && stale_session(&error)
+                && driver.pool_epoch() != epoch
+                && Deadline::now() < deadline =>
+        {
+            begin().await.map_err(failure)?
+        }
+        result => result.map_err(failure)?,
+    };
     if Deadline::now() >= deadline {
         let _ = tx.rollback().await;
-        return Err(io::ErrorKind::TimedOut.into());
+        return Err(attempt.expired());
     }
     let matches = match insert(&tx, events).await {
         Ok(results) => results,
         Err(err) => {
-            let _ = tx.rollback().await;
+            tx.rollback().await.map_err(|error| failure(error.into()))?;
+            if row_rejected(&err) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rejected audit event",
+                ));
+            }
             return Err(failure(err));
         }
     };
@@ -173,4 +220,83 @@ pub(super) async fn write(
         .await
         .map_err(|err| failure(err.into()))?;
     Ok(matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        postgresql::{audit::fixture, test_support::test_client},
+        runtime::{
+            AuditAppendEntry, AuditAppendKind, AuditHealthChange,
+            audit_postgresql::{MAX_SPLITS, Storage},
+            tests::test_audit_record,
+        },
+    };
+
+    #[tokio::test]
+    async fn server_rejected_row_isolated_after_rollback_preserves_neighbors_and_order() {
+        let (db, config, id) = fixture().await;
+        let records =
+            ["left", "bad", "right"].map(|node| StampedAuditRecord::new(test_audit_record(), node));
+        let expected = [records[0].audit_id.clone(), records[2].audit_id.clone()];
+        tokio::task::spawn_blocking(move || {
+            let mut storage = Storage::new(&config, id);
+            let entries = records.each_ref().map(|record| AuditAppendEntry {
+                record,
+                deadline: None,
+                kind: AuditAppendKind::Regular,
+            });
+            // Exercise the real table CHECK without altering the approved
+            // catalog. Normal preparation can only emit valid decisions.
+            // With just one split left, stop at the rejected right half.
+            // A full allowance isolates the bad row and saves its neighbor.
+            for limit in [1, MAX_SPLITS] {
+                let mut prepared: Vec<_> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| storage.prepare_event(i, entry).unwrap())
+                    .collect();
+                prepared[1].row.decision = "invalid";
+                let mut results = [None, None, None];
+                let mut remaining = limit;
+                storage.flush(
+                    &mut prepared,
+                    &entries,
+                    &mut results,
+                    Attempt::for_entries(&entries),
+                    &mut remaining,
+                );
+                assert_eq!(remaining, limit.saturating_sub(2));
+                let [left, rejected, right] = results.map(Option::unwrap);
+                left.result.unwrap();
+                assert_eq!(
+                    rejected.result.unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(rejected.health, AuditHealthChange::default());
+                if limit == 1 {
+                    assert_eq!(right.result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                } else {
+                    right.result.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let rows = test_client(db.config())
+            .await
+            .query(
+                "SELECT audit_id::text FROM broker_audit.events ORDER BY node_id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.into_iter()
+                .map(|row| row.get::<_, String>(0))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 }

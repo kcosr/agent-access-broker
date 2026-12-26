@@ -26,13 +26,45 @@ use super::{
 };
 use crate::postgresql::{
     audit::{self, AuditError, AuditPostgresqlConfig},
-    driver::{Driver, Outcome},
+    driver::{Driver, DriverError, Outcome},
 };
 
-// Bound one trip through preparation, pool checkout, schema validation,
-// INSERT and COMMIT. A reveal's absolute deadline always takes precedence.
+// A deferred batch shares one budget for preparation, checkout, validation,
+// INSERT, any row isolation and COMMIT. Reveals run alone under the original
+// caller deadline, including time already spent waiting for the writer.
 const ATTEMPT_BUDGET: Duration = Duration::from_millis(750);
 const MAX_PREPARED_BYTES: usize = 16 * 1024 * 1024;
+// One bad row in the largest batch takes at most eight bisections. Even if
+// every row is bad, spend at most two additional transactions per split.
+const MAX_SPLITS: usize = super::AUDIT_MAX_BATCH_RECORDS.ilog2() as usize;
+
+#[derive(Clone, Copy)]
+enum Attempt {
+    Deferred(Instant),
+    Reveal(Instant),
+}
+
+impl Attempt {
+    fn for_entries(entries: &[AuditAppendEntry<'_>]) -> Self {
+        match entries.iter().filter_map(|entry| entry.deadline).min() {
+            Some(until) => Self::Reveal(until),
+            None => Self::Deferred(Instant::now() + ATTEMPT_BUDGET),
+        }
+    }
+
+    fn deadline(self) -> Instant {
+        match self {
+            Self::Deferred(until) | Self::Reveal(until) => until,
+        }
+    }
+
+    fn expired(self) -> io::Error {
+        match self {
+            Self::Deferred(_) => ErrorKind::Interrupted.into(),
+            Self::Reveal(_) => ErrorKind::TimedOut.into(),
+        }
+    }
+}
 
 pub(super) struct Storage {
     store_id: Uuid,
@@ -91,32 +123,51 @@ impl Storage {
         events: &mut Vec<Event>,
         entries: &[AuditAppendEntry<'_>],
         results: &mut [Option<AuditStorageOutcome>],
-        deadline: Instant,
+        attempt: Attempt,
+        splits_left: &mut usize,
     ) {
         if events.is_empty() {
             return;
         }
-        let deadline = events
-            .iter()
-            .filter_map(|event| entries[event.index].deadline)
-            .fold(deadline, Instant::min);
         let runtime = self
             .runtime
             .as_ref()
             .expect("prepared PostgreSQL audit worker");
-        let written =
-            runtime.block_on(append::write(&self.driver, self.store_id, events, deadline));
-        for (offset, event) in events.drain(..).enumerate() {
-            let result = match &written {
-                Ok(matches) if matches[offset] => Ok(()),
-                Ok(_) => Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "audit ID conflicts with a different event",
-                )),
-                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-            };
-            results[event.index] = Some(outcome(result, entries[event.index].kind.failure_class()));
+        let mut group = events.as_slice();
+        let mut pending = Vec::new();
+        loop {
+            let written =
+                runtime.block_on(append::write(&self.driver, self.store_id, group, attempt));
+            // Only an acknowledged rollback of a data-dependent INSERT
+            // rejection permits a split. Reuse the prepared rows and IDs.
+            if group.len() > 1
+                && *splits_left > 0
+                && written
+                    .as_ref()
+                    .is_err_and(|err| err.kind() == ErrorKind::InvalidData)
+            {
+                *splits_left -= 1;
+                let (left, right) = group.split_at(group.len() / 2);
+                pending.push(right);
+                group = left;
+                continue;
+            }
+            for (offset, event) in group.iter().enumerate() {
+                let result = match &written {
+                    Ok(matches) if matches[offset] => Ok(()),
+                    Ok(_) => Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "audit ID conflicts with a different event",
+                    )),
+                    Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+                };
+                results[event.index] =
+                    Some(outcome(result, entries[event.index].kind.failure_class()));
+            }
+            let Some(next) = pending.pop() else { break };
+            group = next;
         }
+        events.clear();
     }
 
     fn probe_writer(&mut self) -> io::Result<()> {
@@ -148,17 +199,28 @@ impl Storage {
     }
 }
 
-/// No raw database error chain leaves this backend. Only the shared writer
-/// retries, using the same stamped IDs and its original byte/slot permits.
+// Audit batches may outlast transient resource pressure. Managed renewal
+// has a different contract and continues to use its narrower contact test.
+fn retryable(error: &DriverError) -> bool {
+    let code = error.code().map(|state| state.code());
+    error.is_transient_contact_failure()
+        // Include resource and system faults and transport failures such as
+        // a saturated pooler refusing a connection. The deferred writer
+        // retries only the same audit IDs and always has a finite budget.
+        || error.transient_connection_failure()
+        // Serialization failure, deadlock, canceled statement.
+        || (error.outcome() == Outcome::NotApplied
+            && matches!(code, Some("40001" | "40P01" | "57014")))
+}
+
+/// No raw database error chain leaves this backend. The shared writer
+/// retries deferred work using the original IDs and byte/slot permits.
 fn failure(error: AuditError) -> io::Error {
     let kind = match &error {
         AuditError::Driver(err) => match err.outcome() {
             Outcome::Unknown => ErrorKind::WouldBlock,
-            Outcome::Unavailable if !err.is_transient_contact_failure() => {
-                ErrorKind::PermissionDenied
-            }
-            Outcome::NotApplied | Outcome::Unavailable => ErrorKind::Interrupted,
-            Outcome::Refused => ErrorKind::InvalidData,
+            Outcome::NotApplied | Outcome::Unavailable if retryable(err) => ErrorKind::Interrupted,
+            Outcome::Unavailable => ErrorKind::PermissionDenied,
             _ => ErrorKind::Other,
         },
         AuditError::Busy => ErrorKind::Interrupted,
@@ -191,18 +253,16 @@ impl AuditStorage for Storage {
         entries: &[AuditAppendEntry<'_>],
         _recorded: AuditFailureSet,
     ) -> AuditAppendOutcome {
-        let deadline = Instant::now() + ATTEMPT_BUDGET;
+        let attempt = Attempt::for_entries(entries);
+        let mut splits_left = MAX_SPLITS;
         let mut results: Vec<_> = entries.iter().map(|_| None).collect();
         let mut pending = Vec::new();
         let mut bytes = 0usize;
         for (index, entry) in entries.iter().enumerate() {
             // A slow preparation or earlier transaction must not extend
             // this attempt by another whole batch of tokenization work.
-            if Instant::now() >= deadline {
-                results[index] = Some(outcome(
-                    Err(ErrorKind::Interrupted.into()),
-                    entry.kind.failure_class(),
-                ));
+            if Instant::now() >= attempt.deadline() {
+                results[index] = Some(outcome(Err(attempt.expired()), entry.kind.failure_class()));
                 continue;
             }
             let event = match self.prepare_event(index, entry) {
@@ -213,13 +273,25 @@ impl AuditStorage for Storage {
                 }
             };
             if bytes + event.bytes() > MAX_PREPARED_BYTES {
-                self.flush(&mut pending, entries, &mut results, deadline);
+                self.flush(
+                    &mut pending,
+                    entries,
+                    &mut results,
+                    attempt,
+                    &mut splits_left,
+                );
                 bytes = 0;
             }
             bytes += event.bytes();
             pending.push(event);
         }
-        self.flush(&mut pending, entries, &mut results, deadline);
+        self.flush(
+            &mut pending,
+            entries,
+            &mut results,
+            attempt,
+            &mut splits_left,
+        );
         AuditAppendOutcome {
             entries: results
                 .into_iter()

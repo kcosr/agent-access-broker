@@ -144,6 +144,9 @@ async fn sqlite_and_postgresql_return_the_same_history_and_scoped_timeline() {
         ("q=jiraw", 0),
         ("q=jiraw*", 1),
         ("q=*", 0),
+        ("q=issue+*", 2),
+        ("q=issue+!!!", 2),
+        ("q=!!!+issue", 2),
         ("q=note:issue", 0),
         ("q=NEAR(+a+OR+b+)+col:x+%22unbalanced", 1),
         ("action=admin.policy.*&phase=preflight", 1),
@@ -290,6 +293,88 @@ async fn revoked_writes_preserve_reads_and_reload_then_idle_recovery_writes_one_
     assert_eq!(counts.get::<_, i64>(0), 3);
     assert_eq!(counts.get::<_, i64>(1), 1);
     assert_eq!(counts.get::<_, i64>(2), 1);
+}
+
+#[tokio::test]
+async fn reveal_reconnects_after_idle_disconnect_but_never_replays_a_dispatched_insert() {
+    let (db, pg, id) = fixture().await;
+    let registry = Arc::new(AuditRuntimeRegistry::new());
+    let sink = open(&settings(&pg, id), &registry, AuditOpenMode::Startup);
+    sink.append_for_test(test_audit_record()).await.unwrap();
+    let mut login = db.config().clone();
+    login.user = pg.user.clone();
+    let service = test_client(&login).await;
+    // The private writer runtime parks between batches. The first request
+    // after this idle disconnect is itself a protected reveal.
+    assert!(
+        service
+            .query_one(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+         WHERE datname = current_database() AND usename = current_user
+           AND pid <> pg_backend_pid() AND backend_type = 'client backend'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    let mut reveal = test_audit_record();
+    reveal.service = "broker".into();
+    reveal.action = "admin.principals.identity_token.reveal".into();
+    reveal.agent_request_id = "after-idle".into();
+    sink.append_required(reveal.clone()).await.unwrap();
+    let writer = sink.writer.as_ref().unwrap();
+    assert_eq!(writer.delivery.losses(), (0, 0));
+    assert!(writer.health.recorded().is_empty());
+
+    // Repeat the same disconnect after PostgreSQL has received the INSERT.
+    // The lock proves actual dispatch and is released immediately after the
+    // disconnect, so an erroneous reconnect could now disclose plaintext.
+    let owner = test_client(db.config()).await;
+    owner
+        .batch_execute("BEGIN; LOCK TABLE broker_audit.events IN SHARE MODE")
+        .await
+        .unwrap();
+    reveal.agent_request_id = "during-insert".into();
+    let pending = tokio::spawn({
+        let sink = sink.clone();
+        async move { sink.append_required(reveal).await }
+    });
+    let terminated = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(row) = service
+                .query_opt(
+                    "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks WHERE NOT granted
+                   AND relation = 'broker_audit.events'::regclass AND mode = 'RowExclusiveLock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+            {
+                break row.get::<_, bool>(0);
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    owner.batch_execute("ROLLBACK").await.unwrap();
+    assert!(terminated);
+    assert!(pending.await.unwrap().is_err());
+    drain(&sink).await;
+    assert_eq!(writer.delivery.losses(), (1, 0));
+    let row = owner
+        .query_one(
+            "SELECT agent_request_id FROM broker_audit.events
+         WHERE action = 'admin.principals.identity_token.reveal'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "after-idle");
+    sink.shutdown_and_drain(Duration::from_secs(5))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

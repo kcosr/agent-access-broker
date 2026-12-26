@@ -28,6 +28,85 @@ async fn prepared(record: StampedAuditRecord) -> [Event; 1] {
     .unwrap()
 }
 
+#[test]
+fn ordinary_expiry_can_retry_but_reveals_keep_their_single_absolute_deadline() {
+    let record = event("node-one");
+    let ordinary = Attempt::for_entries(&[entry(&record)]);
+    assert_eq!(ordinary.expired().kind(), ErrorKind::Interrupted);
+    let deadline = Instant::now() + crate::runtime::audit_delivery::REVEAL_WAIT;
+    let reveal = Attempt::for_entries(&[AuditAppendEntry {
+        deadline: Some(deadline),
+        ..entry(&record)
+    }]);
+    assert_eq!(reveal.deadline(), deadline);
+    assert_eq!(reveal.expired().kind(), ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn temporary_resource_and_io_errors_retry_without_widening_managed_recovery() {
+    use crate::postgresql::driver::Class;
+    use tokio_postgres::types::Type;
+
+    let db = Database::new().await;
+    let driver = Driver::new(db.config());
+    test_client(db.config())
+        .await
+        .batch_execute(
+            "CREATE SCHEMA fixture;
+         CREATE FUNCTION fixture.raise_state(code text) RETURNS void LANGUAGE plpgsql AS $fn$
+           BEGIN RAISE EXCEPTION USING ERRCODE = code, MESSAGE = 'private-marker'; END;
+         $fn$",
+        )
+        .await
+        .unwrap();
+    for (code, kind) in [
+        ("53000", ErrorKind::Interrupted),
+        ("53100", ErrorKind::Interrupted),
+        ("53200", ErrorKind::Interrupted),
+        ("53300", ErrorKind::Interrupted),
+        ("58030", ErrorKind::Interrupted),
+        ("40001", ErrorKind::Interrupted),
+        ("40P01", ErrorKind::Interrupted),
+        ("55P03", ErrorKind::Interrupted),
+        ("57014", ErrorKind::Interrupted),
+        ("53400", ErrorKind::Interrupted),
+        ("58P01", ErrorKind::Interrupted),
+        ("08004", ErrorKind::Interrupted),
+        ("08P01", ErrorKind::Interrupted),
+        ("42501", ErrorKind::Other),
+    ] {
+        let tx = driver.begin(Class::Auxiliary).await.unwrap();
+        let err = tx
+            .query_typed_one("SELECT fixture.raise_state($1)", &[(&code, Type::TEXT)])
+            .await
+            .unwrap_err();
+        let _ = tx.rollback().await;
+        assert_eq!(err.code().unwrap().code(), code);
+        if matches!(code, "53100" | "58030") {
+            assert!(!err.is_transient_contact_failure());
+        }
+        let error = failure(err.into());
+        assert_eq!(error.kind(), kind, "{code}");
+        assert!(!error.to_string().contains("private-marker"));
+    }
+
+    // Connection startup uses a separate driver mapping. An unapproved
+    // login or missing credential file must not consume a retry budget.
+    let mut invalid = db.config().clone();
+    invalid.user = "denied".into();
+    let denied = Driver::new(&invalid)
+        .begin(Class::Auxiliary)
+        .await
+        .unwrap_err();
+    assert_eq!(failure(denied.into()).kind(), ErrorKind::PermissionDenied);
+    invalid.password_file = Some(invalid.password_file.unwrap().with_extension("absent"));
+    let missing = Driver::new(&invalid)
+        .begin(Class::Auxiliary)
+        .await
+        .unwrap_err();
+    assert_eq!(failure(missing.into()).kind(), ErrorKind::PermissionDenied);
+}
+
 #[tokio::test]
 async fn writer_preserves_exact_json_rejects_conflicts_and_skips_poison_and_expired_attempts() {
     let (db, config, id) = fixture().await;
@@ -129,7 +208,7 @@ async fn lost_commit_reply_retries_only_identical_stamped_audit_events() {
     );
     let deadline = Instant::now() + Duration::from_secs(2);
     assert_eq!(
-        append::write(&relay.driver, id, &events, deadline)
+        append::write(&relay.driver, id, &events, Attempt::Deferred(deadline))
             .await
             .unwrap(),
         [true]
@@ -151,7 +230,9 @@ async fn retiring_writer_can_finish_after_another_node_has_already_committed() {
     let previous = audit::begin_write(&old, id, deadline.into()).await.unwrap();
     append::insert(&previous, &older).await.unwrap();
     assert_eq!(
-        append::write(&new, id, &newer, deadline).await.unwrap(),
+        append::write(&new, id, &newer, Attempt::Deferred(deadline))
+            .await
+            .unwrap(),
         [true]
     );
     let client = test_client(db.config()).await;
@@ -180,7 +261,7 @@ async fn audit_outage_recovers_with_the_original_identity_and_no_managed_pool_re
     let events = prepared(event("one")).await;
     let deadline = || Instant::now() + Duration::from_secs(2);
     db.stop();
-    let err = append::write(&driver, id, &events, deadline())
+    let err = append::write(&driver, id, &events, Attempt::Deferred(deadline()))
         .await
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Interrupted);
@@ -188,14 +269,19 @@ async fn audit_outage_recovers_with_the_original_identity_and_no_managed_pool_re
     assert_eq!(managed.pool_epoch(), 0);
     db.start();
     assert_eq!(
-        append::write(&driver, Uuid::new_v4(), &events, deadline())
-            .await
-            .unwrap_err()
-            .kind(),
+        append::write(
+            &driver,
+            Uuid::new_v4(),
+            &events,
+            Attempt::Deferred(deadline())
+        )
+        .await
+        .unwrap_err()
+        .kind(),
         ErrorKind::PermissionDenied
     );
     assert_eq!(
-        append::write(&driver, id, &events, deadline())
+        append::write(&driver, id, &events, Attempt::Deferred(deadline()))
             .await
             .unwrap(),
         [true]
