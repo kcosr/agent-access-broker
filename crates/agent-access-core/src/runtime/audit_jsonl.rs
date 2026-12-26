@@ -130,7 +130,7 @@ impl JsonlAuditStorage {
             file.seek(SeekFrom::End(-1))
                 .and_then(|_| file.read_exact(&mut last))
                 .map_err(JsonlAppendError::Rotation)?;
-            if last == [b'\n'] {
+            if last[0] == b'\n' {
                 return Ok(false);
             }
         }
