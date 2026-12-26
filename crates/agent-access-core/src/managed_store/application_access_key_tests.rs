@@ -856,19 +856,24 @@ async fn client_revocation_is_scoped_to_the_application_and_is_final() {
         ApplicationRevocation::Unknown
     );
     assert!(stored_key(&store, &minted).await.revoked_at.is_none());
-    for _ in 0..2 {
-        assert_eq!(
-            store
-                .revoke_application_token(&hasher(), APP, &minted.issued.key)
-                .await
-                .unwrap(),
-            ApplicationRevocation::AccessKey {
-                principal_id: "alice".into(),
-                access_id: connection.access.access_id.clone(),
-                key_id: minted.issued.record.key_id.clone(),
-            }
-        );
-    }
+    assert_eq!(
+        store
+            .revoke_application_token(&hasher(), APP, &minted.issued.key)
+            .await
+            .unwrap(),
+        ApplicationRevocation::AccessKey {
+            principal_id: "alice".into(),
+            access_id: connection.access.access_id.clone(),
+            key_id: minted.issued.record.key_id.clone(),
+        }
+    );
+    assert_eq!(
+        store
+            .revoke_application_token(&hasher(), APP, &minted.issued.key)
+            .await
+            .unwrap(),
+        ApplicationRevocation::Unknown
+    );
     assert!(stored_key(&store, &minted).await.revoked_at.is_some());
     assert!(stored_key(&store, &other).await.revoked_at.is_none());
     assert!(resolves(&store, &connection.token).await.is_ok());

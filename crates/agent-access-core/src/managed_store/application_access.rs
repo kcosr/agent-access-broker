@@ -1379,58 +1379,48 @@ impl ManagedStore {
         let mut change = request_snapshot::Change::All;
         let now = Utc::now();
         let result = async {
-            let minted: Option<(String, String, String)> = tx
+            // Only the request that changes the row records a revocation.
+            // Repeating the request has the same response as an unknown token.
+            let outcome = if let Some(revoked) = tx
                 .fetch_optional(
-                    "SELECT t.token_id, t.principal_id, a.access_id FROM broker_tokens t
-                 JOIN application_access a ON a.access_id = t.application_access_id
-                 WHERE t.token_hash = $1 AND a.application_id = $2",
-                    bind![token_hash, application_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .await
-                .map_err(sql_unavailable)?;
-            let outcome = if let Some((token_id, principal_id, access_id)) = minted {
-                tx.execute(
-                    "UPDATE broker_tokens SET revoked_at = COALESCE(revoked_at, $2),
-                 revoked_by = COALESCE(revoked_by, $3) WHERE token_id = $1",
-                    bind![token_id, normalized_timestamp(now), actor],
-                )
-                .await
-                .map_err(sql_unavailable)?;
-                ApplicationRevocation::AccessToken {
-                    principal_id,
-                    access_id,
-                    token_id,
-                }
-            } else if let Some((key_id, principal_id, access_id)) = tx
-                .fetch_optional(
-                    "SELECT k.key_id, k.principal_id, a.access_id FROM access_keys k
-             JOIN application_access a ON a.access_id = k.application_access_id
-             WHERE k.key_hash = $1 AND k.origin = 'application' AND a.application_id = $2",
-                    bind![token_hash, application_id],
+                    "UPDATE broker_tokens SET revoked_at = $2, revoked_by = $3
+                     WHERE token_hash = $1 AND revoked_at IS NULL
+                       AND EXISTS (SELECT 1 FROM application_access a
+                         WHERE a.access_id = broker_tokens.application_access_id AND a.application_id = $4)
+                     RETURNING token_id, principal_id, application_access_id",
+                    bind![token_hash, normalized_timestamp(now), actor, application_id],
                     |row| {
-                        Ok((
-                            row.get::<String>(0)?,
-                            row.get::<String>(1)?,
-                            row.get::<String>(2)?,
-                        ))
+                        Ok(ApplicationRevocation::AccessToken {
+                            token_id: row.get(0)?,
+                            principal_id: row.get(1)?,
+                            access_id: row.get(2)?,
+                        })
                     },
                 )
                 .await
                 .map_err(sql_unavailable)?
             {
-                tx.execute(
-                    "UPDATE access_keys SET revoked_at = COALESCE(revoked_at, $2),
-                 revoked_by = COALESCE(revoked_by, $3) WHERE key_id = $1",
-                    bind![key_id, normalized_timestamp(now), actor],
+                revoked
+            } else if let Some(revoked) = tx
+                .fetch_optional(
+                    "UPDATE access_keys SET revoked_at = $2, revoked_by = $3
+                     WHERE key_hash = $1 AND revoked_at IS NULL AND origin = 'application'
+                       AND EXISTS (SELECT 1 FROM application_access a
+                         WHERE a.access_id = access_keys.application_access_id AND a.application_id = $4)
+                     RETURNING key_id, principal_id, application_access_id",
+                    bind![token_hash, normalized_timestamp(now), actor, application_id],
+                    |row| {
+                        Ok(ApplicationRevocation::AccessKey {
+                            key_id: row.get(0)?,
+                            principal_id: row.get(1)?,
+                            access_id: row.get(2)?,
+                        })
+                    },
                 )
                 .await
-                .map_err(sql_unavailable)?;
-                ApplicationRevocation::AccessKey {
-                    principal_id,
-                    access_id,
-                    key_id,
-                }
+                .map_err(sql_unavailable)?
+            {
+                revoked
             } else if let Some(grant) = confidential_grant_by_hash(&tx, &token_hash).await?
                 && let Some(access) = access_by(&tx, "a.access_id", &grant.access_id, now)
                     .await?

@@ -1372,6 +1372,13 @@ async fn removal_reconnect_and_revocation_end_the_access_tokens() {
             .unwrap(),
         ApplicationRevocation::AccessToken { .. }
     ));
+    assert_eq!(
+        store
+            .revoke_application_token(&hasher(), APP, &second.token)
+            .await
+            .unwrap(),
+        ApplicationRevocation::Unknown
+    );
     assert!(matches!(
         resolves(&store, &second.token).await,
         Err(ManagedStoreError::BrokerTokenRevoked)

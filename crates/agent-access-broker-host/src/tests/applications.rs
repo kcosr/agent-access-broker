@@ -178,13 +178,17 @@ impl Apps {
     }
 
     async fn revoke(&self, token: &str) -> StatusCode {
-        self.form(
-            "/v1/applications/revoke",
-            Some(&basic(APP, SECRET)),
-            &format!("token={token}"),
-        )
-        .await
-        .0
+        let (status, _, body) = self
+            .form(
+                "/v1/applications/revoke",
+                Some(&basic(APP, SECRET)),
+                &format!("token={token}"),
+            )
+            .await;
+        if status == StatusCode::OK {
+            assert_eq!(body, json!({}));
+        }
+        status
     }
 
     /// Sends the browser to the authorization endpoint and returns the
@@ -481,7 +485,9 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
 
     // Revocation: an access token alone, then the refresh token.
     assert_eq!(apps.revoke("unknown-token").await, StatusCode::OK);
-    assert_eq!(apps.revoke(&access_token).await, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(apps.revoke(&access_token).await, StatusCode::OK);
+    }
     assert_eq!(apps.invoke(&access_token).await, StatusCode::UNAUTHORIZED);
     assert_eq!(apps.invoke(&second_token).await, StatusCode::OK);
     assert_eq!(apps.revoke(&refresh_token).await, StatusCode::OK);
@@ -508,7 +514,14 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
     }
     let issued = application_audit(&apps, "applications.token.issued");
     let grant_id = issued[0]["grantId"].as_str().unwrap();
-    let revoked = application_audit(&apps, "applications.token.revoked")
+    let revocations = application_audit(&apps, "applications.token.revoked");
+    assert_eq!(revocations.len(), 2, "{revocations:?}");
+    assert!(
+        revocations
+            .iter()
+            .any(|event| event["revoked"] == "access_token")
+    );
+    let revoked = revocations
         .into_iter()
         .find(|event| event["revoked"] == "refresh_token")
         .unwrap();
