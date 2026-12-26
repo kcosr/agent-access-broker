@@ -4,7 +4,7 @@ use crate::handlers::management::common::{
     credential_input_schema_query, is_broker_user_manage_context, management_context,
     management_context_error_response, management_pending_audit_preflight,
     management_pre_audited_success_response, management_store_call,
-    management_store_error_response, management_success_response, management_write_audit_preflight,
+    management_store_error_response, management_success_response,
     self_agent_token_issue_expires_at,
 };
 use crate::handlers::management::connections;
@@ -233,7 +233,7 @@ pub(crate) async fn user_token_issue(
         "expiresAt": expires_at.clone(),
         "never": body.never,
     }));
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    management_pending_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = context.identity.principal.clone();
     super::common::committed_token_issuance(
@@ -813,7 +813,7 @@ pub(crate) async fn user_retained_credential_delete(
             return management_store_error_response(&context, operation, target, error).await;
         }
     }
-    management_write_audit_preflight(&context, operation, target.clone()).await;
+    management_pending_audit_preflight(&context, operation, target.clone()).await;
     let active =
         connections::active_token_rows(&context.snapshot.runtime, context.identity.principal_kind);
     let principal = context.identity.principal.clone();

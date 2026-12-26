@@ -1530,8 +1530,8 @@ pub(crate) async fn management_write_audit_preflight(
         .submit_privileged_audit_record(&record);
 }
 
-/// A personal request still needs a store check of the supplied token,
-/// consent or key. Its attempt cannot spend the protected capacity.
+/// A personal request still needs an issuance policy or ownership check
+/// in the store. Reserve protected capacity for confirmed changes.
 pub(super) async fn management_pending_audit_preflight(
     context: &ManagementContext,
     operation: &str,
