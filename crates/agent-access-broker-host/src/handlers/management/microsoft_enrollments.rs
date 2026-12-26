@@ -141,11 +141,7 @@ pub(crate) async fn cancel(
         return *response;
     }
     let target = Some(json!({"principal": principal, "provider": "microsoft"}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let query = match cancel_query(query.as_deref()) {
         Ok(query) => query,
         Err(error) => {
@@ -218,11 +214,7 @@ async fn write(
     }
     // Neither preflight nor completion carries the match email or supplied claims.
     let target = Some(json!({"principal": principal, "provider": "microsoft"}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     write_admitted(state, context, principal, target, mutation).await
 }
 

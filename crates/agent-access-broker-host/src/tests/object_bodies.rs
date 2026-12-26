@@ -397,6 +397,12 @@ async fn an_audit_cursor_is_read_from_an_object_only() {
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
+    fixture
+        .state
+        .current()
+        .runtime
+        .flush_audit_for_tests()
+        .await;
     let list = |cursor: Option<String>| {
         let uri = match cursor {
             Some(cursor) => format!("/v1/admin/audit/events?limit=1&cursor={cursor}"),

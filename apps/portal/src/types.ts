@@ -707,6 +707,20 @@ export type OwnershipStatus = {
 
 export type ConfigStatusResult = {
   ownership: OwnershipStatus | null;
+  audit: {
+    type: "sqlite" | "jsonl";
+    delivery: {
+      healthy: boolean;
+      pending: number;
+      pendingBytes: number;
+      oldestPendingMs: number | null;
+      lastSuccessAt: string | null;
+      retries: number;
+      dropped: number;
+      droppedPrivileged: number;
+      uncertain: number;
+    };
+  } | null;
   microsoftDirectory: { enabled: boolean; failingMappings: number };
   microsoftEnrollment: { available: boolean; tenantId: string | null };
   generation: number;

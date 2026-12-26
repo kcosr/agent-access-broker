@@ -324,6 +324,15 @@ executable. Use the new binary on every candidate. Rollback requires the
 pre-upgrade backup, matching files and earlier binary. Keep starts disabled
 until verification and approval succeed.
 
+**Upgrading to deferred audit delivery requires stopped approval.** Remove
+`audit.enqueue_timeout_ms` from every copied configuration or template.
+The measured audit policy changes even when a configuration with auditing
+enabled relied on the old default. Use the same staged Broker and portal on
+every candidate and the next configuration revision. The compatible patch
+procedure cannot admit this change. The SQLite audit schema stays intact.
+Back up each host's history separately. See the
+[upgrade and rollback guide](operator-guide.md#upgrade-and-rollback).
+
 For a restart-only settings change, use exactly the next
 `configuration_revision`. Keep `key_set_revision` monotonic and increment
 it for shared secret changes. Stage the new configuration, key set and
@@ -444,6 +453,11 @@ the serving owner. Its `result.ownership` object reports `role` as
 reconciliation. Static deployments return `null` for ownership. A parked
 standby has no serving status. Check its readiness and use `store verify`
 to check admission.
+
+Check `result.audit.delivery` separately when auditing is enabled. An audit
+outage does not withdraw readiness or prevent lease renewal. Pending audit
+writes cannot delay a clean surrender. Check each host's local history after
+a handoff. See [local audit delivery](availability.md#local-audit-delivery).
 
 During a database endpoint switch an interrupted request can fail. Later
 operations use replacement connections to the same endpoint. Confirm a

@@ -1260,7 +1260,6 @@ fn audit_value(audit: &AuditConfig) -> Value {
         retention_days,
         queue_capacity,
         terminal_queue_capacity,
-        enqueue_timeout_ms,
         durability,
     } = audit;
     let durability = match durability {
@@ -1275,7 +1274,6 @@ fn audit_value(audit: &AuditConfig) -> Value {
         .int("retention_days", *retention_days)
         .int("queue_capacity", *queue_capacity)
         .opt_int("terminal_queue_capacity", *terminal_queue_capacity)
-        .int("enqueue_timeout_ms", *enqueue_timeout_ms)
         .put("durability", durability)
         .value()
 }

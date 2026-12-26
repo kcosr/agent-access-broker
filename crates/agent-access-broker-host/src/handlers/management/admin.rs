@@ -1150,9 +1150,8 @@ fn group_write_audit_target(group: &str, auto_enroll: Option<bool>) -> Value {
 
 /// Keep the committed change and its supplemental audit in one owner task,
 /// even when the HTTP caller stops waiting after the managed-store commit.
-/// The owner holds a shutdown-drain lease from before it is spawned until its
-/// store work and completion audit are done, so shutdown waits for it before
-/// the audit writers close.
+/// Hold the shutdown-drain lease from before the owner is spawned through
+/// the store work and submission of the completion record.
 pub(crate) async fn committed_group_mutation<F, Fut>(
     state: AppState,
     context: ManagementContext,
@@ -1306,11 +1305,8 @@ pub(crate) async fn admin_groups_create(
     let target = Some(target);
     if context.snapshot.runtime.config().identity.authority != "managed" {
         // Plain group writes retain the audit preflight for attempted TOML changes.
-        if body.external_group_id.is_none()
-            && let Err(response) =
-                management_write_audit_preflight(&context, operation, target.clone()).await
-        {
-            return *response;
+        if body.external_group_id.is_none() {
+            management_write_audit_preflight(&context, operation, target.clone()).await;
         }
         return management_context_error_response(
             &context,
@@ -1353,11 +1349,7 @@ pub(crate) async fn admin_groups_create(
     } else {
         None
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let serving = state.reloadable.clone();
     let generation = context.snapshot.generation;
     let actor = context.identity.principal.clone();
@@ -1439,11 +1431,7 @@ pub(crate) async fn admin_groups_patch(
         &group,
         body.auto_enroll_new_microsoft_users,
     ));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     if context.snapshot.runtime.config().identity.authority != "managed" {
         return management_context_error_response(
             &context,
@@ -1518,11 +1506,7 @@ pub(crate) async fn admin_group_member_add(
         return *response;
     }
     let target = Some(json!({"group": group, "principal": principal}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     if context.snapshot.runtime.config().identity.authority != "managed" {
         return management_context_error_response(
             &context,
@@ -1583,11 +1567,7 @@ pub(crate) async fn admin_group_member_delete(
         return *response;
     }
     let target = Some(json!({"group": group, "principal": principal}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     if context.snapshot.runtime.config().identity.authority != "managed" {
         return management_context_error_response(
             &context,
@@ -1721,11 +1701,7 @@ pub(crate) async fn admin_external_group_binding_create(
         "group": group,
         "externalGroupId": body.external_group_id,
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let serving = state.reloadable.clone();
     let generation = context.snapshot.generation;
@@ -1805,11 +1781,7 @@ pub(crate) async fn admin_external_group_binding_patch(
         "binding": binding,
         "status": body.status,
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let binding_for_store = binding.clone();
     let group_for_store = group.clone();
@@ -1940,11 +1912,7 @@ pub(crate) async fn admin_external_group_binding_delete(
         return *response;
     }
     let target = Some(json!({"group": group, "binding": binding}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let binding_for_store = binding.clone();
     let group_for_store = group.clone();
     match management_store_call(&context, move |store| async move {
@@ -1970,9 +1938,8 @@ pub(crate) async fn admin_external_group_binding_delete(
 
 /// Keep principal creation/access changes and their captured completion receipt
 /// together after the HTTP waiter disconnects. Completion remains best effort.
-/// The owner holds a shutdown-drain lease from before it is spawned until its
-/// store work and completion audit are done, so shutdown waits for it before
-/// the audit writers close.
+/// Hold the shutdown-drain lease from before the owner is spawned through
+/// the store work and submission of the completion record.
 pub(crate) async fn committed_principal_mutation<F, R, Fut>(
     state: AppState,
     context: ManagementContext,
@@ -2130,12 +2097,8 @@ pub(crate) async fn admin_principals_create(
         Ok(principal_id) => principal_id,
         Err(error) => {
             // Ordinary creation retains its existing audit of attempted writes.
-            if picked.is_none()
-                && !matches!(error, ManagedStoreError::MicrosoftObjectIdRequired)
-                && let Err(response) =
-                    management_write_audit_preflight(&context, operation, target.clone()).await
-            {
-                return *response;
+            if picked.is_none() && !matches!(error, ManagedStoreError::MicrosoftObjectIdRequired) {
+                management_write_audit_preflight(&context, operation, target.clone()).await;
             }
             return management_store_error_response(&context, operation, target, error).await;
         }
@@ -2162,11 +2125,7 @@ pub(crate) async fn admin_principals_create(
     } else {
         None
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let provider = context.snapshot.microsoft_oidc.clone();
     let actor = context.identity.principal.clone();
     let managed_identity = context.snapshot.runtime.config().identity.authority == "managed";
@@ -2592,11 +2551,7 @@ pub(crate) async fn admin_principals_patch(
         )
         .await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal_for_store = principal.clone();
     let actor = context.identity.principal.clone();
     // The reload fence keeps any initial username allocation under the
@@ -2677,11 +2632,7 @@ pub(crate) async fn admin_principal_access_patch(
         )
         .await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     // The mutation runs under the reload fence, so these are the
     // access key types of the generation in force when it writes.
@@ -2764,11 +2715,7 @@ pub(crate) async fn admin_principal_group_add(
         return *response;
     }
     let target = Some(json!({"principal": principal, "group": group}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     if context.snapshot.runtime.config().identity.authority != "managed" {
         return management_context_error_response(
             &context,
@@ -2829,11 +2776,7 @@ pub(crate) async fn admin_principal_group_delete(
         return *response;
     }
     let target = Some(json!({"principal": principal, "group": group}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     if context.snapshot.runtime.config().identity.authority != "managed" {
         return management_context_error_response(
             &context,
@@ -3037,11 +2980,7 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
             Err(response) => return *response,
         };
         let target = Some(target);
-        if let Err(response) =
-            management_write_audit_preflight(&context, operation, target.clone()).await
-        {
-            return *response;
-        }
+        management_write_audit_preflight(&context, operation, target.clone()).await;
         return super::identity_access::committed_identity_mutation(
             state,
             context,
@@ -3084,11 +3023,7 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
     }
     target["userObjectId"] = json!(body.user_object_id);
     let target = Some(target);
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     match management_token_store_call(&state, &context, move |store, _, _| async move {
         let clock = provider
             .as_ref()
@@ -3143,11 +3078,7 @@ pub(crate) async fn admin_principal_microsoft_oidc_unlink(
         return *response;
     }
     let target = Some(json!({"principal": principal, "provider": "microsoft"}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     match management_store_call(&context, move |store| async move {
         store.unlink_oidc_login_method(&principal, &actor).await
@@ -3199,11 +3130,7 @@ pub(crate) async fn admin_principal_local_password_reset(
         )
         .await;
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let min_password_length = context
         .snapshot
         .runtime
@@ -3282,11 +3209,7 @@ pub(crate) async fn admin_principal_local_password_enable(
         )
         .await;
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let min_password_length = context
         .snapshot
         .runtime
@@ -3346,11 +3269,7 @@ pub(crate) async fn admin_principal_local_password_disable(
         return *response;
     }
     let target = Some(json!({"principal": principal, "method": "local_password"}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
     match management_store_call(&context, move |store| async move {
@@ -3390,11 +3309,7 @@ pub(crate) async fn admin_principal_local_password_unlock(
         return *response;
     }
     let target = Some(json!({"principal": principal, "method": "local_password"}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
     match management_store_call(&context, move |store| async move {
@@ -3473,11 +3388,7 @@ pub(crate) async fn admin_rights_grant(
         "service": body.service,
         "credential": body.credential_name
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     match management_store_call(&context, move |store| async move {
         store
@@ -3522,11 +3433,7 @@ pub(crate) async fn admin_right_revoke(
         Err(response) => return *response,
     };
     let target = Some(json!({"rightId": right_id}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let right_id_for_store = right_id.clone();
     let actor = context.identity.principal.clone();
     match management_store_call(&context, move |store| async move {
@@ -3698,11 +3605,7 @@ pub(crate) async fn admin_principal_token_issue(
         "expiresAt": expires_at.clone(),
         "never": body.never,
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     super::common::committed_token_issuance(
         state,
@@ -3984,11 +3887,7 @@ pub(crate) async fn admin_principal_agent_token_issue(
         "expiresAt": expires_at.clone(),
         "never": body.never,
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
     super::common::committed_token_issuance(
@@ -4099,11 +3998,7 @@ pub(crate) async fn admin_principal_agent_token_revoke(
         "tokenClass": "agent_invoke",
         "tokenId": token_id
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
     let token_id_for_store = token_id.clone();
@@ -4155,11 +4050,7 @@ pub(crate) async fn admin_principal_agent_token_pause(
         "tokenId": token_id,
         "resultingState": "Paused"
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
     let token_id_for_store = token_id.clone();
@@ -4216,11 +4107,7 @@ pub(crate) async fn admin_principal_agent_token_resume(
         "tokenId": token_id,
         "resultingState": "Active"
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
     let token_id_for_store = token_id.clone();
@@ -4356,11 +4243,7 @@ pub(crate) async fn admin_token_revoke(
         return *response;
     }
     let target = Some(json!({"tokenId": token_id}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
     match management_store_call(&context, move |store| async move {
@@ -4408,11 +4291,7 @@ pub(crate) async fn admin_token_pause(
         "tokenClass": "agent_invoke",
         "resultingState": "Paused"
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
     match management_store_call(&context, move |store| async move {
@@ -4460,11 +4339,7 @@ pub(crate) async fn admin_token_resume(
         "tokenClass": "agent_invoke",
         "resultingState": "Active"
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
     match super::common::management_token_store_call(
@@ -4768,11 +4643,7 @@ pub(crate) async fn admin_credential_delete(
         Err(response) => return *response,
     };
     let target = Some(json!({"credentialId": credential_id}));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let credential_id_for_store = credential_id.clone();
     match management_store_call(&context, move |store| async move {
         store
@@ -4821,9 +4692,7 @@ pub(crate) async fn admin_credentials_rewrap(
         )
         .await;
     };
-    if let Err(response) = management_write_audit_preflight(&context, operation, None).await {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, None).await;
     let actor = context.identity.principal.clone();
     match management_store_call(&context, move |store| async move {
         store

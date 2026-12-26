@@ -135,6 +135,7 @@ pub(super) async fn serve(
 ) -> Result<DrainReport> {
     let options = &prepared.options;
     let budget = options.shutdown_timeout;
+    let audit = prepared.audit_registry.clone();
     let driver = Driver::new(
         prepared
             .config
@@ -293,6 +294,13 @@ pub(super) async fn serve(
             event = "broker_oauth_returns_unconfirmed",
             count = unfinished
         );
+    }
+    let remaining = super::remaining_shutdown_time(&coordinator, budget).unwrap_or_default();
+    if let Err(error) = audit
+        .shutdown_and_drain(remaining.min(std::time::Duration::from_secs(1)))
+        .await
+    {
+        tracing::warn!(event = "audit_shutdown_failed", error = %error);
     }
     result?;
     anyhow::ensure!(
@@ -600,6 +608,7 @@ impl Lifecycle for Service {
             return Ok(());
         };
         let state = cycle.published.state.clone();
+        state.current().runtime.park_audit();
         cycle.shutdown.trigger(ShutdownCause::RoleChange);
         // Only wait for request bodies here. Detached work and subprocesses
         // have their own shutdown signals later in drain_runtime.

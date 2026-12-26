@@ -26,6 +26,17 @@ All notable changes to this project are documented in this file.
   managed-store APIs. See the [provider SDK](docs/provider-sdk.md).
   ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
 
+- **Audit delivery is now deferred and best effort.** Ordinary operations can
+  succeed without a stored record, including sign-in, credential issuance and
+  local token release. Only the two administrative plaintext reveals require
+  confirmation of an attempt when auditing is configured. Remove
+  `audit.enqueue_timeout_ms` from copied configurations. Deployments based on
+  the production sample change behavior even without that key. Existing
+  PostgreSQL deployments require [stopped approval](docs/postgresql-commands.md#migrate-or-approve-a-stopped-installation)
+  at the next configuration revision. Replace readiness-based alerts with
+  [delivery monitoring](docs/operator-guide.md#audit-operations) and review
+  [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+
 - **Review Jira `issue.view` access before upgrading.** Every view now returns
   nullable time totals that can include restricted worklogs. All views use
   sensitive delivery, including no-store responses and sensitive file receipts.

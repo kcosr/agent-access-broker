@@ -98,6 +98,7 @@ async fn declared_inputs_persist_in_both_stores_and_are_searchable() {
         assert_eq!(response.envelope.decision, Decision::Deny, "{kind:?}");
 
         if matches!(kind, crate::AuditStoreType::Sqlite) {
+            runtime.flush_audit_for_tests().await;
             // The captured project is indexed; the undeclared message is not.
             let params =
                 crate::parse_audit_list_query(Some("q=zephyr"), crate::AuditListRoute::Admin)

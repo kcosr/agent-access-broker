@@ -446,6 +446,156 @@ async fn a_streamed_response_holds_its_term_and_prevents_an_early_release() {
 }
 
 #[tokio::test]
+async fn audit_write_failure_allows_reconfirmation_and_planned_handoff() {
+    use agent_access_core::postgresql::test_support::test_client;
+
+    let site = Site::new().await;
+    let primary = site.start().await;
+    let app = primary.app();
+    wait_ready(&app).await;
+    let runtime = primary.runtime();
+    let term = runtime.managed_store().unwrap().term().clone();
+    let first = term.id();
+    let observer = test_client(site.db.config()).await;
+
+    // Block only this owner's local audit writes. Keep the transaction open
+    // until the peer has taken over and answered a business request.
+    let path = site.audit.clone();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db
+    })
+    .await
+    .unwrap();
+    assert_eq!(runtime.audit_delivery_status()["healthy"], true);
+    let response =
+        invoke_fake_project(app.clone(), "127.0.0.1:41005", "blocked-audit", "TEST").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_json(response).await["result"]["message"], "hello");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let delivery = runtime.audit_delivery_status();
+            if delivery["healthy"] == false && delivery["dropped"].as_u64().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the SQLite writer observed and reported the failed append");
+
+    // Invalidate cached readiness and force the real supervisor to renew
+    // and recheck this activation while audit storage remains unavailable.
+    let confirmation = term.confirmed();
+    let admission = term.admission_generation();
+    term.reconfirm();
+    wait_ready(&app).await;
+    assert!(term.serving());
+    assert!(term.confirmed() > confirmation);
+    assert!(term.admission_generation() > admission);
+    assert_eq!(
+        primary.runtime().managed_store().unwrap().term().id(),
+        first
+    );
+    assert_eq!(runtime.audit_delivery_status()["healthy"], false);
+
+    // The second listener serves probes in standby. Its startup future
+    // resolves only after publishing a new, approved activation.
+    let config = temp_path("standby.toml");
+    let token = temp_path("standby.service-token");
+    std::fs::write(&token, "service-token").unwrap();
+    write_reload_config_with_managed_store(
+        &config,
+        &temp_path("standby.audit.sqlite"),
+        &token,
+        &temp_path("standby.spool"),
+        &site.db,
+        site.id,
+    );
+    edit_reload_config(&config, |raw| {
+        raw.replace("[deployment]", "[deployment]\nnode_id = \"standby\"")
+    });
+    let peer = TestBroker::builder_at(config).body_hard_cap(4096);
+    let url = format!("{}/v1/readyz", peer.public_url());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let standby = TestBroker::start_with(peer);
+    tokio::pin!(standby);
+    tokio::select! {
+        _ = &mut standby => panic!("peer activated while the primary was serving"),
+        response = client.get(url).send() => {
+            assert_eq!(response.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    // A real response owner must still drain before surrender.
+    let held = invoke_fake_project(app.clone(), "127.0.0.1:41006", "held-on-primary", "TEST").await;
+    assert_eq!(held.status(), StatusCode::OK);
+    primary.running().shutdown();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while term.serving() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stop closes primary admission");
+    assert!(term.outstanding() > 0);
+    let lease_until: SystemTime = observer
+        .query_one(
+            "SELECT lease_until FROM main.broker_ownership
+              WHERE holder_id = $1 AND generation = $2",
+            &[&first.holder_id, &first.generation],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    drop((held, runtime, app));
+
+    let successor = tokio::time::timeout(Duration::from_secs(40), standby)
+        .await
+        .expect("the standby publishes after planned surrender");
+    wait_ready(&successor.app()).await;
+    let next = successor.runtime().managed_store().unwrap().term().id();
+    assert_eq!(next.generation, first.generation + 1);
+    assert_ne!(next.holder_id, first.holder_id);
+    assert_eq!(term.outstanding(), 0);
+    assert!(term.admit().is_err());
+    // Compare timestamps from the same PostgreSQL server. A claim after
+    // expiry would pass a readiness-only test even if surrender failed.
+    let claimed_at: SystemTime = observer
+        .query_one(
+            "SELECT claimed_at FROM main.broker_ownership WHERE holder_id = $1 AND generation = $2",
+            &[&next.holder_id, &next.generation],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        claimed_at < lease_until,
+        "standby had to wait for lease expiry"
+    );
+    let response =
+        invoke_fake_project(successor.app(), "127.0.0.1:41007", "after-handoff", "TEST").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_json(response).await["result"]["message"], "hello");
+    tokio::task::spawn_blocking(move || blocker.execute_batch("ROLLBACK"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(primary.stop().await.is_clean());
+    assert!(successor.stop().await.is_clean());
+}
+
+#[tokio::test]
 async fn a_blocked_surrender_shares_the_absolute_service_shutdown_deadline() {
     use agent_access_core::postgresql::{ownership::OwnershipError, test_support::test_client};
 

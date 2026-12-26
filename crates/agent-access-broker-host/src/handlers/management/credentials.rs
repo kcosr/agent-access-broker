@@ -513,11 +513,7 @@ pub(super) async fn put_connection_credential(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let write = CredentialWriteRequest {
         owner_principal_id: request.principal.clone(),
         service: request.connection.clone(),
@@ -753,11 +749,7 @@ pub(super) async fn verify_connection_credential(
         )
         .await;
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal = request.principal.clone();
     let connection = request.connection.clone();
     let profiles = admitted.profile_names();
@@ -898,16 +890,13 @@ pub(super) async fn verify_connection_credential(
         }
     };
     let verification_status = if let Some(verification) = &verification {
-        if let Err(response) = management_write_audit_upstream_verification(
+        management_write_audit_upstream_verification(
             &context,
             operation,
             target.clone(),
             VerificationAudit::verified(verification, command),
         )
-        .await
-        {
-            return *response;
-        }
+        .await;
         "upstream_verified"
     } else {
         "local_verified"
@@ -946,11 +935,7 @@ pub(super) async fn delete_connection_credential(
         Ok(admitted) => admitted,
         Err(response) => return *response,
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal = request.principal.clone();
     let connection = request.connection.clone();
     let profiles = admitted.profile_names();

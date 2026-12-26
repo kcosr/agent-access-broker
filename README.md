@@ -10,6 +10,9 @@ identity.
 Teams that run agent platforms can manage agent-specific policy across services
 in one place. Upstream account permissions and token scopes continue to apply;
 the broker adds restrictions, audit logging, rate limiting, and attribution.
+[Audit delivery](docs/operator-guide.md#audit-operations) is deferred and best
+effort. Ordinary operations can succeed before their records appear or without
+a record. Monitor delivery separately from service readiness.
 
 The broker works best with organization-managed execution environments or network
 egress controls that limit direct access to upstream services. Its trusted-caller

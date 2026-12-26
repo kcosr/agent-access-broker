@@ -363,12 +363,13 @@ See the [CLI reference](../cli.md) for configuration and commands, and the
 *Activity combines recorded invocations, sign-ins, credential changes, token
 changes, and denied or failed requests for the signed-in user.*
 
-Expected result: recorded requests explain the decision and correlate related
-events. Successful routine metadata reads are not recorded. Queryable personal
-activity requires a SQLite audit store; a JSONL-only deployment does not expose
-this view. If service moved to another host, earlier activity may be on
-the previous host. Give support the request ID and approximate time.
-Keep raw tokens, cookies, upstream secrets and private payloads out of reports.
+Records can appear after a request finishes or be missing entirely. Use
+**Refresh timeline** to check for delayed phases. A missing record leaves
+the outcome unknown. Successful routine metadata reads leave no record.
+Activity requires a SQLite audit store. After a change of host, earlier
+activity can remain on the previous host. Give support the request ID and
+approximate time. Keep raw tokens, cookies, upstream secrets and private
+payloads out of reports.
 
 ## 8. Replace, pause, or revoke a token
 

@@ -440,7 +440,7 @@ test("records open in a URL-addressable drawer with summary, request timeline, a
   const steps = page.getByRole("list", { name: "Request timeline" }).getByRole("button");
   await expect(steps).toHaveCount(2);
   await expect(steps.nth(0)).toContainText("preflight");
-  await expect(steps.nth(0)).toContainText("start");
+  await expect(steps.nth(0)).toContainText("first");
   await expect(steps.nth(1)).toContainText("success");
   await expect(steps.nth(1)).toContainText("+1.25 s");
   await steps.nth(1).click();
@@ -705,13 +705,19 @@ test("historical links explain a missing current entry and browser Back retains 
   await expect(page.getByText("No current resource group is available at this ID. It may have been deleted.", { exact: false })).toBeVisible();
 });
 
-test("preflight without a visible terminal record remains an unknown outcome", async ({ page }) => {
-  await fixture(page, { resourceRecords: resourceAuditRecords().slice(0, 1) });
+test("preflight has an unknown outcome until refresh finds a delayed completion", async ({ page }) => {
+  const records = resourceAuditRecords().slice(0, 1);
+  await fixture(page, { resourceRecords: records });
   await rowLinks(page).filter({ hasText: "Attempt recorded: Update resource group" }).click();
   const drawer = page.getByRole("complementary").filter({ has: page.getByRole("tab", { name: "Summary", exact: true }) });
-  await expect(drawer.getByText("Completion not recorded", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("Completion unavailable", { exact: true })).toBeVisible();
   await expect(drawer.getByText("Name not recorded. This event does not contain a resource snapshot.", { exact: true })).toBeVisible();
   await expect(drawer.getByText("Completed", { exact: true })).toHaveCount(0);
+  records.push(resourceAuditRecords()[1]!);
+  await drawer.getByRole("tab", { name: "Timeline" }).click();
+  await drawer.getByRole("button", { name: "Refresh timeline" }).click();
+  await expect(drawer.locator(".pt-timeline-gap")).toHaveCount(2);
+  await expect(drawer.getByText("Completion unavailable", { exact: true })).toHaveCount(0);
 });
 
 test("long and markup-like audit names render as text within a narrow drawer", async ({ page }) => {

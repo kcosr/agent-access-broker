@@ -410,9 +410,12 @@ Follow the [operator guide](operator-guide.md) and
 4. Verify that an auditor can inspect administration and audit but cannot mutate,
    reveal credentials, run credential verification, or discover an import.
    Verify a service policy manager can change only directly assigned services.
-5. Pause or revoke the test token and confirm access stops. Confirm the audit trail
-   contains the intended principal, context, decision, and request identifiers
-   without passwords, execution credentials, or private resource attributes.
+5. Pause or revoke the test token and confirm access stops. Allow a bounded
+   wait for delivery and confirm the records contain the intended principal,
+   context, decision and request IDs without passwords, execution credentials
+   or private resource attributes. Check [audit health](operator-guide.md#writer-health-and-recovery)
+   separately from readiness. Exercise delivery failures in an isolated fixture
+   using the [audit test matrix](testing.md#audit-store-and-viewer-matrix).
 6. Restore PostgreSQL and the local audit stores separately in isolation.
    Verify audit integrity. Confirm that the approved deployment can start
    and read the restored principals, grants and encrypted credentials with
@@ -420,7 +423,9 @@ Follow the [operator guide](operator-guide.md) and
 7. For a multi-host deployment, follow the [availability guide](availability.md)
    to stop the serving Broker during a controlled test. Confirm traffic
    reaches the newly ready Broker, only one host serves after the original
-   returns and the proxy never retries a mutation.
+   returns and the proxy never retries a mutation. In an isolated rehearsal,
+   repeat the handoff with a stalled local writer. Check that draining
+   operations permits surrender and each host retains its own history.
 
 ## Publishing
 

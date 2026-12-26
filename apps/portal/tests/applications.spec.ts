@@ -390,12 +390,12 @@ test.describe("approval page", () => {
   test("a failed answer can be tried again", async ({ page }) => {
     let failures = 1;
     const model = await fixture(page, (m) => {
-      m.decide = (decision) => failures-- > 0 ? refusal(503, "audit_unavailable", "The audit log is unavailable") : ok({ decision, redirectTo: callbackUrl(decision) });
+      m.decide = (decision) => failures-- > 0 ? refusal(503, "managed_store_unavailable", "The managed store is unavailable") : ok({ decision, redirectTo: callbackUrl(decision) });
     });
     await page.goto(`${assets.baseUrl}${CONSENT_PATH}`);
     const request = page.getByRole("main", { name: "Application request", exact: true });
     await request.getByRole("button", { name: "Approve", exact: true }).click();
-    await expect(request.getByRole("alert")).toHaveText("The audit log is unavailable (audit_unavailable)");
+    await expect(request.getByRole("alert")).toHaveText("The managed store is unavailable (managed_store_unavailable)");
     expect(model.callbacks).toEqual([]);
     await request.getByRole("button", { name: "Approve", exact: true }).click();
     await expectReturnedToApplication(page, model, "approve");

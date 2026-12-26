@@ -54,7 +54,8 @@ other candidates.
 To remove a standby, stop it normally. To move service deliberately, verify
 coverage, then stop the active process with `SIGTERM`. It closes admission,
 drains existing work and can surrender a still-confirmed lease after a
-clean drain. Wait for a new ready owner and test through the client route.
+clean drain. Pending audit writes do not hold the lease. Wait for a new
+ready owner and test through the client route.
 Restarting the original process makes it a candidate again. There is no
 automatic move back to the previous site. With several eligible standbys
 any of them can win.
@@ -148,8 +149,8 @@ reload only snapshot domains whose database counter advanced and preserve the
 original full-read lifetime ceiling. Debug logging adds per-ownership-term
 lookup counters (separating initial identity admissions from internal rechecks,
 per-reason fallbacks, live identity-source lookups, and dirty-key state) on
-`broker_request_snapshot_checked` and windowed batch/append/required-ack latency
-summaries on `audit_writer_stats`. Investigate
+`broker_request_snapshot_checked`. Monitor [audit delivery](#local-audit-delivery)
+separately. Investigate
 `broker_request_snapshot_unavailable` (which also reports dirty-key count and
 age during repeated failures or sustained publication conflicts) and
 `broker_standby_snapshot_unavailable` alongside database load and authorization
@@ -164,9 +165,28 @@ checks the exact credential version before writing. Contention, outages,
 queue pressure, shutdown or takeover can lose a report. The worker gives
 each batch half a second. It discards failed reports and lets the next
 use submit a fresh timestamp. A reporting failure does not fail the
-original request. Use the local audit stream for individual operations.
-Usage reporting does not advance the snapshot
+original request. Stored audit events can provide additional detail on
+individual operations. Both sources can have gaps. Usage reporting does
+not advance the snapshot
 revision or change the expiry and rotation rules for application grants.
+
+### Local audit delivery
+
+Each host has a private SQLite or JSONL destination. Startup still validates
+local state, schema and locks. Once admitted, audit delivery is independent
+of activation, configuration publication, snapshot use, lease renewal and
+readiness. A delivery fault alone cannot cause a handoff. Ordinary operations
+continue during an outage. With auditing enabled, two administrative
+plaintext reveals require a confirmed attempt before decryption. See
+[audit operations](operator-guide.md#audit-operations).
+
+Use the serving host's `config.status` to monitor `result.audit.delivery`
+separately from `result.ownership`. Collect diagnostics on every host.
+The old owner can finish its bounded local writer drain after releasing the
+lease. Its queue, loss counters and history do not move to the new owner.
+A crash can lose pending events. Compare node IDs, timestamps and request
+IDs across the hosts involved in an incident. Restart a SQLite search on
+the new host if its database rejects a cursor from the previous one.
 
 ## Route and monitor traffic
 
@@ -185,9 +205,9 @@ Monitor database connectivity separately from the load balancer.
 
 * Every readiness request checks the local role, stop state, admission
   generation and lease reserve. A standby returns 503 without doing
-  storage work for the probe. The active owner can share successful audit,
-  spool and local credential checks for one second. Probes never start a
-  database query or wait for an integrity scan.
+  storage work for the probe. The active owner can share successful spool
+  and local credential checks for one second. Probes never check the audit
+  writer, start a database query or wait for an integrity scan.
 * Every new ownership term requires a fresh PostgreSQL login. The active
   owner checks again about every five seconds using current credentials
   and trust files. It also checks approval, ownership and the schema
@@ -361,7 +381,8 @@ resumption and keep saved process images out of the deployment.
   and apply increasing delays on repeated refusals. Another attempt
   through the proxy or on a previous owner may still have executed.
 * For an uncertain write, keep request IDs, inspect durable state and check
-  the original host's audit and the upstream result. Use a supported
+  available audit records on the original host and the upstream result.
+  Missing records leave the outcome unknown. Use a supported
   idempotency mechanism or establish the outcome before trying again.
   A proxy error or a lost response alone cannot prove that nothing ran.
 

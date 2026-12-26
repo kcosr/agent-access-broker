@@ -196,11 +196,7 @@ pub(crate) async fn create(
         )
         .await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| async move {
         let binding = store
@@ -279,11 +275,7 @@ pub(crate) async fn patch(
         .await;
     }
     let namespaces = configured_namespaces(context.snapshot.runtime.config());
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| async move {
         let update = UsernameBindingUpdate { enabled: body.enabled, read_only: body.read_only };
@@ -335,11 +327,7 @@ pub(crate) async fn delete(
             .await;
         }
     };
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     committed_identity_mutation(state, context, operation, target, move |store| async move {
         let binding = store
             .delete_username_binding(&principal, &binding, expected_version)

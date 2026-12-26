@@ -676,7 +676,14 @@ struct ResourceAttributeFixture {
     audit_path: PathBuf,
 }
 
-async fn resource_attribute_fixture(fail_audit: bool) -> ResourceAttributeFixture {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttributeAudit {
+    Enabled,
+    Failed,
+    Disabled,
+}
+
+async fn resource_attribute_fixture(audit: AttributeAudit) -> ResourceAttributeFixture {
     let audit_path = temp_path("resource-attribute-audit");
     let hash_key = temp_path("resource-attribute-token-key");
     let csrf_key = temp_path("resource-attribute-csrf-key");
@@ -689,6 +696,9 @@ async fn resource_attribute_fixture(fail_audit: bool) -> ResourceAttributeFixtur
         .unwrap();
     }
     let mut config = fake_config(audit_path.to_str().unwrap());
+    if audit == AttributeAudit::Disabled {
+        config.audit = None;
+    }
     config.identity.mode = "required".into();
     config.identity.authority = "managed".into();
     config.identity.sources = vec![IdentitySourceConfig {
@@ -804,10 +814,12 @@ async fn resource_attribute_fixture(fail_audit: bool) -> ResourceAttributeFixtur
         })
         .await
         .unwrap();
-    if fail_audit {
+    if audit == AttributeAudit::Failed {
         // Startup refuses an unwritable audit store, so audit writes start
         // failing once the broker serves.
-        std::fs::remove_file(&audit_path).unwrap();
+        if audit_path.is_file() {
+            std::fs::remove_file(&audit_path).unwrap();
+        }
         std::fs::create_dir(&audit_path).unwrap();
     }
     ResourceAttributeFixture {
@@ -825,7 +837,7 @@ const REVEAL_ROUTE: &str = "/v1/admin/policy/resources/release/attributes/webhoo
 
 #[tokio::test]
 async fn resource_attribute_admin_reveal_replace_and_redacted_reads() {
-    let fixture = resource_attribute_fixture(false).await;
+    let fixture = resource_attribute_fixture(AttributeAudit::Enabled).await;
     let response = catalog_request(
         &fixture.app,
         &fixture.user_token,
@@ -921,7 +933,7 @@ async fn resource_attribute_admin_reveal_replace_and_redacted_reads() {
         );
     }
     assert_eq!(fixture.store.resource("release").await.unwrap().version, 2);
-    let audit = std::fs::read_to_string(&fixture.audit_path).unwrap();
+    let audit = crate::tests::read_existing_audit_text(&fixture.audit_path);
     assert!(audit.contains("admin.policy.resources.attribute.reveal"));
     assert!(audit.contains("\"phase\":\"preflight\""));
     // The reveal and the policy export stay audited when they succeed; the
@@ -946,8 +958,26 @@ async fn resource_attribute_admin_reveal_replace_and_redacted_reads() {
 }
 
 #[tokio::test]
+async fn resource_attribute_reveal_allows_an_authorized_admin_without_an_audit_destination() {
+    let fixture = resource_attribute_fixture(AttributeAudit::Disabled).await;
+    let response = catalog_request(
+        &fixture.app,
+        &fixture.admin_token,
+        Method::POST,
+        REVEAL_ROUTE,
+        "attribute-audit-disabled",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(response_json(response).await["result"]["value"] == WEBHOOK_SECRET);
+    assert!(!fixture.audit_path.exists());
+}
+
+#[tokio::test]
 async fn resource_attribute_browser_reveal_requires_csrf_and_audit_before_decrypt() {
-    let fixture = resource_attribute_fixture(false).await;
+    let fixture = resource_attribute_fixture(AttributeAudit::Enabled).await;
     let login = fixture
         .app
         .clone()
@@ -1022,7 +1052,7 @@ async fn resource_attribute_browser_reveal_requires_csrf_and_audit_before_decryp
             assert_eq!(result["reasonCode"], "csrf_invalid");
         }
     }
-    let fixture = resource_attribute_fixture(true).await;
+    let fixture = resource_attribute_fixture(AttributeAudit::Failed).await;
     // If decryption were reached, this would return a ciphertext error instead.
     fixture
         .store
@@ -1048,15 +1078,11 @@ async fn resource_attribute_browser_reveal_requires_csrf_and_audit_before_decryp
     let result = response_json(response).await;
     assert_eq!(result["reasonCode"], "audit_unavailable");
     assert!(!result.to_string().contains(WEBHOOK_SECRET));
-    // While audit writes fail, unaudited reads still succeed and the audited
-    // export fails closed like the reveal.
-    for (path, status) in [
-        ("/v1/admin/policy/resources", StatusCode::OK),
-        ("/v1/admin/policy/resources/release", StatusCode::OK),
-        (
-            "/v1/admin/policy/grants/export",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
+    // Disclosure requires a recorded attempt. Reads and exports continue.
+    for path in [
+        "/v1/admin/policy/resources",
+        "/v1/admin/policy/resources/release",
+        "/v1/admin/policy/grants/export",
     ] {
         let response = catalog_request(
             &fixture.app,
@@ -1067,13 +1093,19 @@ async fn resource_attribute_browser_reveal_requires_csrf_and_audit_before_decryp
             None,
         )
         .await;
-        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(
+            !response_json(response)
+                .await
+                .to_string()
+                .contains(WEBHOOK_SECRET)
+        );
     }
 }
 
 #[tokio::test]
 async fn teams_policy_catalog_and_grants_need_no_separate_execution_credential() {
-    let fixture = resource_attribute_fixture(false).await;
+    let fixture = resource_attribute_fixture(AttributeAudit::Enabled).await;
     let response = catalog_request(
         &fixture.app,
         &fixture.admin_token,
@@ -1445,7 +1477,7 @@ async fn resource_catalog_completion_history_round_trips_sqlite_and_jsonl() {
 }
 
 #[tokio::test]
-async fn resource_catalog_preflight_is_required_but_completion_failure_preserves_commit() {
+async fn resource_catalog_commits_once_despite_audit_failure_in_either_phase() {
     for failing_phase in ["preflight", "success"] {
         let fixture = catalog_audit_fixture().await;
         let conn = rusqlite::Connection::open(&fixture.audit_path).unwrap();
@@ -1461,31 +1493,28 @@ async fn resource_catalog_preflight_is_required_but_completion_failure_preserves
             .managed_store()
             .unwrap()
             .clone();
-        if failing_phase == "preflight" {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response["reasonCode"], "audit_unavailable");
-            assert!(store.resource("new-repo").await.is_err());
-            assert_eq!(store.policy_revision().await.unwrap().generation, 0);
-        } else {
-            assert_eq!(status, StatusCode::OK, "{response}");
-            assert_eq!(
-                store
-                    .resource("new-repo")
-                    .await
-                    .unwrap()
-                    .definition
-                    .display_name
-                    .as_deref(),
-                Some("New repository")
-            );
-            assert_eq!(store.policy_revision().await.unwrap().generation, 1);
-            let events = catalog_management_events(&fixture.audit_path, "audit-phase-failure");
-            assert_eq!(events.len(), 1);
-            assert_eq!(
-                events[0]["providerAudit"]["management"]["phase"],
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            store
+                .resource("new-repo")
+                .await
+                .unwrap()
+                .definition
+                .display_name
+                .as_deref(),
+            Some("New repository")
+        );
+        assert_eq!(store.policy_revision().await.unwrap().generation, 1);
+        let events = catalog_management_events(&fixture.audit_path, "audit-phase-failure");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]["providerAudit"]["management"]["phase"],
+            if failing_phase == "preflight" {
+                "success"
+            } else {
                 "preflight"
-            );
-        }
+            }
+        );
         assert!(!response.to_string().contains("private-audit-failure"));
     }
 }
@@ -1518,9 +1547,7 @@ async fn resource_catalog_mutation_owner_completes_audit_after_waiter_cancellati
     )
     .await
     .unwrap();
-    management_write_audit_preflight(&context, operation, None)
-        .await
-        .unwrap();
+    management_write_audit_preflight(&context, operation, None).await;
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let waiter = tokio::spawn(committed_catalog_mutation(
@@ -1819,7 +1846,7 @@ async fn legacy_content_rows_are_rejected_on_reload_and_startup_even_disabled_an
 
 #[tokio::test]
 async fn resource_location_browser_normalization_requires_csrf_but_listing_does_not() {
-    let fixture = resource_attribute_fixture(false).await;
+    let fixture = resource_attribute_fixture(AttributeAudit::Enabled).await;
     let login = fixture
         .app
         .clone()

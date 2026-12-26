@@ -772,6 +772,7 @@ async fn drain_runtime(
     lifecycle: Option<LifecycleTasks>,
     shutdown_timeout: Duration,
 ) -> Result<DrainReport> {
+    let process_exit = lifecycle.is_some();
     let mut listener_error = None;
     loop {
         tokio::select! {
@@ -981,12 +982,19 @@ async fn drain_runtime(
         .await;
     let remaining =
         remaining_shutdown_time(&coordinator, shutdown_timeout).unwrap_or(SHUTDOWN_DRAIN_FLOOR);
-    let audit_error = match state.shutdown_audit(remaining).await {
-        Ok(()) => None,
-        Err(error) => {
-            tracing::error!(event = "audit_shutdown_failed", error = %error);
-            Some(error.to_string())
-        }
+    // A managed term only owns the operations. Its process drains audit
+    // after the supervisor has released the lease, even on a planned stop.
+    let audit_error = if process_exit {
+        state
+            .shutdown_audit(remaining.min(Duration::from_secs(1)))
+            .await
+            .err()
+            .map(|error| {
+                tracing::warn!(event = "audit_shutdown_failed", error = %error);
+                error.to_string()
+            })
+    } else {
+        None
     };
 
     if let Some(error) = listener_error {

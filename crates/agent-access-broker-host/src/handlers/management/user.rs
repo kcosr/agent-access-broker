@@ -234,11 +234,7 @@ pub(crate) async fn user_token_issue(
         "expiresAt": expires_at.clone(),
         "never": body.never,
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
     let principal_for_store = context.identity.principal.clone();
     super::common::committed_token_issuance(
@@ -347,11 +343,7 @@ pub(crate) async fn user_token_revoke(
         "tokenClass": "agent_invoke",
         "tokenId": token_id
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
@@ -408,11 +400,7 @@ pub(crate) async fn user_token_pause(
         "tokenId": token_id,
         "resultingState": "Paused"
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
@@ -474,11 +462,7 @@ pub(crate) async fn user_token_resume(
         "tokenId": token_id,
         "resultingState": "Active"
     }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
@@ -852,11 +836,7 @@ pub(crate) async fn user_retained_credential_delete(
             return management_store_error_response(&context, operation, target, error).await;
         }
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let active =
         connections::active_token_rows(&context.snapshot.runtime, context.identity.principal_kind);
     let principal = context.identity.principal.clone();

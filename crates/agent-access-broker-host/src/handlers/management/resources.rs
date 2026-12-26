@@ -1,6 +1,6 @@
 //! Catalog management uses the same mutation/publication guard as grants.
 use super::common::{
-    Id, ManagementAccess, ManagementContext, check_ids,
+    Id, ManagementAccess, ManagementContext, check_ids, confirm_reveal_preflight,
     management_committed_catalog_audit_completion, management_context,
     management_context_error_response, management_pre_audited_success_response,
     management_store_call, management_store_error_response, management_success_response,
@@ -341,9 +341,7 @@ async fn reveal_resource_attribute(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_authority_unavailable(&context, operation, target).await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
+    if let Err(response) = confirm_reveal_preflight(&context, operation, target.clone()).await {
         return *response;
     }
     let ring = context.snapshot.runtime.credential_key_ring().cloned();
@@ -390,11 +388,7 @@ pub(crate) async fn admin_policy_resources_create(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_authority_unavailable(&context, operation, target).await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let body = match parse_resource_json_body::<ResourceCreateBody>(&context, operation, body).await
     {
         Ok(body) => body,
@@ -445,11 +439,7 @@ pub(crate) async fn admin_policy_resources_patch(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_authority_unavailable(&context, operation, target).await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let body = match parse_resource_json_body::<ResourcePatchBody>(&context, operation, body).await
     {
         Ok(body) => body,
@@ -504,11 +494,7 @@ pub(crate) async fn admin_policy_resources_delete(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_authority_unavailable(&context, operation, target).await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let expected_version = match expected_version_query(raw_query.as_deref())
         .map_err(agent_access_core::ManagedStoreError::InputInvalid)
         .and_then(required_expected_version)
@@ -691,11 +677,7 @@ pub(crate) async fn admin_policy_resource_groups_create(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_authority_unavailable(&context, operation, target).await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let body =
         match parse_policy_json_body::<ResourceGroupCreateBody>(&context, operation, body).await {
             Ok(body) => body,
@@ -742,11 +724,7 @@ pub(crate) async fn admin_policy_resource_groups_patch(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_authority_unavailable(&context, operation, target).await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let body =
         match parse_policy_json_body::<ResourceGroupPatchBody>(&context, operation, body).await {
             Ok(body) => body,
@@ -797,11 +775,7 @@ pub(crate) async fn admin_policy_resource_groups_delete(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return policy_authority_unavailable(&context, operation, target).await;
     }
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    management_write_audit_preflight(&context, operation, target.clone()).await;
     let expected_version = match expected_version_query(raw_query.as_deref())
         .map_err(agent_access_core::ManagedStoreError::InputInvalid)
         .and_then(required_expected_version)

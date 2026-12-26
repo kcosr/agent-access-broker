@@ -703,6 +703,7 @@ impl RuntimeSnapshot {
         runtime: BrokerRuntime,
         state_locks: Arc<StateLockSet>,
     ) -> Arc<Self> {
+        runtime.retain_audit_lock(&state_locks);
         Arc::new(Self {
             generation,
             caller_security_epoch: 1,

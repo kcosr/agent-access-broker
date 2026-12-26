@@ -27,6 +27,7 @@ export function SystemPage() {
   const status = config.data;
   const ownership = status?.ownership;
   const attempt = status?.lastReloadAttempt;
+  const delivery = status?.audit?.delivery;
   return (
     <PortalPage>
       <Main
@@ -86,6 +87,26 @@ export function SystemPage() {
                       { label: "Key set revision", value: ownership.keySetRevision },
                       { label: "Admission revision", value: ownership.admissionRevision },
                       { label: "Reconciliation", value: ownership.reconciliation === "complete" ? "Complete" : "Pending" }
+                    ]}
+                  />
+                </SettingsSection>
+              ) : null}
+              {delivery ? (
+                <SettingsSection
+                  title="Audit delivery"
+                  description="Records can arrive late or be lost even when the broker is ready. Refresh to check again."
+                  actions={<StatePill tone={delivery.healthy ? "success" : "danger"}>{delivery.healthy ? "Healthy" : "Unhealthy"}</StatePill>}
+                >
+                  <KeyValue
+                    labelWidth={160}
+                    items={[
+                      { label: "Last success", value: delivery.lastSuccessAt ? <Time value={delivery.lastSuccessAt} format="datetime" /> : "None" },
+                      { label: "Pending", value: `${delivery.pending} (${formatBytes(delivery.pendingBytes)})` },
+                      { label: "Oldest pending", value: delivery.oldestPendingMs === null ? "None" : formatDurationMs(delivery.oldestPendingMs) },
+                      { label: "Retries", value: delivery.retries },
+                      { label: "Dropped", value: delivery.dropped },
+                      { label: "Privileged drops", value: delivery.droppedPrivileged },
+                      { label: "Uncertain writes", value: delivery.uncertain }
                     ]}
                   />
                 </SettingsSection>

@@ -375,7 +375,7 @@ fn limits_settings(c: &LimitsConfig) -> Value {
 fn audit_settings(c: &AuditConfig) -> Value {
     project!(c, AuditConfig {
         kind => kind.as_str(), rotate_bytes, retention_days, queue_capacity,
-        terminal_queue_capacity, enqueue_timeout_ms, durability => match durability {
+        terminal_queue_capacity, durability => match durability {
             AuditDurability::Write => "write",
             AuditDurability::SyncData => "sync_data",
             AuditDurability::SyncAll => "sync_all",

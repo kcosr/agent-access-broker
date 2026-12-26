@@ -182,7 +182,7 @@ async fn identity_outage_is_not_a_signed_out_session_or_a_credential_denial() {
 }
 
 #[tokio::test]
-async fn session_lookup_outage_respects_source_limits_and_mandatory_audit() {
+async fn session_lookup_outage_preserves_identity_errors_and_source_limits_despite_audit_failure() {
     // Login consumes one request, the two failed probes consume the rest.
     let fixture = browser_rate_fixture(LimitsConfig {
         auth_requests_per_source_per_minute: 3,
@@ -195,6 +195,12 @@ async fn session_lookup_outage_respects_source_limits_and_mandatory_audit() {
         .unwrap();
     let probe = || fixture.browser_request(Method::GET, "/v1/auth/session", None);
     unavailable(probe().await).await;
+    fixture
+        .state
+        .current()
+        .runtime
+        .flush_audit_for_tests()
+        .await;
     let audit = rusqlite::Connection::open(&fixture.audit_path).unwrap();
     audit
         .execute_batch(
@@ -202,13 +208,15 @@ async fn session_lookup_outage_respects_source_limits_and_mandatory_audit() {
          WHEN NEW.action = 'auth.session' BEGIN SELECT RAISE(ABORT, 'audit failure'); END;",
         )
         .unwrap();
-    let response = probe().await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!response.headers().contains_key("set-cookie"));
-    assert_eq!(
-        response_json(response).await["reasonCode"],
-        "audit_unavailable"
-    );
+    let response = unavailable(probe().await).await;
+    assert!(!response.to_string().contains("audit failure"));
+    let failures = read_audit_records(&fixture.audit_path)
+        .into_iter()
+        .filter(|record| {
+            record["action"] == "auth.session" && record["reasonCode"] == "identity_unavailable"
+        })
+        .count();
+    assert_eq!(failures, 1);
     audit
         .execute_batch("DROP TRIGGER fail_session_audit")
         .unwrap();

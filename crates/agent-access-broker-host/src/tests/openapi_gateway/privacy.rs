@@ -290,8 +290,9 @@ async fn openapi_gateway_request_value_sentinels_never_reach_persisted_audit_or_
         "extension-method request must retain a bounded method in its HTTP span: {spans:?}"
     );
     let trace = serde_json::to_string(&json!({"events":events,"spans":spans})).unwrap();
-    let persisted =
-        std::fs::read_to_string(&fixture.seed.config.audit.as_ref().unwrap().path).unwrap();
+    let persisted = crate::tests::read_existing_audit_text(std::path::Path::new(
+        &fixture.seed.config.audit.as_ref().unwrap().path,
+    ));
     for secret in [
         PATH_VALUE,
         QUERY_VALUE,

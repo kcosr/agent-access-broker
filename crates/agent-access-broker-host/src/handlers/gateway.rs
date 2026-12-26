@@ -607,9 +607,10 @@ pub(crate) async fn gateway_dispatch(
     ))
     .await;
     // A discarded suffix can outlive both upstream and response bodies.
-    // Hold the registration until its independent audit owner finishes.
+    // Submit its terminal record before dropping the admission permits
+    // and the PostgreSQL ownership registration.
     let owner = agent_access_core::postgresql::ownership::Permit::current();
-    unread.linger_gateway(response, (permits, disposal, owner))
+    unread.linger_gateway(response, (disposal, permits, owner))
 }
 
 async fn gateway_dispatch_admitted(
@@ -725,7 +726,7 @@ async fn gateway_dispatch_admitted(
         &classified.resource_scopes,
         outcome.required_actions(),
     ) {
-        // Drop any retained body before awaited denial audit/disposal.
+        // Drop any retained body before finalizing the denial.
         drop(outcome);
         return gateway_runtime_response(
             runtime
@@ -1423,12 +1424,7 @@ async fn forward_prepared_gateway(
         egress_proxy: &egress_proxy_audit,
         protocol: &protocol_audit,
     };
-    if let Err(response) = runtime
-        .start_prepared_gateway_operation(&mut prepared, attempt_audit.value())
-        .await
-    {
-        return gateway_runtime_response(*response);
-    }
+    runtime.start_prepared_gateway_operation(&mut prepared, attempt_audit.value());
     #[cfg(test)]
     if let Some(state) = &reloadable {
         state

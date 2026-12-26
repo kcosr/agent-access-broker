@@ -300,7 +300,7 @@ result. The reserved combinations are:
 | `identity.authenticate` | `principal_required`, `principal_disabled` | 403 | `deny` | No |
 | `context.authorize` | `execution_context_denied`, `broker_token_class_denied` | 403 | `deny` | No |
 | `request.admit` | `rate_limited`, `concurrency_limited` | 429 | `error` | Yes |
-| `request.admit` | `identity_unavailable`, `audit_unavailable` | 503 | `error` | Yes |
+| `request.admit` | `identity_unavailable` | 503 | `error` | Yes |
 
 Malformed HTTP MCP output-content preference queries use the same audited
 `identity_assertion_invalid` admission envelope as invalid endpoint paths.
@@ -310,7 +310,7 @@ Username denials deliberately conceal whether the binding, human or pause gate
 caused rejection; a disabled binding is denied like an unknown name. Fingerprint
 failures, including a disabled identity token, retain their existing 401
 `identity_invalid` behavior; principal-disabled behavior retains its existing
-tuple. Mandatory audit failure may supersede the original denial.
+tuple. Deferred audit delivery leaves these responses unchanged.
 
 A write refused on a [read-only path](managed-identity.md#read-only-paths) is not
 one of these tuples. It is the requested service's 403 `service_action_denied`
@@ -326,7 +326,7 @@ A valid identity with a mismatched session owner retains the invalid-session
 response; authenticated GET remains 405. Git uses its reason headers and protocol
 body instead of JSON.
 
-Consumers must check the entire combination and correlation. Provider outcomes
-and post-execution audit failures never gain a nonapplication guarantee from these
-tuples. Terminal admission denials are not automatically retryable. A later denied
+Consumers must check the entire combination and correlation. These tuples
+give no nonapplication guarantee for provider outcomes. Terminal admission
+denials are not automatically retryable. A later denied
 attempt cannot resolve an earlier uncertain write.

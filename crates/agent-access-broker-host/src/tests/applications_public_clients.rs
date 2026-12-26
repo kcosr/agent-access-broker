@@ -1242,7 +1242,7 @@ async fn seed_recent_grants(apps: &Apps, access_id: &str, number: usize) {
 }
 
 #[tokio::test]
-async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_code() {
+async fn installed_exchange_with_a_lost_attempt_evicts_one_lru_grant_and_spends_only_its_code() {
     let apps = installed_apps().await;
     let higher_tied_id = sign_in(&apps, EDITOR, None).await;
     let old_token = sign_in(&apps, EDITOR, None).await;
@@ -1334,32 +1334,19 @@ async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_c
          BEGIN SELECT RAISE(ABORT, 'synthetic-preflight-failure'); END;",
         )
         .unwrap();
-    assert_eq!(
-        exchange(&apps, EDITOR, &candidate_code, VERIFIER, &[]).await,
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": "server_error"})
-        )
-    );
-    assert_eq!(application_grant_ids(&apps, EDITOR).await, before);
-    assert!(application_audit(&apps, "applications.token.revoked").is_empty());
-    let old_token_unrevoked = conn
+    let (status, minted) = exchange(&apps, EDITOR, &candidate_code, VERIFIER, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!minted.to_string().contains("synthetic-preflight-failure"));
+    let old_token_revoked = conn
         .query_one(
-            "SELECT revoked_at IS NULL FROM broker_tokens
+            "SELECT revoked_at IS NOT NULL FROM broker_tokens
              WHERE token_hash = $1 AND application_grant_id = $2",
             &[&token_hash(&apps, credential(&old_token)), &oldest_id],
         )
         .await
         .unwrap()
         .get::<_, bool>(0);
-    assert!(old_token_unrevoked);
-    audit
-        .execute_batch("DROP TRIGGER fail_new_grant_audit")
-        .unwrap();
-    assert_eq!(apps.invoke(credential(&old_token)).await, StatusCode::OK);
-
-    let (status, minted) = exchange(&apps, EDITOR, &candidate_code, VERIFIER, &[]).await;
-    assert_eq!(status, StatusCode::OK, "{minted}");
+    assert!(old_token_revoked);
     let new_grant = issued_grant(&apps, &minted).await;
     let mut after = before;
     assert!(after.remove(oldest_id));
@@ -1394,11 +1381,18 @@ async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_c
         })
         .unwrap();
     let issue = &events[issue_index];
-    assert!(events[..issue_index].iter().any(|event| {
+    assert!(!events.iter().any(|event| {
         event["action"] == "applications.token.attempted"
             && event["brokerRequestId"] == issue["brokerRequestId"]
     }));
-
+    audit
+        .execute_batch("DROP TRIGGER fail_new_grant_audit")
+        .unwrap();
+    assert_eq!(
+        exchange(&apps, EDITOR, &candidate_code, VERIFIER, &[]).await,
+        invalid_grant()
+    );
+    assert_eq!(application_grant_ids(&apps, EDITOR).await, after);
     assert_eq!(
         exchange(&apps, EDITOR, &saved_code, VERIFIER, &[]).await.0,
         StatusCode::OK,
