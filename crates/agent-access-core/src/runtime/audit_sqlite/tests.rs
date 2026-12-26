@@ -364,6 +364,31 @@ fn hold_writer_lock(sink: &AuditSink) -> std::sync::mpsc::Sender<()> {
     release_tx
 }
 
+#[test]
+fn audit_reader_waits_for_a_retired_writer_after_another_store_opens() {
+    let path = temp_path("retired-reader.sqlite");
+    let retired = sink(&sqlite_config(&path));
+    let gate = hold_writer_lock(&retired);
+    retired.submit(test_audit_record());
+    drop(retired);
+    // Registering another writer prunes the test registry.
+    let _active = sink(&sqlite_config(&temp_path("active-reader.sqlite")));
+    std::thread::scope(|scope| {
+        let (signal, progress) = std::sync::mpsc::channel();
+        let reader = scope.spawn(move || {
+            signal.send(()).unwrap();
+            let records = stored(&path);
+            signal.send(()).unwrap();
+            records
+        });
+        progress.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = progress.recv_timeout(Duration::from_millis(100));
+        drop(gate);
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(reader.join().unwrap().len(), 1);
+    });
+}
+
 #[tokio::test]
 async fn audit_drain_timeout_counts_records_and_bytes_after_the_last_sender_drops() {
     let path = temp_path("retired-writer.sqlite");
