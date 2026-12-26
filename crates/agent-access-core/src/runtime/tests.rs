@@ -735,6 +735,34 @@ pub(super) fn audit_config_for(
 }
 
 #[tokio::test]
+async fn a_torn_jsonl_tail_is_preserved_without_corrupting_the_next_record() {
+    let directory = TempDir::new().unwrap();
+    let parent = directory.path().join("audit");
+    fs_permissions::ensure_private_dir(&parent).unwrap();
+    let path = parent.join("events.jsonl");
+    let partial = b"{\"auditId\":\"unfinished";
+    fs_permissions::open_private_create_new(&path)
+        .unwrap()
+        .write_all(partial)
+        .unwrap();
+    let sink = test_audit_sink(jsonl_audit_config(path.display().to_string()));
+    sink.submit(test_audit_record());
+    sink.shutdown_and_drain(Duration::from_secs(2))
+        .await
+        .unwrap();
+    let mut files = fs::read_dir(&parent)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect::<Vec<_>>();
+    files.retain(|entry| entry != &path);
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read(&files[0]).unwrap(), partial);
+    let records = audit_records(&path);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["action"], test_audit_record().action);
+}
+
+#[tokio::test]
 async fn saturated_queue_reports_drops_and_preserves_completion_capacity() {
     for kind in AUDIT_STORE_TYPES {
         let (config, _) = audit_config_for(kind, "audit-queue-saturation");
