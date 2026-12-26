@@ -736,6 +736,8 @@ schema and integrity checks, and workspace crates retain debug assertions.
 ```bash
 cargo fmt --check
 python3 -B scripts/check-advisories.py
+npm --prefix apps/portal audit --offline=false --package-lock-only --ignore-scripts \
+  --include=dev --include=optional --include=peer --audit-level=low
 cargo nextest run --locked --workspace
 cargo test --locked --workspace --doc --no-fail-fast
 cargo build --locked
@@ -766,8 +768,10 @@ crates, and fails on warnings. It needs network access. Dated exceptions and
 their review conditions live in [`.cargo/audit.toml`](../.cargo/audit.toml).
 Use `python3 -B scripts/check-advisories.py` to enforce those review deadlines
 before the audit, as described in [release readiness](release-readiness.md#qualify-the-candidate).
-GitHub Actions runs the audit on pushes, pull requests and weekly, and
-[release qualification](release-readiness.md#qualify-the-candidate) requires it.
+The separate npm audit checks the full portal lockfile, including build and
+test tools. Review findings of low severity or higher before proceeding.
+GitHub Actions runs both audits on pushes, pull requests and weekly.
+[Release qualification](release-readiness.md#qualify-the-candidate) requires both.
 
 Nextest does not run doctests, so the separate `cargo test --doc` command is
 required. Plain Cargo remains supported and covers both test binaries and

@@ -47,14 +47,29 @@ test("advisory qualification fetches current findings and is mandatory for publi
   assert.deepEqual(plan[0], {
     id: "dependency-advisories", command: ["python3", "-B", "scripts/check-advisories.py", "--cargo", "fixture-cargo"],
   });
-  for (const status of ["failed", "skipped", "not-applicable"]) {
-    const report = qualified();
-    Object.assign(report.checks.find((entry) => entry.id === "dependency-advisories"), { status });
-    assert.throws(() => validateQualification(report, { commit, version }), /dependency-advisories/);
+  for (const id of ["dependency-advisories", "portal-advisories"]) {
+    for (const status of ["failed", "skipped", "not-applicable"]) {
+      const report = qualified();
+      Object.assign(report.checks.find((entry) => entry.id === id), { status });
+      assert.throws(() => validateQualification(report, { commit, version }), new RegExp(id));
+    }
+    const oldReport = qualified();
+    oldReport.checks = oldReport.checks.filter((entry) => entry.id !== id);
+    assert.throws(() => validateQualification(oldReport, { commit, version }), /missing required/);
   }
-  const oldReport = qualified();
-  oldReport.checks = oldReport.checks.filter((entry) => entry.id !== "dependency-advisories");
-  assert.throws(() => validateQualification(oldReport, { commit, version }), /missing required/);
+});
+
+test("portal audit includes development tools and runs before installation on every platform", (t) => {
+  const args = ["npm", "--prefix", "apps/portal", "audit", "--offline=false", "--package-lock-only", "--ignore-scripts",
+    "--include=dev", "--include=optional", "--include=peer", "--audit-level=low"];
+  const workflow = readFileSync(path.join(root, ".github/workflows/advisories.yml"), "utf8");
+  assert.ok(workflow.replace(/\s+/g, " ").includes(args.join(" ")));
+  for (const platform of ["linux", "darwin", "win32"]) {
+    const plan = qualificationPlan({ root, outputDir: temporary(t), commit, target: nativeTarget, platform });
+    const index = plan.findIndex((check) => check.id === "portal-advisories");
+    assert.ok(index >= 0 && index < plan.findIndex((check) => check.id === "portal-dependencies"));
+    assert.deepEqual(plan[index].command, platform === "win32" ? ["cmd.exe", "/d", "/s", "/c", args.join(" ")] : args);
+  }
 });
 
 test("advisory exceptions have enforced, tested review deadlines", () => {

@@ -130,6 +130,8 @@ export function qualificationPlan({ root, outputDir, commit, target, platform = 
     + "console.log(JSON.stringify({chromium:browser.version(),headlessLaunch:'passed'})); await browser.close();";
   const checks = [
     { id: "dependency-advisories", command: [python, "-B", "scripts/check-advisories.py", "--cargo", cargo] },
+    { id: "portal-advisories", command: npmCommand(platform, "--prefix", "apps/portal", "audit",
+      "--offline=false", "--package-lock-only", "--ignore-scripts", "--include=dev", "--include=optional", "--include=peer", "--audit-level=low") },
     { id: "portal-dependencies", command: npmCommand(platform, "--prefix", "apps/portal", "ci") },
     { id: "browser-prerequisites", command: [node, "--input-type=module", "-e", browserProbe] },
     { id: "node-tests", command: [node, "--test", ...nodeTests] },
