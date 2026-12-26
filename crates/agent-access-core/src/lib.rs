@@ -1552,6 +1552,8 @@ pub enum AuditStoreType {
     Sqlite,
     /// Size-rotated JSON Lines files, for log shippers.
     Jsonl,
+    /// An independently provisioned PostgreSQL audit schema.
+    Postgresql,
 }
 
 impl AuditStoreType {
@@ -1559,25 +1561,76 @@ impl AuditStoreType {
         match self {
             Self::Sqlite => "sqlite",
             Self::Jsonl => "jsonl",
+            Self::Postgresql => "postgresql",
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditConfig {
-    #[serde(rename = "type")]
     pub kind: AuditStoreType,
+    /// Local destinations only. Empty for PostgreSQL.
     pub path: String,
     /// JSONL only; see [`AuditConfig::effective_rotate_bytes`].
     pub rotate_bytes: Option<u64>,
-    #[serde(default = "default_audit_retention_days")]
     pub retention_days: u32,
-    #[serde(default = "default_audit_queue_capacity")]
     pub queue_capacity: u32,
     pub terminal_queue_capacity: Option<u32>,
-    #[serde(default)]
+    /// Local destinations only. PostgreSQL requires synchronous commit.
     pub durability: AuditDurability,
+    /// Approved identity of the PostgreSQL audit store, shared across hosts.
+    pub store_id: Option<uuid::Uuid>,
+    /// Node-local connection details for that store.
+    pub postgresql: Option<postgresql::audit::AuditPostgresqlConfig>,
+}
+
+const POSTGRESQL_LOCAL_AUDIT_FIELDS: &str = "audit.path, audit.rotate_bytes and audit.durability are invalid with audit.type = \"postgresql\"";
+
+impl<'de> Deserialize<'de> for AuditConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        // Preserve presence until the destination is known. Even an explicit
+        // empty path or the default file durability is invalid for PostgreSQL.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(rename = "type")]
+            kind: AuditStoreType,
+            path: Option<String>,
+            rotate_bytes: Option<u64>,
+            #[serde(default = "default_audit_retention_days")]
+            retention_days: u32,
+            #[serde(default = "default_audit_queue_capacity")]
+            queue_capacity: u32,
+            terminal_queue_capacity: Option<u32>,
+            durability: Option<AuditDurability>,
+            store_id: Option<uuid::Uuid>,
+            postgresql: Option<ObjectOnly<postgresql::audit::AuditPostgresqlConfig>>,
+        }
+        let fields: Fields = object_only(deserializer)?;
+        let path = if fields.kind == AuditStoreType::Postgresql {
+            if fields.path.is_some() || fields.durability.is_some() {
+                return Err(D::Error::custom(POSTGRESQL_LOCAL_AUDIT_FIELDS));
+            }
+            String::new()
+        } else {
+            fields.path.ok_or_else(|| D::Error::missing_field("path"))?
+        };
+        let audit = Self {
+            kind: fields.kind,
+            path,
+            rotate_bytes: fields.rotate_bytes,
+            retention_days: fields.retention_days,
+            queue_capacity: fields.queue_capacity,
+            terminal_queue_capacity: fields.terminal_queue_capacity,
+            durability: fields.durability.unwrap_or_default(),
+            store_id: fields.store_id,
+            postgresql: fields.postgresql.map(|ObjectOnly(endpoint)| endpoint),
+        };
+        audit.validate_destination().map_err(D::Error::custom)?;
+        Ok(audit)
+    }
 }
 
 impl AuditConfig {
@@ -1592,7 +1645,31 @@ impl AuditConfig {
             queue_capacity: default_audit_queue_capacity(),
             terminal_queue_capacity: None,
             durability: AuditDurability::default(),
+            store_id: None,
+            postgresql: None,
         }
+    }
+
+    fn validate_destination(&self) -> Result<(), &'static str> {
+        if self.kind == AuditStoreType::Postgresql {
+            if !self.path.is_empty()
+                || self.rotate_bytes.is_some()
+                || self.durability != AuditDurability::default()
+            {
+                return Err(POSTGRESQL_LOCAL_AUDIT_FIELDS);
+            }
+            if self.store_id.is_none_or(|id| id.is_nil()) {
+                return Err("PostgreSQL audit requires a non-nil audit.store_id UUID");
+            }
+            if self.postgresql.is_none() {
+                return Err("PostgreSQL audit requires [audit.postgresql]");
+            }
+        } else if self.store_id.is_some() || self.postgresql.is_some() {
+            return Err(
+                "audit.store_id and [audit.postgresql] require audit.type = \"postgresql\"",
+            );
+        }
+        Ok(())
     }
 
     pub fn effective_terminal_queue_capacity(&self, limits: &LimitsConfig) -> u32 {
@@ -1777,15 +1854,30 @@ pub fn parse_broker_config_raw(
             "Replace managed_store.path and auto_migrate with type = \"postgresql\" and [postgresql]. Run store import-sqlite on a stopped source copy, then set managed_store.deployment_id.".to_owned()
         ] });
     }
-    if let Some(connection) = document.get_ref().get("postgresql")
-        && let toml::de::DeValue::Table(fields) = connection.get_ref()
-        && ["url", "password", "options"]
-            .iter()
-            .any(|key| fields.contains_key(*key))
-    {
-        return Err(ConfigError::Invalid { errors: vec![
-            "postgresql requires individual connection fields. Use password_file for password authentication.".to_owned()
-        ] });
+    // Reject inline secrets before a TOML error can echo the source line.
+    let audit_endpoint = document
+        .get_ref()
+        .get("audit")
+        .and_then(|audit| match audit.get_ref() {
+            toml::de::DeValue::Table(fields) => fields.get("postgresql"),
+            _ => None,
+        });
+    for (label, connection) in [
+        ("postgresql", document.get_ref().get("postgresql")),
+        ("audit.postgresql", audit_endpoint),
+    ] {
+        if let Some(connection) = connection
+            && let toml::de::DeValue::Table(fields) = connection.get_ref()
+            && ["url", "password", "options"]
+                .iter()
+                .any(|key| fields.contains_key(*key))
+        {
+            return Err(ConfigError::Invalid {
+                errors: vec![format!(
+                    "{label} requires individual connection fields. Use password_file for password authentication."
+                )],
+            });
+        }
     }
     let providers = document.get_mut().remove("providers");
     let mut config = BrokerConfig::deserialize(toml::de::Deserializer::from(document)).map_err(
@@ -4755,7 +4847,28 @@ fn validate_audit(config: &BrokerConfig, errors: &mut Vec<String>) {
     let Some(audit) = &config.audit else {
         return;
     };
-    if audit.path.trim().is_empty() {
+    if let Err(error) = audit.validate_destination() {
+        errors.push(error.into());
+    }
+    if audit.kind == AuditStoreType::Postgresql {
+        if let Some(endpoint) = &audit.postgresql {
+            if let Err(error) = endpoint.validate(config.deployment.environment == "production") {
+                errors.extend_from_slice(error.errors());
+            }
+            // PostgreSQL login roles span databases on a server. Compare
+            // configured hosts offline, without resolving DNS names.
+            if let Some(managed) = &config.postgresql
+                && managed.user == endpoint.user
+                && managed.port == endpoint.port
+                && same_postgresql_host(&managed.host, &endpoint.host)
+            {
+                errors.push(
+                    "audit.postgresql.user must differ from postgresql.user on the same server"
+                        .into(),
+                );
+            }
+        }
+    } else if audit.path.trim().is_empty() {
         errors.push("audit.path must be non-empty".to_string());
     } else if Path::new(&audit.path).file_name().is_none() {
         errors.push("audit.path must name a file".to_string());
@@ -4777,6 +4890,15 @@ fn validate_audit(config: &BrokerConfig, errors: &mut Vec<String>) {
     }
     if matches!(audit.terminal_queue_capacity, Some(0)) {
         errors.push("audit.terminal_queue_capacity must be non-zero when set".to_string());
+    }
+}
+
+fn same_postgresql_host(left: &str, right: &str) -> bool {
+    match (left.parse::<IpAddr>(), right.parse::<IpAddr>()) {
+        (Ok(left), Ok(right)) => left.to_canonical() == right.to_canonical(),
+        _ => left
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(right.trim_end_matches('.')),
     }
 }
 

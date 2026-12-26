@@ -231,6 +231,10 @@ pub(super) async fn install_triggers(tx: &Transaction) -> Result<()> {
 /// Never hash relation OIDs or data-dependent state. Keep the catalog stamp
 /// distinct from the portable checksum of the compiled migration scripts.
 pub(super) async fn catalog(tx: &Transaction) -> Result<[u8; 32]> {
+    catalog_for(tx, "main").await
+}
+
+pub(super) async fn catalog_for(tx: &Transaction, name: &str) -> Result<[u8; 32]> {
     // Deparsed CHECKs include interval literals. A role, pooler or restore
     // can default to a different output style without changing any schema.
     tx.query_typed_one(
@@ -241,7 +245,7 @@ pub(super) async fn catalog(tx: &Transaction) -> Result<[u8; 32]> {
     )
     .await?;
     let row = tx
-        .query_typed_one(include_str!("schema/catalog.sql"), &[])
+        .query_typed_one(include_str!("schema/catalog.sql"), &[(&name, Type::TEXT)])
         .await?;
     if !row.try_get::<_, bool>(1).map_err(|_| SchemaError::Drift)? {
         return Err(SchemaError::Drift);

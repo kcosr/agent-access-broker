@@ -1,5 +1,6 @@
 //! PostgreSQL storage for managed access. Audit storage remains independent.
 
+pub mod audit;
 pub mod config;
 pub mod deployment;
 pub mod driver;

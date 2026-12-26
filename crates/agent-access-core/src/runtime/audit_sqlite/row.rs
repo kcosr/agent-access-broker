@@ -10,45 +10,47 @@ use std::collections::HashSet;
 
 /// The largest prepared size (record JSON plus full-text text) the SQLite
 /// backend accepts, and the most prepared bytes in one batch transaction.
-pub(super) const MAX_PREPARED_BYTES: usize = 16 * 1024 * 1024;
+pub(in crate::runtime) const MAX_PREPARED_BYTES: usize = 16 * 1024 * 1024;
 /// The full-text text cap per record.
-pub(super) const FTS_TEXT_MAX_BYTES: usize = 32 * 1024;
+pub(in crate::runtime) const FTS_TEXT_MAX_BYTES: usize = 32 * 1024;
 /// The cap on values stored in indexed text columns.
-pub(super) const INDEXED_TEXT_MAX_BYTES: usize = 1024;
+pub(in crate::runtime) const INDEXED_TEXT_MAX_BYTES: usize = 1024;
 /// The prepared size of the synthetic record recovery uses when no failed
 /// rows were retained.
-pub(super) const SYNTHETIC_RECORD_BYTES: usize = 4 * 1024;
+pub(in crate::runtime) const SYNTHETIC_RECORD_BYTES: usize = 4 * 1024;
 
 /// One `audit_events` row and its full-text text, prepared before any
 /// transaction starts.
 #[derive(Clone, Debug)]
-pub(super) struct PreparedRow {
-    pub(super) audit_id: String,
-    pub(super) node_id: String,
-    pub(super) ts_us: i64,
-    pub(super) broker_request_id: String,
-    pub(super) agent_request_id: String,
-    pub(super) principal: String,
-    pub(super) service: String,
-    pub(super) scope_service: Option<String>,
-    pub(super) action: String,
-    pub(super) decision: &'static str,
-    pub(super) reason_code: Option<String>,
-    pub(super) phase: Option<String>,
-    pub(super) token_id: Option<String>,
-    pub(super) token_class: Option<&'static str>,
-    pub(super) grant_id: Option<String>,
-    pub(super) execution_context: Option<String>,
-    pub(super) upstream_status: Option<i64>,
-    pub(super) upstream_duration_ms: Option<i64>,
-    pub(super) remote: String,
-    pub(super) record_json: String,
-    pub(super) fts_text: String,
+pub(in crate::runtime) struct PreparedRow {
+    pub(in crate::runtime) audit_id: String,
+    pub(in crate::runtime) node_id: String,
+    pub(in crate::runtime) ts_us: i64,
+    pub(in crate::runtime) broker_request_id: String,
+    pub(in crate::runtime) agent_request_id: String,
+    pub(in crate::runtime) principal: String,
+    pub(in crate::runtime) service: String,
+    pub(in crate::runtime) scope_service: Option<String>,
+    pub(in crate::runtime) action: String,
+    pub(in crate::runtime) decision: &'static str,
+    pub(in crate::runtime) reason_code: Option<String>,
+    pub(in crate::runtime) phase: Option<String>,
+    pub(in crate::runtime) token_id: Option<String>,
+    pub(in crate::runtime) token_class: Option<&'static str>,
+    pub(in crate::runtime) grant_id: Option<String>,
+    pub(in crate::runtime) execution_context: Option<String>,
+    pub(in crate::runtime) upstream_status: Option<i64>,
+    pub(in crate::runtime) upstream_duration_ms: Option<i64>,
+    pub(in crate::runtime) remote: String,
+    pub(in crate::runtime) record_json: String,
+    pub(in crate::runtime) fts_text: String,
 }
 
 impl PreparedRow {
     /// Serializes `stamped` and derives its columns and full-text text.
-    pub(super) fn prepare(stamped: &StampedAuditRecord) -> Result<Self, serde_json::Error> {
+    pub(in crate::runtime) fn prepare(
+        stamped: &StampedAuditRecord,
+    ) -> Result<Self, serde_json::Error> {
         let record_json = serde_json::to_string(stamped)?;
         let record = &stamped.record;
         let provider_audit = record.provider_audit.as_ref();
@@ -108,7 +110,7 @@ impl PreparedRow {
     }
 
     /// A fixed 4 KiB stand-in for a failed batch that had no prepared rows.
-    pub(super) fn synthetic(node_id: &str) -> Self {
+    pub(in crate::runtime) fn synthetic(node_id: &str) -> Self {
         let mut row = Self {
             audit_id: String::new(),
             node_id: node_id.to_string(),
@@ -140,7 +142,7 @@ impl PreparedRow {
     }
 
     /// The record JSON plus the full-text text, in bytes.
-    pub(super) fn prepared_bytes(&self) -> usize {
+    pub(in crate::runtime) fn prepared_bytes(&self) -> usize {
         self.record_json.len() + self.fts_text.len()
     }
 }
@@ -153,7 +155,7 @@ fn parse_timestamp_us(timestamp: &str) -> Option<i64> {
 
 /// Truncates a value for an indexed text column to at most 1024 bytes at a
 /// UTF-8 boundary. The full value stays in the record JSON.
-pub(super) fn indexed_text(value: &str) -> String {
+pub(in crate::runtime) fn indexed_text(value: &str) -> String {
     truncate_at_char_boundary(value, INDEXED_TEXT_MAX_BYTES).to_string()
 }
 

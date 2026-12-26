@@ -169,7 +169,7 @@ fn set_private_mode(path: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -636,8 +636,7 @@ impl RunningBroker {
         self.state().current().runtime.audit_delivery_status()
     }
 
-    /// The active generation's audit store, or `None` when audit is
-    /// disabled. The view stays usable after shutdown: it keeps the fixture
+    /// The active local audit file, or `None` when disabled or remote. The view stays usable after shutdown: it keeps the fixture
     /// directory alive.
     pub fn audit(&self) -> Option<AuditStoreView> {
         let snapshot = self.state().current();
@@ -646,6 +645,7 @@ impl RunningBroker {
             .config()
             .audit
             .as_ref()
+            .filter(|audit| audit.kind != agent_access_core::AuditStoreType::Postgresql)
             .map(|audit| AuditStoreView {
                 kind: audit.kind,
                 path: PathBuf::from(&audit.path),

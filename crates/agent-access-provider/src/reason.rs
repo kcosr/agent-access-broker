@@ -190,6 +190,7 @@ pub enum ReasonCode {
     GitPrefixCapExceeded,
     AuditUnavailable,
     AuditQueryUnavailable,
+    AuditStoreUnavailable,
     AuditRequestNotFound,
     AuditQueryTimeout,
 }
@@ -348,6 +349,7 @@ impl ReasonCode {
             Self::GitPrefixCapExceeded => "git_prefix_cap_exceeded",
             Self::AuditUnavailable => "audit_unavailable",
             Self::AuditQueryUnavailable => "audit_query_unavailable",
+            Self::AuditStoreUnavailable => "audit_store_unavailable",
             Self::AuditRequestNotFound => "audit_request_not_found",
             Self::AuditQueryTimeout => "audit_query_timeout",
         }
@@ -483,6 +485,7 @@ impl ReasonCode {
             | Self::EncryptionKeyMissing
             | Self::EncryptionKeyInvalid
             | Self::AuditUnavailable
+            | Self::AuditStoreUnavailable
             | Self::AuditQueryTimeout
             | Self::ConfigReadFailed
             | Self::ConfigAdmissionFailed
@@ -648,6 +651,7 @@ impl ReasonCode {
             Self::GitPrefixCapExceeded,
             Self::AuditUnavailable,
             Self::AuditQueryUnavailable,
+            Self::AuditStoreUnavailable,
             Self::AuditRequestNotFound,
             Self::AuditQueryTimeout,
         ]

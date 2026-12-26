@@ -3,7 +3,7 @@
 -- planner statistics, generated FK trigger names and sequence positions so a
 -- dump and restore can reproduce it. Always use the driver's fixed search path.
 WITH namespace AS (
-    SELECT oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE nspname = 'main'
+    SELECT oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE nspname = $1
 ), relations AS (
     SELECT c.* FROM pg_catalog.pg_class c JOIN namespace n ON c.relnamespace = n.oid
 ), privileges(acl) AS (

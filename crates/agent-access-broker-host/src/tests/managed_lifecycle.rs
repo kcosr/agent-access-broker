@@ -6,6 +6,8 @@ use agent_access_core::postgresql::{
     deployment::DeploymentApproval, driver::Driver, test_support::Database,
 };
 
+mod audit_postgresql;
+
 struct Barrier(Arc<crate::state::McpBlockingBarrier>);
 
 impl Drop for Barrier {

@@ -131,6 +131,7 @@ pub fn override_audit_query_limits(path: &Path, limits: AuditQueryLimits) {
 pub fn read_audit_records(kind: AuditStoreType, path: &Path) -> Vec<Value> {
     crate::runtime::audit_delivery::flush_for_tests(path);
     match kind {
+        AuditStoreType::Postgresql => panic!("use the audit query API for PostgreSQL"),
         AuditStoreType::Jsonl => read_jsonl_audit_records(path),
         AuditStoreType::Sqlite => read_sqlite_audit_records(path),
     }
@@ -182,6 +183,7 @@ pub fn require_audit_records(
 pub fn read_audit_text(kind: AuditStoreType, path: &Path) -> String {
     crate::runtime::audit_delivery::flush_for_tests(path);
     match kind {
+        AuditStoreType::Postgresql => panic!("use the audit query API for PostgreSQL"),
         AuditStoreType::Jsonl => match std::fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),

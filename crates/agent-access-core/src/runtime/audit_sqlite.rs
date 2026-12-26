@@ -7,7 +7,7 @@ mod query;
 #[cfg(test)]
 mod query_tests;
 mod reader;
-mod row;
+pub(super) mod row;
 mod schema;
 #[cfg(test)]
 mod tests;

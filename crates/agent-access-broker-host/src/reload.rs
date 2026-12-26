@@ -118,6 +118,8 @@ impl Prepared {
                 || old.config.local_socket != config.local_socket
                 || old.config.audit.as_ref().map(|a| a.kind)
                     != config.audit.as_ref().map(|a| a.kind)
+                || old.config.audit.as_ref().and_then(|a| a.store_id)
+                    != config.audit.as_ref().and_then(|a| a.store_id)
                 || !same_storage(&old.config, &config)
             {
                 anyhow::bail!("restart required for this deployment change");
@@ -375,6 +377,15 @@ fn admit_restart_only_settings(
     }
     if previous.config().local_socket != candidate.local_socket {
         errors.push("changing local_socket requires a restart".to_string());
+    }
+    if previous
+        .config()
+        .audit
+        .as_ref()
+        .and_then(|audit| audit.store_id)
+        != candidate.audit.as_ref().and_then(|audit| audit.store_id)
+    {
+        errors.push("changing audit.store_id requires a restart".to_owned());
     }
     let previous_type = previous.config().audit.as_ref().map(|audit| audit.kind);
     let candidate_type = candidate.audit.as_ref().map(|audit| audit.kind);
@@ -805,6 +816,10 @@ fn audit_status_json(runtime: &agent_access_core::BrokerRuntime) -> Value {
                 "maintenanceFailure": store.maintenance_failure(),
                 "delivery": runtime.audit_delivery_status(),
             }),
+            agent_access_core::AuditStoreType::Postgresql => json!({
+                "type": "postgresql",
+                "delivery": runtime.audit_delivery_status(),
+            }),
             agent_access_core::AuditStoreType::Jsonl => {
                 json!({ "type": "jsonl", "delivery": runtime.audit_delivery_status() })
             }
@@ -1064,7 +1079,10 @@ fn audit_store_key(audit: Option<&AuditConfig>) -> Option<(AuditStoreType, PathB
     audit.map(|audit| {
         (
             audit.kind,
-            audit_file_identity_key(FsPath::new(&audit.path)),
+            match audit.store_id {
+                Some(id) => PathBuf::from(id.to_string()),
+                None => audit_file_identity_key(FsPath::new(&audit.path)),
+            },
         )
     })
 }

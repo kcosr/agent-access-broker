@@ -373,6 +373,13 @@ fn limits_settings(c: &LimitsConfig) -> Value {
 }
 
 fn audit_settings(c: &AuditConfig) -> Value {
+    if c.kind == AuditStoreType::Postgresql {
+        // Serving nodes may use different endpoints and credentials. They
+        // must agree on the identity verified at the destination.
+        return project!(c, AuditConfig {
+            kind => kind.as_str(), store_id, retention_days, queue_capacity, terminal_queue_capacity
+        } omit { path, rotate_bytes, durability, postgresql });
+    }
     project!(c, AuditConfig {
         kind => kind.as_str(), rotate_bytes, retention_days, queue_capacity,
         terminal_queue_capacity, durability => match durability {
@@ -380,7 +387,7 @@ fn audit_settings(c: &AuditConfig) -> Value {
             AuditDurability::SyncData => "sync_data",
             AuditDurability::SyncAll => "sync_all",
         }
-    } omit { path })
+    } omit { path, store_id, postgresql })
 }
 
 fn mcp_settings(c: &McpConfig) -> Value {
@@ -564,6 +571,52 @@ initial_password = "PRIVATE_BOOTSTRAP"
             proxies: EgressProxyEnvironment::empty(),
             outbound_tls: crate::tests::test_outbound_tls(),
         }
+    }
+
+    #[test]
+    fn audit_store_identity_is_shared_and_endpoint_credentials_are_local() {
+        let runtime = runtime();
+        let mut config = config();
+        let local = shared_settings(&config).unwrap();
+        assert!(local["audit"].get("store_id").is_none());
+        assert!(local["audit"].get("postgresql").is_none());
+
+        config.audit = Some(
+            toml::from_str(
+                r#"
+type = "postgresql"
+store_id = "f51d97a9-1569-44b8-a885-ed41f382a410"
+[postgresql]
+host = "audit.example.test"
+database = "events"
+user = "audit_writer"
+password_file = "/PRIVATE_AUDIT_PASSWORD"
+"#,
+            )
+            .unwrap(),
+        );
+        let projection = shared_settings(&config).unwrap();
+        assert_eq!(
+            projection["audit"],
+            json!({
+                "kind": "postgresql",
+                "store_id": "f51d97a9-1569-44b8-a885-ed41f382a410",
+                "retention_days": 30,
+                "queue_capacity": 1024,
+                "terminal_queue_capacity": null,
+            }),
+        );
+        let baseline = digest(&config, &runtime, 1).unwrap();
+        let endpoint = config.audit.as_mut().unwrap().postgresql.as_mut().unwrap();
+        endpoint.host = "alternate.example.test".into();
+        endpoint.port = 6432;
+        endpoint.database = "other".into();
+        endpoint.user = "standby_writer".into();
+        endpoint.password_file = Some("/PRIVATE_STANDBY_PASSWORD".into());
+        endpoint.ca_file = Some("/PRIVATE_CA".into());
+        assert_eq!(baseline, digest(&config, &runtime, 1).unwrap());
+        config.audit.as_mut().unwrap().store_id = Some(uuid::Uuid::new_v4());
+        assert_ne!(baseline, digest(&config, &runtime, 1).unwrap());
     }
 
     #[test]

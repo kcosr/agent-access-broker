@@ -1911,6 +1911,7 @@ pub agent_access_provider::ReasonCode::AttachmentSizeDenied
 pub agent_access_provider::ReasonCode::AuditQueryTimeout
 pub agent_access_provider::ReasonCode::AuditQueryUnavailable
 pub agent_access_provider::ReasonCode::AuditRequestNotFound
+pub agent_access_provider::ReasonCode::AuditStoreUnavailable
 pub agent_access_provider::ReasonCode::AuditUnavailable
 pub agent_access_provider::ReasonCode::BodyFormatUnsupported
 pub agent_access_provider::ReasonCode::BodyMalformed

@@ -212,6 +212,7 @@ async fn events_list(
         Err(message) => return input_invalid(&context, operation, &message, None).await,
     };
     let binding = AuditCursorBinding {
+        store_type: store.store_type(),
         route,
         principal: &context.identity.principal,
         database_id: store
@@ -371,7 +372,9 @@ async fn query_error_response(
 ) -> Response {
     let reason_code = error.reason_code();
     let decision = match error {
-        AuditQueryError::Timeout | AuditQueryError::Failed(_) => Decision::Error,
+        AuditQueryError::StorageUnavailable
+        | AuditQueryError::Timeout
+        | AuditQueryError::Failed(_) => Decision::Error,
         AuditQueryError::Unavailable | AuditQueryError::ConcurrencyLimited => Decision::Deny,
     };
     if let AuditQueryError::Failed(detail) = &error {
@@ -446,6 +449,11 @@ mod tests {
                 "concurrency_limited",
             ),
             (AuditQueryError::Timeout, 503, "audit_query_timeout"),
+            (
+                AuditQueryError::StorageUnavailable,
+                503,
+                "audit_store_unavailable",
+            ),
             (AuditQueryError::Failed("x".into()), 500, "operation_failed"),
         ] {
             assert_eq!(error.reason_code().http_status(), status);

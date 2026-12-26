@@ -19,6 +19,7 @@ pub(crate) mod audit_delivery;
 mod audit_input_tests;
 use audit_delivery::{Budget, Delivery, Lane, REVEAL_SLOTS, REVEAL_WAIT, Ticket};
 mod audit_jsonl;
+mod audit_postgresql;
 mod audit_sqlite;
 mod availability;
 #[cfg(test)]
@@ -3026,7 +3027,15 @@ impl BrokerRuntime {
     pub fn park_audit(&self) {
         let registry = &self.audit_registry.inner;
         registry.retiring.send_replace(true);
-        *registry.parked.lock().unwrap() = self.audit.writer.clone();
+        // The remote pools must close once the outgoing term's backlog
+        // drains. A parked standby keeps only local stores open.
+        *registry.parked.lock().unwrap() = self.audit.writer.clone().filter(|writer| {
+            writer
+                .config
+                .source
+                .as_ref()
+                .is_some_and(|audit| audit.kind != crate::AuditStoreType::Postgresql)
+        });
     }
 
     /// This generation's audit store, or `None` when audit is disabled.
@@ -9680,7 +9689,11 @@ impl AuditSink {
             });
         }
         let path = PathBuf::from(&audit.path);
-        let path_label = path.display().to_string();
+        let path_label = if audit.kind == crate::AuditStoreType::Postgresql {
+            "PostgreSQL audit".to_owned()
+        } else {
+            path.display().to_string()
+        };
         let (storage, store) = open_audit_storage(audit, &path, &path_label, node_id, mode)?;
         let config = AuditWriterConfig {
             path_label,
@@ -9691,7 +9704,11 @@ impl AuditSink {
             store: Some(store.clone()),
             budget: registry.inner.budget.clone(),
             state_lock: OnceLock::new(),
-            lock: audit_lock_for_path(&path),
+            lock: if audit.kind == crate::AuditStoreType::Postgresql {
+                Arc::new(Mutex::new(()))
+            } else {
+                audit_lock_for_path(&path)
+            },
         };
         let writer = AuditWriterHandle::start(config, storage);
         registry.register_writer(&writer);
@@ -9754,13 +9771,20 @@ impl AuditSink {
 }
 
 /// What a runtime generation exposes about its audit store: the backend
-/// type and database path, and for SQLite the database ID (which binds query
-/// cursors to this database) and the most recent maintenance failure.
+/// type, local path if any, logical database ID for query cursors and
+/// SQLite maintenance status.
 #[derive(Clone, Debug)]
 pub struct AuditStoreInfo {
     kind: crate::AuditStoreType,
     path: PathBuf,
     sqlite: Option<SqliteAuditStoreInfo>,
+    postgresql: Option<PostgresqlAuditStoreInfo>,
+}
+
+#[derive(Clone, Debug)]
+struct PostgresqlAuditStoreInfo {
+    store_id: String,
+    readers: Arc<audit_postgresql::query::AuditReaderPool>,
 }
 
 #[derive(Clone, Debug)]
@@ -9778,17 +9802,18 @@ impl AuditStoreInfo {
     }
 
     /// The configured audit path, as the writer opens it (relative paths
-    /// resolve against the working directory).
+    /// resolve against the working directory). Empty for a remote store.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The SQLite database's `database_id`: a UUID generated when the
-    /// database was created and never changed. `None` for JSONL.
+    /// Stable SQLite database ID or approved PostgreSQL store ID. JSONL
+    /// has no database or cursor.
     pub fn database_id(&self) -> Option<&str> {
         self.sqlite
             .as_ref()
             .map(|sqlite| sqlite.database_id.as_str())
+            .or_else(|| self.postgresql.as_ref().map(|pg| pg.store_id.as_str()))
     }
 
     /// The most recent failure of an optional SQLite maintenance slice, kept
@@ -9799,9 +9824,9 @@ impl AuditStoreInfo {
             .and_then(|sqlite| sqlite.maintenance.current())
     }
 
-    /// Whether this backend answers audit queries: only SQLite does.
+    /// Query support depends on configuration, independently of health.
     pub fn supports_queries(&self) -> bool {
-        self.sqlite.is_some()
+        self.sqlite.is_some() || self.postgresql.is_some()
     }
 
     /// One page of the events visible to the query's caller, newest first,
@@ -9810,6 +9835,9 @@ impl AuditStoreInfo {
         &self,
         query: crate::AuditEventsQuery,
     ) -> Result<crate::AuditEventsPage, crate::AuditQueryError> {
+        if let Some(pg) = &self.postgresql {
+            return audit_postgresql::query::list_events(&pg.readers, query).await;
+        }
         let sqlite = self
             .sqlite
             .as_ref()
@@ -9824,6 +9852,14 @@ impl AuditStoreInfo {
         broker_request_id: &str,
         visibility: crate::AuditVisibility,
     ) -> Result<Vec<Box<serde_json::value::RawValue>>, crate::AuditQueryError> {
+        if let Some(pg) = &self.postgresql {
+            return audit_postgresql::query::request_timeline(
+                &pg.readers,
+                broker_request_id.to_string(),
+                visibility,
+            )
+            .await;
+        }
         let sqlite = self
             .sqlite
             .as_ref()
@@ -9873,9 +9909,8 @@ impl AuditMaintenanceStatus {
     }
 }
 
-/// Opens the storage backend for `audit.type`. Opening runs on the caller's
-/// thread so that a store that cannot be opened fails runtime construction
-/// (startup or reload admission) instead of the first append.
+/// Check local file safety during admission. PostgreSQL connections open
+/// only on the writer or query path, with independent identity validation.
 fn open_audit_storage(
     audit: &crate::AuditConfig,
     path: &Path,
@@ -9902,6 +9937,27 @@ fn open_audit_storage(
         });
     }
     match audit.kind {
+        crate::AuditStoreType::Postgresql => {
+            let (Some(endpoint), Some(id)) = (audit.postgresql.as_ref(), audit.store_id) else {
+                return Err(RuntimeError::AuditStore {
+                    path: path_label.into(),
+                    message: "PostgreSQL audit needs an endpoint and a store ID".into(),
+                });
+            };
+            let readers = audit_postgresql::query::AuditReaderPool::new(endpoint, id);
+            Ok((
+                Box::new(audit_postgresql::Storage::new(endpoint, id)),
+                AuditStoreInfo {
+                    kind: audit.kind,
+                    path: PathBuf::new(),
+                    sqlite: None,
+                    postgresql: Some(PostgresqlAuditStoreInfo {
+                        store_id: id.to_string(),
+                        readers: Arc::new(readers),
+                    }),
+                },
+            ))
+        }
         crate::AuditStoreType::Jsonl => Ok((
             Box::new(audit_jsonl::JsonlAuditStorage::open(
                 config,
@@ -9912,6 +9968,7 @@ fn open_audit_storage(
             AuditStoreInfo {
                 kind: crate::AuditStoreType::Jsonl,
                 path: path.to_path_buf(),
+                postgresql: None,
                 sqlite: None,
             },
         )),
@@ -9925,6 +9982,7 @@ fn open_audit_storage(
             let store = AuditStoreInfo {
                 kind: crate::AuditStoreType::Sqlite,
                 path: path.to_path_buf(),
+                postgresql: None,
                 sqlite: Some(SqliteAuditStoreInfo {
                     database_id: storage.database_id().to_string(),
                     maintenance,
@@ -10002,6 +10060,7 @@ impl AuditAppendKind {
 }
 
 struct AuditAppendEntry<'a> {
+    deadline: Option<Instant>,
     kind: AuditAppendKind,
     record: &'a StampedAuditRecord,
 }
@@ -10195,6 +10254,7 @@ impl AuditWriterHandle {
             .spawn(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
                     let mut writer = AuditWriterLoop {
+                        stats: AuditWriterStats::new(),
                         config: thread_config,
                         health: thread_health,
                         storage,
@@ -10891,8 +10951,128 @@ impl GatewayTerminalAuditState {
     }
 }
 
+const AUDIT_WRITER_STATS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct AuditWriterStats {
+    window_batches: u64,
+    window_records: u64,
+    window_required_records: u64,
+    window_terminal_records: u64,
+    window_single_record_batches: u64,
+    window_max_batch_records: usize,
+    window_total_append_us: u64,
+    window_max_append_us: u64,
+    window_total_required_ack_us: u64,
+    window_max_required_ack_us: u64,
+    total_batches: u64,
+    total_records: u64,
+    last_reported: std::time::Instant,
+}
+
+struct AuditBatchSample {
+    len: usize,
+    required_records: u64,
+    terminal_records: u64,
+    append_us: u64,
+    required_ack_us_sum: u64,
+    required_ack_us_max: u64,
+    acked_at: std::time::Instant,
+}
+
+impl AuditWriterStats {
+    fn new() -> Self {
+        Self {
+            window_batches: 0,
+            window_records: 0,
+            window_required_records: 0,
+            window_terminal_records: 0,
+            window_single_record_batches: 0,
+            window_max_batch_records: 0,
+            window_total_append_us: 0,
+            window_max_append_us: 0,
+            window_total_required_ack_us: 0,
+            window_max_required_ack_us: 0,
+            total_batches: 0,
+            total_records: 0,
+            last_reported: std::time::Instant::now(),
+        }
+    }
+
+    fn record_batch(&mut self, sample: AuditBatchSample) -> bool {
+        self.window_batches = self.window_batches.saturating_add(1);
+        self.window_records = self.window_records.saturating_add(sample.len as u64);
+        self.window_required_records = self
+            .window_required_records
+            .saturating_add(sample.required_records);
+        self.window_terminal_records = self
+            .window_terminal_records
+            .saturating_add(sample.terminal_records);
+        if sample.len == 1 {
+            self.window_single_record_batches = self.window_single_record_batches.saturating_add(1);
+        }
+        self.window_max_batch_records = self.window_max_batch_records.max(sample.len);
+        self.window_total_append_us = self.window_total_append_us.saturating_add(sample.append_us);
+        self.window_max_append_us = self.window_max_append_us.max(sample.append_us);
+        self.window_total_required_ack_us = self
+            .window_total_required_ack_us
+            .saturating_add(sample.required_ack_us_sum);
+        self.window_max_required_ack_us = self
+            .window_max_required_ack_us
+            .max(sample.required_ack_us_max);
+        self.total_batches = self.total_batches.saturating_add(1);
+        self.total_records = self.total_records.saturating_add(sample.len as u64);
+        if sample
+            .acked_at
+            .saturating_duration_since(self.last_reported)
+            >= AUDIT_WRITER_STATS_INTERVAL
+        {
+            self.last_reported = sample.acked_at;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_and_reset(&mut self, shutdown: bool) {
+        if self.window_batches == 0 {
+            return;
+        }
+        let avg_required_ack_us = self
+            .window_total_required_ack_us
+            .checked_div(self.window_required_records)
+            .unwrap_or(0);
+        tracing::debug!(
+            event = "audit_writer_stats",
+            shutdown,
+            window_batches = self.window_batches,
+            window_records = self.window_records,
+            window_required_records = self.window_required_records,
+            window_terminal_records = self.window_terminal_records,
+            window_single_record_batches = self.window_single_record_batches,
+            window_max_batch_records = self.window_max_batch_records as u64,
+            avg_append_us = self.window_total_append_us / self.window_batches,
+            max_append_us = self.window_max_append_us,
+            avg_required_ack_us,
+            max_required_ack_us = self.window_max_required_ack_us,
+            total_batches = self.total_batches,
+            total_records = self.total_records
+        );
+        self.window_batches = 0;
+        self.window_records = 0;
+        self.window_required_records = 0;
+        self.window_terminal_records = 0;
+        self.window_single_record_batches = 0;
+        self.window_max_batch_records = 0;
+        self.window_total_append_us = 0;
+        self.window_max_append_us = 0;
+        self.window_total_required_ack_us = 0;
+        self.window_max_required_ack_us = 0;
+    }
+}
+
 /// The writer thread's state: the shared loop around one storage backend.
 struct AuditWriterLoop {
+    stats: AuditWriterStats,
     priority: mpsc::Receiver<QueuedAppend>,
     stopping: Arc<AtomicBool>,
     delivery: Arc<Delivery>,
@@ -11028,6 +11208,7 @@ impl AuditWriterLoop {
     }
 
     fn finish(&mut self) {
+        self.stats.emit_and_reset(true);
         if self.storage.finishes_maintenance_at_shutdown() {
             if self.maintenance == MaintenanceState::Deferred {
                 self.maintenance = MaintenanceState::Pending;
@@ -11082,6 +11263,7 @@ impl AuditWriterLoop {
             let _lock = self.config.lock.lock().unwrap();
             self.storage.append_batch(
                 &[AuditAppendEntry {
+                    deadline: None,
                     record,
                     kind: AuditAppendKind::Regular,
                 }],
@@ -11110,6 +11292,7 @@ impl AuditWriterLoop {
     fn append_batch(&mut self, mut batch: Vec<QueuedAppend>) {
         let mut retry = 0;
         loop {
+            let started = Instant::now();
             let outcome = {
                 let _guard = self.config.lock.lock().unwrap();
                 batch.retain(|item| {
@@ -11128,12 +11311,14 @@ impl AuditWriterLoop {
                 let entries = batch
                     .iter()
                     .map(|item| AuditAppendEntry {
+                        deadline: item.deadline,
                         kind: item.kind(),
                         record: &item.record,
                     })
                     .collect::<Vec<_>>();
                 self.storage.append_batch(&entries, self.health.recorded())
             };
+            let append_us = started.elapsed().as_micros() as u64;
             for entry in &outcome.entries {
                 self.health.apply(entry.health);
             }
@@ -11144,7 +11329,22 @@ impl AuditWriterLoop {
             let mut entries = outcome.entries.into_iter();
             let mut pending = Vec::new();
             let mut success = false;
+            // Count attempted storage batches separately from event delivery.
+            // Each retry is another batch attempt. Required acknowledgements
+            // now measure only the two protected reveal preflights.
+            let mut sample = AuditBatchSample {
+                len: batch.len(),
+                append_us,
+                required_records: 0,
+                terminal_records: 0,
+                required_ack_us_sum: 0,
+                required_ack_us_max: 0,
+                acked_at: started,
+            };
             for mut item in batch {
+                if item.ticket.lane == Lane::Completion {
+                    sample.terminal_records += 1;
+                }
                 let result = entries.next().map_or_else(
                     || Err(std::io::Error::other("missing audit append result")),
                     |o| o.result,
@@ -11175,7 +11375,17 @@ impl AuditWriterLoop {
                 drop(item.ticket);
                 if let Some(ack) = item.ack {
                     let _ = ack.send(result);
+                    if let Some(deadline) = item.deadline {
+                        let elapsed = (deadline - REVEAL_WAIT).elapsed().as_micros() as u64;
+                        sample.required_records += 1;
+                        sample.required_ack_us_sum += elapsed;
+                        sample.required_ack_us_max = sample.required_ack_us_max.max(elapsed);
+                    }
                 }
+            }
+            sample.acked_at = Instant::now();
+            if self.stats.record_batch(sample) {
+                self.stats.emit_and_reset(false);
             }
             if success {
                 self.delivery.success();

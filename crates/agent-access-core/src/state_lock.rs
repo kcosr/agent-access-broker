@@ -304,7 +304,7 @@ impl StateLockSet {
 
     /// Acquires only the audit state lock for `config`, for offline audit
     /// commands that must not run while a broker owns the audit store.
-    /// Returns an empty set when audit is disabled.
+    /// Returns an empty set when audit is disabled or uses PostgreSQL.
     pub fn acquire_audit_for_config(
         config: &BrokerConfig,
         config_path: &Path,
@@ -517,6 +517,9 @@ fn insert_audit_target(
     targets: &mut BTreeMap<PathBuf, StateLockTargetBuilder>,
     audit: &crate::AuditConfig,
 ) -> StateLockResult<()> {
+    if audit.kind == crate::AuditStoreType::Postgresql {
+        return Ok(());
+    }
     let path = Path::new(&audit.path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1153,6 +1156,35 @@ user = 'test'",
         let targets = resolve_state_lock_targets(&config).unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].domains, vec![StateLockDomain::UploadSpool]);
+    }
+
+    #[test]
+    fn postgresql_audit_has_no_local_lock_for_serving_or_offline_commands() {
+        let temp = TempDir::new().unwrap();
+        let mut config = config_with_paths(None, &temp.path().join("spool"));
+        config.audit = Some(
+            toml::from_str(
+                r#"
+type = "postgresql"
+store_id = "f51d97a9-1569-44b8-a885-ed41f382a410"
+[postgresql]
+host = "audit.example.test"
+database = "events"
+user = "audit_writer"
+"#,
+            )
+            .unwrap(),
+        );
+        let targets = resolve_state_lock_targets(&config).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].domains, vec![StateLockDomain::UploadSpool]);
+        let locks = StateLockSet::acquire_audit_for_config(
+            &config,
+            &temp.path().join("broker.toml"),
+            &TEST_HOLDER,
+        )
+        .unwrap();
+        assert!(locks.infos().is_empty());
     }
 
     #[test]

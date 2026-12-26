@@ -2,12 +2,11 @@
 //! storage backends: strict query-parameter parsing, validated filters,
 //! caller visibility, search terms, pages, and continuation cursors.
 //!
-//! Everything here is backend-neutral. A backend decides only how it
-//! evaluates the filters and [`AuditSearch`] terms; full-text search is the
-//! part that differs most between databases. Only the SQLite backend answers
-//! queries today.
+//! SQLite and PostgreSQL share filters and [`AuditSearch`] terms. Each
+//! backend evaluates them against its own indexes. Cursors preserve each
+//! backend's native tie-breaker for events with equal timestamps.
 
-use crate::is_valid_node_id;
+use crate::{AuditStoreType, is_valid_node_id};
 use agent_access_provider::ReasonCode;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -17,6 +16,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 use std::time::Duration;
 use url::form_urlencoded;
+use uuid::Uuid;
 
 /// Items per list page when `limit` is absent, and the largest `limit`.
 pub const AUDIT_QUERY_DEFAULT_LIMIT: usize = 50;
@@ -46,7 +46,8 @@ pub const AUDIT_CURSOR_INVALID_MESSAGE: &str =
 /// The longest exact-match filter value, in bytes.
 const FILTER_VALUE_MAX_BYTES: usize = 256;
 const REASON_CODE_MAX_BYTES: usize = 64;
-const CURSOR_VERSION: u32 = 1;
+const SQLITE_CURSOR_VERSION: u32 = 1;
+const POSTGRESQL_CURSOR_VERSION: u32 = 2;
 
 /// The values of the `phase` column and filter.
 pub const AUDIT_PHASES: [&str; 7] = [
@@ -85,6 +86,8 @@ impl Default for AuditQueryLimits {
 pub enum AuditQueryError {
     /// The configured audit backend does not answer queries.
     Unavailable,
+    /// A configured queryable store cannot currently be reached or verified.
+    StorageUnavailable,
     /// The reader pool already has the maximum number of waiting queries.
     ConcurrencyLimited,
     /// The query did not finish within its deadline (or was interrupted).
@@ -97,6 +100,7 @@ impl AuditQueryError {
     pub fn reason_code(&self) -> ReasonCode {
         match self {
             Self::Unavailable => ReasonCode::AuditQueryUnavailable,
+            Self::StorageUnavailable => ReasonCode::AuditStoreUnavailable,
             Self::ConcurrencyLimited => ReasonCode::ConcurrencyLimited,
             Self::Timeout => ReasonCode::AuditQueryTimeout,
             Self::Failed(_) => ReasonCode::OperationFailed,
@@ -107,6 +111,7 @@ impl AuditQueryError {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Unavailable => "the configured audit backend does not support queries",
+            Self::StorageUnavailable => "the audit store is temporarily unavailable",
             Self::ConcurrencyLimited => "too many audit queries are running; retry shortly",
             Self::Timeout => "the audit query exceeded its time budget; narrow the filters",
             Self::Failed(_) => "the audit query failed",
@@ -582,11 +587,18 @@ fn format_instant(micros: i64) -> String {
         .to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-/// A record's position in `(timestamp, insertion order)` order.
+/// The secondary key for equally timestamped events in one audit store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditTieBreaker {
+    Sqlite(i64),
+    Postgresql(Uuid),
+}
+
+/// A record's position in `(timestamp, store-specific ID)` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuditPosition {
     pub ts_us: i64,
-    pub id: i64,
+    pub id: AuditTieBreaker,
 }
 
 /// One list query: the caller's visibility, the filters, the position after
@@ -609,7 +621,7 @@ pub struct AuditEventsPage {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CursorBody {
+struct CursorBody<Id> {
     v: u32,
     route: String,
     principal: String,
@@ -617,34 +629,55 @@ struct CursorBody {
     #[serde(deserialize_with = "crate::object_only")]
     filters: AuditFilterParams,
     ts_us: i64,
-    id: i64,
+    id: Id,
 }
 
-/// What a cursor is bound to: the route, the caller, and the audit database.
+/// Cursors bind to the logical audit store, independent of the serving node.
 #[derive(Clone, Copy, Debug)]
 pub struct AuditCursorBinding<'a> {
     pub route: AuditListRoute,
     pub principal: &'a str,
+    pub store_type: AuditStoreType,
     pub database_id: &'a str,
 }
 
 impl AuditCursorBinding<'_> {
     /// Encodes a continuation cursor: opaque base64url JSON with the route,
-    /// caller, database, normalized filters, and last position. `None` when
-    /// it would exceed [`AUDIT_CURSOR_MAX_CHARS`].
+    /// caller, database, normalized filters, and last position. Returns
+    /// `None` for a mismatched store or an oversized cursor.
     pub fn encode(&self, filters: &AuditEventFilters, position: AuditPosition) -> Option<String> {
+        let json = match (self.store_type, position.id) {
+            (AuditStoreType::Sqlite, AuditTieBreaker::Sqlite(id)) => {
+                self.encode_body(filters, position.ts_us, SQLITE_CURSOR_VERSION, id)
+            }
+            (AuditStoreType::Postgresql, AuditTieBreaker::Postgresql(id))
+                if Uuid::try_parse(self.database_id).is_ok() =>
+            {
+                self.encode_body(filters, position.ts_us, POSTGRESQL_CURSOR_VERSION, id)
+            }
+            _ => return None,
+        };
+        let cursor = URL_SAFE_NO_PAD.encode(json);
+        (cursor.len() <= AUDIT_CURSOR_MAX_CHARS).then_some(cursor)
+    }
+
+    fn encode_body(
+        &self,
+        filters: &AuditEventFilters,
+        ts_us: i64,
+        v: u32,
+        id: impl Serialize,
+    ) -> Vec<u8> {
         let body = CursorBody {
-            v: CURSOR_VERSION,
+            v,
             route: self.route.operation().to_string(),
             principal: self.principal.to_string(),
             database_id: self.database_id.to_string(),
             filters: filters.params().clone(),
-            ts_us: position.ts_us,
-            id: position.id,
+            ts_us,
+            id,
         };
-        let json = serde_json::to_vec(&body).expect("audit cursor serializes");
-        let cursor = URL_SAFE_NO_PAD.encode(json);
-        (cursor.len() <= AUDIT_CURSOR_MAX_CHARS).then_some(cursor)
+        serde_json::to_vec(&body).expect("audit cursor serializes")
     }
 
     /// Rejects filters whose cursor could exceed [`AUDIT_CURSOR_MAX_CHARS`],
@@ -652,7 +685,12 @@ impl AuditCursorBinding<'_> {
     pub fn check_pageable(&self, filters: &AuditEventFilters) -> Result<(), String> {
         let widest = AuditPosition {
             ts_us: i64::MIN,
-            id: i64::MIN,
+            id: match self.store_type {
+                AuditStoreType::Sqlite => AuditTieBreaker::Sqlite(i64::MIN),
+                // UUIDs have a fixed serialized width.
+                AuditStoreType::Postgresql => AuditTieBreaker::Postgresql(Uuid::nil()),
+                AuditStoreType::Jsonl => return Err(AUDIT_CURSOR_INVALID_MESSAGE.to_string()),
+            },
         };
         self.encode(filters, widest)
             .map(|_| ())
@@ -668,9 +706,30 @@ impl AuditCursorBinding<'_> {
             return Err(invalid());
         }
         let json = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
-        let crate::ObjectOnly(body): crate::ObjectOnly<CursorBody> =
-            serde_json::from_slice(&json).map_err(|_| invalid())?;
-        if body.v != CURSOR_VERSION
+        match self.store_type {
+            AuditStoreType::Sqlite => {
+                self.decode_body(&json, SQLITE_CURSOR_VERSION, AuditTieBreaker::Sqlite)
+            }
+            AuditStoreType::Postgresql if Uuid::try_parse(self.database_id).is_ok() => self
+                .decode_body(
+                    &json,
+                    POSTGRESQL_CURSOR_VERSION,
+                    AuditTieBreaker::Postgresql,
+                ),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn decode_body<Id: serde::de::DeserializeOwned>(
+        &self,
+        json: &[u8],
+        version: u32,
+        tie_breaker: fn(Id) -> AuditTieBreaker,
+    ) -> Result<(AuditEventFilters, AuditPosition), String> {
+        let invalid = || AUDIT_CURSOR_INVALID_MESSAGE.to_string();
+        let crate::ObjectOnly(body): crate::ObjectOnly<CursorBody<Id>> =
+            serde_json::from_slice(json).map_err(|_| invalid())?;
+        if body.v != version
             || AuditListRoute::from_operation(&body.route) != Some(self.route)
             || body.principal != self.principal
             || body.database_id != self.database_id
@@ -683,7 +742,7 @@ impl AuditCursorBinding<'_> {
             filters,
             AuditPosition {
                 ts_us: body.ts_us,
-                id: body.id,
+                id: tie_breaker(body.id),
             },
         ))
     }
@@ -913,6 +972,7 @@ mod tests {
         let binding = AuditCursorBinding {
             route: AuditListRoute::Admin,
             principal: "alice",
+            store_type: AuditStoreType::Sqlite,
             database_id: "db-1",
         };
         let filters = filters(&[
@@ -921,8 +981,17 @@ mod tests {
             ("service", "jira"),
         ])
         .unwrap();
-        let position = AuditPosition { ts_us: 42, id: 7 };
+        let position = AuditPosition {
+            ts_us: 42,
+            id: AuditTieBreaker::Sqlite(7),
+        };
         let cursor = binding.encode(&filters, position).unwrap();
+        // Freeze SQLite's version, numeric ID and normalized wire form.
+        let v1 = concat!(
+            r#"{"v":1,"route":"admin.audit.events.list","principal":"alice","databaseId":"db-1","#,
+            r#""filters":{"from":"2026-09-01T00:00:00.000000Z","service":"jira","q":"jira*"},"tsUs":42,"id":7}"#
+        );
+        assert_eq!(cursor, URL_SAFE_NO_PAD.encode(v1));
         let (decoded, decoded_position) = binding.decode(&cursor).unwrap();
         assert_eq!(decoded, filters);
         assert_eq!(decoded_position, position);
@@ -975,10 +1044,86 @@ mod tests {
     }
 
     #[test]
+    fn postgresql_cursors_follow_the_store_and_reject_other_versions_and_types() {
+        let pg = AuditCursorBinding {
+            route: AuditListRoute::Admin,
+            principal: "alice",
+            store_type: AuditStoreType::Postgresql,
+            database_id: "0b5d4a4e-2b4e-4d67-9d5b-0a0f3f1c2d3e",
+        };
+        let sqlite = AuditCursorBinding {
+            store_type: AuditStoreType::Sqlite,
+            ..pg
+        };
+        let filters = filters(&[("service", "jira"), ("q", "alice")]).unwrap();
+        let event_id = Uuid::new_v4();
+        let position = AuditPosition {
+            ts_us: 42,
+            id: AuditTieBreaker::Postgresql(event_id),
+        };
+        let cursor = pg.encode(&filters, position).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&cursor).unwrap()).unwrap();
+        assert_eq!(body["v"], 2);
+        assert_eq!(body["id"], event_id.to_string());
+        assert_eq!(body["databaseId"], pg.database_id);
+        let (decoded, after) = pg.decode(&cursor).unwrap();
+        assert_eq!(decoded, filters);
+        assert_eq!(after, position);
+
+        for mismatch in [
+            sqlite,
+            AuditCursorBinding {
+                route: AuditListRoute::SelfService,
+                ..pg
+            },
+            AuditCursorBinding {
+                principal: "bob",
+                ..pg
+            },
+            AuditCursorBinding {
+                database_id: "b745769f-505d-47fa-8a20-0e75ca79c560",
+                ..pg
+            },
+        ] {
+            assert_eq!(
+                mismatch.decode(&cursor).unwrap_err(),
+                AUDIT_CURSOR_INVALID_MESSAGE
+            );
+        }
+        let row = AuditPosition {
+            ts_us: 42,
+            id: AuditTieBreaker::Sqlite(7),
+        };
+        assert!(pg.encode(&filters, row).is_none());
+        assert!(sqlite.encode(&filters, position).is_none());
+        let sqlite_cursor = sqlite.encode(&filters, row).unwrap();
+        assert_eq!(
+            pg.decode(&sqlite_cursor).unwrap_err(),
+            AUDIT_CURSOR_INVALID_MESSAGE
+        );
+        for (key, value) in [
+            ("v", serde_json::json!(1)),
+            ("id", serde_json::json!(7)),
+            ("id", serde_json::json!("invalid")),
+            ("filters", serde_json::json!({"phase": "invalid"})),
+        ] {
+            let mut forged = body.clone();
+            forged[key] = value;
+            let cursor = URL_SAFE_NO_PAD.encode(forged.to_string());
+            assert_eq!(
+                pg.decode(&cursor).unwrap_err(),
+                AUDIT_CURSOR_INVALID_MESSAGE
+            );
+        }
+    }
+
+    #[test]
     fn filters_that_cannot_fit_a_cursor_are_rejected_up_front() {
         let binding = AuditCursorBinding {
             route: AuditListRoute::Admin,
             principal: "alice",
+            store_type: AuditStoreType::Sqlite,
             database_id: "0b5d4a4e-2b4e-4d67-9d5b-0a0f3f1c2d3e",
         };
         let long = "\"".repeat(256);
@@ -994,8 +1139,14 @@ mod tests {
             ("q", &wide_chars),
         ])
         .unwrap();
-        assert!(binding.check_pageable(&wide).is_err());
         let typical = filters(&[("service", "jira"), ("q", "alice")]).unwrap();
-        assert!(binding.check_pageable(&typical).is_ok());
+        for store_type in [AuditStoreType::Sqlite, AuditStoreType::Postgresql] {
+            let binding = AuditCursorBinding {
+                store_type,
+                ..binding
+            };
+            assert!(binding.check_pageable(&wide).is_err());
+            assert!(binding.check_pageable(&typical).is_ok());
+        }
     }
 }

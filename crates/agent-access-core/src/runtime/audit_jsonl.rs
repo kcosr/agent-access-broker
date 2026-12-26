@@ -26,7 +26,7 @@ pub(super) struct JsonlAuditStorage {
     config: AuditStorageConfig,
     rotate_bytes: u64,
     parent_ready: bool,
-    rotate_torn: bool,
+    check_tail: bool,
     last_prune: Option<SystemTime>,
 }
 
@@ -45,7 +45,7 @@ impl JsonlAuditStorage {
             config,
             rotate_bytes: jsonl.rotate_bytes,
             parent_ready: false,
-            rotate_torn: false,
+            check_tail: true,
             last_prune: None,
         }
     }
@@ -62,7 +62,7 @@ impl JsonlAuditStorage {
             .map_err(|error| JsonlAppendError::Write(std::io::Error::other(error)))?;
         line.push(b'\n');
         let rotated = self.rotate_if_needed(line.len() as u64)?;
-        self.rotate_torn = false;
+        self.check_tail = false;
         let mut file = fs_permissions::open_private_append(&self.config.path)
             .map_err(JsonlAppendError::Write)?;
         let offset = file.metadata().map_err(JsonlAppendError::Write)?.len();
@@ -70,7 +70,7 @@ impl JsonlAuditStorage {
             // The path lock and state lock serialize all writes. Never join the
             // next record to a torn line or retry an ambiguous durability error.
             if file.set_len(offset).is_err() {
-                self.rotate_torn = true;
+                self.check_tail = true;
                 return Err(JsonlAppendError::Write(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     error,
@@ -101,13 +101,38 @@ impl JsonlAuditStorage {
     }
 
     fn rotate_if_needed(&mut self, next_bytes: u64) -> Result<bool, JsonlAppendError> {
-        let Ok(metadata) = fs::metadata(&self.config.path) else {
-            return Ok(false);
+        let metadata = match fs::metadata(&self.config.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(JsonlAppendError::Rotation(error)),
         };
-        if metadata.len() == 0
-            || (!self.rotate_torn && metadata.len().saturating_add(next_bytes) <= self.rotate_bytes)
-        {
+        if metadata.len() == 0 {
             return Ok(false);
+        }
+        if metadata.len().saturating_add(next_bytes) <= self.rotate_bytes {
+            if !self.check_tail {
+                return Ok(false);
+            }
+            // An interrupted previous process can leave a partial line. Keep
+            // that evidence in the rotated file, and start a clean line here.
+            use std::io::{Read, Seek, SeekFrom};
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options
+                .open(&self.config.path)
+                .map_err(JsonlAppendError::Rotation)?;
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1))
+                .and_then(|_| file.read_exact(&mut last))
+                .map_err(JsonlAppendError::Rotation)?;
+            if last == [b'\n'] {
+                return Ok(false);
+            }
         }
         if self.config.durability != AuditDurability::Write {
             let file = fs_permissions::open_private_append(&self.config.path)

@@ -8041,7 +8041,7 @@ fn parse_audit_test_config(audit: &str) -> Result<BrokerConfig, ConfigError> {
 }
 
 #[test]
-fn audit_table_requires_type_and_path() {
+fn local_audit_tables_require_type_and_path() {
     let config = parse_audit_test_config("").unwrap();
     assert!(config.audit.is_none());
 
@@ -8098,6 +8098,122 @@ path = "relative/audit.jsonl"
         let error = parse_audit_test_config(audit).unwrap_err().to_string();
         assert!(error.contains(expected), "{audit}: {error}");
     }
+}
+
+#[test]
+fn postgresql_audit_requires_its_own_endpoint_and_store_id_without_file_settings() {
+    let id = "store_id = 'f51d97a9-1569-44b8-a885-ed41f382a410'";
+    let endpoint = r#"
+[audit.postgresql]
+host = "db.example.test"
+database = "events"
+user = "audit_writer"
+password_file = "/test/audit-password"
+"#;
+    let header = "[audit]\ntype = 'postgresql'";
+    let config = parse_audit_test_config(&format!("{header}\n{id}\n{endpoint}")).unwrap();
+    validate_broker_config(&config).unwrap();
+    assert!(config.managed_store.is_none());
+    let audit = config.audit.as_ref().unwrap();
+    assert_eq!(audit.kind, AuditStoreType::Postgresql);
+    assert_eq!(audit.kind.as_str(), "postgresql");
+    assert!(audit.path.is_empty());
+    assert_eq!(audit.postgresql.as_ref().unwrap().port, 5432);
+    assert_eq!(
+        audit.store_id.unwrap().to_string(),
+        "f51d97a9-1569-44b8-a885-ed41f382a410"
+    );
+
+    for field in [
+        "path = ''",
+        "path = 'log'",
+        "rotate_bytes = 12",
+        "durability = 'write'",
+    ] {
+        let error = parse_audit_test_config(&format!("{header}\n{id}\n{field}\n{endpoint}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(POSTGRESQL_LOCAL_AUDIT_FIELDS), "{error}");
+    }
+    for invalid_id in ["", "store_id = '00000000-0000-0000-0000-000000000000'"] {
+        let error = parse_audit_test_config(&format!("{header}\n{invalid_id}\n{endpoint}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("non-nil audit.store_id"), "{error}");
+    }
+    assert!(parse_audit_test_config(&format!("{header}\nstore_id = 'abc'\n{endpoint}")).is_err());
+    let error = parse_audit_test_config(&format!("{header}\n{id}"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("requires [audit.postgresql]"), "{error}");
+    for kind in ["sqlite", "jsonl"] {
+        for field in [id, endpoint] {
+            let error = parse_audit_test_config(&format!(
+                "[audit]\ntype = '{kind}'\npath = 'log'\n{field}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("require audit.type = \"postgresql\""),
+                "{error}"
+            );
+        }
+    }
+    for field in ["password", "url", "options"] {
+        let errors = config_error_messages(parse_audit_test_config(&format!(
+            "{header}\n{id}\n{endpoint}\n{field} = 'PRIVATE_VALUE'"
+        )));
+        assert_contains(
+            &errors,
+            "audit.postgresql requires individual connection fields",
+        );
+        assert!(!errors.join(" ").contains("PRIVATE_VALUE"));
+    }
+}
+
+#[test]
+fn postgresql_audit_validates_production_tls_and_requires_distinct_server_roles() {
+    fn endpoint(c: &mut BrokerConfig) -> &mut postgresql::audit::AuditPostgresqlConfig {
+        c.audit.as_mut().unwrap().postgresql.as_mut().unwrap()
+    }
+
+    let mut config = sample_broker();
+    enable_test_managed_store(&mut config);
+    config.audit = Some(
+        toml::from_str(
+            r#"
+type = "postgresql"
+store_id = "f51d97a9-1569-44b8-a885-ed41f382a410"
+[postgresql]
+host = "DB.EXAMPLE.TEST."
+database = "events"
+user = "broker"
+"#,
+        )
+        .unwrap(),
+    );
+    let errors = validation_errors(validate_broker_config(&config));
+    assert_contains(
+        &errors,
+        "audit.postgresql.user must differ from postgresql.user",
+    );
+    endpoint(&mut config).port = 6432;
+    validate_broker_config(&config).unwrap();
+    endpoint(&mut config).port = 5432;
+    config.postgresql.as_mut().unwrap().host = "192.0.2.10".into();
+    endpoint(&mut config).host = "::ffff:192.0.2.10".into();
+    let errors = validation_errors(validate_broker_config(&config));
+    assert_contains(
+        &errors,
+        "audit.postgresql.user must differ from postgresql.user",
+    );
+    endpoint(&mut config).user = "audit_writer".into();
+    endpoint(&mut config).tls = postgresql::config::PostgresqlTls::Off;
+    config.deployment.environment = "development".into();
+    validate_broker_config(&config).unwrap();
+    config.deployment.environment = "production".into();
+    let errors = validation_errors(validate_broker_config(&config));
+    assert_contains(&errors, "audit.postgresql.tls must be verify in production");
 }
 
 #[test]
