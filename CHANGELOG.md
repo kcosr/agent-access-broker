@@ -1144,6 +1144,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The portal includes security fixes for React Router and updates its build
+  and test tools to address dependency advisories.
+  ([#174](https://github.com/kcosr/agent-access-broker/pull/174))
+
 - When the [identity store is unavailable](docs/http-api.md#broker-token-and-browser-session-availability),
   the Broker returns 503 and preserves the browser session cookie. HTTP MCP
   and gateway clients can also reuse valid credentials after recovery.
