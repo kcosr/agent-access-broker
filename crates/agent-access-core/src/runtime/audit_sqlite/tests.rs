@@ -1632,7 +1632,10 @@ async fn an_oversized_record_fails_only_its_own_append() {
     let error = oversized.await.unwrap().unwrap_err();
     assert!(matches!(error, RuntimeError::Audit { .. }), "{error}");
     after.await.unwrap().unwrap();
-    assert_eq!(commits(&path), vec![2]);
+    // The recovery timer may already have persisted the loss summary.
+    // Drain first so both the batch and the separate gap are observable.
+    shutdown(&sink).await;
+    assert_eq!(commits(&path), vec![2, 1]);
     assert_eq!(recorded(&sink), AuditFailureSet::EMPTY);
     let logs = logged(&captured, "audit_record_too_large");
     assert_eq!(logs.len(), 1);
@@ -1640,12 +1643,17 @@ async fn an_oversized_record_fails_only_its_own_append() {
     assert_eq!(logs[0]["nodeId"], TEST_NODE_ID);
     assert_eq!(logs[0]["preparedBytes"], (MAX_PREPARED_BYTES + 1) as u64);
     assert!(logs[0]["auditId"].as_str().is_some());
-    let ids = stored(&path)
+    let mut records = stored(&path);
+    let gap = records
+        .pop()
+        .expect("loss of the oversized row is recorded");
+    assert_eq!(gap["action"], "audit.gap");
+    assert_eq!(gap["providerAudit"], json!({"dropped": 1, "uncertain": 0}));
+    let ids = records
         .into_iter()
         .map(|record| record["brokerRequestId"].as_str().unwrap().to_string())
         .collect::<Vec<_>>();
     assert_eq!(ids, ["warm", "before-oversized", "after-oversized"]);
-    shutdown(&sink).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
