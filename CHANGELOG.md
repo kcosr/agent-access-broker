@@ -58,7 +58,7 @@ All notable changes to this project are documented in this file.
   active-token scans on `main.broker_tokens`.
   Reconcile uncertain writes before retrying. See
   [availability and recovery](docs/availability.md).
-  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178))
 
 ### Changed
 
