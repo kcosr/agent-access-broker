@@ -1013,8 +1013,13 @@ allowed_endpoints = ["https://synthetic.invalid/mcp"]
         ))
         .unwrap();
         config.extend(imports);
-        config["postgresql"]["request_snapshot_poll_interval"] = "1s".into();
-        config["postgresql"]["policy_max_age"] = "30s".into();
+        let postgres = config
+            .get_mut("postgresql")
+            .unwrap()
+            .as_table_mut()
+            .unwrap();
+        postgres.insert("request_snapshot_poll_interval".into(), "1s".into());
+        postgres.insert("policy_max_age".into(), "30s".into());
         toml::to_string(&config).unwrap()
     });
     let broker = site.start().await;

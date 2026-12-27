@@ -661,7 +661,28 @@ fn all_fake_actions() -> Vec<String> {
 
 #[tokio::test]
 async fn policy_expiry_blocks_grant_decisions_but_preserves_diagnostics() {
-    let f = fixture().await;
+    // This fixture normally leaves credential sources unset. Readiness
+    // checks them independently of whether policy decisions are available.
+    let dir = tempfile::tempdir().unwrap();
+    create_private_dir(dir.path());
+    let source = |name: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, name).unwrap();
+        Some(format!("file:{}", file.display()))
+    };
+    let f = fixture_with_config(|config| {
+        config
+            .credentials
+            .service
+            .get_mut("fake")
+            .unwrap()
+            .token_ref = source("fake-token");
+        let jira = config.credentials.service.get_mut("jira").unwrap();
+        jira.username_ref = source("jira-user");
+        jira.token_ref = source("jira-token");
+    })
+    .await;
+    f._broker.runtime().readiness().await.unwrap();
     let headers = f.path_headers(Via::Fingerprint);
     let (session, _) = f.initialize("/mcp", Via::Fingerprint).await;
     assert_eq!(
@@ -726,6 +747,13 @@ async fn policy_expiry_blocks_grant_decisions_but_preserves_diagnostics() {
     ] {
         let response = f.rest(Method::GET, path, &admin, Body::empty()).await;
         assert_eq!(response.status(), expected, "{path}");
+        if path == "/v1/admin/config/status" {
+            let body = response_json(response).await;
+            assert_eq!(
+                body["result"]["managedStorage"]["policyConfirmation"]["available"],
+                false
+            );
+        }
     }
 }
 
