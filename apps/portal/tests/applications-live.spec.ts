@@ -1,14 +1,14 @@
 // Real Broker and SQLite acceptance of application access in the portal.
 // Playwright serves the applications' callback pages. The tests drive the
 // client side of OAuth over HTTP and approve and remove access in the portal.
-import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type Response as PlaywrightResponse, type Route } from "@playwright/test";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ApplicationAccess } from "../src/types";
+import type { ApplicationAccess, ConfigStatusResult } from "../src/types";
 import { brokerBinary, portalDist, repoRoot } from "./support/binaries";
 import { startBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
@@ -881,12 +881,29 @@ test("a reload that narrows the registration ends its tokens, and a request for 
   await writeConfig({ runnerCallback: "https://runner.example.test/auth/broker/moved", runnerConnect: "read_only" });
   const admin = await administrator.newPage();
   const problems = guardPage(admin);
+  // Check the values from the portal's own status reads, including the refresh after reload.
+  const statusUrl = `${baseUrl}/v1/admin/config/status`;
+  async function expectRuntime(response: PlaywrightResponse) {
+    expect(response.ok()).toBe(true);
+    const { nodeId, generation, policyGeneration } = (await response.json()).result as ConfigStatusResult;
+    const runtime = admin.getByRole("region", { name: "Runtime", exact: true });
+    const value = (label: string) => runtime.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]");
+    await expect(value("Node ID")).toHaveText(nodeId);
+    await expect(value("Generation")).toHaveText(String(generation));
+    await expect(value("Policy generation")).toHaveText(String(policyGeneration));
+    return { nodeId, generation, policyGeneration };
+  }
+  const initialStatus = admin.waitForResponse(statusUrl);
   await admin.goto(`${baseUrl}/ui/admin/system`);
+  const before = await expectRuntime(await initialStatus);
   await admin.getByRole("button", { name: "Reload config", exact: true }).click();
+  const refreshedStatus = admin.waitForResponse(statusUrl);
   await admin.getByRole("alertdialog", { name: "Reload broker configuration?", exact: true }).getByRole("button", { name: "Reload config", exact: true }).click();
   // The reload reports the write-capable token it ended.
   await expect(admin.getByText("Config reloaded · generation 2. Ended application tokens: example-runner 1 (registration narrowed)", { exact: true })).toBeVisible();
   await expect(admin.getByRole("region", { name: "Last reload", exact: true })).toContainText("Applied");
+  const after = await expectRuntime(await refreshedStatus);
+  expect(after).toEqual({ ...before, generation: before.generation + 1 });
   // Neither answer returns the browser to the address the operator removed.
   await consent(approving).getByRole("button", { name: "Approve", exact: true }).click();
   await expect(consent(approving).getByRole("heading", { name: "This request is no longer valid", exact: true })).toBeVisible();

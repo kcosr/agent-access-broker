@@ -24,7 +24,8 @@ import { useRuntimeActions } from "../../mutations/runtime";
 export function SystemPage() {
   const config = useConfigStatus();
   const runtime = useRuntimeActions();
-  const status = config.data;
+  const loading = config.isPending || config.isPlaceholderData;
+  const status = loading ? undefined : config.data;
   const attempt = status?.lastReloadAttempt;
   const delivery = status?.audit?.delivery;
   return (
@@ -32,7 +33,7 @@ export function SystemPage() {
       <Main
         tint
         label="System"
-        refetching={config.isFetching && !config.isPending}
+        refetching={config.isFetching && !loading}
         toolbar={
           <Toolbar>
             <ToolbarRow>
@@ -49,7 +50,7 @@ export function SystemPage() {
         }
       >
         <SettingsPage>
-          {config.isPending ? (
+          {loading ? (
             <SkeletonBlock lines={8} />
           ) : config.isError ? (
             <ErrorState error={config.error} onRetry={() => void config.refetch()} retrying={config.isFetching} />
@@ -59,7 +60,9 @@ export function SystemPage() {
                 <KeyValue
                   labelWidth={160}
                   items={[
+                    { label: "Node ID", value: <span className="wb-mono">{status.nodeId}</span> },
                     { label: "Generation", value: <b>{status.generation}</b> },
+                    { label: "Policy generation", value: status.policyGeneration },
                     { label: "Loaded", value: <Time value={status.loadedAt} format="datetime" /> },
                     { label: "Config hash", value: <span className="wb-num">{status.configHash}</span> },
                     { label: "Identity authority", value: <span className="wb-mono">{status.identityAuthority}</span> },
