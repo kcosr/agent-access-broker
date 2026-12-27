@@ -3525,7 +3525,7 @@ impl BrokerRuntime {
             result.active_grants.clone(),
             result.catalog.clone(),
         );
-        self.policy_snapshot.store(Arc::new(snapshot));
+        self.with_policy_publication(|| self.policy_snapshot.store(Arc::new(snapshot)));
         Ok(result)
     }
 

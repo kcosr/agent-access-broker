@@ -1349,8 +1349,7 @@ impl ReloadableState {
                 }
             };
             if snapshot.runtime.shares_import_catalog(&runtime) {
-                // Policy-only edits publish through their shared ArcSwap.
-                runtime.publish_policy_versions();
+                // In-place edits publish versions with the shared ArcSwap.
                 pending.0 = None;
                 return Ok(result);
             }

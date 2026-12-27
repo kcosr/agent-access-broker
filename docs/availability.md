@@ -176,7 +176,10 @@ change is discarded. A new term starts without evidence. Broker checks
 elapsed time locally. With a limit set, Broker
 refuses new work requiring managed policy before initial confirmation
 and after expiry until a check succeeds. This includes imported services
-and gateways. Already authorized transfers retain their normal safeguards.
+and gateways. With this limit, a request waiting on a lookup can also
+receive a retryable 503 if the installed policy or catalog changes before
+its grant decision. Without a limit, ordinary edits preserve the request's
+captured policy. Already authorized transfers retain their normal safeguards.
 
 A ready Broker can return HTTP 503 for affected requests. Expiry alone does
 not change readiness, release ownership or trigger takeover. Inspect

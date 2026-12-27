@@ -1072,6 +1072,12 @@ impl ManagedStore {
                             interval
                         };
                         delay = delay.min(until_full);
+                        if outcome == RefreshOutcome::Published && delay.is_zero() {
+                            // A successful full load may already have consumed
+                            // its refresh interval. Avoid back-to-back loads.
+                            delay = min_spacing;
+                            conflict_wait = true;
+                        }
                         if dirty_keys > 0 {
                             delay = delay.min(min_spacing);
                         }

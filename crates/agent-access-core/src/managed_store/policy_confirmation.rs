@@ -31,7 +31,7 @@ struct State {
     // Installed synchronously by the host under its publication fence.
     published: Option<(PolicyVersions, Elapsed)>,
     confirmed: Option<Sample>,
-    mismatch: Option<Sample>,
+    mismatch: Option<(Sample, PolicyVersions)>,
     blocked: bool,
 }
 
@@ -44,9 +44,12 @@ impl State {
             return;
         }
         self.published = Some((versions, Elapsed::now()));
-        // Supersede a racing read, never an established refusal. Only a
-        // successful matching observation can clear that on this term.
-        self.mismatch = None;
+        // Only this exact pair explains an observation in the interval
+        // between commit and publication. A grant edit cannot explain
+        // catalog drift, and publication alone never clears a refusal.
+        if self.mismatch.is_some_and(|(_, seen)| seen == versions) {
+            self.mismatch = None;
+        }
     }
 
     fn age(&self) -> Option<Span> {
@@ -55,18 +58,15 @@ impl State {
         self.confirmed.map(|s| s.at.elapsed())
     }
 
-    fn available(&self, store: &ManagedStore, age: impl FnOnce() -> Option<Span>) -> bool {
-        !self.blocked
-            && store
-                .driver()
-                .policy_max_age()
-                .is_none_or(|max| age().is_some_and(|age| age < max))
-    }
-
     fn allows(&self, store: &ManagedStore, versions: PolicyVersions) -> bool {
-        self.published
-            .is_none_or(|(installed, _)| installed == versions)
-            && self.available(store, || self.age())
+        // Without a configured deadline keep the existing captured-policy
+        // semantics. An unresolved database disagreement blocks either mode.
+        !self.blocked
+            && store.driver().policy_max_age().is_none_or(|max| {
+                self.published
+                    .is_some_and(|(installed, _)| installed == versions)
+                    && self.age().is_some_and(|age| age < max)
+            })
     }
 
     fn status(&self, store: &ManagedStore) -> (&'static str, Option<Span>, bool) {
@@ -85,7 +85,12 @@ impl State {
             Some(age) if age >= check_due(store) => "delayed",
             Some(_) => "confirmed",
         };
-        (state, age, self.available(store, || age))
+        let available = !self.blocked
+            && store
+                .driver()
+                .policy_max_age()
+                .is_none_or(|max| age.is_some_and(|age| age < max));
+        (state, age, available)
     }
 }
 
@@ -97,15 +102,23 @@ fn check_due(store: &ManagedStore) -> Span {
 }
 
 impl BrokerRuntime {
-    /// Called at activation and on publication, including edits that only
-    /// change the shared policy inside the existing runtime. Local edits keep
-    /// at most the prior deadline. Only a database read can extend it.
+    /// Bind an activated or replacement runtime to the term's observations.
+    /// Local edits keep at most the prior deadline. Only a database read
+    /// can extend it.
     pub fn publish_policy_versions(&self) {
+        self.with_policy_publication(|| {});
+    }
+
+    /// Install an in-place edit and its versions under the same local lock.
+    /// A request capturing the new ArcSwap value can only check it after its
+    /// generation was installed. No database work occurs under this lock.
+    pub(crate) fn with_policy_publication(&self, install: impl FnOnce()) {
         let Some(store) = self.managed_store() else {
-            return;
+            return install();
         };
         let policy = &store.binding.policy;
         let mut state = policy.state.lock().unwrap();
+        install();
         if self.config().policy.authority != "managed" {
             *state = State::default();
         } else {
@@ -131,8 +144,13 @@ impl BrokerRuntime {
         if self.config().policy.authority != "managed" {
             return true;
         }
-        let policy = &store.binding.policy;
-        policy.state.lock().unwrap().allows(
+        let state = store.binding.policy.state.lock().unwrap();
+        // A waiting request can hold an older snapshot of the same runtime.
+        // Its decision cannot borrow the replacement's confirmation.
+        if store.driver().policy_max_age().is_some() && generation != self.policy_generation() {
+            return false;
+        }
+        state.allows(
             store,
             PolicyVersions {
                 generation,
@@ -156,7 +174,20 @@ impl BrokerRuntime {
         if self.config().policy.authority != "managed" {
             return Value::Null;
         }
-        let (state, age, available) = store.binding.policy.state.lock().unwrap().status(store);
+        let (state, age, available) = {
+            let policy = store.binding.policy.state.lock().unwrap();
+            let (state, age, available) = policy.status(store);
+            if store.driver().policy_max_age().is_some()
+                && policy.published.is_some_and(|(expected, _)| {
+                    expected.generation != self.policy_generation()
+                        || expected.catalog != self.import_catalog_revision()
+                })
+            {
+                ("delayed", age, false)
+            } else {
+                (state, age, available)
+            }
+        };
         serde_json::json!({
             "state": state,
             "available": available,
@@ -187,7 +218,7 @@ impl ManagedStore {
         if at < published
             || !read.current(self)
             || state.confirmed.is_some_and(|s| at <= s.at)
-            || state.mismatch.is_some_and(|s| at <= s.at)
+            || state.mismatch.is_some_and(|(s, _)| at <= s.at)
         {
             return;
         }
@@ -198,7 +229,7 @@ impl ManagedStore {
         } else {
             // This may be the commit-to-publication gap. Wait for the
             // publisher before taking any action on this observation.
-            state.mismatch = Some(read);
+            state.mismatch = Some((read, versions));
         }
         policy.changed.notify_one();
     }
@@ -315,12 +346,15 @@ impl ManagedStore {
             return true;
         }
         let _guard = publication.lock().await;
-        let inconsistent = policy
-            .state
-            .lock()
-            .unwrap()
-            .mismatch
-            .is_some_and(|s| s.at == at && s.current(self));
+        let inconsistent = {
+            let state = policy.state.lock().unwrap();
+            state
+                .published
+                .is_some_and(|(_, published)| at >= published)
+                && state
+                    .mismatch
+                    .is_some_and(|(s, _)| s.at == at && s.current(self))
+        };
         if inconsistent {
             tracing::error!(event = "broker_policy_version_mismatch");
             self.term().poison();
@@ -424,6 +458,31 @@ mod tests {
         }
         sample(&store, changed, Elapsed::now());
         let state = policy.state.lock().unwrap();
+        assert!(state.allows(&store, changed));
+        assert!(state.allows(&store, VERSIONS));
+    }
+
+    #[tokio::test]
+    async fn publication_must_explain_both_versions_of_pending_drift() {
+        let store = managed(true).await;
+        let changed = PolicyVersions {
+            generation: 1,
+            ..VERSIONS
+        };
+        let drift = PolicyVersions {
+            catalog: 1,
+            ..changed
+        };
+        sample(&store, VERSIONS, Elapsed::now());
+        sample(&store, drift, Elapsed::now());
+        {
+            let mut state = store.binding.policy.state.lock().unwrap();
+            state.publish(changed);
+            assert_eq!(state.mismatch.unwrap().1, drift);
+        }
+        sample(&store, changed, Elapsed::now());
+        let state = store.binding.policy.state.lock().unwrap();
+        assert!(state.mismatch.is_none());
         assert!(state.allows(&store, changed));
         assert!(!state.allows(&store, VERSIONS));
         assert!(!state.allows(
