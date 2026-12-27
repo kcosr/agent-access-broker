@@ -934,7 +934,10 @@ user = "broker_service"
 tls = "verify"
 ca_file = "/etc/broker/db-roots.pem"
 password_file = "/run/broker/database-password"
-request_snapshot_poll_interval = "5s"  # optional, per instance
+request_snapshot_poll_interval = "5s"
+request_snapshot_refresh_interval = "4m"
+request_snapshot_max_age = "5m"
+# policy_max_age = "2m"                # optional, managed policy only
 # max_data_connections = 8             # optional, per instance (1-64)
 # client_cert_file = "/run/broker/db-client.pem"
 # client_key_file = "/run/broker/db-client-key.pem"
@@ -965,7 +968,10 @@ request_snapshot_poll_interval = "5s"  # optional, per instance
 | `ca_file` | Optional PEM trust bundle for `verify`. This replaces platform roots for this database connection |
 | `client_cert_file`, `client_key_file` | Optional client certificate chain in PEM, leaf first, and one corresponding unencrypted PEM private key. Set both together with TLS enabled |
 | `password_file` | File containing the password if required by server authentication. One final LF or CRLF is removed. Other whitespace is significant |
-| `request_snapshot_poll_interval` | How often this instance checks the request snapshot revision. Optional, default `"5s"`. Use a whole-number duration from `"1s"` through `"1m"` inclusive |
+| `request_snapshot_poll_interval` | Time between background revision checks. Default `"5s"` |
+| `request_snapshot_refresh_interval` | When to schedule the next full read, before staggering. Default `"4m"`. Must be shorter than `request_snapshot_max_age` |
+| `request_snapshot_max_age` | Lifetime of a request snapshot before switching to guarded live lookups. Default `"5m"` |
+| `policy_max_age` | Optional limit on time since confirmation of managed policy and imports. Omit to monitor only. If set, use at least twice the poll interval. Requires managed policy |
 | `max_data_connections` | Maximum concurrent PostgreSQL connections in this instance's ordinary data pool. Optional, default `8` (valid range `1` through `64`). Dedicated control, preload, export, integrity and route-offer pools stay isolated at one connection each |
 
 Connection strings, driver option strings and inline passwords are
@@ -992,31 +998,50 @@ A standby must win ownership and verify its staged view before using it.
 Neither polling nor loading renews a lease or extends a token or
 credential deadline.
 
-In steady state each poll checks one revision row. At the default `"5s"`,
-two Brokers make about 24 checks per minute in total, even without client
-traffic. A longer interval reduces these checks but can leave a standby
-more work at promotion. Changes made through the owner invalidate affected
-data locally without waiting for a poll. Startup, promotion, edits, retries
-and periodic full reads can add database traffic.
+All four timings are local to each process. Use a quoted positive whole
+number followed by `s`, `m`, `h` or `d`. Broker validates the combination
+after applying defaults. Restart that instance to change timings. No shared
+revision or deployment approval change is needed. Use consistent limits
+across hosts if you want the same behavior after takeover.
 
-Each instance schedules a full refresh 240–270 seconds after the start
-of the last successful full load, even when the revision stays the same.
-The view expires at five minutes. Matching polls cannot extend that
-deadline. When a view is missing, stale or incomplete, Broker uses
-guarded database reads for the affected requests.
+One background query checks the request revision and tag, policy generation
+and imported catalog revision. At the default interval an idle owner makes
+about 12 checks per minute. Portal edits take effect on the owner without
+waiting for a poll. Longer intervals reduce routine checks but may leave a
+standby more work at promotion. Edits, startup, retries and schema checks
+can add database work between polls. Schema verification remains due
+every 240–270 seconds even with longer intervals. It can run without
+reloading request data.
 
-Polls and full reads share one dedicated connection per process,
-separate from lease renewal. Budget up to `max_data_connections + 6`
+Full reads limit the effect of a missed revision update. Broker measures
+both refresh and expiry from the start of the last successful full read.
+It staggers refresh by adding up to one eighth of the refresh interval or
+half the gap to expiry, whichever is smaller, rounded down to seconds.
+By default this schedules a full read after 240–270 seconds. A matching
+poll, a partial update or promotion cannot extend the snapshot lifetime.
+Leave time for the read to complete before expiry to avoid extra live lookups.
+Review startup warnings if full reads are more frequent than revision polls
+or the settings leave little time for a refresh or policy check retry.
+
+For less frequent checks on an installation with managed policy, these
+values schedule full reads after 60–67½ minutes and limit how long the
+owner can make new decisions without confirming policy.
+
+```toml
+# In [postgresql]
+request_snapshot_poll_interval = "20m"
+request_snapshot_refresh_interval = "60m"
+request_snapshot_max_age = "90m"
+policy_max_age = "45m"
+```
+
+Polls and full reads normally share one dedicated connection per process.
+An overdue policy check can use spare data pool capacity during a slow
+load, including when only monitoring. See [policy confirmation](availability.md#policy-confirmation)
+for how the limit affects requests. Budget up to `max_data_connections + 6`
 connections per Broker including the readiness probe (14 at the default
 `max_data_connections = 8`, or 28 for a pair at default), plus
 [replacement and rollout capacity](postgresql-commands.md#prepare-the-endpoint).
-
-Use a quoted duration. `config validate` rejects bare numbers, fractions,
-zero and values outside the range. Reload compares effective durations,
-so omitting the field is equivalent to `"5s"` and `"60s"` equals `"1m"`.
-To change the interval, restart only that instance. Hosts can use different
-intervals under the same deployment approval without changing either
-revision.
 
 ### Managed configuration changes
 
@@ -1026,8 +1051,8 @@ defaults, including enabled listener modes, the body cap, identity and
 policy, provider and gateway settings, rate limits, audit policy and
 PostgreSQL audit store UUID, egress routes, trust roots, key IDs and
 compatibility versions. It excludes database-managed rows, host identifiers,
-local bind addresses, audit endpoints, connection credentials, the request
-snapshot poll interval and local file paths.
+local bind addresses, audit endpoints, connection credentials, request
+snapshot and policy confirmation timings, and local file paths.
 A different local file must still supply the required role and material.
 Run `store` commands with the same environment and listener flags used
 by `serve`. Put the flags before the store subcommand.

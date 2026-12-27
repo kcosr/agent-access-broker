@@ -377,7 +377,7 @@ fn admit_restart_only_settings(
     let mut errors = Vec::new();
     if !same_storage(previous.config(), candidate) {
         errors.push(
-            "changing the managed deployment, PostgreSQL settings (including request_snapshot_poll_interval) or route check requires a restart"
+            "changing the managed deployment, PostgreSQL settings (including cache and policy timing) or route check requires a restart"
                 .to_string(),
         );
     }
@@ -757,6 +757,14 @@ pub(crate) async fn admin_config_status(
         Err(response) => return *response,
     };
     let mut result = state.reloadable.status_result(&context.snapshot);
+    result["managedStorage"] = match context.snapshot.runtime.managed_store() {
+        Some(store) => {
+            let mut sample = store.local_storage_status();
+            sample["policyConfirmation"] = context.snapshot.runtime.policy_confirmation_status();
+            sample
+        }
+        None => Value::Null,
+    };
     result["ownership"] = match context.snapshot.runtime.managed_store() {
         None => Value::Null,
         Some(store) => match store.term().status(store.driver()).await {

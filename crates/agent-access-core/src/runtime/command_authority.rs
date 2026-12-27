@@ -585,6 +585,7 @@ impl BrokerRuntime {
         action: &str,
         token: Option<&ParsedAgentInvokeTokenCaveats<'_>>,
     ) -> Result<CommandAuthorization, ProviderError> {
+        self.require_policy_version(snapshot.generation())?;
         let band = self.command_band(snapshot, identity, context, service, action);
         let mut available = BTreeSet::new();
         let mut failures = BTreeMap::new();
@@ -609,6 +610,8 @@ impl BrokerRuntime {
                 Err(None) => {}
             }
         }
+        // Checking the candidates' credentials may have waited on storage.
+        self.require_policy_version(snapshot.generation())?;
         self.plan_command_grants(
             snapshot,
             identity,

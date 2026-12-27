@@ -47,9 +47,12 @@ All notable changes to this project are documented in this file.
   agent tokens. Eligible Git, native API, MCP and OpenAPI requests can
   continue through a brief database interruption while group evidence
   and credentials remain valid. Token and credential usage times
-  for these requests are approximate. Configure background refresh checks
-  with `[postgresql].request_snapshot_poll_interval` (default `5s`) and tune the
-  ordinary PostgreSQL data pool with `[postgresql].max_data_connections`
+  for these requests are approximate. Tune [snapshot checks, refresh and
+  expiry](docs/configuration.md#request-snapshot-checks) per instance.
+  Set `[postgresql].policy_max_age` to refuse new work requiring managed
+  policy when confirmation expires. Inspect cache age, policy confirmation
+  and ordinary data pool use in **Admin → System** or `admin config status`.
+  Tune the pool with `[postgresql].max_data_connections`
   (default `8`, range `1`–`64`). Per-domain snapshot revision counters enable
   incremental owner reloads, and a partial active-token index accelerates
   active-token scans on `main.broker_tokens`.

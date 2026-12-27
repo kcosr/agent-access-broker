@@ -103,12 +103,10 @@ an in-flight operation. A new operation may select the replacement.
 
 ### Refresh and size
 
-Set the optional `[postgresql].request_snapshot_poll_interval` on each
-host from `1s` through `1m` inclusive. The default is `5s`. Restart that
-process to change the interval. This sets the delay between background
-revision checks. It has no effect on election, lease or proxy timing.
-Use a longer interval to reduce background reads on standbys. They may
-need to reload more often on promotion.
+Set the [snapshot timings](configuration.md#request-snapshot-checks) in
+`[postgresql]` and restart the affected instance. The default poll interval
+is `5s`. After a failure the worker waits at most 30 seconds before retrying,
+even with a long poll interval. Election, lease and proxy timing are independent.
 
 The owner sets aside affected records before submitting a change for
 commit. It uses live lookups for these records until a fresh read succeeds.
@@ -117,20 +115,23 @@ sustained narrow edits, a strictly newer view may publish while carrying
 forward post-load narrow invalidations so affected records continue using
 live lookups until covered by a later read. The owner coalesces edit
 notifications, paces routine narrow rebuilds when the current view is
-healthy, skips reloads for expired-history retention sweeps, and verifies
-the full catalog schema on cold start, adoption, admission changes, and
-periodic refreshes. A revision change of unknown origin invalidates the
+healthy, skips reloads for expired-history retention sweeps, and requires
+current schema verification at startup, on adoption and after admission
+or pool changes. A revision change of unknown origin invalidates the
 entire view. Use Broker APIs for updates. Direct SQL edits bypass the normal
 publication and audit mechanisms.
 
-An unchanged revision skips the full read. Standbys space background
-reloads to at least thirty seconds while already holding a warm view and
-always validate the current revision before adoption on promotion. Each
-process independently schedules a full replacement after four to four and a
-half minutes. A view expires five minutes after its read began, even if
-every poll still matches. A slow or failed refresh never extends a token,
-credential, view, or ownership deadline. Budget for the old and new view
-during replacement. Broker rejects an incomplete view or a projection
+Matching revisions skip routine data reloads. Standbys normally space
+background reloads of a warm view at least thirty seconds apart.
+An earlier scheduled full read or schema check takes precedence.
+At promotion the current revision and tag must match. A fully verified
+candidate retains its schema evidence for up to five minutes from the
+check, including across a pool change. The next check uses the new pool.
+By default each process schedules a full replacement after four to four
+and a half minutes and stops using the view at five minutes from read
+start. A slow or failed refresh never extends a token, credential, view,
+or ownership deadline. Budget for the old and new view during replacement.
+Broker rejects an incomplete view or a projection
 exceeding 250,000 rows, 128 MiB of input or 2 MiB in one row. Decoded
 values, indexes, transient allocations and request work add memory beyond
 those input limits.
@@ -144,10 +145,10 @@ adopted, discarded, failed, and cancelled), and watch
 `broker_request_snapshot_discarded` for loads discarded before publication
 along with active dirty-key count and age. Fast header verification stays
 bound to the current ownership admission, driver pool epoch, and an
-independent periodic full-catalog verification deadline (four to four and a
-half minutes); within that verified window, write-triggered owner reloads
-reload only snapshot domains whose database counter advanced and preserve the
-original full-read lifetime ceiling. Debug logging adds per-ownership-term
+independent schema verification deadline (four to four and a half minutes).
+Schema verification alone can leave unchanged data in place. Write-triggered
+owner reloads can read just the domains whose counters advanced and preserve
+the original full-read lifetime. Debug logging adds per-ownership-term
 lookup counters (separating initial identity admissions from internal rechecks,
 per-reason fallbacks, live identity-source lookups, and dirty-key state) on
 `broker_request_snapshot_checked`. Monitor [audit delivery](#audit-delivery)
@@ -156,6 +157,34 @@ separately. Investigate
 age during repeated failures or sustained publication conflicts) and
 `broker_standby_snapshot_unavailable` alongside database load and authorization
 latency. A ready Broker can be using the live lookup path.
+
+### Policy confirmation
+
+The owner publishes managed policy edits immediately. In the background it
+compares the installed policy generation and imported catalog revision with
+PostgreSQL. A grant edit alone does not require a full request snapshot read.
+If unexpected versions remain after local edits finish publishing, Broker
+pauses affected decisions for a recheck. A confirmed mismatch logs
+`broker_policy_version_mismatch` and requires fresh activation.
+
+By default a delayed check produces a warning. To stop new decisions when
+confirmation is too old, set `[postgresql].policy_max_age`. Age starts when
+the last successful matching read began. Failed or superseded reads cannot
+reset it. Replacing a connection or reopening admission on the same
+ownership term does not erase a completed check. A read spanning either
+change is discarded. A new term starts without evidence. Broker checks
+elapsed time locally. With a limit set, Broker
+refuses new work requiring managed policy before initial confirmation
+and after expiry until a check succeeds. This includes imported services
+and gateways. Already authorized transfers retain their normal safeguards.
+
+A ready Broker can return HTTP 503 for affected requests. Expiry alone does
+not change readiness, release ownership or trigger takeover. Inspect
+[`result.managedStorage`](http-api.md#admin-config-reload-and-status) on
+the serving Broker. Check `policyConfirmation.available` even when a check
+is pending or delayed. Watch `broker_policy_confirmation` events for delays,
+expiry and recovery. Check PostgreSQL connectivity, slow snapshot reads and
+data pool contention.
 
 ### Usage times
 

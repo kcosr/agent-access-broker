@@ -2757,10 +2757,13 @@ fn validate_managed_sections(config: &BrokerConfig, errors: &mut Vec<String>) {
             errors.push("deployment.route_check requires [managed_store]".into());
         }
     }
-    if let Some(database) = &config.postgresql
-        && let Err(error) = database.validate(config.deployment.environment == "production")
-    {
-        errors.extend_from_slice(error.errors());
+    if let Some(database) = &config.postgresql {
+        if let Err(error) = database.validate(config.deployment.environment == "production") {
+            errors.extend_from_slice(error.errors());
+        }
+        if database.policy_max_age.is_some() && config.policy.authority != "managed" {
+            errors.push("postgresql.policy_max_age requires managed policy".into());
+        }
     }
     if let Some(check) = &config.deployment.route_check
         && let Err(error) = check.validate()

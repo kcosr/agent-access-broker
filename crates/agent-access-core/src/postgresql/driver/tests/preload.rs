@@ -1,7 +1,104 @@
 use super::{Class, Driver, Outcome, SqlState, count, deadline, fixture, insert};
-use crate::postgresql::driver::DriverError;
+use crate::postgresql::{
+    driver::DriverError,
+    schema::{PolicyVersions, admit_snapshot_header},
+    test_support::ManagedFixture,
+};
+use futures_util::FutureExt;
 use std::time::Duration;
 use tokio::time::timeout;
+use uuid::Uuid;
+
+#[tokio::test]
+async fn polls_and_snapshot_headers_observe_the_same_committed_versions() {
+    let store = ManagedFixture::new().await.store();
+    let driver = store.driver();
+    let writer = store.pg_client().await;
+    let poll = async || {
+        let row = driver.poll_request_snapshot_revision().await.unwrap();
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, Uuid>(1),
+            PolicyVersions::decode(&row).unwrap(),
+        )
+    };
+    let initial = poll().await;
+    assert_eq!(
+        initial.2,
+        PolicyVersions {
+            generation: 0,
+            catalog: 0
+        }
+    );
+    writer
+        .batch_execute(
+            "BEGIN;
+         UPDATE main.policy_revisions SET generation = 7;
+         UPDATE main.imported_catalog_revision SET revision = 3;",
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll().await, initial);
+    writer.batch_execute("COMMIT").await.unwrap();
+    let expected = (
+        initial.0,
+        initial.1,
+        PolicyVersions {
+            generation: 7,
+            catalog: 3,
+        },
+    );
+    assert_eq!(poll().await, expected);
+    let tx = driver.begin(Class::Preload).await.unwrap();
+    for full in [true, false] {
+        let (_, revision, tag, _, policy) = admit_snapshot_header(&tx, full).await.unwrap();
+        assert_eq!((revision, tag, policy), expected);
+    }
+    tx.rollback().await.unwrap();
+    writer
+        .batch_execute("DELETE FROM main.imported_catalog_revision")
+        .await
+        .unwrap();
+    assert!(driver.poll_request_snapshot_revision().await.is_err());
+    let tx = driver.begin(Class::Preload).await.unwrap();
+    assert!(admit_snapshot_header(&tx, false).await.is_err());
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_check_can_bypass_busy_preload_but_never_queues_behind_requests() {
+    let fixture = ManagedFixture::new().await;
+    let mut config = fixture.config();
+    config.max_data_connections = 1;
+    let driver = Driver::new(&config);
+    let preload = driver.begin(Class::Preload).await.unwrap();
+    let check = || driver.try_policy_check(Duration::from_secs(5));
+    let row = check().await.unwrap();
+    assert_eq!(PolicyVersions::decode(&row).unwrap().generation, 0);
+    let request = driver.begin(Class::Read).await.unwrap();
+    let err = check().now_or_never().expect("must not queue").unwrap_err();
+    assert_eq!(err.outcome(), Outcome::Unavailable);
+    assert_eq!(driver.pools.size(Class::Renewal), 0);
+    request.rollback().await.unwrap();
+    assert!(driver.try_policy_check(Duration::ZERO).await.is_err());
+    let blocker = fixture.store().pg_client().await;
+    blocker
+        .batch_execute("BEGIN; LOCK TABLE main.policy_revisions IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let epoch = driver.pool_epoch();
+    assert!(
+        driver
+            .try_policy_check(Duration::from_millis(100))
+            .await
+            .is_err()
+    );
+    assert_eq!(driver.pool_epoch(), epoch);
+    assert_eq!(driver.pools.size(Class::Read), 0);
+    blocker.batch_execute("ROLLBACK").await.unwrap();
+    check().await.unwrap();
+    preload.rollback().await.unwrap();
+}
 
 #[tokio::test]
 async fn preload_uses_one_consistent_read_only_view_without_an_ownership_guard() {

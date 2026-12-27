@@ -32,6 +32,9 @@ fn endpoint_has_no_managed_options_or_inline_credentials() {
         "password='secret'",
         "max_data_connections=50",
         "request_snapshot_poll_interval='2s'",
+        "request_snapshot_refresh_interval='4m'",
+        "request_snapshot_max_age='5m'",
+        "policy_max_age='2m'",
         "store_id='not-an-endpoint-option'",
     ] {
         assert!(toml::from_str::<AuditPostgresqlConfig>(&format!("{base}{extra}")).is_err());

@@ -60,6 +60,23 @@ pub(crate) struct ManagementContext {
     _permits: RequestPermits,
 }
 
+impl ManagementContext {
+    /// Only operations that rely on the in-memory grants need this check.
+    /// Keep role-based administration, cleanup and diagnostics independent.
+    pub(super) async fn require_policy(
+        &self,
+        operation: &str,
+        target: Option<&Value>,
+    ) -> Result<(), Box<axum::response::Response>> {
+        if let Err(error) = self.snapshot.runtime.require_policy() {
+            return Err(Box::new(
+                management_provider_error_response(self, operation, target.cloned(), error).await,
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ManagementEnvelope {

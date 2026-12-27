@@ -415,7 +415,10 @@ configured allowances remain available even though ordinary discovery omits them
 It does not say whether a value comes from a principal override or a default.
 It is returned for every caller that can use `/v1/me`, including browser
 sessions and anonymous callers, under both identity authorities, and `/v1/me`
-is not counted as an invocation.
+is not counted as an invocation. If the [policy confirmation limit](availability.md#policy-confirmation)
+has expired, `/v1/me` returns an empty `serviceLimits` list. New requests
+that need managed policy for discovery or invocation can return HTTP 503
+`managed_store_unavailable` until confirmation succeeds.
 
 Every authenticated `/v1/me` response includes the boolean `systemAttention`.
 A true value means the system needs an operator’s attention. Anonymous responses omit it. A person who must change their
@@ -2350,7 +2353,7 @@ Config reload and status are public-listener admin-management routes:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/admin/config/reload` | Trigger a config reload |
-| `GET` | `/v1/admin/config/status` | Report the active config generation |
+| `GET` | `/v1/admin/config/status` | Report configuration, ownership, managed storage and audit delivery on this Broker |
 
 They use the same request-id, identity, management envelope, CSRF, and audit
 rules as the rest of `/v1/admin/*`. Status permits administrators and auditors;
@@ -4283,13 +4286,31 @@ reload event never changes the response or reverses publication.
 `operation = "config.status"` and `result` containing:
 
 ```text
-nodeId, audit, ownership, generation, policyGeneration, configHash, loadedAt, identityAuthority,
-policyAuthority, microsoftEnrollment, bodyHardCapBytes, reloadTimeoutMs, shutdownTimeoutMs, lastReloadAttempt
+nodeId, audit, ownership, managedStorage, generation, policyGeneration, configHash,
+loadedAt, identityAuthority, policyAuthority, microsoftDirectory, microsoftEnrollment,
+bodyHardCapBytes, reloadTimeoutMs, shutdownTimeoutMs, lastReloadAttempt
 ```
 
 `nodeId` is the broker's effective node ID. On a status read, `ownership`
 reports the [serving lease and approved revisions](postgresql-commands.md#readiness-and-recovery)
 or `null` for a static deployment. Delivery health is independent of ownership.
+
+`managedStorage` is `null` without a managed store. Otherwise it describes
+the serving Broker at sample time. Only the status GET returns this field.
+
+| Field in `result.managedStorage` | Meaning |
+| --- | --- |
+| `sampledAt` | RFC 3339 time of the local sample. Ages below are in milliseconds at sampling. |
+| `requestSnapshot.state` | `absent`, `present` or `expired`. A present view can still require live lookups for individual entries. |
+| `requestSnapshot.fullReadAgeMs`, `requestSnapshot.dirtyKeys` | Age since the full read began and count of keys set aside for live lookups. Both are `null` without a view. |
+| `requestSnapshot.reloadFailed` | Failed snapshot loads in this ownership term. Excludes cancellations and failed polls. |
+| `requestSnapshot.pollIntervalMs`, `requestSnapshot.refreshIntervalMs`, `requestSnapshot.maxAgeMs` | Effective [snapshot timings](configuration.md#request-snapshot-checks), before staggering. |
+| `dataPool` | Approximate counts for this Broker’s ordinary data pool. `size` counts allocated connections, `maxSize` is the limit, `available` estimates idle connections and `waiting` estimates callers awaiting connections. Excludes dedicated pools and audit connections. |
+| `policyConfirmation` | `null` with TOML policy. Otherwise `available` says whether the confirmation check permits new managed-policy decisions. `state` is `pending` before confirmation, `confirmed`, `delayed` when a check is overdue or versions need rechecking, or `expired` at the configured limit. `ageMs` measures time since the last matching check began, or `null` without current evidence. `maxAgeMs` is `null` when the [policy limit](availability.md#policy-confirmation) is omitted. |
+
+Sampling adds no database calls. The status request still checks ownership
+and can return HTTP 503 `managed_store_unavailable` during an outage.
+
 `audit` describes the active
 generation's destination (the new generation after a successful reload).
 It is `null` when disabled. Each destination reports `type` (`jsonl`,

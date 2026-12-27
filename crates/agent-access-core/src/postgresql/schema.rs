@@ -368,6 +368,46 @@ pub(crate) async fn admit(tx: &Transaction) -> Result<SchemaInfo> {
     Ok(ledger.current.info)
 }
 
+/// Published grants and compiled imports have independent versions. The
+/// imports domain in the request snapshot tracks execution data instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PolicyVersions {
+    pub(crate) generation: u64,
+    pub(crate) catalog: u64,
+}
+
+impl PolicyVersions {
+    pub(crate) fn decode(row: &tokio_postgres::Row) -> std::result::Result<Self, DriverError> {
+        let get = |name: &str| {
+            let value: i64 = row.try_get(name).map_err(|_| DriverError::failed())?;
+            u64::try_from(value).map_err(|_| DriverError::failed())
+        };
+        Ok(Self {
+            generation: get("policy_generation")?,
+            catalog: get("catalog_revision")?,
+        })
+    }
+}
+
+type SnapshotHeader = (
+    DeploymentApproval,
+    i64,
+    Uuid,
+    DomainRevisions,
+    PolicyVersions,
+);
+
+fn decode_snapshot_header(row: &tokio_postgres::Row) -> Result<SnapshotHeader> {
+    Ok((
+        DeploymentApproval::decode_row(row)?,
+        row.try_get("revision")
+            .map_err(|_| SchemaError::Integrity)?,
+        row.try_get("tag").map_err(|_| SchemaError::Integrity)?,
+        DomainRevisions::decode_row(row)?,
+        PolicyVersions::decode(row).map_err(|_| SchemaError::Integrity)?,
+    ))
+}
+
 /// Snapshot load header admission. Full catalog verification (`catalog.sql`)
 /// runs on cold start, standby loads, admission transitions, and periodic
 /// refreshes; write-triggered owner reloads within a verified admission window
@@ -376,7 +416,7 @@ pub(crate) async fn admit(tx: &Transaction) -> Result<SchemaInfo> {
 pub(crate) async fn admit_snapshot_header(
     tx: &Transaction,
     full_catalog: bool,
-) -> Result<(DeploymentApproval, i64, Uuid, DomainRevisions)> {
+) -> Result<SnapshotHeader> {
     if full_catalog {
         admit(tx).await?;
         let row = tx
@@ -386,8 +426,10 @@ pub(crate) async fn admit_snapshot_header(
                         r.revision, r.tag,
                         r.identities_revision, r.attested_revision, r.oauth_revision,
                         r.imports_revision, r.resources_revision, r.credentials_revision,
-                        r.limits_revision
+                        r.limits_revision, p.generation AS policy_generation, i.revision AS catalog_revision
                    FROM main.deployment_approval AS d
+                   JOIN main.policy_revisions AS p ON p.id = 1
+                   JOIN main.imported_catalog_revision AS i ON i.singleton = 1
                    JOIN main.request_snapshot_revision AS r
                      ON r.singleton AND r.revision >= 0
                     AND r.tag <> '00000000-0000-0000-0000-000000000000'
@@ -396,13 +438,7 @@ pub(crate) async fn admit_snapshot_header(
             )
             .await?
             .ok_or(SchemaError::Integrity)?;
-        let approval = DeploymentApproval::decode_row(&row)?;
-        let rev: i64 = row
-            .try_get("revision")
-            .map_err(|_| SchemaError::Integrity)?;
-        let tag: Uuid = row.try_get("tag").map_err(|_| SchemaError::Integrity)?;
-        let domains = DomainRevisions::decode_row(&row)?;
-        return Ok((approval, rev, tag, domains));
+        return decode_snapshot_header(&row);
     }
 
     let row = tx
@@ -417,9 +453,7 @@ pub(crate) async fn admit_snapshot_header(
                   AND current_setting('server_version_num')::integer >= 160000
                   AND current_setting('is_superuser') = 'off'
                   AND NOT pg_catalog.pg_is_in_recovery()) AS env_ok,
-                 (EXISTS(SELECT FROM main.policy_revisions WHERE id = 1)
-                  AND EXISTS(SELECT FROM main.imported_catalog_revision WHERE singleton = 1)
-                  AND EXISTS(SELECT FROM main.access_key_snapshot_sequence WHERE singleton = 1)
+                 (EXISTS(SELECT FROM main.access_key_snapshot_sequence WHERE singleton = 1)
                   AND EXISTS(SELECT FROM main.request_snapshot_revision WHERE singleton)
                   AND EXISTS(SELECT FROM main.broker_ownership WHERE singleton)
                   AND EXISTS(SELECT FROM main.deployment_approval WHERE singleton)) AS singletons_ok,
@@ -431,8 +465,10 @@ pub(crate) async fn admit_snapshot_header(
                  r.revision, r.tag,
                  r.identities_revision, r.attested_revision, r.oauth_revision,
                  r.imports_revision, r.resources_revision, r.credentials_revision,
-                 r.limits_revision
+                 r.limits_revision, p.generation AS policy_generation, i.revision AS catalog_revision
              FROM main.deployment_approval AS d
+             JOIN main.policy_revisions AS p ON p.id = 1
+             JOIN main.imported_catalog_revision AS i ON i.singleton = 1
              JOIN main.request_snapshot_revision AS r
                ON r.singleton AND r.revision >= 0
               AND r.tag <> '00000000-0000-0000-0000-000000000000'
@@ -465,13 +501,7 @@ pub(crate) async fn admit_snapshot_header(
     {
         return Err(SchemaError::Integrity);
     }
-    let approval = DeploymentApproval::decode_row(&row)?;
-    let rev: i64 = row
-        .try_get("revision")
-        .map_err(|_| SchemaError::Integrity)?;
-    let tag: Uuid = row.try_get("tag").map_err(|_| SchemaError::Integrity)?;
-    let domains = DomainRevisions::decode_row(&row)?;
-    Ok((approval, rev, tag, domains))
+    decode_snapshot_header(&row)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

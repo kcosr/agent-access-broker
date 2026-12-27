@@ -417,6 +417,38 @@ async fn snapshot_service_redirect_and_retry_recheck_the_exact_caller_before_sen
 }
 
 #[tokio::test]
+async fn policy_confirmation_cannot_cross_generations_during_live_registration() {
+    let mut config = managed_policy_fake_config().await;
+    config
+        .managed_store
+        .as_mut()
+        .unwrap()
+        .require_registered_principal_for_invocation = true;
+    ensure_agent_principal(&configured_store(&config)).await;
+    let runtime = BrokerRuntime::new(config).await.unwrap();
+    runtime.publish_policy_versions();
+
+    // No request proof is installed. The first pending point is the live
+    // principal lookup, after the invocation captured its policy snapshot.
+    let mut waiting = Box::pin(runtime.invoke(
+        context(agent_one_identity(), "fake", "echo"),
+        InvokeRequest::new(json!({"project":"TEST","message":"hello"})),
+    ));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let mut next = (*runtime.policy_snapshot()).clone();
+    next.generation += 1;
+    runtime.policy_snapshot.store(Arc::new(next));
+    runtime.publish_policy_versions();
+    assert!(runtime.policy_available());
+    let response = waiting.await;
+    assert_eq!(response.status, 503);
+    assert_eq!(
+        response.envelope.reason_code,
+        Some(ReasonCode::ManagedStoreUnavailable.into())
+    );
+}
+
+#[tokio::test]
 async fn snapshot_registration_cannot_be_reused_for_another_identity_route_or_request() {
     let server = MockServer::start().await;
     let (runtime, token) = snapshot_runtime(&server, "service").await;

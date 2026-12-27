@@ -259,7 +259,10 @@ async fn me_service_limits(
         .runtime
         .admit_agent_invoke_execution_context(identity, &execution_context)
         .is_err()
+        || !snapshot.runtime.policy_available()
     {
+        // Account and diagnostic access remains available. Do not project
+        // any service names from an unconfirmed policy.
         return Ok(Vec::new());
     }
     let visible = snapshot
@@ -1142,6 +1145,7 @@ async fn discovery_context_with_capacity(
         && let Err(error) = snapshot
             .runtime
             .admit_agent_invoke_execution_context(&identity, execution_context)
+            .and_then(|()| snapshot.runtime.require_policy())
     {
         let broker_request_id = new_broker_request_id();
         observability::record_broker_request_id(&broker_request_id);

@@ -872,11 +872,17 @@ test("a reload that narrows the registration ends its tokens, and a request for 
   const admin = await administrator.newPage();
   const problems = guardPage(admin);
   await admin.goto(`${baseUrl}/ui/admin/system`);
+  const storage = admin.getByRole("region", { name: "PostgreSQL cache and connections" });
+  await expect(storage).toContainText("Request cache");
+  await expect(storage).toContainText(/\d+ of \d+ allocated/);
+  await expect(storage).toContainText("Policy and imports");
+  await expect(storage).not.toContainText("New requests requiring this policy are refused");
   await admin.getByRole("button", { name: "Reload config", exact: true }).click();
   await admin.getByRole("alertdialog", { name: "Reload broker configuration?", exact: true }).getByRole("button", { name: "Reload config", exact: true }).click();
   // The reload reports the write-capable token it ended.
   await expect(admin.getByText("Config reloaded · generation 2. Ended application tokens: example-runner 1 (registration narrowed)", { exact: true })).toBeVisible();
   await expect(admin.getByRole("region", { name: "Last reload", exact: true })).toContainText("Applied");
+  await expect(storage).toContainText("Ordinary data pool");
   // Neither answer returns the browser to the address the operator removed.
   await consent(approving).getByRole("button", { name: "Approve", exact: true }).click();
   await expect(consent(approving).getByRole("heading", { name: "This request is no longer valid", exact: true })).toBeVisible();

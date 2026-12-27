@@ -644,6 +644,19 @@ password_file = "/PRIVATE_AUDIT_PASSWORD"
             .unwrap()
             .request_snapshot_poll_interval = std::time::Duration::from_secs(60);
         assert_eq!(baseline, local(&config));
+        let db = config.postgresql.as_mut().unwrap();
+        db.request_snapshot_refresh_interval = std::time::Duration::from_secs(3600);
+        db.request_snapshot_max_age = std::time::Duration::from_secs(5400);
+        db.policy_max_age = Some(std::time::Duration::from_secs(2700));
+        assert_eq!(baseline, local(&config));
+        assert!(
+            crate::validate_broker_config(&config)
+                .unwrap_err()
+                .errors()
+                .iter()
+                .any(|msg| msg.contains("policy_max_age requires managed policy"))
+        );
+        config.postgresql.as_mut().unwrap().policy_max_age = None;
         config.postgresql.as_mut().unwrap().max_data_connections = 24;
         assert_eq!(baseline, local(&config));
         assert!(

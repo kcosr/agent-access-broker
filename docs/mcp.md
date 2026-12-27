@@ -525,6 +525,11 @@ recovery. If the tool request has already entered the MCP stream, a failed
 final identity check returns a tool error with `broker` / `request.admit`
 and `identity_unavailable`, before dispatch.
 
+With a [managed policy confirmation limit](availability.md#policy-confirmation),
+HTTP MCP can also return 503 while awaiting confirmation for `tools/list`,
+`tools/call` and initialization of a service-specific session. An active
+session does not exempt tool calls from the check.
+
 Username failures before MCP handling use the canonical Broker JSON admission
 envelope and outer 400/401/403/503 status. They use no-store and add a Bearer
 challenge only for 401. Final tool-admission failures carry the same reserved

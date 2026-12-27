@@ -1164,6 +1164,7 @@ impl ReloadableState {
                 .configured_invocation_limits()
                 .aggregate_limits(),
             |_| {
+                next.runtime.publish_policy_versions();
                 self.active.store(next.clone());
             },
         );
@@ -1219,7 +1220,7 @@ impl ReloadableState {
         self.current().runtime.node_id().to_string()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn managed_policy_mutation<T, F, Fut>(
         &self,
         operation: F,
@@ -1349,6 +1350,7 @@ impl ReloadableState {
             };
             if snapshot.runtime.shares_import_catalog(&runtime) {
                 // Policy-only edits publish through their shared ArcSwap.
+                runtime.publish_policy_versions();
                 pending.0 = None;
                 return Ok(result);
             }

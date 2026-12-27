@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::{
     AuditQueryLimits, ConfigError,
     postgresql::{
-        config::{PostgresqlConfig, PostgresqlTls, default_request_snapshot_poll_interval},
+        config::{self, PostgresqlConfig, PostgresqlTls},
         driver::Driver,
     },
 };
@@ -69,7 +69,10 @@ impl AuditPostgresqlConfig {
             client_key_file: self.client_key_file.clone(),
             password_file: self.password_file.clone(),
             max_data_connections,
-            request_snapshot_poll_interval: default_request_snapshot_poll_interval(),
+            request_snapshot_poll_interval: config::default_request_snapshot_poll_interval(),
+            request_snapshot_refresh_interval: config::default_request_snapshot_refresh_interval(),
+            request_snapshot_max_age: config::default_request_snapshot_max_age(),
+            policy_max_age: None,
             #[cfg(any(test, feature = "test-support"))]
             fixture: None,
         }

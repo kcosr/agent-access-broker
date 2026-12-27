@@ -2304,6 +2304,47 @@ fn resource_mutation_schema(
     schema
 }
 
+fn managed_storage_status_schema() -> Value {
+    json!({
+        "description":"Local diagnostics sampled on the serving Broker. Static deployments have no managed storage.",
+        "oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+            "required":["sampledAt","requestSnapshot","dataPool","policyConfirmation"],
+            "properties":{
+                "sampledAt":{"type":"string","format":"date-time"},
+                "requestSnapshot":{"type":"object","additionalProperties":false,
+                    "required":["state","fullReadAgeMs","dirtyKeys","reloadFailed",
+                                "pollIntervalMs","refreshIntervalMs","maxAgeMs"],
+                    "properties":{
+                        "state":{"enum":["absent","present","expired"]},
+                        "fullReadAgeMs":{"type":["integer","null"],"minimum":0},
+                        "dirtyKeys":{"type":["integer","null"],"minimum":0},
+                        "reloadFailed":{"type":"integer","minimum":0},
+                        "pollIntervalMs":{"type":"integer","minimum":1000},
+                        "refreshIntervalMs":{"type":"integer","minimum":1000},
+                        "maxAgeMs":{"type":"integer","minimum":1000}
+                    }},
+                "dataPool":{"type":"object","additionalProperties":false,
+                    "description":"Approximate ordinary data pool gauges, excluding dedicated connections.",
+                    "required":["size","maxSize","available","waiting"],
+                    "properties":{
+                        "size":{"type":"integer","minimum":0},
+                        "maxSize":{"type":"integer","minimum":1},
+                        "available":{"type":"integer","minimum":0},
+                        "waiting":{"type":"integer","minimum":0}
+                    }},
+                "policyConfirmation":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+                    "required":["state","ageMs","maxAgeMs","available"],
+                    "properties":{
+                        "state":{"enum":["pending","confirmed","delayed","expired"]},
+                        "available":{"type":"boolean"},
+                        "ageMs":{"type":["integer","null"],"minimum":0},
+                        "maxAgeMs":{"type":["integer","null"],"minimum":1000}
+                    }}]}
+            }
+        }]
+    })
+}
+
 fn admin_management_route_specs() -> Vec<HttpRouteSpec> {
     let mut routes = vec![
         get_management_route(
@@ -2369,7 +2410,7 @@ fn admin_management_route_specs() -> Vec<HttpRouteSpec> {
         "GET",
         "/v1/admin/config/status",
         json!({
-            "type":"object","required":["ownership"],
+            "type":"object","required":["ownership","managedStorage"],
             "properties":{"ownership":{
                 "description":"Lease snapshot on the serving Broker. Static deployments have no managed lease.",
                 "oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
@@ -2387,7 +2428,11 @@ fn admin_management_route_specs() -> Vec<HttpRouteSpec> {
                         "reconciliation":{"enum":["complete","pending"]}
                     }
                 }]
-            }}
+            },
+            "nodeId":{"type":"string"},
+            "policyGeneration":{"type":"integer","minimum":0},
+            "managedStorage":managed_storage_status_schema()
+            }
         }),
     );
     set_request_body_schema(
@@ -4783,13 +4828,25 @@ mod managed_identity_contract_tests {
         example["location"]["path"] = json!("/private");
         assert!(!store.is_valid(&example));
         let config = validator("admin.config.status");
-        assert!(config.is_valid(&json!({"ownership":null})));
+        assert!(config.is_valid(&json!({"ownership":null,"managedStorage":null})));
         let mut snapshot = json!({"ownership":{
             "role":"serving","generation":1,"approvedConfigurationRevision":2,
             "appliedConfigurationRevision":2,"keySetRevision":1,"admissionRevision":3,
             "lastRenewalAgeMs":0,"reconciliation":"complete"
+        },"managedStorage":{
+            "sampledAt":"2026-12-27T14:36:08Z",
+            "requestSnapshot":{"state":"absent","fullReadAgeMs":null,"dirtyKeys":null,
+                "reloadFailed":0,"pollIntervalMs":5000,"refreshIntervalMs":240000,"maxAgeMs":300000},
+            "dataPool":{"size":2,"maxSize":8,"available":1,"waiting":0},
+            "policyConfirmation":null
         }});
         assert!(config.is_valid(&snapshot));
+        snapshot["managedStorage"]["policyConfirmation"] =
+            json!({"state":"confirmed","ageMs":900,"maxAgeMs":null,"available":true});
+        assert!(config.is_valid(&snapshot));
+        let mut exposed = snapshot.clone();
+        exposed["managedStorage"]["dataPool"]["host"] = json!("private.example");
+        assert!(!config.is_valid(&exposed));
         snapshot["ownership"]["generation"] = json!(0);
         assert!(!config.is_valid(&snapshot));
     }
