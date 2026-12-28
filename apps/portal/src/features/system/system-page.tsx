@@ -1,11 +1,12 @@
 import { AdminButton } from "../../components/admin-access";
-// Admin › System (gear): runtime facts, the last reload attempt, and reload.
+import type { ManagedStorageStatus } from "../../types";
 import { formatBytes, formatDurationMs } from "../../lib/helpers";
 import {
   Badge,
   Button,
   EmptyState,
   ErrorState,
+  formatDateTime,
   KeyValue,
   Main,
   SettingsPage,
@@ -21,10 +22,61 @@ import { PortalPage } from "../../app/top-bar";
 import { useConfigStatus } from "../../data/queries";
 import { useRuntimeActions } from "../../mutations/runtime";
 
+// These ages are measured at sample time. Keep seconds visible near an expiry boundary.
+function sampleAge(ms: number) {
+  if (ms < 1000) return formatDurationMs(ms);
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}m` + (seconds % 60 ? ` ${seconds % 60}s` : "");
+}
+
+function requestCache(cache: ManagedStorageStatus["requestSnapshot"]) {
+  if (cache.state === "absent") return "No snapshot · Using live lookups";
+  const age = `Full read ${sampleAge(cache.fullReadAgeMs)} before sample`;
+  if (cache.state === "expired") return <><Badge tone="warning">Expired</Badge> {age} · Using live lookups</>;
+  const { dirtyKeys } = cache;
+  if (!dirtyKeys) return `Present · ${age}`;
+  return `Present · ${age} · ${dirtyKeys} ${dirtyKeys === 1 ? "key uses" : "keys use"} live lookups`;
+}
+
+function StorageStatus({ storage }: { storage: ManagedStorageStatus }) {
+  const { sampledAt, requestSnapshot, dataPool, policyConfirmation: policy } = storage;
+  const warning = policy?.state === "delayed" ? "Check delayed" : policy?.state === "expired" ? "Expired" : null;
+  return (
+    <SettingsSection
+      title="PostgreSQL cache and connections"
+      description={<>Sampled on this broker · <time dateTime={sampledAt}>{formatDateTime(sampledAt, { seconds: true })}</time></>}
+    >
+      <KeyValue
+        labelWidth={170}
+        className="max-sm:grid-cols-1 max-sm:gap-y-1 max-sm:[&>dd]:mb-1"
+        items={[
+          { label: "Request cache", value: requestCache(requestSnapshot) },
+          {
+            label: "Ordinary data pool",
+            value: `${dataPool.size} of ${dataPool.maxSize} allocated · ${dataPool.available} available · ${dataPool.waiting} waiting (approx.)`
+          },
+          policy && {
+            label: "Policy and imports",
+            value: (
+              <>
+                {warning && <><Badge tone={policy.available ? "warning" : "danger"}>{warning}</Badge>{" "}</>}
+                {policy.ageMs === null ? "Awaiting confirmation" : `Last confirmed ${sampleAge(policy.ageMs)} before sample`}
+                {policy.maxAgeMs !== null && ` · Limit ${sampleAge(policy.maxAgeMs)}`}
+                {!policy.available && <>{" "}<strong>New requests requiring this policy are refused.</strong></>}
+              </>
+            )
+          }
+        ]}
+      />
+    </SettingsSection>
+  );
+}
+
 export function SystemPage() {
   const config = useConfigStatus();
   const runtime = useRuntimeActions();
-  const status = config.data;
+  const status = config.isPlaceholderData ? undefined : config.data;
   const ownership = status?.ownership;
   const attempt = status?.lastReloadAttempt;
   const audit = status?.audit;
@@ -51,7 +103,7 @@ export function SystemPage() {
         }
       >
         <SettingsPage>
-          {config.isPending ? (
+          {config.isPending || config.isPlaceholderData ? (
             <SkeletonBlock lines={8} />
           ) : config.isError ? (
             <ErrorState error={config.error} onRetry={() => void config.refetch()} retrying={config.isFetching} />
@@ -61,7 +113,9 @@ export function SystemPage() {
                 <KeyValue
                   labelWidth={160}
                   items={[
+                    { label: "Node ID", value: <span className="wb-mono">{status.nodeId}</span> },
                     { label: "Generation", value: <b>{status.generation}</b> },
+                    { label: "Policy generation", value: status.policyGeneration },
                     { label: "Loaded", value: <Time value={status.loadedAt} format="datetime" /> },
                     { label: "Config hash", value: <span className="wb-num">{status.configHash}</span> },
                     { label: "Identity authority", value: <span className="wb-mono">{status.identityAuthority}</span> },
@@ -92,6 +146,7 @@ export function SystemPage() {
                   />
                 </SettingsSection>
               ) : null}
+              {status.managedStorage ? <StorageStatus storage={status.managedStorage} /> : null}
               {audit && delivery ? (
                 <SettingsSection
                   title="Audit delivery"

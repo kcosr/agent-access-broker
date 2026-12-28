@@ -135,6 +135,7 @@ async fn spec_document_response(
             .snapshot
             .runtime
             .admit_agent_invoke_execution_context(&context.identity, execution_context)
+            .and_then(|()| context.snapshot.runtime.require_policy())
         {
             let broker_request_id = new_broker_request_id();
             observability::record_broker_request_id(&broker_request_id);

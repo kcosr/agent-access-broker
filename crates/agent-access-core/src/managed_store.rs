@@ -96,6 +96,7 @@ pub use resources::*;
 #[cfg(test)]
 pub(crate) mod commit_fault;
 mod credential_rewrap;
+mod policy_confirmation;
 mod query;
 mod request_snapshot;
 pub(super) mod rewrap;

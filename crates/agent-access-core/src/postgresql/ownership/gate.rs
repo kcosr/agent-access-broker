@@ -129,6 +129,11 @@ impl Term {
         self.gate().local.clone()
     }
 
+    /// Read the admission for a diagnostic without driving lease transitions.
+    pub(crate) fn observed_admission(&self) -> u64 {
+        self.state.lock().expect("ownership gate").admission
+    }
+
     pub fn admission_generation(&self) -> u64 {
         self.gate().admission
     }

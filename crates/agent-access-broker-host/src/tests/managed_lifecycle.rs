@@ -358,22 +358,26 @@ async fn request_snapshot_poll_interval_reload_compares_effective_durations() {
     edit_reload_config(&site.config_path, |raw| {
         raw.replace(
             "[postgresql]",
-            "[postgresql]\nrequest_snapshot_poll_interval = \"5s\"",
+            "[postgresql]\nrequest_snapshot_poll_interval = \"5s\"\nrequest_snapshot_refresh_interval = \"4m\"\nrequest_snapshot_max_age = \"300s\"",
         )
     });
     let equivalent = broker.running().reload().await.unwrap();
     assert!(equivalent.is_success(), "{equivalent:?}");
-    edit_reload_config(&site.config_path, |raw| {
-        raw.replace(
-            "request_snapshot_poll_interval = \"5s\"",
-            "request_snapshot_poll_interval = \"1m\"",
-        )
-    });
-    let denied = broker.running().reload().await.unwrap();
-    assert!(!denied.is_success(), "{denied:?}");
-    assert_eq!(denied.reason_code(), Some("config_admission_failed"));
-    let reason = denied.message().unwrap();
-    assert!(reason.contains("request_snapshot_poll_interval") && reason.contains("restart"));
+    for (key, default, changed) in [
+        ("request_snapshot_poll_interval", "5s", "20m"),
+        ("request_snapshot_refresh_interval", "4m", "2m"),
+        ("request_snapshot_max_age", "300s", "10m"),
+    ] {
+        let from = format!(r#"{key} = "{default}""#);
+        let to = format!(r#"{key} = "{changed}""#);
+        edit_reload_config(&site.config_path, |raw| raw.replace(&from, &to));
+        let denied = broker.running().reload().await.unwrap();
+        assert!(!denied.is_success(), "{denied:?}");
+        assert_eq!(denied.reason_code(), Some("config_admission_failed"));
+        let reason = denied.message().unwrap();
+        assert!(reason.contains("PostgreSQL") && reason.contains("restart"));
+        edit_reload_config(&site.config_path, |raw| raw.replace(&to, &from));
+    }
     assert_eq!(site.approval().await, original);
     assert_eq!(
         broker
@@ -434,6 +438,11 @@ async fn only_an_approved_reconciled_target_is_published_and_ready() {
     assert_eq!(before["ownership"]["generation"], 1);
     assert_eq!(before["ownership"]["approvedConfigurationRevision"], 1);
     assert_eq!(before["ownership"]["appliedConfigurationRevision"], 1);
+    let storage = &before["managedStorage"];
+    chrono::DateTime::parse_from_rfc3339(storage["sampledAt"].as_str().unwrap()).unwrap();
+    assert_eq!(storage["dataPool"]["maxSize"], 8);
+    assert_eq!(storage["requestSnapshot"]["pollIntervalMs"], 5000);
+    assert_eq!(storage.get("policyConfirmation"), Some(&Value::Null));
     let state = broker.state();
     let first = state.current();
     let term = first.runtime.managed_store().unwrap().term().clone();
@@ -1004,6 +1013,13 @@ allowed_endpoints = ["https://synthetic.invalid/mcp"]
         ))
         .unwrap();
         config.extend(imports);
+        let postgres = config
+            .get_mut("postgresql")
+            .unwrap()
+            .as_table_mut()
+            .unwrap();
+        postgres.insert("request_snapshot_poll_interval".into(), "1s".into());
+        postgres.insert("policy_max_age".into(), "30s".into());
         toml::to_string(&config).unwrap()
     });
     let broker = site.start().await;
@@ -1012,6 +1028,17 @@ allowed_endpoints = ["https://synthetic.invalid/mcp"]
     let state = broker.state();
     let first = state.current();
     let completed = first.verified_material_at().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !first.runtime.policy_available() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("initial policy confirmation");
+    let confirmed = first.runtime.policy_confirmation_status();
+    assert_eq!(confirmed["available"], true);
+    assert_eq!(confirmed["maxAgeMs"], 30000);
+    assert!(confirmed["ageMs"].is_number());
     let store = first.runtime.managed_store().unwrap();
     let permit = store.term().admit().unwrap();
     // The import writer rechecks the actor inside its own transaction.
@@ -1043,6 +1070,11 @@ allowed_endpoints = ["https://synthetic.invalid/mcp"]
                 let mut definition = super::imports_foundation::definition();
                 definition.adapter_kind = "mcp_http".into();
                 let draft = super::imports_foundation::publish_draft(&runtime, definition).await?;
+                // Force a read in the commit-to-publication gap. The
+                // mutation guard protects the in-progress catalog swap.
+                let store = runtime.managed_store().unwrap();
+                store.activate_request_snapshot().await;
+                assert!(runtime.policy_available());
                 Ok((draft, ()))
             }),
         )
@@ -1057,6 +1089,11 @@ allowed_endpoints = ["https://synthetic.invalid/mcp"]
             .is_some()
     );
     assert_eq!(next.verified_material_at(), Some(completed));
+    assert!(!first.runtime.policy_available());
+    assert!(next.runtime.policy_available());
+    store.activate_request_snapshot().await;
+    assert!(next.runtime.policy_available());
+    assert!(store.term().serving());
     assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
     drop((first, next, permit, state, app));
     assert!(broker.stop().await.is_clean());

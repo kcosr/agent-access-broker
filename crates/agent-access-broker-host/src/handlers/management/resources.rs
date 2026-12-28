@@ -1004,6 +1004,9 @@ pub(crate) async fn admin_policy_effective_access(
         )
         .await;
     }
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     // A previously selected group may now be empty and absent from filtered
     // pickers. The preview only returns scopes for the authorized service.
     match context.snapshot.runtime.preview_policy_resources(
@@ -1067,6 +1070,9 @@ pub(super) async fn token_effective_access_response(
             .await;
         }
     };
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     // A saved token can outlive its current grant access. Preview its current
     // intersection rather than reject selections that disappeared from pickers.
     match context

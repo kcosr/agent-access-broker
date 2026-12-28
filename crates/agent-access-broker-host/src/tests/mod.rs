@@ -2865,6 +2865,7 @@ async fn admin_reload_swaps_snapshot_for_new_requests_and_audits_generation() {
     assert_eq!(reload_result["previousGeneration"], 1);
     assert_eq!(reload_result["generation"], 2);
     assert_eq!(reload_result["policyGeneration"], 2);
+    assert!(reload_result.get("managedStorage").is_none());
     assert_eq!(reload_result["identityAuthority"], "toml");
     assert_eq!(reload_result["policyAuthority"], "toml");
     assert_ne!(
@@ -4414,6 +4415,10 @@ async fn admin_status_requires_request_id_and_bearer_token() {
     assert_eq!(status_body["decision"], "allow");
     assert_eq!(status_body["result"]["generation"], 1);
     assert_eq!(status_body["result"]["policyGeneration"], 1);
+    assert_eq!(
+        status_body["result"].get("managedStorage"),
+        Some(&Value::Null)
+    );
     assert_eq!(status_body["result"]["identityAuthority"], "toml");
     assert_eq!(status_body["result"]["policyAuthority"], "toml");
     assert!(status_body["result"].get("configHash").is_some());

@@ -291,16 +291,21 @@ For the full sequence, see
 ## Check configuration status
 
 1. Open **Admin > System** using the gear.
-2. Inspect **Runtime**, including **Generation**, **Loaded**, **Config hash**,
-   **Identity authority**, and **Policy authority**.
-3. For a managed deployment, **PostgreSQL ownership** reports the serving
-   host's lease and approved revisions. When auditing is enabled, inspect
-   **Audit delivery** separately on this host. Check **Destination** and
-   use **Refresh** to check the backlog, writer health and loss counts.
+2. Check **Node ID** in **Runtime** to see which Broker answered.
+   A grant edit can advance **Policy generation** without changing the
+   configuration **Generation**.
+3. On managed deployments, **PostgreSQL ownership** shows the lease and approved revisions.
+   **PostgreSQL cache and connections** shows the last full read, ordinary
+   data pool use and, for managed policy, [policy confirmation](../availability.md#policy-confirmation).
+   **Refresh** samples these values again. An expired request cache uses
+   live lookups. An expired policy check can prevent new requests.
+4. When auditing is enabled, inspect **Audit delivery** separately on this
+   host. Check **Destination** and use **Refresh** to check the backlog,
+   writer health and loss counts.
    With PostgreSQL history, these counters still cover only this writer.
    A healthy writer can have earlier losses. Escalate privileged drops or uncertain writes to the
    operator using the [recovery guide](../operator-guide.md#writer-health-and-recovery).
-4. After an operator prepares a validated configuration change, use
+5. After an operator prepares a validated configuration change, use
    **Reload config** and inspect **Last reload** for **Applied** or **Rejected**.
    When the new configuration narrows or removes a registered
    [application](../applications.md#registering-an-application), the reload

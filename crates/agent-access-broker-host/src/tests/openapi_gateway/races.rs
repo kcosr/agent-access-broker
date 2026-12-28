@@ -133,6 +133,81 @@ async fn openapi_gateway_token_outage_blocks_admission_and_final_dispatch_withou
     fixture.stop().await;
 }
 
+// Wake the queued request through the same live update fence as management.
+async fn release_rate_waiter(fixture: &Fixture) {
+    let update = fixture
+        .broker
+        .state()
+        .shared_invocations
+        .begin_update("alice", SERVICE);
+    fixture
+        .broker
+        .runtime()
+        .managed_store()
+        .unwrap()
+        .upsert_principal_service_limit(agent_access_core::PrincipalServiceLimitWriteRequest {
+            principal_id: "alice".into(),
+            service: SERVICE.into(),
+            limit: agent_access_core::InvocationLimit::new(3, 10).unwrap(),
+            actor: "admin".into(),
+        })
+        .await
+        .unwrap();
+    update.finish(true);
+}
+
+#[tokio::test]
+async fn openapi_gateway_policy_expiry_blocks_waiter_but_preserves_authorized_stream() {
+    let upstream = Upstream::start().await;
+    let fixture = Fixture::ready_with(
+        &upstream,
+        UpstreamAuth::Anonymous,
+        &["stream_blob", "read_item"],
+        |config| {
+            config
+                .imports
+                .gateway_bindings
+                .get_mut(SERVICE)
+                .unwrap()
+                .streaming_idle_timeout_ms = Some(30_000);
+            config.limits.request_body_timeout_ms = 30_000;
+            config.limits.invocations.default = Some(agent_access_core::InvocationLimitConfig {
+                requests: 1,
+                window: "10s".into(),
+                max_wait: Some("20s".into()),
+            });
+        },
+    )
+    .await;
+    let mut stream = fixture
+        .gateway(Method::GET, "/stream", "admitted")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.chunk().await.unwrap().unwrap().as_ref(),
+        b"first-chunk"
+    );
+    let read = fixture.gateway(Method::GET, "/items/alpha", "waiter");
+    let waiting = tokio::spawn(async move { read.send().await.unwrap() });
+    fixture.wait_for_queue("alice", 1).await;
+    fixture.broker.runtime().block_policy_for_test();
+    release_rate_waiter(&fixture).await;
+    upstream.release_stream();
+    assert_eq!(stream.bytes().await.unwrap().as_ref(), b"last-chunk");
+    let response = waiting.await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers()[REASON_CODE_HEADER],
+        "managed_store_unavailable"
+    );
+    assert_eq!(upstream.api_requests().len(), 1);
+    let audit = fixture.terminal("waiter").await;
+    assert_eq!(audit["providerAudit"]["admission"]["waited"], true);
+    assert_eq!(audit["decision"], "error");
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn openapi_gateway_token_outage_after_rate_wait_keeps_admission_audit() {
     let upstream = Upstream::start().await;
@@ -162,22 +237,7 @@ async fn openapi_gateway_token_outage_after_rate_wait_keeps_admission_audit() {
     let store = runtime.managed_store().unwrap();
     let conn = store.pg_client().await;
     fail_token_lookup(&conn).await;
-    // Wake the queued request through the same live update fence as management.
-    let update = fixture
-        .broker
-        .state()
-        .shared_invocations
-        .begin_update("alice", SERVICE);
-    store
-        .upsert_principal_service_limit(agent_access_core::PrincipalServiceLimitWriteRequest {
-            principal_id: "alice".into(),
-            service: SERVICE.into(),
-            limit: agent_access_core::InvocationLimit::new(3, 10).unwrap(),
-            actor: "admin".into(),
-        })
-        .await
-        .unwrap();
-    update.finish(true);
+    release_rate_waiter(&fixture).await;
     let audit = assert_identity_unavailable(&fixture, "waiter", waiting.await.unwrap()).await;
     assert_eq!(audit["principal"], "anonymous");
     assert_eq!(audit["providerAudit"]["admission"]["waited"], true);

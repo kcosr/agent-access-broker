@@ -160,6 +160,7 @@ erDiagram
 | `resource_groups` | Flat named collections of included/excluded resources. | `resource_group_id`, `name`, `version`, actor metadata |
 | `resource_group_members` | Membership with explicit include/exclude effect. | `resource_group_id`, `resource_id`, `effect` |
 | `policy_revisions` | Singleton durable generation for resources, groups, and grants. | `id = 1`, `generation`, `updated_at`, `updated_by` |
+| `imported_catalog_revision` | Durable revision of the imported service catalog. | `singleton = 1`, `revision` |
 | `policy_grants` | DB-authored service policy grants used when `policy.authority = "managed"`. | `grant_id`, `grant_order`, `service`, `actions_json`, `resources_json`, `credential_mode`, `priority`, `status`, `version`, actor metadata |
 | `policy_grant_subjects` | Ordered exact subjects attached to one authored managed service policy grant. | `grant_id`, `subject`, `subject_order` |
 | `policy_grant_contexts` | Ordered finite execution contexts attached to every managed service policy grant. | `grant_id`, `execution_context`, `context_order` |
@@ -252,8 +253,7 @@ increments the global counter, replaces the UUID, and increments every domain
 counter whose projection reads from the modified table. Broker compares both
 global values because independent changes can produce equal counters, and uses
 the per-domain counters on verified fast-header owner reloads to reuse
-unchanged immutable domains without extending the five-minute full-read
-lifetime.
+unchanged immutable domains without extending the configured snapshot lifetime.
 
 The [request-snapshot statement triggers](../crates/agent-access-core/src/postgresql/schema/request_snapshot.sql)
 advance this row in the same transaction as a covered change. PostgreSQL
@@ -290,8 +290,12 @@ commit. An uncertain commit blocks replacing those answers until the
 writer's outcome is resolved. Other instances can stage request data
 but cannot use it for requests without first winning ownership and
 validating the deployment and revision. Background checks use
-`postgresql.request_snapshot_poll_interval`. A matching poll or a
-promotion cannot extend a view beyond five minutes from the full read.
+`postgresql.request_snapshot_poll_interval`. The same query reads
+`policy_revisions.generation` and `imported_catalog_revision.revision`
+for [policy confirmation](availability.md#policy-confirmation). The catalog
+revision is separate from the snapshot's `imports_revision` counter.
+Matching polls and promotion preserve the original
+[`request_snapshot_max_age` deadline](configuration.md#request-snapshot-checks).
 An earlier token expiry or loss of serving authority takes precedence.
 Missing, invalidated or expired entries require a fresh guarded lookup.
 Keep direct SQL edits out of live deployments. A trigger alone cannot

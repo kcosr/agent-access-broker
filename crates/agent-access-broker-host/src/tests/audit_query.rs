@@ -1263,6 +1263,22 @@ async fn config_status_reports_the_node_and_audit_store_without_its_path() {
         let (status, body) = fixture.get(&fixture.admin, "/v1/admin/config/status").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["nodeId"], fixture.state.node_id());
+        let routes = agent_access_core::http_route_specs(fixture.broker.runtime().resource_types());
+        let schema = routes
+            .iter()
+            .find(|route| route.operation == "admin.config.status")
+            .unwrap()
+            .result_schema
+            .as_ref()
+            .unwrap();
+        assert!(
+            jsonschema::validator_for(schema)
+                .unwrap()
+                .is_valid(&body["result"])
+        );
+        let policy = &body["result"]["managedStorage"]["policyConfirmation"];
+        assert!(policy.is_object());
+        assert_eq!(policy["maxAgeMs"], Value::Null);
         let mut audit = body["result"]["audit"].clone();
         if backend != Backend::Disabled {
             let delivery = audit.as_object_mut().unwrap().remove("delivery").unwrap();

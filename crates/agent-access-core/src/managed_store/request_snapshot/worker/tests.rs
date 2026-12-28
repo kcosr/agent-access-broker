@@ -74,11 +74,160 @@ async fn matching_counter_with_a_new_tag_rejects_staged_rows_and_reloads_the_ser
     assert_ne!(published(&store).unwrap().revision, current.revision);
 }
 
+#[test]
+fn jitter_and_failure_backoff_respect_short_and_long_intervals() {
+    for (interval, age, bound) in [
+        (240, 300, 30),
+        (3600, 5400, 450),
+        (299, 300, 0),
+        (30, 33, 1),
+    ] {
+        assert_eq!(
+            refresh_jitter(Span::from_secs(interval), Span::from_secs(age)),
+            bound
+        );
+    }
+    for failures in [0, 2, u32::MAX] {
+        assert_eq!(
+            failure_delay(Span::from_secs(1200), failures),
+            Span::from_secs(30)
+        );
+    }
+}
+
+#[test]
+fn routine_standby_spacing_yields_to_data_and_schema_deadlines() {
+    let s = Span::from_secs;
+    assert_eq!(standby_delay(s(5), s(2), s(240), s(240), true), s(28));
+    assert_eq!(standby_delay(s(20), s(2), s(10), s(240), true), s(8));
+    assert_eq!(standby_delay(s(5), s(2), s(240), s(8), true), s(8));
+    assert_eq!(
+        standby_delay(s(20), s(10), s(10), s(240), false),
+        Span::ZERO
+    );
+    assert_eq!(
+        standby_delay(s(20), s(11), s(10), s(240), true),
+        REBUILD_MIN_SPACING
+    );
+    assert_eq!(failure_delay(s(1), 0), s(1));
+    assert_eq!(failure_delay(s(1), 5), RETRY_MAX);
+}
+
+#[tokio::test]
+async fn adoption_after_pool_change_can_use_full_schema_evidence_past_its_recheck_time() {
+    tokio::time::pause();
+    let due = Elapsed::now();
+    tokio::time::advance(Span::from_secs(271)).await;
+    tokio::time::resume();
+    let store = store().await;
+    drop(stage(&store).await);
+    let candidate = {
+        let mut staged = store.scope.standby.candidate.lock().unwrap();
+        let records = Arc::get_mut(staged.as_mut().unwrap()).unwrap();
+        records.loaded_at = due;
+        records.age = due;
+        staged.as_ref().unwrap().clone()
+    };
+    store.driver().invalidate_pools_for_test();
+    store.activate_request_snapshot().await;
+    assert!(Arc::ptr_eq(&published(&store).unwrap(), &candidate));
+    assert_ne!(candidate.pool_epoch, store.driver().pool_epoch());
+    // The next pass must perform a fresh schema check on the new pool.
+    assert_eq!(
+        store.check_snapshot_inner().await.unwrap(),
+        RefreshOutcome::Published
+    );
+    let updated = published(&store).unwrap();
+    assert!(updated.catalog_verified);
+    assert_eq!(updated.pool_epoch, store.driver().pool_epoch());
+}
+
+#[tokio::test]
+async fn long_lived_views_keep_their_data_deadline_through_adoption_and_schema_checks() {
+    // Keep the real lease clock independent of the simulated ages.
+    tokio::time::pause();
+    let expired = Elapsed::now();
+    tokio::time::advance(Span::from_secs(5400 - 1200)).await;
+    let twenty_minutes_ago = Elapsed::now();
+    tokio::time::advance(Span::from_secs(1200)).await;
+    tokio::time::resume();
+    let fixture = ManagedFixture::new().await;
+    let mut config = fixture.config();
+    config.request_snapshot_poll_interval = Span::from_secs(1200);
+    config.request_snapshot_refresh_interval = Span::from_secs(3600);
+    config.request_snapshot_max_age = Span::from_secs(5400);
+    config.policy_max_age = Some(Span::from_secs(2700));
+    let store =
+        Arc::new(StorageScope::new(Driver::new(&config))).bind(fixture.store().term().clone());
+    let candidate = stage(&store).await;
+    assert!((3600..=4050).contains(&candidate.refresh_at.as_secs()));
+    assert_eq!(candidate.max_age, config.request_snapshot_max_age);
+    assert_eq!(store.driver().policy_max_age(), config.policy_max_age);
+    let refresh_at = candidate.refresh_at;
+    drop(candidate);
+    let stale = {
+        let mut candidate = store.scope.standby.candidate.lock().unwrap();
+        let records = Arc::get_mut(candidate.as_mut().unwrap()).unwrap();
+        records.loaded_at = twenty_minutes_ago;
+        records.age = twenty_minutes_ago;
+        candidate.as_ref().unwrap().clone()
+    };
+    assert!(store.adopt(stale).await.is_err());
+    assert!(store.scope.stage_once(store.term().local()).await.unwrap());
+    let candidate = store
+        .scope
+        .standby
+        .candidate
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert_eq!(candidate.age, twenty_minutes_ago);
+    assert_eq!(candidate.reloaded_domains, loader::DomainMask::NONE);
+    assert_eq!(candidate.refresh_at, refresh_at);
+    store.activate_request_snapshot().await;
+    assert!(Arc::ptr_eq(&published(&store).unwrap(), &candidate));
+    drop(candidate);
+
+    {
+        let mut state = store.binding.requests.state.write().unwrap();
+        state.last_catalog_verified.as_mut().unwrap().verified_at = twenty_minutes_ago;
+    }
+    assert_eq!(
+        store.check_snapshot_inner().await.unwrap(),
+        RefreshOutcome::Published
+    );
+    let view = published(&store).unwrap();
+    assert_eq!(view.reloaded_domains, loader::DomainMask::NONE);
+    assert_eq!(view.age, twenty_minutes_ago);
+    assert_eq!(view.refresh_at, refresh_at);
+    assert_eq!(view.max_age, config.request_snapshot_max_age);
+    assert!(view.catalog_verified);
+    drop(view);
+    assert_eq!(
+        store.check_snapshot_inner().await.unwrap(),
+        RefreshOutcome::Clean
+    );
+    {
+        let mut state = store.binding.requests.state.write().unwrap();
+        let records = Arc::get_mut(&mut state.view.as_mut().unwrap().records).unwrap();
+        records.age = expired;
+    }
+    assert!(published(&store).is_none());
+    assert_eq!(
+        store.check_snapshot_inner().await.unwrap(),
+        RefreshOutcome::Published
+    );
+    let fresh = published(&store).unwrap();
+    assert!(!fresh.incremental);
+    assert!(fresh.age.elapsed() < fresh.refresh_at);
+}
+
 #[tokio::test]
 async fn expiry_is_measured_from_loading_even_if_the_same_revision_is_polled() {
     tokio::time::pause();
     let old = Elapsed::now();
-    tokio::time::advance(LIFETIME).await;
+    tokio::time::advance(Span::from_secs(300)).await;
     tokio::time::resume();
     let store = store().await;
     let mut stale = Records::load(store.driver(), store.term().local(), true, None, |_| false)
@@ -633,7 +782,7 @@ async fn fast_header_admission_rejects_tampered_ledger_and_falls_back_to_full_ca
  {
     tokio::time::pause();
     let old = Elapsed::now();
-    tokio::time::advance(LIFETIME).await;
+    tokio::time::advance(Span::from_secs(300)).await;
     tokio::time::resume();
     let store = store().await;
     store.refresh_request_snapshot().await.unwrap();
@@ -662,13 +811,31 @@ async fn fast_header_admission_rejects_tampered_ledger_and_falls_back_to_full_ca
     }
     assert!(matches!(
         store.publication_token(&permit, &local),
-        TokenAcquisition::Ready(_, true, None)
+        TokenAcquisition::Ready(_, true, Some(_))
     ));
     assert_eq!(
         store.check_snapshot_inner().await.unwrap(),
         RefreshOutcome::Published
     );
-    assert!(published(&store).unwrap().catalog_verified);
+    let reverified = published(&store).unwrap();
+    assert!(reverified.catalog_verified);
+    assert!(reverified.incremental);
+    assert_eq!(reverified.reloaded_domains, loader::DomainMask::NONE);
+    assert_eq!(reverified.age, fast_view.age);
+    assert_eq!(reverified.refresh_at, fast_view.refresh_at);
+    assert!(Arc::ptr_eq(&reverified.identities, &fast_view.identities));
+    assert_eq!(
+        store
+            .binding
+            .requests
+            .state
+            .read()
+            .unwrap()
+            .last_catalog_verified
+            .unwrap()
+            .verified_at,
+        reverified.loaded_at
+    );
 
     // Pool invalidation expires cached catalog verification and forces a fresh
     // full-catalog reload even on a clean, recently verified view.
@@ -1237,7 +1404,7 @@ async fn lower_database_revision_evicts_and_recovers_on_both_failed_and_successf
 async fn fast_reload_discards_if_pool_invalidates_or_catalog_expires_mid_load() {
     tokio::time::pause();
     let old = Elapsed::now();
-    tokio::time::advance(LIFETIME).await;
+    tokio::time::advance(Span::from_secs(300)).await;
     tokio::time::resume();
     let store = store().await;
     store.refresh_request_snapshot().await.unwrap();

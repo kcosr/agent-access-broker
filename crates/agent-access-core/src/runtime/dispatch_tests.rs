@@ -417,6 +417,102 @@ async fn snapshot_service_redirect_and_retry_recheck_the_exact_caller_before_sen
 }
 
 #[tokio::test]
+async fn policy_confirmation_cannot_cross_generations_during_live_registration() {
+    let mut config = managed_policy_fake_config().await;
+    config
+        .managed_store
+        .as_mut()
+        .unwrap()
+        .require_registered_principal_for_invocation = true;
+    let fixture = configured_store(&config);
+    ensure_agent_principal(&fixture).await;
+    for enforce in [false, true] {
+        // The ordinary fixture driver keeps its original defaults. Bind a
+        // driver with this case's effective settings to the same owner.
+        let settings = config.postgresql.as_mut().unwrap();
+        settings.policy_max_age = enforce.then(|| Duration::from_secs(30));
+        let driver = crate::postgresql::driver::Driver::new(settings);
+        let store = Arc::new(crate::StorageScope::new(driver)).bind(fixture.term().clone());
+        let inputs = RuntimeInputs::from_process(&config, false, None, false, None).unwrap();
+        let runtime = BrokerRuntime::new_with_audit_registry(
+            config.clone(),
+            Arc::new(AuditRuntimeRegistry::new()),
+            Some(store),
+            &inputs,
+        )
+        .await
+        .unwrap();
+        let grant = runtime
+            .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
+                grant_id: None,
+                subjects: vec!["user:agent-one".into()],
+                execution_contexts: vec![DEFAULT_EXECUTION_CONTEXT.into()],
+                service: "fake".into(),
+                actions: vec!["echo".into()],
+                resources: resource_selection(&["fake-project-TEST"]),
+                credential_mode: "service".into(),
+                priority: None,
+                status: None,
+                description: None,
+                created_by: "admin".into(),
+            })
+            .await
+            .unwrap()
+            .grant;
+        let store = runtime.managed_store().unwrap();
+        runtime.publish_policy_versions();
+        assert_eq!(runtime.policy_available(), !enforce);
+        store.activate_request_snapshot().await;
+        assert!(runtime.policy_available());
+        assert_eq!(runtime.policy_confirmation_status()["state"], "confirmed");
+
+        // Production edits swap policy and versions under one lock. Give
+        // the synthetic writer its own binding to exercise each boundary
+        // independently, including a stale waiter during an ArcSwap.
+        let mut writer = runtime.clone();
+        writer.managed_store = Some(fixture.clone());
+        writer.policy_snapshot = Arc::new(ArcSwap::from(runtime.policy_snapshot()));
+        writer
+            .disable_managed_policy_grant(ManagedPolicyGrantStatusRequest {
+                grant_id: grant.grant_id,
+                expected_version: grant.version,
+                updated_by: "admin".into(),
+            })
+            .await
+            .unwrap();
+        let invoke = || {
+            Box::pin(runtime.invoke(
+                context(agent_one_identity(), "fake", "echo"),
+                InvokeRequest::new(json!({"project":"TEST","message":"hello"})),
+            ))
+        };
+        // No request proof is installed. Both wait on live registration
+        // after capturing the generation that still allowed echo.
+        let (mut gap, mut after) = (invoke(), invoke());
+        assert!(futures_util::poll!(&mut gap).is_pending());
+        assert!(futures_util::poll!(&mut after).is_pending());
+        runtime.policy_snapshot.store(writer.policy_snapshot());
+        assert_eq!(runtime.policy_available(), !enforce);
+        let in_gap = gap.await;
+        runtime.publish_policy_versions();
+        store.activate_request_snapshot().await;
+        assert!(runtime.policy_available());
+        for response in [in_gap, after.await] {
+            if enforce {
+                assert_eq!(response.status, 503);
+                assert_eq!(
+                    response.envelope.reason_code,
+                    Some(ReasonCode::ManagedStoreUnavailable.into())
+                );
+            } else {
+                assert_eq!(response.status, 200);
+            }
+        }
+        assert_eq!(invoke().await.status, 403);
+    }
+}
+
+#[tokio::test]
 async fn snapshot_registration_cannot_be_reused_for_another_identity_route_or_request() {
     let server = MockServer::start().await;
     let (runtime, token) = snapshot_runtime(&server, "service").await;

@@ -705,8 +705,31 @@ export type OwnershipStatus = {
   reconciliation: "complete" | "pending";
 };
 
+export type ManagedStorageStatus = {
+  sampledAt: string;
+  requestSnapshot: {
+    pollIntervalMs: number;
+    refreshIntervalMs: number;
+    maxAgeMs: number;
+    reloadFailed: number;
+  } & (
+    | { state: "absent"; fullReadAgeMs: null; dirtyKeys: null }
+    | { state: "present" | "expired"; fullReadAgeMs: number; dirtyKeys: number }
+  );
+  dataPool: { size: number; maxSize: number; available: number; waiting: number };
+  policyConfirmation: {
+    state: "pending" | "confirmed" | "delayed" | "expired";
+    available: boolean;
+    ageMs: number | null;
+    maxAgeMs: number | null;
+  } | null;
+};
+
 export type ConfigStatusResult = {
+  nodeId: string;
+  policyGeneration: number;
   ownership: OwnershipStatus | null;
+  managedStorage: ManagedStorageStatus | null;
   audit: {
     type: "sqlite" | "jsonl" | "postgresql";
     delivery: {
@@ -743,7 +766,7 @@ export type ApplicationTokensOutcome =
   | { status: "reconciled"; applications: { applicationId: string; reason: string; revokedTokens: number }[] }
   | { status: "failed" };
 
-export type ConfigReloadResult = Omit<ConfigStatusResult, "ownership" | "microsoftDirectory" | "microsoftEnrollment"> & {
+export type ConfigReloadResult = Omit<ConfigStatusResult, "ownership" | "managedStorage" | "microsoftDirectory" | "microsoftEnrollment"> & {
   previousGeneration: number;
   previousConfigHash: string;
   applicationTokens?: ApplicationTokensOutcome;

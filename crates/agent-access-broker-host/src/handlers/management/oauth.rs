@@ -159,6 +159,9 @@ async fn setup_unavailable_reason(
     let admin_discovery = store
         .can_manage_imported_oauth(&identity.principal, service)
         .await?;
+    if !admin_discovery && !runtime.policy_available() {
+        return Err(OAuthError::Storage);
+    }
     Ok(
         (!admin_discovery && !runtime.has_any_per_user_policy_for_service(identity, service))
             .then_some("no_personal_access"),

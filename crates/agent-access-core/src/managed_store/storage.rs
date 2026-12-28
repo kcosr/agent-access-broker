@@ -14,6 +14,7 @@ pub struct StorageScope {
 pub(super) struct Binding {
     pub(super) term: Arc<Term>,
     pub(super) pending: query::PendingMutation,
+    pub(super) policy: policy_confirmation::Confirmation,
     pub(super) requests: Arc<request_snapshot::Cache>,
     pub(super) touches: Arc<request_snapshot::touches::Touches>,
     pub(super) proofs: Arc<Mutex<CredentialMaterialProofs>>,
@@ -25,6 +26,7 @@ pub(super) struct Binding {
 
 impl StorageScope {
     pub fn new(driver: Driver) -> Self {
+        request_snapshot::warn_timing_margins(&driver);
         Self {
             driver,
             password_work: Arc::new(LocalPasswordWork {
@@ -56,6 +58,7 @@ impl StorageScope {
                     touches: Arc::new(request_snapshot::touches::Touches::new(&term)),
                     term,
                     pending: query::PendingMutation::default(),
+                    policy: Default::default(),
                     requests: Arc::default(),
                     proofs: Arc::default(),
                     integrity: AtomicU64::new(1),

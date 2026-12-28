@@ -2,7 +2,8 @@
 //! Dispatch and limit checks use read-only exchanges. Writers sample only after
 //! their transaction has acquired the appropriate guard.
 //! Never pipeline a mutation or a guarded read with its lock acquisition.
-use super::{Class, Driver, DriverError, Fault, Outcome, Transaction, sql};
+use super::{Class, Driver, DriverError, Fault, Outcome, Transaction, pool::Lease, sql};
+use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 use tokio_postgres::{Client, Row, types::Type};
 use uuid::Uuid;
@@ -22,6 +23,18 @@ const AUTHORITY: &str = "SELECT d.deployment_id, d.configuration_revision, d.key
 pub(crate) const SERVICE_LIMIT_SQL: &str =
     "SELECT principal_id,service,requests,window_seconds,created_at,created_by,updated_at,updated_by
        FROM main.principal_service_limits WHERE principal_id=$1 AND service=$2";
+
+// The same primary observation is used on promotion, during routine polls
+// and when a long preload would delay a policy check.
+pub(crate) const REVISION_SQL: &str =
+    "SELECT r.revision, r.tag, p.generation AS policy_generation, i.revision AS catalog_revision
+       FROM main.request_snapshot_revision AS r
+       JOIN main.policy_revisions AS p ON p.id = 1
+       JOIN main.imported_catalog_revision AS i ON i.singleton = 1
+      WHERE r.singleton AND r.revision >= 0
+        AND r.tag <> '00000000-0000-0000-0000-000000000000'
+        AND NOT pg_catalog.pg_is_in_recovery()";
+const POLICY_CHECK_BUDGET: Duration = Duration::from_secs(5);
 
 /// Only these two known locking reads may accompany the authority read.
 /// No arbitrary SQL, updates, or transaction control can enter this pipeline.
@@ -229,17 +242,28 @@ impl Driver {
         result
     }
 
-    /// Single-exchange read-only poll of the request-snapshot revision on the
-    /// primary. Pipelining `BEGIN`, `SELECT`, and `ROLLBACK` saves two round
-    /// trips while remaining PgBouncer transaction-pool safe.
     pub(crate) async fn poll_request_snapshot_revision(&self) -> Result<Row, DriverError> {
-        const REVISION_SQL: &str = "SELECT revision, tag FROM main.request_snapshot_revision
-             WHERE singleton AND NOT pg_catalog.pg_is_in_recovery()";
         let deadline = Instant::now() + Class::Preload.budget();
         let lease = self.pools.checkout(Class::Preload, deadline).await?;
+        Self::revision_exchange(lease, deadline, Class::Preload).await
+    }
+
+    pub(crate) async fn try_policy_check(&self, budget: Duration) -> Result<Row, DriverError> {
+        let deadline = Instant::now() + budget.min(POLICY_CHECK_BUDGET);
+        let lease = self.pools.try_checkout_data(deadline).await?;
+        Self::revision_exchange(lease, deadline, Class::Snapshot).await
+    }
+
+    /// Pipelining BEGIN, SELECT, and ROLLBACK keeps the observation to one
+    /// exchange on either pool and pins a single backend through rollback.
+    async fn revision_exchange(
+        lease: Lease,
+        deadline: Instant,
+        class: Class,
+    ) -> Result<Row, DriverError> {
         let exchange = Box::pin(async {
             let client = lease.client();
-            let begin = sql::begin(Class::Preload);
+            let begin = sql::begin(class);
             let (_, row, _) = tokio::try_join!(
                 biased;
                 client.batch_execute(&begin),
@@ -255,7 +279,10 @@ impl Driver {
                 return Ok(row);
             }
             Ok(Err(error)) => error,
-            _ => DriverError::deadline(false),
+            // The local observation budget can be much shorter than the
+            // server's lock timeout. Discard this socket on cancellation,
+            // without invalidating unrelated pools or prior evidence.
+            _ => return Err(DriverError::deadline(false)),
         };
         if error.invalidates_pool() {
             lease.invalidate();

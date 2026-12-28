@@ -11,6 +11,9 @@ const RETRY_MAX: Span = Span::from_secs(30);
 const REBUILD_MIN_SPACING: Span = Span::from_millis(500);
 const URGENT_DIRTY_KEYS: usize = 16;
 const STANDBY_MIN_RELOAD_INTERVAL: Span = Span::from_secs(30);
+// A fully checked candidate remains eligible during the normal 240–270s
+// recheck window. The fresh promotion revision and tag must still match.
+const CATALOG_MAX_AGE: Span = Span::from_secs(300);
 const MAX_CONFLICT_RETRIES: u32 = 4;
 
 #[derive(Default)]
@@ -24,8 +27,32 @@ fn initial_delay(interval: Span) -> Span {
     Span::from_millis(rand::random::<u64>() % interval.as_millis().max(1) as u64)
 }
 
+fn standby_delay(
+    cadence: Span,
+    age: Span,
+    refresh_at: Span,
+    until_catalog: Span,
+    rebuilt: bool,
+) -> Span {
+    // Space routine polls, but never push a scheduled data or schema refresh
+    // out to the standby minimum. Failures use their own backoff.
+    let delay = cadence
+        .max(STANDBY_MIN_RELOAD_INTERVAL.saturating_sub(age))
+        .min(refresh_at.saturating_sub(age))
+        .min(until_catalog);
+    // A slow load can finish past its next refresh time. Avoid continuous
+    // full loads when that happens. A poll alone can yield to a due load.
+    if rebuilt && delay.is_zero() {
+        REBUILD_MIN_SPACING
+    } else {
+        delay
+    }
+}
+
 fn failure_delay(interval: Span, failures: u32) -> Span {
-    interval.max(Span::from_secs(1 << failures.min(5)).min(RETRY_MAX))
+    interval
+        .max(Span::from_secs(1 << failures.min(5)))
+        .min(RETRY_MAX)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,13 +233,15 @@ fn check_publish_plan(
     if *local != records.deployment {
         return Err(metrics::DiscardReason::DeploymentChanged);
     }
-    if records.age.elapsed() >= LIFETIME {
+    if records.age.elapsed() >= records.max_age {
         return Err(metrics::DiscardReason::Expired);
     }
-    if !records.catalog_verified
-        && (records.pool_epoch != pool_epoch
-            || !state.catalog_fresh(permit.generation(), pool_epoch))
-    {
+    let schema_current = if records.catalog_verified {
+        records.loaded_at.elapsed() < CATALOG_MAX_AGE
+    } else {
+        records.pool_epoch == pool_epoch && state.catalog_fresh(permit.generation(), pool_epoch)
+    };
+    if !schema_current {
         return Err(metrics::DiscardReason::CatalogStale);
     }
     if state.hard_epoch != token.hard_epoch {
@@ -337,7 +366,7 @@ impl StorageScope {
     }
 
     /// Run alongside the process listener. A slow or failed standby read
-    /// cannot block an election, even for a one-minute poll interval.
+    /// cannot block an election, even for long poll intervals.
     pub async fn preload_request_snapshots(&self) {
         let mut target = self.standby.target.subscribe();
         let interval = self.driver.request_snapshot_poll_interval();
@@ -372,10 +401,16 @@ impl StorageScope {
                         interval
                     };
                     if let Some(view) = self.standby.candidate.lock().unwrap().as_ref() {
-                        let elapsed = view.age.elapsed();
-                        let until_full = view.refresh_at.saturating_sub(elapsed);
-                        let until_min = STANDBY_MIN_RELOAD_INTERVAL.saturating_sub(elapsed);
-                        delay = delay.max(until_min).min(until_full);
+                        let until_catalog = view
+                            .catalog_refresh_at
+                            .saturating_sub(view.loaded_at.elapsed());
+                        delay = standby_delay(
+                            delay,
+                            view.age.elapsed(),
+                            view.refresh_at,
+                            until_catalog,
+                            rebuilt,
+                        );
                     }
                 }
                 Err(_) => {
@@ -398,10 +433,19 @@ impl StorageScope {
     }
 
     async fn stage_once(&self, local: Arc<LocalDeployment>) -> Result<bool> {
-        let staged = self.standby.candidate.lock().unwrap().clone();
-        if let Some(staged) = staged
-            && staged.deployment == local
-            && staged.age.elapsed() < staged.refresh_at
+        let staged = self
+            .standby
+            .candidate
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|view| {
+                view.deployment == local
+                    && view.pool_epoch == self.driver.pool_epoch()
+                    && view.age.elapsed() < view.refresh_at
+            });
+        if let Some(staged) = &staged
+            && staged.loaded_at.elapsed() < staged.catalog_refresh_at
         {
             if staged.age.elapsed() < STANDBY_MIN_RELOAD_INTERVAL {
                 return Ok(false);
@@ -416,9 +460,23 @@ impl StorageScope {
             }
         }
         let attempt = StandbyAttempt::start(&self.standby.metrics);
-        let records = match Records::load(&self.driver, local.clone(), true, None, |_| false).await
+        // Standbys have no journal of local writes. Only a schema recheck
+        // with the identical request revision and tag may reuse staged data.
+        let expected = staged.as_ref().map(|view| view.revision);
+        let records = match Records::load(&self.driver, local.clone(), true, staged, |header| {
+            Some(header.revision) == expected
+        })
+        .await
         {
             Ok(records) => {
+                if records.age.elapsed() >= records.max_age
+                    || records.loaded_at.elapsed() >= CATALOG_MAX_AGE
+                {
+                    attempt.failed();
+                    return Err(ManagedStoreError::Unavailable(
+                        "standby snapshot expired during loading".into(),
+                    ));
+                }
                 attempt.succeeded();
                 records
             }
@@ -445,6 +503,8 @@ fn report_standby(records: &Records, stats: metrics::StandbyMetricsSnapshot) {
         event = "broker_request_snapshot_loaded",
         role = "standby",
         revision = records.revision.number,
+        incremental = records.incremental,
+        reloaded_domains = %records.reloaded_domains,
         rows = records.budget.rows,
         bytes = records.budget.bytes,
         duration_ms = records.load_duration.as_millis() as u64,
@@ -525,14 +585,22 @@ impl ManagedStore {
                 "snapshot publication deferred".into(),
             ));
         };
-        if records.deployment != local || records.age.elapsed() >= LIFETIME {
+        if records.deployment != local
+            || records.age.elapsed() >= records.max_age
+            || !records.catalog_verified
+            || records.loaded_at.elapsed() >= CATALOG_MAX_AGE
+        {
             self.binding.requests.metrics.reload_adopt_discarded();
             return Err(ManagedStoreError::StaleOwner);
         }
+        let epoch = self.driver().pool_epoch();
+        let started = Elapsed::now();
         let tx = self.begin(Class::Snapshot).await?;
         let revision = Revision::read(tx.raw()).await;
         tx.rollback().await?;
-        if revision? != records.revision {
+        let (observed, versions) = revision?;
+        self.observe_policy(versions, started, permit.generation(), epoch);
+        if observed != records.revision {
             self.binding.requests.metrics.reload_adopt_discarded();
             return Err(ManagedStoreError::StaleOwner);
         }
@@ -566,19 +634,18 @@ impl ManagedStore {
         if state.pending.is_some() || state.preparing_material != 0 {
             return TokenAcquisition::Deferred;
         }
-        let full_catalog = !matches!(
-            (&state.view, state.last_catalog_verified),
-            (Some(view), Some(verified))
-                if view.admission == permit.generation()
-                    && view.records.deployment == *local
-                    && view.records.age.elapsed() < view.records.refresh_at
-                    && verified.is_fresh(permit.generation(), pool_epoch)
-        );
-        let base = if !full_catalog {
-            state.view.as_ref().map(|view| view.records.clone())
-        } else {
-            None
-        };
+        let current = state.view.as_ref().filter(|view| {
+            view.admission == permit.generation()
+                && view.records.deployment == *local
+                && view.records.pool_epoch == pool_epoch
+        });
+        // Schema verification and a complete data replacement have separate
+        // clocks. A periodic schema check may reuse unchanged domains.
+        let full_catalog =
+            current.is_none() || !state.catalog_fresh(permit.generation(), pool_epoch);
+        let base = current
+            .filter(|view| view.age.elapsed() < view.refresh_at)
+            .map(|view| view.records.clone());
         TokenAcquisition::Ready(
             PublicationToken {
                 epoch: state.epoch,
@@ -627,8 +694,16 @@ impl ManagedStore {
         if !full_catalog {
             metrics.reload_fast_header();
         }
-        let records = match Records::load(self.driver(), local, full_catalog, base, |revision| {
-            let obs = self.binding.requests.observe_header(revision, token);
+        let records = match Records::load(self.driver(), local, full_catalog, base, |header| {
+            let obs = self.binding.requests.observe_header(header.revision, token);
+            // The validated primary header stands on its own even when the
+            // following request data exceeds a projection limit.
+            self.observe_policy(
+                header.policy_versions,
+                header.started,
+                permit.generation(),
+                header.pool_epoch,
+            );
             if let Some(updated) = obs.updated_token {
                 token = updated;
             }
@@ -850,8 +925,8 @@ impl ManagedStore {
             state.last_catalog_verified = Some(CatalogVerification {
                 admission: permit.generation(),
                 pool_epoch: records.pool_epoch,
-                verified_at: records.age,
-                refresh_after: records.refresh_at,
+                verified_at: records.loaded_at,
+                refresh_after: records.catalog_refresh_at,
             });
         }
 
@@ -997,6 +1072,12 @@ impl ManagedStore {
                             interval
                         };
                         delay = delay.min(until_full);
+                        if outcome == RefreshOutcome::Published && delay.is_zero() {
+                            // A successful full load may already have consumed
+                            // its refresh interval. Avoid back-to-back loads.
+                            delay = min_spacing;
+                            conflict_wait = true;
+                        }
                         if dirty_keys > 0 {
                             delay = delay.min(min_spacing);
                         }
@@ -1151,7 +1232,15 @@ impl ManagedStore {
         }
         if !needs_rebuild {
             if let Some(expected) = expected {
-                let observed = loader::poll(self.driver()).await?;
+                let started = Elapsed::now();
+                let row = self.driver().poll_request_snapshot_revision().await?;
+                let observed = Revision::decode(&row)?;
+                self.observe_policy(
+                    schema::PolicyVersions::decode(&row)?,
+                    started,
+                    current_admission,
+                    pool_epoch,
+                );
                 if observed != expected {
                     cache.observe_poll(expected, observed);
                 }

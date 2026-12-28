@@ -1,5 +1,5 @@
 //! Bounded, all-or-nothing projection from one primary snapshot, with optional
-//! domain-scoped incremental reuse across verified fast-header owner reloads.
+//! domain-scoped incremental reuse across verified owner reloads.
 use super::*;
 use crate::postgresql::schema::DomainRevisions;
 use std::fmt;
@@ -207,6 +207,13 @@ impl Wave1Target {
     }
 }
 
+pub(super) struct Header {
+    pub(super) revision: Revision,
+    pub(super) policy_versions: schema::PolicyVersions,
+    pub(super) started: Elapsed,
+    pub(super) pool_epoch: u64,
+}
+
 pub(in crate::managed_store) struct Records {
     pub(super) deployment: Arc<LocalDeployment>,
     pub(super) revision: Revision,
@@ -216,9 +223,14 @@ pub(in crate::managed_store) struct Records {
     pub(super) reloaded_domains: DomainMask,
     pub(super) pool_epoch: u64,
     pub(super) origin: DateTime<Utc>,
+    /// Age and deadlines of the original complete read, including reused data.
     pub(super) age: Elapsed,
-    pub(super) load_duration: Span,
     pub(super) refresh_at: Span,
+    pub(super) max_age: Span,
+    /// Start of this read. Verifying the schema cannot extend the data lifetime.
+    pub(super) loaded_at: Elapsed,
+    pub(super) catalog_refresh_at: Span,
+    pub(super) load_duration: Span,
     pub(super) identities: Arc<identity::Identities>,
     pub(super) attested: Arc<attested::AttestedIdentities>,
     pub(super) oauth: Arc<oauth::Slots>,
@@ -246,7 +258,7 @@ impl Records {
         deployment: Arc<LocalDeployment>,
         full_catalog: bool,
         base: Option<Arc<Self>>,
-        on_header: impl FnOnce(Revision) -> bool,
+        on_header: impl FnOnce(Header) -> bool,
     ) -> StoreResult<Arc<Self>> {
         let started = Elapsed::now();
         let origin = Utc::now();
@@ -254,6 +266,7 @@ impl Records {
         let tx = driver.begin(Class::Preload).await?;
         let result = Self::read(
             &tx,
+            driver,
             deployment,
             full_catalog,
             base,
@@ -275,26 +288,33 @@ impl Records {
     #[allow(clippy::too_many_arguments)]
     async fn read(
         tx: &Transaction,
+        driver: &Driver,
         deployment: Arc<LocalDeployment>,
         full_catalog: bool,
         base: Option<Arc<Self>>,
         pool_epoch: u64,
         origin: DateTime<Utc>,
         started: Elapsed,
-        on_header: impl FnOnce(Revision) -> bool,
+        on_header: impl FnOnce(Header) -> bool,
     ) -> StoreResult<Self> {
-        let (approved, number, tag, domains) = schema::admit_snapshot_header(tx, full_catalog)
-            .await
-            .map_err(storage::map_schema)?;
+        let (approved, number, tag, domains, policy_versions) =
+            schema::admit_snapshot_header(tx, full_catalog)
+                .await
+                .map_err(storage::map_schema)?;
         if approved.pending || !approved.admits(&deployment) {
             return Err(ManagedStoreError::StaleOwner);
         }
         let revision = Revision { number, tag };
-        let allow_incremental = on_header(revision);
+        let allow_incremental = on_header(Header {
+            revision,
+            policy_versions,
+            started,
+            pool_epoch,
+        });
 
         let reusable = base.filter(|prev| {
-            !full_catalog
-                && allow_incremental
+            allow_incremental
+                && prev.pool_epoch == pool_epoch
                 && prev.deployment == deployment
                 && prev.age.elapsed() < prev.refresh_at
                 && revision.number >= prev.revision.number
@@ -549,16 +569,17 @@ impl Records {
             Arc::clone(&reuse_base.as_ref().unwrap().limits)
         };
 
-        // Incremental reloads preserve the original full-read origin, age, and
-        // refresh deadline so reused domains never exceed the five-minute full
-        // lifetime or move the monotonic clock backwards.
-        let (origin, age, refresh_at) = match reuse_base.as_ref() {
-            Some(prev) => (prev.origin, prev.age, prev.refresh_at),
-            None => (
-                origin,
-                started,
-                Span::from_secs(240 + rand::random::<u64>() % 31),
-            ),
+        // Share a draw so a default full read and schema check stay aligned.
+        // A schema-only check starts a fresh verification window independently.
+        let stagger = rand::random::<u64>();
+        let (origin, age, refresh_at, max_age) = match reuse_base.as_ref() {
+            Some(prev) => (prev.origin, prev.age, prev.refresh_at, prev.max_age),
+            None => {
+                let interval = driver.request_snapshot_refresh_interval();
+                let max_age = driver.request_snapshot_max_age();
+                let jitter = stagger % (refresh_jitter(interval, max_age) + 1);
+                (origin, started, interval + Span::from_secs(jitter), max_age)
+            }
         };
         Ok(Self {
             deployment,
@@ -570,8 +591,11 @@ impl Records {
             pool_epoch,
             origin,
             age,
+            loaded_at: started,
+            catalog_refresh_at: Span::from_secs(240 + stagger % 31),
             load_duration: started.elapsed(),
             refresh_at,
+            max_age,
             identities,
             attested,
             oauth,

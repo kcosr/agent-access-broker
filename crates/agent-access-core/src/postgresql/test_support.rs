@@ -265,6 +265,10 @@ impl Database {
             client_key_file: None,
             password_file: Some(password_file),
             request_snapshot_poll_interval: super::config::default_request_snapshot_poll_interval(),
+            request_snapshot_refresh_interval:
+                super::config::default_request_snapshot_refresh_interval(),
+            request_snapshot_max_age: super::config::default_request_snapshot_max_age(),
+            policy_max_age: None,
             max_data_connections: super::config::default_max_data_connections(),
             fixture: None,
         };

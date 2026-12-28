@@ -12,6 +12,7 @@ mod imports;
 mod loader;
 mod metrics;
 mod oauth;
+mod status;
 pub(super) mod touches;
 mod worker;
 
@@ -21,9 +22,41 @@ pub(super) use loader::Records;
 pub(crate) use metrics::SnapshotMetricsSnapshot;
 pub(super) use worker::Standby;
 
-// These are ceilings on input, independent of the number of accounts.
-// Keep the original read time even across promotion or matching polls.
-const LIFETIME: Span = Span::from_secs(300);
+// Keep the randomized full read strictly before the hard deadline.
+fn refresh_jitter(interval: Span, age: Span) -> u64 {
+    (interval / 8)
+        .min(age.saturating_sub(interval) / 2)
+        .as_secs()
+}
+
+pub(super) fn warn_timing_margins(driver: &Driver) {
+    let poll = driver.request_snapshot_poll_interval();
+    let refresh = driver.request_snapshot_refresh_interval();
+    let age = driver.request_snapshot_max_age();
+    let headroom = age
+        .saturating_sub(refresh)
+        .saturating_sub(Span::from_secs(refresh_jitter(refresh, age)));
+    if refresh < poll {
+        tracing::warn!(
+            event = "broker_request_snapshot_frequent_refresh",
+            "full reads are scheduled more frequently than revision polls"
+        );
+    }
+    if headroom < Span::from_secs(30) {
+        tracing::warn!(
+            event = "broker_request_snapshot_tight_refresh",
+            "slow full reads may cause temporary live lookups"
+        );
+    }
+    if let Some(limit) = driver.policy_max_age()
+        && limit.saturating_sub(poll.saturating_mul(2)) < poll.min(Span::from_secs(30))
+    {
+        tracing::warn!(
+            event = "broker_policy_tight_confirmation",
+            "little time to retry failed policy checks before refusing new decisions"
+        );
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Revision {
@@ -37,15 +70,11 @@ impl Revision {
             tag: row.try_get(1).map_err(|_| DriverError::failed())?,
         })
     }
-    async fn read(tx: &Transaction) -> Result<Self, DriverError> {
-        Self::decode(
-            &tx.query_typed_one(
-                "SELECT revision,tag FROM main.request_snapshot_revision
-             WHERE singleton AND NOT pg_catalog.pg_is_in_recovery()",
-                &[],
-            )
-            .await?,
-        )
+    async fn read(tx: &Transaction) -> Result<(Self, schema::PolicyVersions), DriverError> {
+        let row = tx
+            .query_typed_one(crate::postgresql::driver::REVISION_SQL, &[])
+            .await?;
+        Ok((Self::decode(&row)?, schema::PolicyVersions::decode(&row)?))
     }
 }
 
@@ -455,7 +484,7 @@ impl ManagedStore {
             cache.metrics.fallback_no_view();
             return None;
         };
-        if view.admission != permit.generation() || view.age.elapsed() >= LIFETIME {
+        if view.admission != permit.generation() || view.age.elapsed() >= view.max_age {
             cache.metrics.fallback_no_view();
             return None;
         }

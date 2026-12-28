@@ -89,6 +89,9 @@ pub(crate) async fn user_token_options(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     let options = context
         .snapshot
         .runtime
@@ -171,6 +174,9 @@ pub(crate) async fn user_token_issue(
         )
         .await;
     };
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     let options = context
         .snapshot
         .runtime
@@ -585,6 +591,9 @@ pub(crate) async fn user_credentials_list(
         }
     };
     let (rows, readable_connections) = stored;
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     let result = connections::credential_list(
         runtime,
         &context.identity,
@@ -614,6 +623,9 @@ pub(crate) async fn user_credential_targets(
         Err(response) => return *response,
     };
     let runtime = &context.snapshot.runtime;
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     let candidates = connections::connection_ids(runtime)
         .into_iter()
         .filter_map(|connection| {

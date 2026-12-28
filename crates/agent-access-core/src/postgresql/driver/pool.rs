@@ -4,7 +4,7 @@ use super::{
 };
 use deadpool::{
     Runtime,
-    managed::{Manager, Metrics, Object, Pool, PoolError, RecycleError, RecycleResult},
+    managed::{Manager, Metrics, Object, Pool, PoolError, RecycleError, RecycleResult, Timeouts},
 };
 use std::{
     sync::{
@@ -72,6 +72,13 @@ pub(super) struct Pools {
     integrity: Pool<Factory>,
     preload: Pool<Factory>,
     offer: Pool<Factory>,
+}
+
+impl super::Driver {
+    /// Approximate local gauges. Excludes the dedicated pools, including preload.
+    pub(crate) fn data_pool_status(&self) -> deadpool::Status {
+        self.pools.data.status()
+    }
 }
 
 fn build(factory: Factory, size: usize, wait: Duration) -> Pool<Factory> {
@@ -146,16 +153,37 @@ impl Pools {
         }
     }
 
-    pub(super) async fn checkout(
+    pub(super) fn checkout(
         self: &Arc<Self>,
         class: Class,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<Lease, DriverError>> {
+        let pool = self.lane(class);
+        self.checkout_with(pool, pool.timeouts(), deadline)
+    }
+
+    /// A delayed policy check may use spare data capacity but must never
+    /// queue for a permit. Deadpool uses try_acquire for a zero wait.
+    pub(super) fn try_checkout_data(
+        self: &Arc<Self>,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<Lease, DriverError>> {
+        let mut timeouts = self.data.timeouts();
+        timeouts.wait = Some(Duration::ZERO);
+        self.checkout_with(&self.data, timeouts, deadline)
+    }
+
+    async fn checkout_with(
+        self: &Arc<Self>,
+        pool: &Pool<Factory>,
+        timeouts: Timeouts,
         deadline: Instant,
     ) -> Result<Lease, DriverError> {
         if deadline <= Instant::now() {
             return Err(DriverError::unavailable());
         }
         let epoch = self.epoch();
-        let result = timeout_at(deadline, self.lane(class).get()).await;
+        let result = timeout_at(deadline, pool.timeout_get(&timeouts)).await;
         let socket = match result {
             Ok(Ok(socket)) => socket,
             Ok(Err(PoolError::Backend(error))) => {
@@ -181,8 +209,8 @@ impl Pools {
         self.data.manager().epoch.load(Ordering::Acquire)
     }
 
-    pub(super) fn request_snapshot_poll_interval(&self) -> Duration {
-        self.preload.manager().config.request_snapshot_poll_interval
+    pub(super) fn config(&self) -> &PostgresqlConfig {
+        &self.preload.manager().config
     }
 
     pub(super) fn invalidate(&self, epoch: u64) {

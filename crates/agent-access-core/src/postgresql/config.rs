@@ -76,9 +76,22 @@ pub struct PostgresqlConfig {
     /// and standby instances. Compare the effective duration on reload.
     #[serde(
         default = "default_request_snapshot_poll_interval",
-        deserialize_with = "deserialize_poll_interval"
+        deserialize_with = "deserialize_interval"
     )]
     pub request_snapshot_poll_interval: Duration,
+    #[serde(
+        default = "default_request_snapshot_refresh_interval",
+        deserialize_with = "deserialize_interval"
+    )]
+    pub request_snapshot_refresh_interval: Duration,
+    #[serde(
+        default = "default_request_snapshot_max_age",
+        deserialize_with = "deserialize_interval"
+    )]
+    pub request_snapshot_max_age: Duration,
+    /// Omit for observation only on the sole serving owner.
+    #[serde(default, deserialize_with = "deserialize_policy_age")]
+    pub policy_max_age: Option<Duration>,
     /// Maximum number of concurrent PostgreSQL connections in this instance's
     /// ordinary data pool. Dedicated control, preload, export, integrity, and
     /// route-offer lanes remain isolated at one connection each.
@@ -105,6 +118,14 @@ pub(super) const fn default_request_snapshot_poll_interval() -> Duration {
     Duration::from_secs(5)
 }
 
+pub(super) const fn default_request_snapshot_refresh_interval() -> Duration {
+    Duration::from_secs(240)
+}
+
+pub(super) const fn default_request_snapshot_max_age() -> Duration {
+    Duration::from_secs(300)
+}
+
 pub(super) const fn default_max_data_connections() -> u16 {
     8
 }
@@ -114,21 +135,30 @@ pub(super) const MAX_DATA_CONNECTIONS: u16 = 64;
 
 const MAX_DATA_CONNECTIONS_ERROR: &str = "postgresql.max_data_connections must be between 1 and 64";
 
-const POLL_INTERVAL_ERROR: &str =
-    "postgresql.request_snapshot_poll_interval must be a whole-second duration from 1s to 1m";
-
-fn valid_poll_interval(interval: Duration) -> bool {
-    interval.subsec_nanos() == 0 && (1..=60).contains(&interval.as_secs())
+// Both the scheduler and status JSON use milliseconds. Keep that conversion
+// exact with a stable limit independent of the host's current clock.
+fn valid_interval(interval: Duration) -> bool {
+    !interval.is_zero() && interval.subsec_nanos() == 0 && interval.as_millis() < (1 << 53)
 }
 
-fn deserialize_poll_interval<'de, D: serde::Deserializer<'de>>(
+fn deserialize_interval<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Duration, D::Error> {
     let value = String::deserialize(deserializer)?;
     crate::parse_ttl_seconds(&value)
         .map(Duration::from_secs)
-        .filter(|interval| valid_poll_interval(*interval))
-        .ok_or_else(|| serde::de::Error::custom(POLL_INTERVAL_ERROR))
+        .filter(|interval| valid_interval(*interval))
+        .ok_or_else(|| {
+            serde::de::Error::custom(
+                "expected a positive, representable whole-second duration using s, m, h or d",
+            )
+        })
+}
+
+fn deserialize_policy_age<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    deserialize_interval(deserializer).map(Some)
 }
 
 fn valid_host(host: &str) -> bool {
@@ -157,8 +187,37 @@ impl PostgresqlConfig {
         if self.port == 0 {
             errors.push("postgresql.port must be between 1 and 65535".into());
         }
-        if !valid_poll_interval(self.request_snapshot_poll_interval) {
-            errors.push(POLL_INTERVAL_ERROR.into());
+        for (field, value) in [
+            (
+                "request_snapshot_poll_interval",
+                Some(self.request_snapshot_poll_interval),
+            ),
+            (
+                "request_snapshot_refresh_interval",
+                Some(self.request_snapshot_refresh_interval),
+            ),
+            (
+                "request_snapshot_max_age",
+                Some(self.request_snapshot_max_age),
+            ),
+            ("policy_max_age", self.policy_max_age),
+        ] {
+            if value.is_some_and(|interval| !valid_interval(interval)) {
+                errors.push(format!(
+                    "postgresql.{field} must be a positive, representable whole-second duration"
+                ));
+            }
+        }
+        if self.request_snapshot_refresh_interval >= self.request_snapshot_max_age {
+            errors.push("postgresql.request_snapshot_refresh_interval must be shorter than request_snapshot_max_age".into());
+        }
+        if let Some(age) = self.policy_max_age
+            && age / 2 < self.request_snapshot_poll_interval
+        {
+            errors.push(
+                "postgresql.policy_max_age must be at least twice request_snapshot_poll_interval"
+                    .into(),
+            );
         }
         if !(MIN_DATA_CONNECTIONS..=MAX_DATA_CONNECTIONS).contains(&self.max_data_connections) {
             errors.push(MAX_DATA_CONNECTIONS_ERROR.into());
@@ -249,6 +308,7 @@ mod tests {
         assert_eq!(config(""), setting("5s"));
         assert_eq!(setting("60s"), setting("1m"));
         assert_ne!(setting("1s"), setting("5s"));
+        setting("9007199254740s").validate(true).unwrap();
         for (value, seconds) in [("1s", 1), ("5s", 5), ("59s", 59), ("60s", 60), ("1m", 60)] {
             let cfg = setting(value);
             cfg.validate(true).unwrap();
@@ -275,9 +335,8 @@ mod tests {
             "'1 s'",
             "'1S'",
             "'1s1s'",
-            "'61s'",
-            "'2m'",
-            "'1h'",
+            "'9007199254741s'",
+            "'18446744073709551615s'",
             "'18446744073709551615d'",
         ] {
             let raw = format!("{BASE}request_snapshot_poll_interval={value}");
@@ -288,13 +347,43 @@ mod tests {
             );
         }
         let mut cfg = config("");
-        for interval in [
-            Duration::ZERO,
-            Duration::from_millis(1500),
-            Duration::from_secs(61),
-        ] {
+        for interval in [Duration::ZERO, Duration::from_millis(1500), Duration::MAX] {
             cfg.request_snapshot_poll_interval = interval;
             assert!(cfg.validate(false).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_timings_validate_pairs_after_defaults() {
+        assert_eq!(
+            config(""),
+            config("request_snapshot_refresh_interval='4m'\nrequest_snapshot_max_age='300s'")
+        );
+        assert_eq!(config("").policy_max_age, None);
+        let slow = config(
+            "request_snapshot_poll_interval='20m'\nrequest_snapshot_refresh_interval='1h'\nrequest_snapshot_max_age='90m'\npolicy_max_age='45m'",
+        );
+        slow.validate(true).unwrap();
+        assert_eq!(slow.policy_max_age, Some(Duration::from_secs(2700)));
+        config("policy_max_age='10s'").validate(true).unwrap();
+        for bad in [
+            "policy_max_age='9s'",
+            "request_snapshot_poll_interval='20m'\npolicy_max_age='39m'",
+            "request_snapshot_refresh_interval='5m'",
+            "request_snapshot_max_age='239s'",
+        ] {
+            assert!(config(bad).validate(true).is_err(), "{bad}");
+        }
+        for key in [
+            "request_snapshot_refresh_interval",
+            "request_snapshot_max_age",
+            "policy_max_age",
+        ] {
+            for value in ["0s", "1.5s", "18446744073709551615s"] {
+                assert!(
+                    toml::from_str::<PostgresqlConfig>(&format!("{BASE}{key}='{value}'")).is_err()
+                );
+            }
         }
     }
 

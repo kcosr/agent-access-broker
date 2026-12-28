@@ -968,7 +968,10 @@ commands described below. All `admin` subcommands reject `--token-value`.
 
 - `admin store status` — `GET /v1/admin/store/status`.
 - `admin config status | reload` — `GET /v1/admin/config/status` or
-  `POST /v1/admin/config/reload`. When auditing is configured, inspect
+  `POST /v1/admin/config/reload`. On managed deployments, `status` reports
+  snapshot age, policy confirmation and ordinary pool use in
+  [`result.managedStorage`](http-api.md#admin-config-reload-and-status).
+  When auditing is configured, inspect
   [`result.audit.delivery`](http-api.md#admin-config-reload-and-status) for
   writer health, pending work, retries, known losses and uncertain writes.
 - `admin principals list | inspect <principal> | create [<principal>] [--kind <KIND>] [--display-name ...] [--email ...] [--microsoft-enrollment-email ... | --microsoft-user-object-id <UUID>] [--external-subject ...] [--role ...] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] | update <principal> [--display-name ... | --clear-display-name] [--email ... | --clear-email] | enable <principal> | disable <principal> | access set <principal> [--role user|auditor|service_policy_manager|admin] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...] [--access-key-type-deny <ACCESS_KEY_TYPE> ...]] | groups add <principal> <group> | groups delete <principal> <group> | login-methods list <principal> | login-methods oidc link <principal> --user-object-id <UUID> | login-methods oidc unlink <principal>`.

@@ -163,8 +163,12 @@ default_context = "default"
 # user = "broker_service"
 # tls = "verify"
 # password_file = "/etc/agent-access-broker/secrets/database-password"
-# Optional on each instance. Use 1s to 1m and restart that instance after changes.
+# Local timings. Restart this instance after changes.
 # request_snapshot_poll_interval = "5s"
+# request_snapshot_refresh_interval = "4m" # Must be shorter than the snapshot lifetime.
+# request_snapshot_max_age = "5m"          # Then use live lookups.
+# Managed policy only. Omit to monitor without refusing requests on age alone.
+# policy_max_age = "2m"                  # At least twice the poll interval.
 # Optional per-instance ordinary data pool limit (1 to 64; default 8). Restart after changes.
 # max_data_connections = 8
 #

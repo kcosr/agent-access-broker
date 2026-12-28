@@ -299,6 +299,7 @@ pub(crate) fn trailers_failure() -> Response {
 
 enum PreProtocolFailure {
     Identity(IdentityFailure),
+    Policy,
     View,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1185,6 +1186,16 @@ pub(crate) async fn handle(
             .revalidate(owner.clone(), owned.snapshot.clone(), owned.headers.clone())
             .await
             .map_err(PreProtocolFailure::Identity)?;
+        // Leave session control available. Tool calls also pass through
+        // ordinary invocation admission after any service rate wait.
+        if (matches!(
+            discovery_message["method"].as_str(),
+            Some("tools/list" | "tools/call")
+        ) || (initialize && owned.view.service().is_some()))
+            && !owned.snapshot.runtime.policy_available()
+        {
+            return Err(PreProtocolFailure::Policy);
+        }
         if initialize && owned.view.service().is_some() {
             worker_phase.store(PreProtocolPhase::View as u8, Ordering::Release);
             #[cfg(test)]
@@ -1246,6 +1257,16 @@ pub(crate) async fn handle(
                 error,
             )
             .await;
+        }
+        Ok(Ok(Err(PreProtocolFailure::Policy))) => {
+            let mut response = failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Managed policy confirmation is unavailable",
+            );
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from_static("1"));
+            return response;
         }
         Ok(Ok(Err(PreProtocolFailure::View))) => {
             return failure(StatusCode::NOT_FOUND, "Service MCP view is unavailable");

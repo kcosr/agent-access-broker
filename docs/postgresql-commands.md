@@ -83,8 +83,8 @@ password_file = "/run/broker/database/password"
 request_snapshot_poll_interval = "5s"
 ```
 
-The [request snapshot interval](availability.md#refresh-and-size) and
-`max_data_connections` are local settings. Changing either requires a restart
+The [snapshot and policy timings](configuration.md#request-snapshot-checks) and
+`max_data_connections` are local settings. Changing them requires a restart
 on that host. Candidates can use different local values under one shared approval.
 
 Specify one hostname or IP address and separate database and user names.

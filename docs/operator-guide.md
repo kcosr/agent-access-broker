@@ -929,6 +929,14 @@ is state-changing, so browser requests require the CSRF token issued with the
 session. **PostgreSQL ownership** and **Audit delivery** report separate
 status for the serving instance.
 
+Inspect **PostgreSQL cache and connections** or the CLI's
+[`result.managedStorage`](http-api.md#admin-config-reload-and-status)
+for a sample from that instance. Use **Refresh** for a new sample.
+The status request checks ownership in PostgreSQL. For continuous monitoring
+and standby diagnostics use the [worker logs](availability.md#refresh-and-size).
+If readiness succeeds but policy checks refuse new work, check
+[policy confirmation](availability.md#policy-confirmation).
+
 For headless service-manager reloads on Unix, send `SIGUSR2` to the broker
 process. This is the preferred hook for `systemd` `ExecReload` because it does
 not require an HTTP client.
@@ -1903,6 +1911,12 @@ Treat upgrades as a coordinated change to the broker, CLI/MCP clients, portal
 assets, configuration, and persisted schema. Use matching clients that consume
 `agent-access.catalog.v3`, including its required `scopedMcpName` and
 `scopedMcpReady` metadata.
+
+When upgrading a PostgreSQL preview, verify that every binary reading the
+configuration accepts the [snapshot timings](configuration.md#request-snapshot-checks)
+before adding settings or extending the poll interval beyond one minute.
+Keep a matching configuration for rollback. The timing settings alone
+require a restart without a schema migration or shared approval change.
 
 **Review audit delivery before upgrading.** Ordinary operations now continue
 even when audit storage fails. Deployments based on the production sample

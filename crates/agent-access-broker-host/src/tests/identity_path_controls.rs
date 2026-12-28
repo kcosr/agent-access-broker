@@ -33,6 +33,7 @@ const HELPERS: [&str; 5] = [
 struct PathProvider {
     scope_resolutions: AtomicUsize,
     invocations: AtomicUsize,
+    scope_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 impl PathProvider {
@@ -101,6 +102,11 @@ impl Provider for PathProvider {
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
         self.scope_resolutions.fetch_add(1, Ordering::SeqCst);
+        let pause = self.scope_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+            pause.wait().await;
+        }
         let project = request
             .inputs()
             .get("project")
@@ -651,6 +657,104 @@ fn all_fake_actions() -> Vec<String> {
     ["echo", "file.export", "file.upload", "note.write"]
         .map(str::to_owned)
         .to_vec()
+}
+
+#[tokio::test]
+async fn policy_expiry_blocks_grant_decisions_but_preserves_diagnostics() {
+    // This fixture normally leaves credential sources unset. Readiness
+    // checks them independently of whether policy decisions are available.
+    let dir = tempfile::tempdir().unwrap();
+    create_private_dir(dir.path());
+    let source = |name: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, name).unwrap();
+        Some(format!("file:{}", file.display()))
+    };
+    let f = fixture_with_config(|config| {
+        config
+            .credentials
+            .service
+            .get_mut("fake")
+            .unwrap()
+            .token_ref = source("fake-token");
+        let jira = config.credentials.service.get_mut("jira").unwrap();
+        jira.username_ref = source("jira-user");
+        jira.token_ref = source("jira-token");
+    })
+    .await;
+    f._broker.runtime().readiness().await.unwrap();
+    let headers = f.path_headers(Via::Fingerprint);
+    let (session, _) = f.initialize("/mcp", Via::Fingerprint).await;
+    assert_eq!(
+        f.invoke("fake/echo", &headers, note()).await.0,
+        StatusCode::OK
+    );
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    // Let the provider start resolving a target and block confirmation
+    // before it returns the scopes needed to authorize execution.
+    let (resolutions, invocations) = f.provider.work();
+    let pause = Arc::new(tokio::sync::Barrier::new(2));
+    *f.provider.scope_pause.lock().unwrap() = Some(pause.clone());
+    let mut waiting = Box::pin(f.invoke("fake/echo", &headers, note()));
+    tokio::select! {
+        response = &mut waiting => panic!("scope resolution did not pause: {response:?}"),
+        _ = pause.wait() => {}
+    }
+    f._broker.runtime().block_policy_for_test();
+    let (_, (status, body)) = tokio::join!(pause.wait(), waiting);
+    assert_eq!(status, unavailable, "{body}");
+    assert_eq!(body["reasonCode"], "managed_store_unavailable");
+    let before = (resolutions + 1, invocations);
+    assert_eq!(f.provider.work(), before);
+
+    let (status, body) = f.invoke("fake/echo", &headers, note()).await;
+    assert_eq!(status, unavailable, "{body}");
+    assert_eq!(body["reasonCode"], "managed_store_unavailable");
+    for path in ["/v1/services", "/v1/services/fake", "/v1/spec/catalog"] {
+        assert_eq!(f.get(path).await.0, unavailable, "{path}");
+    }
+    for (method, params) in [
+        ("tools/list", json!({})),
+        (
+            "tools/call",
+            json!({"name": agent_access_core::mcp::tool_name("fake", "echo"), "arguments": {"inputs": note()}}),
+        ),
+    ] {
+        let response = f
+            .mcp(
+                "/mcp",
+                Via::Fingerprint,
+                Some(&session),
+                json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
+            )
+            .await;
+        assert_eq!(response.status(), unavailable, "{method}");
+        assert_eq!(response.headers()["retry-after"], "1", "{method}");
+        assert_eq!(response.headers()["cache-control"], "no-store", "{method}");
+    }
+    assert_eq!(f.provider.work(), before);
+    let (status, me) = f.get("/v1/me").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["serviceLimits"], json!([]));
+    let admin = [("authorization", format!("Bearer {}", f.admin_token))];
+    for (path, expected) in [
+        (
+            "/v1/admin/principals/alice/agent-token-options",
+            unavailable,
+        ),
+        ("/v1/admin/config/status", StatusCode::OK),
+        ("/v1/readyz", StatusCode::OK),
+    ] {
+        let response = f.rest(Method::GET, path, &admin, Body::empty()).await;
+        assert_eq!(response.status(), expected, "{path}");
+        if path == "/v1/admin/config/status" {
+            let body = response_json(response).await;
+            assert_eq!(
+                body["result"]["managedStorage"]["policyConfirmation"]["available"],
+                false
+            );
+        }
+    }
 }
 
 #[tokio::test]

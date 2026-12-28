@@ -2394,6 +2394,9 @@ pub(crate) async fn admin_principal_services(
         };
     let identity =
         managed_principal_identity(&context.snapshot.runtime, principal_record, policy_groups);
+    if let Err(response) = context.require_policy(operation, target.as_ref()).await {
+        return *response;
+    }
     let services = context
         .snapshot
         .runtime
@@ -2445,6 +2448,9 @@ pub(crate) async fn admin_principal_credentials_list(
         };
     let runtime = &context.snapshot.runtime;
     let identity = managed_principal_identity(runtime, principal_record, policy_groups);
+    if let Err(response) = context.require_policy(operation, target.as_ref()).await {
+        return *response;
+    }
     let result = connections::credential_list(runtime, &identity, rows, None).await;
     management_success_response(&context, operation, target, json!(result)).await
 }
@@ -2488,6 +2494,9 @@ pub(crate) async fn admin_principal_credential_targets(
         };
     let runtime = &context.snapshot.runtime;
     let identity = managed_principal_identity(runtime, principal_record, policy_groups);
+    if let Err(response) = context.require_policy(operation, target.as_ref()).await {
+        return *response;
+    }
     // The principal's setup targets: connections selecting the token method
     // for its kind, with a consumer it holds a per_user grant on.
     let targets = connections::connection_ids(runtime)
@@ -3555,6 +3564,9 @@ pub(crate) async fn admin_principal_token_issue(
             };
         let identity =
             managed_principal_identity(&context.snapshot.runtime, principal_record, policy_groups);
+        if let Err(response) = context.require_policy(operation, target.as_ref()).await {
+            return *response;
+        }
         let options = context
             .snapshot
             .runtime
@@ -3727,6 +3739,9 @@ pub(crate) async fn admin_principal_agent_token_options(
         };
     let identity =
         managed_principal_identity(&context.snapshot.runtime, principal_record, policy_groups);
+    if let Err(response) = context.require_policy(operation, target.as_ref()).await {
+        return *response;
+    }
     let mut options = context
         .snapshot
         .runtime
@@ -3837,6 +3852,9 @@ pub(crate) async fn admin_principal_agent_token_issue(
         };
     let identity =
         managed_principal_identity(&context.snapshot.runtime, principal_record, policy_groups);
+    if let Err(response) = context.require_policy(operation, target.as_ref()).await {
+        return *response;
+    }
     let options = context
         .snapshot
         .runtime

@@ -3525,7 +3525,7 @@ impl BrokerRuntime {
             result.active_grants.clone(),
             result.catalog.clone(),
         );
-        self.policy_snapshot.store(Arc::new(snapshot));
+        self.with_policy_publication(|| self.policy_snapshot.store(Arc::new(snapshot)));
         Ok(result)
     }
 
@@ -4673,7 +4673,7 @@ impl BrokerRuntime {
                     "gateway authenticated identity is required",
                 ));
             }
-            self.enforce_invocation_identity_admission(&service, &identity)
+            self.enforce_invocation_identity_admission(&service, &identity, policy_generation)
                 .await?;
             let token_caveats = parsed_agent_invoke_token_caveats(&identity)?;
             self.enforce_agent_invoke_token_caveats_with(
@@ -5133,7 +5133,7 @@ impl BrokerRuntime {
             )));
         };
         if let Err(error) = self
-            .enforce_invocation_identity_admission(&service, &identity)
+            .enforce_invocation_identity_admission(&service, &identity, policy_generation)
             .await
         {
             return Err(Box::new(owned::PreparationFailure::new(
@@ -5721,6 +5721,16 @@ impl BrokerRuntime {
                     )));
                 }
             };
+            // The lookup only authorized resolving the target. Its result
+            // still needs a grant before we can admit execution.
+            if let Err(error) = self.require_policy_version(policy_generation) {
+                let mut context = initial_context;
+                context.personal_lookup_connection = personal_lookup_connection;
+                return Err(Box::new(owned::PreparationFailure::new(
+                    context,
+                    Err(error),
+                )));
+            }
             let (scope_evidence, provider_state) = scope_resolution.into_parts();
             match scope_evidence {
                 ScopeEvidence::Containment(evidence) => {
@@ -6817,10 +6827,34 @@ impl BrokerRuntime {
         .await
     }
 
+    /// Check when admitting a new decision, never on a transfer that already
+    /// has its policy. This uses only local confirmation evidence.
+    pub fn require_policy(&self) -> Result<(), ProviderError> {
+        self.require_policy_version(self.policy_generation())
+    }
+
+    fn admitted_policy_snapshot(&self) -> Result<Arc<PolicySnapshot>, ProviderError> {
+        let snapshot = self.policy_snapshot();
+        self.require_policy_version(snapshot.generation())?;
+        Ok(snapshot)
+    }
+
+    fn require_policy_version(&self, generation: u64) -> Result<(), ProviderError> {
+        if self.policy_version_available(generation) {
+            Ok(())
+        } else {
+            Err(ProviderError::error(
+                ReasonCode::ManagedStoreUnavailable,
+                "managed policy confirmation is unavailable",
+            ))
+        }
+    }
+
     async fn enforce_invocation_identity_admission(
         &self,
         service: &str,
         identity: &IdentityContext,
+        policy_generation: u64,
     ) -> Result<(), ProviderError> {
         if let Some(token_class) = identity
             .source
@@ -6840,7 +6874,7 @@ impl BrokerRuntime {
             .is_some_and(|config| config.require_registered_principal_for_invocation)
             || self.snapshot_registration(service, identity)
         {
-            return Ok(());
+            return self.require_policy_version(policy_generation);
         }
         let store = self.managed_store.clone().ok_or_else(|| {
             ProviderError::error(
@@ -6857,7 +6891,10 @@ impl BrokerRuntime {
                     "managed principal is required",
                 ),
                 other => provider_error_from_managed_store(other),
-            })
+            })?;
+        // A newer publication while registration waited cannot confirm the
+        // snapshot held by this invocation or gateway preparation.
+        self.require_policy_version(policy_generation)
     }
 
     #[cfg(test)]
@@ -7069,7 +7106,7 @@ impl BrokerRuntime {
         resource_scopes: &ResourceScopes,
     ) -> Result<(), ProviderError> {
         let parsed = parsed_agent_invoke_token_caveats(identity)?;
-        let snapshot = self.policy_snapshot();
+        let snapshot = self.admitted_policy_snapshot()?;
         self.enforce_agent_invoke_token_caveats_with(
             parsed.as_ref(),
             service,

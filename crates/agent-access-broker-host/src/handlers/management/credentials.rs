@@ -344,10 +344,11 @@ async fn admit(
         .await);
     };
     match request.access {
-        CredentialAccess::Owner => {
-            if operation.requires_entitlement()
-                && connections::entitled_consumers(runtime, &owner, &request.connection).is_empty()
-            {
+        CredentialAccess::Owner if operation.requires_entitlement() => {
+            context
+                .require_policy(operation_name, target.as_ref())
+                .await?;
+            if connections::entitled_consumers(runtime, &owner, &request.connection).is_empty() {
                 return Err(deny(
                     context,
                     operation_name,
@@ -380,7 +381,7 @@ async fn admit(
                 ));
             }
         }
-        CredentialAccess::Administrator => {}
+        CredentialAccess::Administrator | CredentialAccess::Owner => {}
     }
     Ok(Admitted { owner, profiles })
 }
@@ -599,6 +600,7 @@ fn probe_candidates(
     requested_service: Option<&str>,
     locator: VerificationLocator<'_>,
 ) -> Result<Vec<String>, ProviderError> {
+    runtime.require_policy()?;
     let requested_inputs = locator.inputs();
     let entitled = connections::entitled_consumers(runtime, owner, connection);
     if let Some(service) = requested_service {

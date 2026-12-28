@@ -519,6 +519,7 @@ impl Lifecycle for Service {
         published.verify().await?;
         let snapshot = published.state.current();
         if let Some(store) = snapshot.runtime.managed_store() {
+            snapshot.runtime.publish_policy_versions();
             store.activate_request_snapshot().await;
         }
         Ok(())
@@ -556,12 +557,14 @@ impl Lifecycle for Service {
         }
         start_workers(state);
         if let Some(store) = state.current().runtime.managed_store().cloned() {
+            let publication = state.policy_mutation_lock.clone();
             let shutdown = cycle.shutdown.clone();
             cycle.tasks.tasks.spawn(
                 async move {
                     tokio::select! {
                         _ = shutdown.wait() => Ok(()),
                         _ = store.maintain_request_snapshots() => Ok(()),
+                        _ = store.monitor_policy(&publication) => Ok(()),
                     }
                 }
                 .with_current_subscriber(),

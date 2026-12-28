@@ -3459,6 +3459,12 @@ commits. A canceled or uncertain commit keeps them unavailable until an
 ordered receipt read and a new publication. Other requests can still use
 clean entries. Polls and full replacements never grant or extend ownership.
 
+The same poll checks the managed policy generation and imported catalog
+revision against the owner's published state. The optional
+[policy confirmation limit](availability.md#policy-confirmation) applies
+to new decisions independently of request snapshot expiry. Only a
+successful matching read confirms the publication.
+
 Before each outbound operation the host checks its authority and tracks
 the transfer through completion or cancellation. Suspension interrupts
 transfers. A request paused after its final check can still reach an
