@@ -287,3 +287,66 @@ async fn policy_refresh_publishes_intermediate_reads_but_never_overwrites_a_loca
         }
     }
 }
+
+#[tokio::test]
+async fn policy_refresh_repairs_bad_catalog_and_retries_superseded_publication() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = fixture().await;
+    let store = runtime.managed_store().unwrap();
+    let db = store.pg_client().await;
+    // Fault injection only. Service records cannot be created like this through the API.
+    db.batch_execute(
+        "BEGIN;
+         INSERT INTO imported_services(service,definition_json,status,version,execution_version,
+             created_at,created_by,updated_at,updated_by)
+             VALUES ('bad','{}','draft',1,1,'t','admin','t','admin');
+         UPDATE imported_catalog_revision SET revision=1 WHERE singleton=1;
+         COMMIT",
+    )
+    .await
+    .unwrap();
+    let publication = PublicationLock::new(());
+    let installed = ArcSwap::from_pointee(runtime.clone());
+    let supersede = AtomicBool::new(true);
+    let monitor = store.monitor_policy(
+        &publication,
+        || (*installed.load_full()).clone(),
+        |next, evidence| {
+            if supersede.swap(false, Ordering::SeqCst) {
+                store.driver().invalidate_pools_for_test();
+                assert!(!evidence.try_publish(&next, || panic!("stale evidence swapped")));
+                assert_eq!(installed.load().import_catalog_revision(), 0);
+                assert!(!runtime.policy_available());
+                return false;
+            }
+            let next = Arc::new(next);
+            evidence.try_publish(&next, || installed.store(next.clone()))
+        },
+    );
+    let check = async {
+        assert!(matches!(
+            store.await_policy_catch_up(7, 1).await,
+            Err(ManagedStoreError::PolicyAuthorityUnavailable(_))
+        ));
+        assert_eq!(invoke(&runtime).await, 503);
+        db.batch_execute(
+            "BEGIN;
+             DELETE FROM imported_services WHERE service='bad';
+             UPDATE imported_catalog_revision SET revision=2 WHERE singleton=1;
+             COMMIT",
+        )
+        .await
+        .unwrap();
+        store.await_policy_catch_up(7, 2).await.unwrap();
+        assert!(!supersede.load(Ordering::SeqCst));
+        let current = installed.load_full();
+        assert!(store.term().accepts_work());
+        assert_eq!(current.import_catalog_revision(), 2);
+        assert_eq!(invoke(&current).await, 200);
+    };
+    tokio::select! {
+        _ = monitor => panic!("repairable catalog change retired the owner"),
+        result = tokio::time::timeout(Duration::from_secs(15),check) => result.unwrap(),
+    }
+}

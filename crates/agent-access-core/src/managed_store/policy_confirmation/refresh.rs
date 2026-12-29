@@ -267,15 +267,11 @@ impl ManagedStore {
             state.recheck = Some(Elapsed::now());
             return Outcome::Continue;
         }
-        if ticket.recheck == state.recheck {
-            state.recheck = None;
+        // A catalog install rechecks the ticket under the scheduler lock.
+        // Leave observations and outstanding wakes intact until that point.
+        if !matches!(candidate.payload, Payload::Catalog(_)) {
+            ticket.record(&mut state, versions);
         }
-        // A writer or crossed sample may have requested another pass
-        // while the checked read was in flight.
-        if state.requested.is_some_and(|at| at <= read.at) {
-            state.requested = None;
-        }
-        state.note(versions, read.at);
         let prior = match candidate.payload {
             Payload::Regression => unreachable!(),
             Payload::Catalog(runtime) => {
@@ -287,11 +283,17 @@ impl ManagedStore {
                     ticket,
                     versions,
                 };
-                if !install_catalog(*runtime, evidence) {
-                    return Outcome::Failed;
-                }
                 *rejected = None;
-                return Outcome::Continue;
+                if install_catalog(*runtime, evidence) {
+                    return Outcome::Continue;
+                }
+                let state = policy.state.lock().unwrap();
+                return if ticket.current(self, &state) {
+                    Outcome::Failed
+                } else {
+                    // A newer publication or confirmation superseded this read.
+                    Outcome::Continue
+                };
             }
             Payload::Invalid => {
                 // One stale or transiently incomplete graph is not evidence
@@ -321,7 +323,7 @@ impl ManagedStore {
                 None
             }
             Payload::Policy(snapshot) => {
-                if !ticket.fresh(self, &state) {
+                if !ticket.fresh(self) {
                     return Outcome::Failed;
                 }
                 // A later completed observation may already be ahead of
@@ -350,18 +352,30 @@ impl ManagedStore {
 }
 
 impl Ticket {
+    fn record(self, state: &mut State, versions: PolicyVersions) {
+        if self.recheck == state.recheck {
+            state.recheck = None;
+        }
+        // A writer or crossed sample may have requested another pass
+        // while the checked read was in flight.
+        if state.requested.is_some_and(|at| at <= self.sample.at) {
+            state.requested = None;
+        }
+        state.note(versions, self.sample.at);
+    }
+
     fn current(&self, store: &ManagedStore, state: &State) -> bool {
         state.published == Some(self.installed)
             && store.term().accepts_work()
             && self.sample.current(store)
+            && state.confirmed.is_none_or(|s| s.at <= self.sample.at)
     }
 
-    fn fresh(&self, store: &ManagedStore, state: &State) -> bool {
+    fn fresh(&self, store: &ManagedStore) -> bool {
         store
             .driver()
             .policy_max_age()
             .is_none_or(|max| self.sample.at.elapsed() < max)
-            && state.confirmed.is_none_or(|s| s.at <= self.sample.at)
     }
 }
 
@@ -379,7 +393,7 @@ impl CatalogEvidence<'_> {
         let policy = &self.store.binding.policy;
         let mut state = policy.state.lock().unwrap();
         if !self.ticket.current(self.store, &state)
-            || !self.ticket.fresh(self.store, &state)
+            || !self.ticket.fresh(self.store)
             || runtime.policy_generation() != self.versions.generation
             || runtime.import_catalog_revision() != self.versions.catalog
             || !runtime
@@ -398,6 +412,7 @@ impl CatalogEvidence<'_> {
                 }
             }
         }
+        self.ticket.record(&mut state, self.versions);
         let mut pending = Publishing(Some(self.store.term()));
         swap();
         state.publish(self.versions);
