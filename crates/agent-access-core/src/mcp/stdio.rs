@@ -9,6 +9,11 @@ use agent_access_provider::{
 pub const STDIO_FORMAT: &str = "stdio-v1";
 pub const STDIO_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const STDIO_PAGE_SIZE: usize = 100;
+pub const STDIO_DETAIL_ERROR: &str = "action detail is unavailable in the caller-visible catalog; request service capabilities or refresh discovery";
+pub const STDIO_ACTION_ERROR: &str = "action is not visible or does not exist";
+pub const STDIO_SELECTION_ERROR: &str = "discovery data changed between requests; retry discovery";
+pub const STDIO_RESPONSE_LIMIT: &str = "stdio response exceeds the 16 MiB limit";
+pub const CATALOG_WORK_LIMIT: &str = "catalog exceeds work limit";
 pub const STDIO_CURSOR_ERROR: &str =
     "Invalid or stale catalog cursor; restart tools/list without a cursor";
 pub const STDIO_VIEW_ERROR: &str = "service view is unavailable";

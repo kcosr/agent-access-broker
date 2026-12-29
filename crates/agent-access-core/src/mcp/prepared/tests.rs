@@ -480,3 +480,52 @@ fn stdio_collision_charges_both_tools_until_one_is_hidden() {
         ActionIo::RawDownload { .. }
     ));
 }
+
+#[test]
+fn stdio_shares_utf8_between_relocated_references_without_http() {
+    let mut spec = content_action();
+    spec.sensitive_input_pointers.clear();
+    let mut pieces = (0..17)
+        .map(|i| json!({"$ref":"#/$defs/leaf", "description":format!("{i} {}", "🌏\n\"α".repeat(1024))}))
+        .collect::<Vec<_>>();
+    // Keep both ends short. Sharing must come from inside the input.
+    pieces.push(json!({"$ref":"#/$defs/leaf"}));
+    spec.input_schema = json!({
+        "$defs":{"leaf":{"type":"object"}},
+        "allOf":pieces,
+        "examples":[{"$ref":"#/$defs/literal"}],
+        "type":"object"
+    });
+    let original = serde_json::value::to_raw_value(&spec.input_schema)
+        .unwrap()
+        .into();
+    let action = PreparedAction::prepare("gitlab", "GitLab", &spec, false, &original);
+    assert_eq!(Arc::strong_count(&original), 2);
+    let helpers = PreparedHelpers::new(&McpView::Aggregate, false);
+    for preference in [None, Some(OutputContentFormat::Markdown)] {
+        let selected = select_mode(
+            &helpers,
+            std::slice::from_ref(&action),
+            ProjectionMode::Stdio,
+            OutputSchemas::On,
+            preference,
+            usize::MAX,
+        )
+        .unwrap();
+        let tool = selected.resolve("gitlab_issue_view").unwrap();
+        let mut expected = spec.clone();
+        apply_action_output_content_preference(&mut expected, preference);
+        let definition = action_definition(
+            "gitlab",
+            &expected,
+            tool.name(),
+            &format!("GitLab{}", description_suffix("gitlab", &expected)),
+            ProjectionMode::Stdio,
+            OutputSchemas::On,
+        );
+        let bytes = serde_json::to_vec(&definition).unwrap();
+        assert_eq!(tool.encoded_len(), bytes.len());
+        assert_eq!(tool.encode(), bytes);
+        assert_eq!(tool.detail()["inputSchema"], definition["inputSchema"]);
+    }
+}

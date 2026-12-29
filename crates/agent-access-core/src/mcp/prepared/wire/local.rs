@@ -1,5 +1,5 @@
 //! Stdio uses the same relocated input as HTTP for most actions, with one
-//! extra description. Store only the changed middle of a large input. Byte
+//! extra description. Without HTTP, references can differ as well. Byte
 //! offsets can split UTF-8, so the parts are always written as bytes.
 use super::*;
 
@@ -11,46 +11,106 @@ pub(super) struct LocalInput {
     pub length: Length,
 }
 
+/// Copy literals up to `at`, then the matching source range. Runs are
+/// ordered in both encodings and share a single literal buffer.
+#[derive(Debug)]
+struct Run {
+    at: usize,
+    start: usize,
+    len: usize,
+}
+
 #[derive(Debug)]
 enum Encoded {
     Whole(Box<[u8]>),
     Shared {
         source: Arc<RawValue>,
-        prefix: usize,
-        suffix: usize,
-        before: Box<[u8]>,
-        changed: Box<[u8]>,
-        after: Box<[u8]>,
+        runs: Box<[Run]>,
+        literals: Box<[u8]>,
     },
+}
+
+fn suffix(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 impl Encoded {
     fn new(schema: &[u8], inputs: &RawValue, source: &Arc<RawValue>) -> Self {
+        const MIN: usize = 1024;
         let bytes = inputs.get().as_bytes();
         let old = source.get().as_bytes();
-        let common = bytes.len().min(old.len());
-        if common >= 1024 {
-            let prefix = bytes.iter().zip(old).take_while(|(a, b)| a == b).count();
-            let suffix = bytes[prefix..]
-                .iter()
-                .rev()
-                .zip(old[prefix..].iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            if prefix + suffix >= 1024 {
-                // The input is borrowed from this exact encoded schema.
-                let offset = bytes.as_ptr() as usize - schema.as_ptr() as usize;
-                return Self::Shared {
-                    source: source.clone(),
-                    prefix,
-                    suffix,
-                    before: schema[..offset].into(),
-                    changed: bytes[prefix..bytes.len() - suffix].into(),
-                    after: schema[offset + bytes.len()..].into(),
-                };
+        if bytes.len().min(old.len()) < MIN {
+            return Self::Whole(schema.into());
+        }
+        // The input is borrowed from this exact encoded schema.
+        let offset = bytes.as_ptr() as usize - schema.as_ptr() as usize;
+        let prefix = bytes.iter().zip(old).take_while(|(a, b)| a == b).count();
+        let tail = suffix(&bytes[prefix..], &old[prefix..]);
+        let mut literals = Vec::new();
+        let mut runs = Vec::new();
+        let mut next = 0;
+        let mut share = |dest: usize, start: usize, len: usize| {
+            if len != 0 {
+                literals.extend_from_slice(&schema[next..offset + dest]);
+                runs.push(Run {
+                    at: literals.len(),
+                    start,
+                    len,
+                });
+                next = offset + dest + len;
+            }
+        };
+        if prefix + tail >= MIN {
+            share(0, 0, prefix);
+        }
+        // Relocation inserts a path after each local reference's '#'.
+        // Split only the unmatched middle at those hints. A literal or
+        // removed reference can misalign the hints, but only byte-equal
+        // stretches are shared. Each byte is examined a bounded number of
+        // times, with at most one extra run per KiB.
+        let end = bytes.len() - tail;
+        let old_end = old.len() - tail;
+        if end.min(old_end) - prefix >= MIN {
+            fn boundaries(
+                s: &str,
+                prefix: usize,
+                limit: usize,
+            ) -> impl Iterator<Item = usize> + '_ {
+                s.match_indices(r##""$ref":"#"##)
+                    .map(|(i, key)| i + key.len())
+                    .skip_while(move |&i| i <= prefix)
+                    .take_while(move |&i| i < limit)
+                    .chain(std::iter::once(limit))
+            }
+            let (mut a, mut b) = (prefix, prefix);
+            for (i, j) in
+                boundaries(inputs.get(), prefix, end).zip(boundaries(source.get(), prefix, old_end))
+            {
+                if (i - a).min(j - b) >= MIN {
+                    let len = suffix(&bytes[a..i], &old[b..j]);
+                    if len >= MIN {
+                        share(i - len, j - len, len);
+                    }
+                }
+                (a, b) = (i, j);
             }
         }
-        Self::Whole(schema.into())
+        if prefix + tail >= MIN {
+            share(end, old_end, tail);
+        }
+        if runs.is_empty() {
+            return Self::Whole(schema.into());
+        }
+        literals.extend_from_slice(&schema[next..]);
+        Self::Shared {
+            source: source.clone(),
+            runs: runs.into(),
+            literals: literals.into(),
+        }
     }
 
     fn write(&self, out: &mut Vec<u8>) {
@@ -58,18 +118,17 @@ impl Encoded {
             Self::Whole(bytes) => out.extend_from_slice(bytes),
             Self::Shared {
                 source,
-                prefix,
-                suffix,
-                before,
-                changed,
-                after,
+                runs,
+                literals,
             } => {
                 let source = source.get().as_bytes();
-                out.extend_from_slice(before);
-                out.extend_from_slice(&source[..*prefix]);
-                out.extend_from_slice(changed);
-                out.extend_from_slice(&source[source.len() - suffix..]);
-                out.extend_from_slice(after);
+                let mut previous = 0;
+                for run in runs {
+                    out.extend_from_slice(&literals[previous..run.at]);
+                    out.extend_from_slice(&source[run.start..run.start + run.len]);
+                    previous = run.at;
+                }
+                out.extend_from_slice(&literals[previous..]);
             }
         }
     }

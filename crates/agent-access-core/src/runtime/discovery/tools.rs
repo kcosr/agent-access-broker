@@ -9,10 +9,9 @@ use crate::mcp::{
     StdioRequest, StdioResult, StdioTarget, ToolTarget,
 };
 
-const UNAVAILABLE: ProjectionError = ProjectionError("action is not visible or does not exist");
-const MISMATCH: ProjectionError =
-    ProjectionError("discovery data changed between requests; retry discovery");
-const TOO_LARGE: ProjectionError = ProjectionError("stdio response exceeds the 16 MiB limit");
+const UNAVAILABLE: ProjectionError = ProjectionError(crate::mcp::STDIO_ACTION_ERROR);
+const MISMATCH: ProjectionError = ProjectionError(crate::mcp::STDIO_SELECTION_ERROR);
+const TOO_LARGE: ProjectionError = ProjectionError(crate::mcp::STDIO_RESPONSE_LIMIT);
 const CURSOR: ProjectionError = ProjectionError(STDIO_CURSOR_ERROR);
 const PURPOSE: &[u8] = b"agent-access-stdio-v1\0";
 
@@ -79,19 +78,6 @@ impl DiscoverySelection<'_> {
             }
             None => Vec::new(),
         };
-        if let StdioOperation::Describe { service, action } = &request.operation {
-            if !Self::allows_api_services(identity) {
-                return Err(ProjectionError(
-                    "action detail is unavailable in the caller-visible catalog; request service capabilities or refresh discovery",
-                ).into());
-            }
-            let Some(entry) = services.iter().find(|s| s.descriptor.service == *service) else {
-                return Err(StdioError::HiddenService(service.clone()));
-            };
-            if !entry.actions.iter().any(|a| a.action == *action) {
-                return Err(UNAVAILABLE.into());
-            }
-        }
         let registry = self.mcp_registry(
             identity,
             &services,
@@ -100,6 +86,17 @@ impl DiscoverySelection<'_> {
             request.schemas,
             request.preference,
         )?;
+        if let StdioOperation::Describe { service, action } = &request.operation {
+            if !Self::allows_api_services(identity) {
+                return Err(ProjectionError(crate::mcp::STDIO_DETAIL_ERROR).into());
+            }
+            let Some(entry) = services.iter().find(|s| s.descriptor.service == *service) else {
+                return Err(StdioError::HiddenService(service.clone()));
+            };
+            if !entry.actions.iter().any(|a| a.action == *action) {
+                return Err(UNAVAILABLE.into());
+            }
+        }
         let result = match &request.operation {
             StdioOperation::List { cursor } => {
                 return list(

@@ -1,7 +1,7 @@
 //! Parse the raw query exactly once. An operation with a misspelled or
 //! repeated field must never fall through to the ordinary catalog.
 use super::SpecQuery;
-use crate::handlers::data::strict_query_fields;
+use crate::handlers::data::projection_fields;
 use agent_access_core::mcp::{McpView, OutputSchemas, STDIO_FORMAT, StdioOperation, StdioRequest};
 use agent_access_provider::{
     is_action_name, is_service_name, presentation::OUTPUT_CONTENT_FORMATS,
@@ -9,12 +9,10 @@ use agent_access_provider::{
 
 impl SpecQuery {
     pub(super) fn parse(raw: Option<&str>, document: &str) -> Result<Self, &'static str> {
-        let mut fields = strict_query_fields(
+        let mut fields = projection_fields(
             raw,
+            &["format", "auth", "visibility"],
             &[
-                "format",
-                "auth",
-                "visibility",
                 "op",
                 "service",
                 "outputSchemas",
@@ -103,6 +101,11 @@ mod tests {
     #[test]
     fn stdio_options_belong_only_to_the_caller_catalog_and_selected_operation() {
         let query = "format=stdio-v1&op=list&outputSchemas=off";
+        let plain =
+            SpecQuery::parse(Some("additional=&auth=omit&format=json&"), "catalog").unwrap();
+        assert_eq!(plain.auth.as_deref(), Some("omit"));
+        assert!(plain.stdio.is_none());
+        assert!(SpecQuery::parse(Some(&format!("additional=x&{query}")), "catalog").is_err());
         for doc in ["openapi.json", "send-schema.json"] {
             assert!(SpecQuery::parse(Some(query), doc).is_err());
         }
