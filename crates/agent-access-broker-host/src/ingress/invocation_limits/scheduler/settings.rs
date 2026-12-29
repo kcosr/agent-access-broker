@@ -90,12 +90,16 @@ impl InvocationLimiter {
             {
                 continue;
             }
+            if purpose == ResolutionPurpose::QueueWake {
+                settings.refresh_failed = result.is_err();
+            }
             let setting = result.map_err(|error| InvocationAdmissionError::Resolution {
                 error,
                 waited: false,
                 waited_milliseconds: 0,
             })?;
             if purpose != ResolutionPurpose::Observation {
+                settings.refresh_failed = false;
                 // New requests retain the existing fresh-read/fail-closed
                 // contract. A changed pair discovered without a host mutation
                 // notification must also fence older concurrent reads.
@@ -231,6 +235,12 @@ impl InvocationLimiter {
                 {
                     settings.refreshing = None;
                     settings.notify.notify_waiters();
+                    if retry {
+                        // Arm under the lock, after our own notification. A
+                        // settings update can wake the key during backoff.
+                        changed.set(notify.notified());
+                        changed.as_mut().enable();
+                    }
                 }
                 let current = state
                     .scheduler
@@ -291,6 +301,7 @@ impl InvocationLimiter {
             if retry {
                 tokio::select! {
                     _ = stopped.cancelled() => return,
+                    _ = &mut changed => {},
                     _ = tokio::time::sleep(backoff) => {}
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(1));
@@ -328,6 +339,7 @@ impl InvocationLimitUpdate {
                 .checked_add(1)
                 .expect("settings revision exhausted");
             settings.cached = None;
+            settings.refresh_failed = false;
         }
         settings.notify.notify_waiters();
         notify_service(&state.scheduler, &self.key.1);

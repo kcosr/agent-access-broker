@@ -116,3 +116,74 @@ async fn managed_rate_edits_admit_rest_then_mcp_once_each_with_the_original_sess
         ]
     );
 }
+
+async fn set_inspect(fixture: &Fixture, token: &str, status: &str) {
+    let current = management(fixture, token, Method::GET, "", None).await;
+    let mut body = versions(&current);
+    body["status"] = json!(status);
+    body["confirm"] = json!(true);
+    management(
+        fixture,
+        token,
+        Method::POST,
+        "/actions/inspect/status",
+        Some(body),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_actions_take_normal_admission_and_discovery_sees_an_enable_after_waiting() {
+    let fixture = fixture_http().await;
+    let token = admin_token(&fixture);
+    let session = initialize(&fixture, "alice", "one").await;
+    set_inspect(&fixture, &token, "disabled").await;
+    let state = fixture.broker.state();
+    let disabled = state.current();
+    for action in ["inspect", "unknown_action"] {
+        let (status, response) = fixture
+            .invoke("alice", "one", action, "internal", action)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    }
+    let limit = queued(&fixture, 0).await;
+    assert_eq!(limit["countedRequests"], 2);
+    let barrier = Arc::new(crate::state::McpAdmissionBarrier {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    *state.mcp_discovery_barrier.lock().unwrap() = Some(barrier.clone());
+    let listing = rpc(
+        &fixture,
+        "alice",
+        "one",
+        &session,
+        2,
+        "tools/list",
+        json!({}),
+    );
+    let change = async {
+        barrier.reached.notified().await;
+        set_inspect(&fixture, &token, "enabled").await;
+        barrier.release.add_permits(1);
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(Box::pin(listing), Box::pin(change))
+    })
+    .await
+    .unwrap();
+    assert!(
+        response["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "read_item")
+    );
+    assert!(upstream_calls(&fixture).is_empty());
+    // A call which had already selected an unavailable action cannot bind to
+    // the newly enabled one, even though discovery can now advertise it.
+    let selected = crate::admission::after_wait(&state, disabled.clone(), Some(("one", "inspect")));
+    assert!(Arc::ptr_eq(&selected, &disabled));
+    let retained = crate::admission::after_wait(&state, disabled, Some(("one", "update")));
+    assert!(Arc::ptr_eq(&retained, &state.current()));
+}

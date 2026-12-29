@@ -1003,6 +1003,13 @@ async fn gateway_context(
         (identity, source, execution_context, permits, None)
     };
 
+    // Keep the pre-authentication route and classified operation. Only its
+    // runtime may advance, and only under the original execution fence.
+    let snapshot = crate::admission::after_wait(
+        &state.reloadable,
+        snapshot,
+        Some((&classified.service, &classified.action)),
+    );
     Ok(GatewayContext {
         snapshot,
         agent_request_id,

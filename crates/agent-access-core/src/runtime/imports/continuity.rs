@@ -60,9 +60,27 @@ impl BrokerRuntime {
             .collect()
     }
 
-    /// The rate limiter checks this immediately before debit. Native actions
-    /// are governed by the separate configuration epoch.
-    pub fn queued_action_current(&self, service: &str, action: &str) -> bool {
+    /// Only a selection live in the original catalog has a flag to retire.
+    /// An action already unavailable at intake follows ordinary admission and
+    /// denial, including the usual rate charge.
+    pub fn queued_action_check(
+        &self,
+        service: &str,
+        action: &str,
+    ) -> impl Fn() -> bool + Send + Sync + use<> {
+        let selected = self
+            .import_actions
+            .get(service)
+            .and_then(|actions| actions.get(action))
+            .cloned();
+        move || {
+            selected
+                .as_ref()
+                .is_none_or(|flag| flag.load(Ordering::Acquire))
+        }
+    }
+
+    pub(super) fn queued_action_current(&self, service: &str, action: &str) -> bool {
         self.import_actions.get(service).is_none_or(|actions| {
             actions
                 .get(action)
@@ -70,7 +88,9 @@ impl BrokerRuntime {
         })
     }
 
-    pub(crate) fn selection_current(&self, current: &Self, service: &str, action: &str) -> bool {
+    /// A prepared action may use the replacement only if it retains the
+    /// original execution fence. Never adopt a newly enabled action.
+    pub fn selection_current(&self, current: &Self, service: &str, action: &str) -> bool {
         match (
             self.import_actions.get(service),
             current.import_actions.get(service),

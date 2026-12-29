@@ -207,6 +207,7 @@ struct Settings {
     cached: Option<(u64, PrincipalSetting)>,
     notify: Arc<Notify>,
     refreshing: Option<u64>,
+    refresh_failed: bool,
 }
 
 impl Default for Settings {
@@ -218,6 +219,7 @@ impl Default for Settings {
             cached: None,
             notify: Arc::new(Notify::new()),
             refreshing: None,
+            refresh_failed: false,
         }
     }
 }
@@ -737,7 +739,7 @@ fn selection_retired(enqueued: Option<Instant>) -> InvocationAdmissionError {
     InvocationAdmissionError::Resolution {
         error: ProviderError::deny(
             ReasonCode::ServiceActionDenied,
-            "the selected service or action is no longer available",
+            "policy denied service action for resolved scopes",
         ),
         waited: enqueued.is_some(),
         waited_milliseconds: enqueued.map_or(0, |at| milliseconds(at.elapsed())),
