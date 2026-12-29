@@ -2,7 +2,9 @@
 //! reads and timers always run outside it; publication and managed writes fence
 //! the settings used by each atomic admission.
 use super::*;
-use agent_access_core::{InvocationDeadlineKind, format_retry_at};
+use agent_access_core::{
+    EffectiveInvocationLimit, InvocationDeadlineKind, InvocationLimitSource, format_retry_at,
+};
 
 mod driver;
 mod forecast;
@@ -18,8 +20,35 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 type Key = (String, String);
+// A successful lookup proves whether a principal-specific override exists.
+// Never hold a service default across an await. It may already have changed by
+// the time the result reaches the scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrincipalSetting {
+    Override(InvocationLimit),
+    ServiceDefault,
+}
+
+impl From<EffectiveInvocationLimit> for PrincipalSetting {
+    fn from(limit: EffectiveInvocationLimit) -> Self {
+        match limit.source {
+            InvocationLimitSource::Principal => Self::Override(limit.limit()),
+            InvocationLimitSource::Service | InvocationLimitSource::Default => Self::ServiceDefault,
+        }
+    }
+}
+
+impl PrincipalSetting {
+    fn effective(self, state: &SchedulerState, service: &str) -> InvocationLimit {
+        match self {
+            Self::Override(limit) => limit,
+            Self::ServiceDefault => state.limits.service_limit(service),
+        }
+    }
+}
+
 pub(crate) type InvocationLimitResolver =
-    Arc<dyn Fn() -> BoxFuture<'static, Result<InvocationLimit, ProviderError>> + Send + Sync>;
+    Arc<dyn Fn() -> BoxFuture<'static, Result<PrincipalSetting, ProviderError>> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionCancellationReason {
@@ -40,7 +69,11 @@ pub(crate) struct AdmissionDeadline {
     pub kind: InvocationDeadlineKind,
 }
 
+type SelectionCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub(crate) struct InvocationAdmissionRequest {
+    /// Cheap in-memory check of the originally selected service and action.
+    pub selection_current: SelectionCheck,
     pub epoch: u64,
     pub principal: String,
     pub service: String,
@@ -139,6 +172,7 @@ pub(crate) struct InvocationObservationValues {
 
 #[derive(Default)]
 pub(super) struct SchedulerState {
+    pub(super) limits: Arc<ConfiguredInvocationLimits>,
     epoch: u64,
     closed: bool,
     next_ticket: u64,
@@ -170,7 +204,7 @@ struct Settings {
     identity: Arc<()>,
     revision: u64,
     changing: usize,
-    cached: Option<(u64, InvocationLimit)>,
+    cached: Option<(u64, PrincipalSetting)>,
     notify: Arc<Notify>,
     refreshing: Option<u64>,
 }
@@ -189,6 +223,7 @@ impl Default for Settings {
 }
 
 struct ServiceQueue {
+    check_selections: bool,
     ring: VecDeque<String>,
     driver_id: u64,
     notify: Arc<Notify>,
@@ -209,6 +244,7 @@ struct Queued {
 }
 
 struct Ticket {
+    selection_current: SelectionCheck,
     id: u64,
     epoch: u64,
     service: String,
@@ -240,7 +276,7 @@ impl Ticket {
 }
 
 struct Resolved {
-    limit: InvocationLimit,
+    setting: PrincipalSetting,
     revision: u64,
     lease: SettingsReadLease,
 }
@@ -307,9 +343,10 @@ impl InvocationLimiter {
         }
     }
 
-    pub(crate) fn publish_runtime<F: FnOnce(u64)>(
+    /// File/configuration changes still invalidate the lifecycle epoch.
+    pub(crate) fn publish_configured<F: FnOnce(u64)>(
         &self,
-        aggregate: &BTreeMap<String, InvocationLimit>,
+        limits: Arc<ConfiguredInvocationLimits>,
         publish: F,
     ) {
         let mut state = self.state.lock().unwrap();
@@ -318,7 +355,8 @@ impl InvocationLimiter {
             .epoch
             .checked_add(1)
             .expect("runtime generation exhausted");
-        state.install_aggregate_limits(aggregate);
+        state.install_aggregate_limits(limits.aggregate_limits());
+        state.scheduler.limits = limits;
         publish(state.scheduler.epoch);
         invalidate_pending(
             &mut state.scheduler,
@@ -328,6 +366,29 @@ impl InvocationLimiter {
             settings.cached = None;
             settings.notify.notify_waiters();
         }
+    }
+
+    /// The runtime, service defaults and dispatch fences move together with
+    /// respect to admission. Never reinstall TOML caps or visit all principals.
+    pub(crate) fn publish_managed(
+        &self,
+        limits: Arc<ConfiguredInvocationLimits>,
+        changed_services: &[String],
+        publish: impl FnOnce(),
+    ) {
+        let previous = {
+            let mut state = self.state.lock().unwrap();
+            let previous = std::mem::replace(&mut state.scheduler.limits, limits);
+            publish();
+            for service in changed_services {
+                if let Some(queue) = state.scheduler.services.get_mut(service) {
+                    queue.check_selections = true;
+                    queue.notify.notify_waiters();
+                }
+            }
+            previous
+        };
+        drop(previous);
     }
 
     pub(crate) fn close(&self) {
@@ -390,6 +451,10 @@ impl InvocationLimiter {
                 {
                     return Err(InvocationAdmissionError::Deadline(deadline.kind));
                 }
+                if !(request.selection_current)() {
+                    return Err(selection_retired(None));
+                }
+                let limit = resolved.setting.effective(&state.scheduler, &key.1);
                 // Previously accepted due work wins before a newcomer joins
                 // the ring, including a newcomer with zero waiting budget.
                 // Time/cancellation may advance during a projection; commit
@@ -403,7 +468,7 @@ impl InvocationLimiter {
                     );
                     let now = Instant::now();
                     let now_ns = duration_ns(self.clock.monotonic());
-                    let projection = project(&state, &key, resolved.limit, now, now_ns);
+                    let projection = project(&state, &key, limit, now, now_ns);
                     if !projection.requires_settlement {
                         break (now, now_ns, projection);
                     }
@@ -423,7 +488,7 @@ impl InvocationLimiter {
                 if projection.next_ns == now_ns {
                     // The trial used the same FIFO/ring arbitration as the
                     // driver. It cannot evict any peer unless accepted here.
-                    record(&mut state, &key, resolved.limit, now_ns);
+                    record(&mut state, &key, limit, now_ns);
                     self.process_service(
                         &mut state,
                         &key.1,
@@ -459,6 +524,7 @@ impl InvocationLimiter {
                     .checked_add(1)
                     .expect("ticket sequence exhausted");
                 let ticket = Arc::new(Ticket {
+                    selection_current: request.selection_current.clone(),
                     id: state.scheduler.next_ticket,
                     epoch: request.epoch,
                     service: key.1.clone(),
@@ -479,6 +545,7 @@ impl InvocationLimiter {
                         .services
                         .entry(key.1.clone())
                         .or_insert_with(|| ServiceQueue {
+                            check_selections: false,
                             ring: VecDeque::new(),
                             driver_id: ticket.id,
                             notify: Arc::new(Notify::new()),
@@ -494,7 +561,7 @@ impl InvocationLimiter {
                         entries: VecDeque::new(),
                         revision: resolved.revision,
                         driver_id: ticket.id,
-                        limit: resolved.limit,
+                        limit,
                         refresh_stop: CancellationToken::new(),
                     })
                     .entries
@@ -613,7 +680,8 @@ impl InvocationLimiter {
             let now = Instant::now();
             let now_ns = duration_ns(self.clock.monotonic());
             let wall = self.clock.wall();
-            let projection = project(&state, &key, resolved.limit, now, now_ns);
+            let limit = resolved.setting.effective(&state.scheduler, service);
+            let projection = project(&state, &key, limit, now, now_ns);
             let seconds = projection
                 .next_ns
                 .saturating_sub(now_ns)
@@ -622,8 +690,8 @@ impl InvocationLimiter {
                 instance_id: self.instance_id.clone(),
                 observed_at: format_retry_at(wall),
                 invocations: InvocationObservationValues {
-                    requests: resolved.limit.requests(),
-                    window_seconds: resolved.limit.window_seconds(),
+                    requests: limit.requests(),
+                    window_seconds: limit.window_seconds(),
                     max_wait_seconds: max_wait.as_secs(),
                     counted_requests: projection.counted,
                     queued_requests: projection.queued,
@@ -665,6 +733,17 @@ fn check_epoch(state: &SchedulerState, epoch: u64) -> Result<(), InvocationAdmis
         Ok(())
     }
 }
+fn selection_retired(enqueued: Option<Instant>) -> InvocationAdmissionError {
+    InvocationAdmissionError::Resolution {
+        error: ProviderError::deny(
+            ReasonCode::ServiceActionDenied,
+            "the selected service or action is no longer available",
+        ),
+        waited: enqueued.is_some(),
+        waited_milliseconds: enqueued.map_or(0, |at| milliseconds(at.elapsed())),
+    }
+}
+
 fn cancelled(reason: AdmissionCancellationReason) -> InvocationAdmissionError {
     InvocationAdmissionError::Cancelled(AdmissionRemoval {
         reason,
@@ -686,7 +765,7 @@ fn cached_limit(state: &SchedulerState, key: &Key) -> Option<InvocationLimit> {
     settings
         .cached
         .filter(|(epoch, _)| *epoch == state.epoch)
-        .map(|(_, limit)| limit)
+        .map(|(_, setting)| setting.effective(state, &key.1))
 }
 
 fn queue_usable(state: &SchedulerState, key: &Key) -> bool {

@@ -21,9 +21,8 @@ impl Service {
     fn matches(&self, record: &ImportedServiceRecord) -> bool {
         self.enabled
             && record.status == ImportedServiceStatus::Enabled
-            && self.version == record.version
-            && self.execution_version == record.execution_version
-            && self.definition == record.definition
+            && self.execution_version <= record.version
+            && self.definition.same_execution(&record.definition)
             && self.transport.as_ref()
                 == record
                     .slot_versions
@@ -114,7 +113,11 @@ impl ManagedStore {
     }
 
     pub(crate) fn snapshot_import_current(&self, record: &ImportedServiceRecord) -> Option<bool> {
-        self.snapshot_import(record).map(|result| result.is_ok())
+        self.snapshot_import(record).map(|result| {
+            result.is_ok_and(|entry| {
+                entry.execution_version == record.execution_version && entry.version == record.version && entry.definition == record.definition
+            })
+        })
     }
 
     pub(in crate::managed_store) fn snapshot_import_execution(

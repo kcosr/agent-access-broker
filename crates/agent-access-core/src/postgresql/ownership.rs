@@ -240,12 +240,20 @@ impl Permit {
     /// the supervisor for an ordered recheck on mismatch. A failed data
     /// connection alone says nothing about the lease.
     pub(crate) async fn authorize_dispatch(&self, driver: &super::driver::Driver) -> Result<()> {
+        self.dispatch_row(driver, None).await.map(drop)
+    }
+
+    pub(crate) async fn dispatch_row(
+        &self,
+        driver: &super::driver::Driver,
+        selection: Option<(&str, Option<&str>)>,
+    ) -> Result<tokio_postgres::Row> {
         let term = self.term();
         let id = term.id();
         let row = driver
-            .dispatch_snapshot(id.holder_id, id.generation)
+            .dispatch_snapshot(id.holder_id, id.generation, selection)
             .await?;
-        let result = self.snapshot_approval(row, false);
+        let result = self.snapshot_approval(row.clone(), false);
         if matches!(
             result,
             Err(OwnershipError::Replaced | OwnershipError::Ineligible)
@@ -254,8 +262,7 @@ impl Permit {
             term.reconfirm();
         }
         result?;
-        self.can_dispatch()
-            .then_some(())
+        row.filter(|_| self.can_dispatch())
             .ok_or(OwnershipError::Closed)
     }
 }

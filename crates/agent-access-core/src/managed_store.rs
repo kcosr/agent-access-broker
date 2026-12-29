@@ -29,6 +29,7 @@ mod catalog_inputs;
 mod imported_store;
 pub(crate) use catalog_inputs::CatalogInputs;
 pub use imported_store::*;
+mod import_dispatch;
 mod imported_documents;
 mod imported_gateway_routes;
 pub use imported_documents::ImportedDocumentMetadata;
@@ -109,7 +110,7 @@ use crate::postgresql::{
     schema,
 };
 pub(crate) use query::Session;
-use query::{Decoded, Record, bind};
+use query::{Decoded, PublicationBasis, Record, bind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
@@ -296,6 +297,10 @@ pub enum ManagedStoreError {
     PrincipalAlreadyExists,
     #[error("version conflict")]
     VersionConflict,
+    /// An exclusive publisher saw newer dependencies and rolled back before
+    /// executing any business operation. Client preconditions still apply.
+    #[error("managed configuration changed before the mutation")]
+    PublicationBehind { generation: u64, catalog: u64 },
     #[error("identity binding conflicts with an existing identity")]
     IdentityBindingConflict,
     #[error("identity version conflict")]
@@ -413,7 +418,9 @@ impl ManagedStoreError {
                 ReasonCode::PolicyValidationFailed
             }
             Self::ReloadInProgress => ReasonCode::ReloadInProgress,
-            Self::PrincipalAlreadyExists | Self::VersionConflict => ReasonCode::VersionConflict,
+            Self::PrincipalAlreadyExists
+            | Self::VersionConflict
+            | Self::PublicationBehind { .. } => ReasonCode::VersionConflict,
             Self::IdentityBindingConflict => ReasonCode::IdentityBindingConflict,
             Self::IdentityVersionConflict => ReasonCode::IdentityVersionConflict,
             Self::IdentityBindingNotFound => ReasonCode::IdentityBindingNotFound,
@@ -738,22 +745,6 @@ impl ManagedStore {
         conn.finish(result).await
     }
 
-    /// Capture retained grant references and their generation atomically before
-    /// entering a mutation callback (which already owns the connection lock).
-    pub async fn policy_validation_baseline(
-        &self,
-    ) -> Result<(ManagedPolicyRevision, Vec<ManagedPolicyGrantRecord>), ManagedStoreError> {
-        let conn = self.begin(Class::Snapshot).await?;
-        let result = async {
-            Ok((
-                policy_revision(&conn).await?,
-                policy_grants(&conn, None).await?,
-            ))
-        }
-        .await;
-        conn.finish(result).await
-    }
-
     pub async fn policy_grants(&self) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
         let conn = self.begin(Class::Snapshot).await?;
         let result = policy_grants(&conn, None).await;
@@ -786,7 +777,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -824,20 +815,25 @@ impl ManagedStore {
                 disabled_at: (status == "disabled").then_some(now.clone()),
                 deleted_at: None,
             };
-            let mut active_grants = policy_grants(&tx, Some("active")).await?;
-            if grant.status == "active" {
-                active_grants.push(grant.clone());
-            }
-            active_grants.sort_by_key(|grant| grant.grant_order);
+            let candidate = policy_candidate(&tx, &grant).await?;
             let previous_revision = policy_revision(&tx).await?;
             let revision = next_policy_revision(&previous_revision, &now, &actor)?;
+            let validation = ManagedGrantValidation {
+                revision: &revision,
+                previous: &candidate.previous,
+            };
             let subjects = policy_subject_catalog(&tx).await?;
             let catalog = resource_catalog(&tx).await?;
-            validate_grant_resource_references(&active_grants, &catalog)?;
-            validate_candidate(&active_grants, &revision, &subjects, &catalog)?;
+            validate_grant_resource_references(&candidate.active, &catalog)?;
+            validate_candidate(&candidate.active, validation, &subjects, &catalog)?;
             if grant.status != "active" {
                 validate_grant_resource_references(std::slice::from_ref(&grant), &catalog)?;
-                validate_candidate(std::slice::from_ref(&grant), &revision, &subjects, &catalog)?;
+                validate_candidate(
+                    std::slice::from_ref(&grant),
+                    validation,
+                    &subjects,
+                    &catalog,
+                )?;
             }
             Ok(())
         }
@@ -853,7 +849,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -875,7 +871,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -949,19 +945,22 @@ impl ManagedStore {
             updated.version += 1;
             updated.updated_at = now.clone();
             updated.updated_by = request.updated_by;
-            let active_grants =
-                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let candidate = policy_candidate(&tx, &updated).await?;
             let previous_revision = policy_revision(&tx).await?;
             let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
+            let validation = ManagedGrantValidation {
+                revision: &revision,
+                previous: &candidate.previous,
+            };
             let subjects = policy_subject_catalog(&tx).await?;
             let catalog = resource_catalog(&tx).await?;
-            validate_grant_resource_references(&active_grants, &catalog)?;
-            validate_candidate(&active_grants, &revision, &subjects, &catalog)?;
+            validate_grant_resource_references(&candidate.active, &catalog)?;
+            validate_candidate(&candidate.active, validation, &subjects, &catalog)?;
             if updated.status != "active" && authorization_changed {
                 validate_grant_resource_references(std::slice::from_ref(&updated), &catalog)?;
                 validate_candidate(
                     std::slice::from_ref(&updated),
-                    &revision,
+                    validation,
                     &subjects,
                     &catalog,
                 )?;
@@ -980,7 +979,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -993,7 +992,7 @@ impl ManagedStore {
             }
             None => Uuid::new_v4().to_string(),
         };
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Policy).await?;
         let result = async {
             if policy_grant_exists(&tx, &grant_id).await? {
                 return Err(ManagedStoreError::VersionConflict);
@@ -1020,18 +1019,14 @@ impl ManagedStore {
                 disabled_at: (status == "disabled").then_some(now.clone()),
                 deleted_at: None,
             };
-            let mut active_grants = policy_grants(&tx, Some("active")).await?;
-            if grant.status == "active" {
-                active_grants.push(grant.clone());
-            }
-            active_grants.sort_by_key(|grant| grant.grant_order);
+            let candidate = policy_candidate(&tx, &grant).await?;
             let previous_revision = policy_revision(&tx).await?;
             let revision = next_policy_revision(&previous_revision, &now, &grant.updated_by)?;
             finalize_policy_mutation(
                 &tx,
                 previous_revision,
                 revision,
-                active_grants,
+                candidate,
                 (grant.status != "active").then_some(grant.clone()),
                 validate_candidate,
                 async |tx, revision| {
@@ -1054,7 +1049,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1072,13 +1067,13 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_patch_request(&request)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Policy).await?;
         let result = async {
             let current = policy_grant_by_id(&tx, &request.grant_id).await?;
             ensure_policy_management_scope(scope, &current.service)?;
@@ -1141,8 +1136,7 @@ impl ManagedStore {
             updated.version += 1;
             updated.updated_at = now.clone();
             updated.updated_by = request.updated_by;
-            let active_grants =
-                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let candidate = policy_candidate(&tx, &updated).await?;
             let previous_revision = policy_revision(&tx).await?;
             let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
             let inactive_validation_grant =
@@ -1151,7 +1145,7 @@ impl ManagedStore {
                 &tx,
                 previous_revision,
                 revision,
-                active_grants,
+                candidate,
                 inactive_validation_grant,
                 validate_candidate,
                 async |tx, revision| {
@@ -1174,7 +1168,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1196,13 +1190,13 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_subject_add_request(&request)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Policy).await?;
         let result = async {
             let current = policy_grant_by_id(&tx, &request.grant_id).await?;
             ensure_policy_management_scope(scope, &current.service)?;
@@ -1227,8 +1221,7 @@ impl ManagedStore {
             updated.updated_at = now.clone();
             updated.updated_by = request.updated_by;
 
-            let active_grants =
-                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let candidate = policy_candidate(&tx, &updated).await?;
             let previous_revision = policy_revision(&tx).await?;
             let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
             let inactive_validation_grant = (updated.status != "active").then_some(updated.clone());
@@ -1236,7 +1229,7 @@ impl ManagedStore {
                 &tx,
                 previous_revision,
                 revision,
-                active_grants,
+                candidate,
                 inactive_validation_grant,
                 validate_candidate,
                 async |tx, revision| {
@@ -1259,7 +1252,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1281,13 +1274,13 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_subject_remove_request(&request)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Policy).await?;
         let result = async {
             let current = policy_grant_by_id(&tx, &request.grant_id).await?;
             ensure_policy_management_scope(scope, &current.service)?;
@@ -1329,8 +1322,7 @@ impl ManagedStore {
             updated.updated_at = now.clone();
             updated.updated_by = request.updated_by;
 
-            let active_grants =
-                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let candidate = policy_candidate(&tx, &updated).await?;
             let previous_revision = policy_revision(&tx).await?;
             let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
             let inactive_validation_grant = (updated.status != "active").then_some(updated.clone());
@@ -1338,7 +1330,7 @@ impl ManagedStore {
                 &tx,
                 previous_revision,
                 revision,
-                active_grants,
+                candidate,
                 inactive_validation_grant,
                 validate_candidate,
                 async |tx, revision| {
@@ -1360,7 +1352,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1383,7 +1375,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1400,7 +1392,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1423,7 +1415,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1440,7 +1432,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1463,7 +1455,7 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
@@ -1482,13 +1474,13 @@ impl ManagedStore {
     where
         F: FnMut(
             &[ManagedPolicyGrantRecord],
-            &ManagedPolicyRevision,
+            ManagedGrantValidation<'_>,
             &ManagedPolicySubjectCatalog,
             &ManagedResourceCatalog,
         ) -> Result<(), ManagedStoreError>,
     {
         validate_policy_grant_status_request(&request)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Policy).await?;
         let result = async {
             let current = policy_grant_by_id(&tx, &request.grant_id).await?;
             ensure_policy_management_scope(scope, &current.service)?;
@@ -1517,19 +1509,14 @@ impl ManagedStore {
                 }
                 _ => {}
             }
-            let active_grants = active_policy_grants_with_replacement(
-                &tx,
-                (status == "active").then_some(updated.clone()),
-                Some(&updated.grant_id),
-            )
-            .await?;
+            let candidate = policy_candidate(&tx, &updated).await?;
             let previous_revision = policy_revision(&tx).await?;
             let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
             finalize_policy_mutation(
                 &tx,
                 previous_revision,
                 revision,
-                active_grants,
+                candidate,
                 None,
                 validate_candidate,
                 async |tx, revision| {
@@ -6483,6 +6470,14 @@ pub struct ManagedPolicyRevision {
     pub updated_by: String,
 }
 
+/// Candidate revision and retained references from the transaction that
+/// validates a grant. Both inputs precede any changes to the grant rows.
+#[derive(Clone, Copy)]
+pub struct ManagedGrantValidation<'a> {
+    pub revision: &'a ManagedPolicyRevision,
+    pub previous: &'a [ManagedPolicyGrantRecord],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedPolicyGrantRecord {
@@ -8724,23 +8719,28 @@ fn ensure_policy_grant_version(
     Ok(())
 }
 
-async fn active_policy_grants_with_replacement(
+/// Both sets come from one read under the transaction guard. A disabled
+/// grant still has retained references, so include it in the baseline.
+struct PolicyCandidate {
+    previous: Vec<ManagedPolicyGrantRecord>,
+    active: Vec<ManagedPolicyGrantRecord>,
+}
+
+async fn policy_candidate(
     conn: &Session,
-    replacement: Option<ManagedPolicyGrantRecord>,
-    remove_grant_id: Option<&str>,
-) -> Result<Vec<ManagedPolicyGrantRecord>, ManagedStoreError> {
-    let mut grants = policy_grants(conn, Some("active")).await?;
-    if let Some(remove_grant_id) = remove_grant_id {
-        grants.retain(|grant| grant.grant_id != remove_grant_id);
+    replacement: &ManagedPolicyGrantRecord,
+) -> Result<PolicyCandidate, ManagedStoreError> {
+    let previous = policy_grants(conn, None).await?;
+    let mut active: Vec<_> = previous
+        .iter()
+        .filter(|grant| grant.status == "active" && grant.grant_id != replacement.grant_id)
+        .cloned()
+        .collect();
+    if replacement.status == "active" {
+        active.push(replacement.clone());
     }
-    if let Some(replacement) = replacement {
-        grants.retain(|grant| grant.grant_id != replacement.grant_id);
-        if replacement.status == "active" {
-            grants.push(replacement);
-        }
-    }
-    grants.sort_by_key(|grant| grant.grant_order);
-    Ok(grants)
+    active.sort_by_key(|grant| grant.grant_order);
+    Ok(PolicyCandidate { previous, active })
 }
 
 fn policy_grant_json<T: Serialize>(value: &T, label: &str) -> Result<String, ManagedStoreError> {
@@ -8914,7 +8914,7 @@ async fn finalize_policy_mutation<F, P>(
     tx: &Session,
     previous_revision: ManagedPolicyRevision,
     revision: ManagedPolicyRevision,
-    active_grants: Vec<ManagedPolicyGrantRecord>,
+    candidate: PolicyCandidate,
     inactive_validation_grant: Option<ManagedPolicyGrantRecord>,
     mut validate_candidate: F,
     persist: P,
@@ -8922,7 +8922,7 @@ async fn finalize_policy_mutation<F, P>(
 where
     F: FnMut(
         &[ManagedPolicyGrantRecord],
-        &ManagedPolicyRevision,
+        ManagedGrantValidation<'_>,
         &ManagedPolicySubjectCatalog,
         &ManagedResourceCatalog,
     ) -> Result<(), ManagedStoreError>,
@@ -8931,13 +8931,21 @@ where
         &ManagedPolicyRevision,
     ) -> Result<ManagedPolicyGrantRecord, ManagedStoreError>,
 {
+    let PolicyCandidate {
+        previous,
+        active: active_grants,
+    } = candidate;
+    let validation = ManagedGrantValidation {
+        revision: &revision,
+        previous: &previous,
+    };
     let subjects = policy_subject_catalog(tx).await?;
     let catalog = resource_catalog(tx).await?;
     validate_grant_resource_references(&active_grants, &catalog)?;
-    validate_candidate(&active_grants, &revision, &subjects, &catalog)?;
+    validate_candidate(&active_grants, validation, &subjects, &catalog)?;
     if let Some(grant) = inactive_validation_grant.as_ref() {
         validate_grant_resource_references(std::slice::from_ref(grant), &catalog)?;
-        validate_candidate(std::slice::from_ref(grant), &revision, &subjects, &catalog)?;
+        validate_candidate(std::slice::from_ref(grant), validation, &subjects, &catalog)?;
     }
     let grant = persist(tx, &revision).await?;
     Ok(ManagedPolicyMutationResult {
@@ -10825,7 +10833,7 @@ mod tests {
         }
     }
 
-    fn policy_grant_create_request(grant_id: String) -> ManagedPolicyGrantCreateRequest {
+    pub(super) fn policy_grant_create_request(grant_id: String) -> ManagedPolicyGrantCreateRequest {
         ManagedPolicyGrantCreateRequest {
             grant_id: Some(grant_id),
             subjects: vec!["group:anonymous".to_string()],
@@ -11274,8 +11282,8 @@ mod tests {
         let created = store
             .create_policy_grant(
                 policy_grant_create_request(grant_id.clone()),
-                |grants, revision, subjects, _catalog| {
-                    assert_eq!(revision.generation, 1);
+                |grants, validation, subjects, _catalog| {
+                    assert_eq!(validation.revision.generation, 1);
                     assert_eq!(grants.len(), 1);
                     assert_eq!(grants[0].grant_id, grant_id);
                     assert!(subjects.groups.is_empty());
@@ -11308,8 +11316,8 @@ mod tests {
                     description: Some(Some("Reads TEST".to_string())),
                     updated_by: "admin".to_string(),
                 },
-                |grants, revision, _subjects, _catalog| {
-                    assert_eq!(revision.generation, 2);
+                |grants, validation, _subjects, _catalog| {
+                    assert_eq!(validation.revision.generation, 2);
                     assert_eq!(grants.len(), 1);
                     assert_eq!(grants[0].priority, Some(10));
                     assert_eq!(
@@ -11363,8 +11371,8 @@ mod tests {
                     expected_version: patched.grant.version,
                     updated_by: "admin".to_string(),
                 },
-                |grants, revision, _subjects, _catalog| {
-                    assert_eq!(revision.generation, 3);
+                |grants, validation, _subjects, _catalog| {
+                    assert_eq!(validation.revision.generation, 3);
                     assert!(grants.is_empty());
                     Ok(())
                 },
@@ -11382,8 +11390,8 @@ mod tests {
                     expected_version: disabled.grant.version,
                     updated_by: "admin".to_string(),
                 },
-                |grants, revision, _subjects, _catalog| {
-                    assert_eq!(revision.generation, 4);
+                |grants, validation, _subjects, _catalog| {
+                    assert_eq!(validation.revision.generation, 4);
                     assert_eq!(grants.len(), 1);
                     Ok(())
                 },
@@ -11401,8 +11409,8 @@ mod tests {
                     expected_version: enabled.grant.version,
                     updated_by: "admin".to_string(),
                 },
-                |grants, revision, _subjects, _catalog| {
-                    assert_eq!(revision.generation, 5);
+                |grants, validation, _subjects, _catalog| {
+                    assert_eq!(validation.revision.generation, 5);
                     assert!(grants.is_empty());
                     Ok(())
                 },
@@ -11429,8 +11437,8 @@ mod tests {
                     description: None,
                     updated_by: "admin".to_string(),
                 },
-                |grants, revision, _subjects, _catalog| {
-                    assert_eq!(revision.generation, 6);
+                |grants, validation, _subjects, _catalog| {
+                    assert_eq!(validation.revision.generation, 6);
                     match disabled_auth_patch_validation_calls {
                         0 => assert!(grants.is_empty()),
                         1 => {
@@ -11468,8 +11476,8 @@ mod tests {
                     description: Some(Some("Retained for audit".to_string())),
                     updated_by: "admin".to_string(),
                 },
-                |grants, revision, _subjects, _catalog| {
-                    assert_eq!(revision.generation, 7);
+                |grants, validation, _subjects, _catalog| {
+                    assert_eq!(validation.revision.generation, 7);
                     assert!(grants.is_empty());
                     disabled_metadata_patch_validation_calls += 1;
                     Ok(())
@@ -11493,8 +11501,8 @@ mod tests {
                     expected_version: disabled_patch.grant.version,
                     updated_by: "admin".to_string(),
                 },
-                |grants, revision, _subjects, _catalog| {
-                    assert_eq!(revision.generation, 8);
+                |grants, validation, _subjects, _catalog| {
+                    assert_eq!(validation.revision.generation, 8);
                     assert!(grants.is_empty());
                     Ok(())
                 },
@@ -11736,9 +11744,9 @@ mod tests {
         let error = store
             .create_policy_grant(
                 policy_grant_create_request(Uuid::new_v4().to_string()),
-                |grants, revision, _subjects, _catalog| {
+                |grants, validation, _subjects, _catalog| {
                     assert_eq!(grants.len(), 1);
-                    assert_eq!(revision.generation, 1);
+                    assert_eq!(validation.revision.generation, 1);
                     Err(ManagedStoreError::InputInvalid(
                         "candidate rejected".to_string(),
                     ))

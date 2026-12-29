@@ -70,6 +70,9 @@ All notable changes to this project are documented in this file.
   Opening the dialog while the catalog loads can no longer erase the service
   ID when the portal learns which import types are available.
   ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
+- Preserve compatible queued invocations through managed import edits. Recheck
+  current grants after waits and recalculate affected service rates without
+  resetting unrelated queues or shared caps. See [imported services](docs/imported-services.md).
 
 ### Removed
 

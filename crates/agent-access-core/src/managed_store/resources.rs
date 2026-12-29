@@ -294,7 +294,7 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         validate_actor(actor)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Policy).await?;
         let result = async {
             let previous_revision = policy_revision(&tx).await?;
             let now = normalized_now_string();
@@ -1420,7 +1420,10 @@ mod tests {
             description: None,
             created_by: "admin".into(),
         };
-        store.create_policy_grant(grant, accept).await.unwrap();
+        store
+            .create_policy_grant(grant, |_, _, _, _| Ok(()))
+            .await
+            .unwrap();
         store
             .patch_resource(
                 PatchResourceRequest {
@@ -1463,7 +1466,7 @@ mod tests {
                     expected_version: 1,
                     updated_by: "admin".into(),
                 },
-                accept,
+                |_, _, _, _| Ok(()),
             )
             .await
             .unwrap();

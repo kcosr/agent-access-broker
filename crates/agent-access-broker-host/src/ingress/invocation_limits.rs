@@ -14,7 +14,9 @@
 //! State is process-local and survives reloads. Idle keys whose history has
 //! fully expired are pruned by an amortized sweep, never by scanning every key
 //! on every request, and there is no global key-capacity rejection.
-use agent_access_core::{InvocationLimit, InvocationLimitScope, InvocationRateLimited};
+use agent_access_core::{
+    ConfiguredInvocationLimits, InvocationLimit, InvocationLimitScope, InvocationRateLimited,
+};
 use chrono::{DateTime, Duration as ChronoDuration, DurationRound, Utc};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -167,7 +169,13 @@ fn bucket_index(now_ns: u64, window_ns: u64) -> u64 {
 }
 
 impl InvocationLimiter {
-    pub(crate) fn new(aggregate: &BTreeMap<String, InvocationLimit>) -> Self {
+    pub(crate) fn for_runtime(limits: Arc<ConfiguredInvocationLimits>) -> Self {
+        let mut limiter = Self::new(limits.aggregate_limits());
+        limiter.state.get_mut().unwrap().scheduler.limits = limits;
+        limiter
+    }
+
+    fn new(aggregate: &BTreeMap<String, InvocationLimit>) -> Self {
         let limiter = Self::with_clock(Arc::new(SystemLimiterClock::new()));
         limiter.state.lock().unwrap().aggregate_limits = aggregate.clone();
         limiter
@@ -183,6 +191,12 @@ impl InvocationLimiter {
                 ..LimiterState::default()
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_runtime(&mut self, limits: Arc<ConfiguredInvocationLimits>) {
+        self.initialize_aggregate_limits(limits.aggregate_limits());
+        self.state.get_mut().unwrap().scheduler.limits = limits;
     }
 
     /// Installs a fixture's initial policy before the limiter is shared.

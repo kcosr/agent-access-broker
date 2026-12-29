@@ -1,0 +1,93 @@
+//! Execution fences outlive the catalog that first admitted a request.
+//! Reuse a fence only for the exact same execution. Never reactivate one.
+use super::*;
+use crate::imports::ImportedCredentialPurpose::{Execution, Transport};
+
+pub(in crate::runtime) type ActionFences = BTreeMap<String, BTreeMap<String, Arc<AtomicBool>>>;
+
+impl ImportedServiceRecord {
+    pub(crate) fn same_service_execution(&self, next: &Self) -> bool {
+        self.version >= next.execution_version
+            && self.status == next.status
+            && self.same_execution_contract(&next.definition, next.accepted_metadata.as_ref())
+            && self.gateway_routes == next.gateway_routes
+            && [Execution, Transport]
+                .into_iter()
+                .all(|purpose| self.slot_versions.get(&purpose) == next.slot_versions.get(&purpose))
+    }
+}
+
+impl BrokerRuntime {
+    pub(super) fn prepare_action_fences(&self, previous: Option<&Self>) -> ActionFences {
+        self.imported_catalog
+            .services
+            .iter()
+            .map(|record| {
+                let service = &record.definition.service;
+                let old = previous.filter(|old| {
+                    old.import_dispatch
+                        .get(service)
+                        .is_some_and(|prior| Arc::ptr_eq(prior, &self.import_dispatch[service]))
+                });
+                let prior: BTreeMap<_, _> = old
+                    .and_then(|old| old.imported_catalog.service(service))
+                    .into_iter()
+                    .flat_map(|record| &record.actions)
+                    .map(|entry| (&entry.definition.action, entry))
+                    .collect();
+                let mut actions = BTreeMap::new();
+                if record.status == ImportedServiceStatus::Enabled
+                    && self.imported_executable_available(service)
+                {
+                    for entry in record
+                        .actions
+                        .iter()
+                        .filter(|e| e.status == ImportedActionStatus::Enabled)
+                    {
+                        let action = &entry.definition.action;
+                        let flag = old
+                            .filter(|_| {
+                                prior.get(action).is_some_and(|previous| *previous == entry)
+                            })
+                            .and_then(|old| old.import_actions.get(service)?.get(action))
+                            .filter(|flag| flag.load(Ordering::Acquire))
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+                        actions.insert(action.clone(), flag);
+                    }
+                }
+                (service.clone(), actions)
+            })
+            .collect()
+    }
+
+    /// The rate limiter checks this immediately before debit. Native actions
+    /// are governed by the separate configuration epoch.
+    pub fn queued_action_current(&self, service: &str, action: &str) -> bool {
+        self.import_actions.get(service).is_none_or(|actions| {
+            actions
+                .get(action)
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        })
+    }
+
+    pub(crate) fn selection_current(&self, current: &Self, service: &str, action: &str) -> bool {
+        match (
+            self.import_actions.get(service),
+            current.import_actions.get(service),
+        ) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old
+                .get(action)
+                .zip(new.get(action))
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b) && a.load(Ordering::Acquire)),
+            _ => false,
+        }
+    }
+
+    /// Share the immutable defaults with the scheduler to resolve a rate
+    /// against the same publication as the eventual admission and charge.
+    pub fn shared_invocation_limits(&self) -> Arc<crate::ConfiguredInvocationLimits> {
+        self.invocation_limits.clone()
+    }
+}
