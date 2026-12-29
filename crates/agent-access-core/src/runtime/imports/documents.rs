@@ -307,10 +307,10 @@ mod tests {
         assert!(
             runtime
                 .with_imported_catalog(
-                    ImportedCatalog {
+                    Arc::new(ImportedCatalog {
                         revision: 8,
                         services: vec![mismatched]
-                    },
+                    }),
                     providers
                 )
                 .is_err()
@@ -321,10 +321,10 @@ mod tests {
             .unwrap();
         let published = runtime
             .with_imported_catalog(
-                ImportedCatalog {
+                Arc::new(ImportedCatalog {
                     revision: 8,
                     services: vec![candidate],
-                },
+                }),
                 providers,
             )
             .unwrap();

@@ -406,10 +406,10 @@ mod tests {
         assert_eq!(CONTRACT_CALLS.load(Ordering::SeqCst), before + 1);
         let runtime = runtime
             .with_imported_catalog(
-                ImportedCatalog {
+                Arc::new(ImportedCatalog {
                     revision: 1,
                     services: vec![record.clone()],
-                },
+                }),
                 prepared,
             )
             .unwrap();

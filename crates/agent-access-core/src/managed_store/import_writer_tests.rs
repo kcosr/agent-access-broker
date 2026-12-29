@@ -68,7 +68,7 @@ async fn prepared_import_checks_deadline_actor_and_generation_before_effects() {
             .await,
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert_eq!(store.imported_catalog().await.unwrap(), created.catalog);
+    assert_eq!(store.imported_catalog().await.unwrap(), *created.catalog);
 }
 
 #[tokio::test]
@@ -188,7 +188,7 @@ async fn prepared_import_confirmation_refusal_rolls_back_without_a_receipt() {
         if message.contains("confirmAffectedGrants"))
     );
     assert_eq!(last_commit(&store).await, before);
-    assert_eq!(store.imported_catalog().await.unwrap(), created.catalog);
+    assert_eq!(store.imported_catalog().await.unwrap(), *created.catalog);
 }
 
 #[tokio::test]

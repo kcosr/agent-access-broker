@@ -80,7 +80,7 @@ async fn gateway_routes_are_durable_beyond_previews_and_private_to_runtime() {
     );
     drop(store);
     let reopened = config.store();
-    assert_eq!(reopened.imported_catalog().await.unwrap(), saved);
+    assert_eq!(reopened.imported_catalog().await.unwrap(), *saved);
     assert!(
         reopened
             .imported_preview("observability")
@@ -106,7 +106,7 @@ async fn gateway_routes_failed_publication_preserves_prior_generation_and_previe
     let mut refresh = gateway_pending(&created);
     refresh.gateway_routes = Some(gateway_route_candidate("/new"));
     assert!(store.write_imported_preview(refresh, reject).await.is_err());
-    assert_eq!(store.imported_catalog().await.unwrap(), created);
+    assert_eq!(store.imported_catalog().await.unwrap(), *created);
     assert!(
         store
             .imported_preview("observability")
@@ -127,7 +127,7 @@ async fn gateway_routes_failed_publication_preserves_prior_generation_and_previe
         store.write_imported_preview(stale, accept).await,
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert_eq!(store.imported_catalog().await.unwrap(), saved);
+    assert_eq!(store.imported_catalog().await.unwrap(), *saved);
 }
 
 #[tokio::test]
@@ -150,7 +150,7 @@ async fn gateway_routes_hash_corruption_is_rejected_and_unknown_envelope_is_reta
     );
     drop(store);
     let reopened = config.store();
-    assert_eq!(reopened.imported_catalog().await.unwrap(), created);
+    assert_eq!(reopened.imported_catalog().await.unwrap(), *created);
     reopened
         .pg_client()
         .await

@@ -159,20 +159,31 @@ impl CompiledImport {
     }
 }
 
-pub(super) fn same_actions(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
+fn same_actions(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
     a.actions.len() == b.actions.len()
-        && a.actions.iter().zip(&b.actions).all(|(l, r)| {
-            let (a, b) = (&l.definition, &r.definition);
-            l.status == r.status
-                && a == b
-                && serving::same_zero_signs(&a.input_schema, &b.input_schema)
-                && serving::same_zero_signs(&a.annotations, &b.annotations)
-                && serving::same_zero_signs(&a.source, &b.source)
-                && a.output_schema
-                    .iter()
-                    .zip(&b.output_schema)
-                    .all(|(a, b)| serving::same_zero_signs(a, b))
-        })
+        && a.actions
+            .iter()
+            .zip(&b.actions)
+            .all(|(l, r)| l.status == r.status && l.definition == r.definition)
+        && same_action_number_signs(a, b)
+}
+
+// JSON equality treats -0.0 and 0.0 as equal. Call only after comparing
+// the records or action definitions structurally, including their order.
+pub(super) fn same_action_number_signs(
+    a: &ImportedServiceRecord,
+    b: &ImportedServiceRecord,
+) -> bool {
+    a.actions.iter().zip(&b.actions).all(|(l, r)| {
+        let (a, b) = (&l.definition, &r.definition);
+        serving::same_zero_signs(&a.input_schema, &b.input_schema)
+            && serving::same_zero_signs(&a.annotations, &b.annotations)
+            && serving::same_zero_signs(&a.source, &b.source)
+            && a.output_schema
+                .iter()
+                .zip(&b.output_schema)
+                .all(|(a, b)| serving::same_zero_signs(a, b))
+    })
 }
 
 pub(super) fn validate_gateway_request_headers(
@@ -1050,7 +1061,7 @@ impl BrokerRuntime {
     /// No managed-store access occurs here, so this can finalize a DB candidate.
     pub fn with_imported_catalog(
         &self,
-        catalog: ImportedCatalog,
+        catalog: Arc<ImportedCatalog>,
         prepared: PreparedImportedProviders,
     ) -> Result<Self, ManagedStoreError> {
         crate::imports_config::validate_imported_gateway_bindings(&self.config, &catalog)
@@ -1199,7 +1210,7 @@ impl BrokerRuntime {
         let mut gateway_configs = config.gateways.clone();
         gateway_configs.extend(managed_gateway_configs(&config, &catalog));
         next.gateway_configs = Arc::new(gateway_configs);
-        next.imported_catalog = Arc::new(catalog);
+        next.imported_catalog = catalog;
         next.imported_credential_contracts = Arc::new(contracts);
         let mut diagnostics = (*self.imported_gateway_diagnostics).clone();
         diagnostics.remove(&changed_service);

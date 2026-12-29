@@ -175,7 +175,8 @@ pub struct ImportedPreviewWriteRequest {
 /// open. After this returns successfully, publishing `value` must be infallible.
 #[derive(Debug)]
 pub struct ImportedMutationResult<T> {
-    pub catalog: ImportedCatalog,
+    /// The validator and result share the exact rows read back before commit.
+    pub catalog: Arc<ImportedCatalog>,
     pub value: T,
 }
 
@@ -259,7 +260,7 @@ impl ManagedStore {
         &self,
         definition: ImportedServiceDefinition,
         actor: &str,
-        validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
+        validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         self.create_imported_service_with_routes(definition, None, actor, validate)
             .await
@@ -270,7 +271,7 @@ impl ManagedStore {
         definition: ImportedServiceDefinition,
         gateway_routes: Option<crate::imports::ImportedGatewayRouteCandidate>,
         actor: &str,
-        validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
+        validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         definition.validate().map_err(input_invalid)?;
         validate_actor(actor)?;
@@ -312,7 +313,7 @@ impl ManagedStore {
     pub async fn update_imported_service<T>(
         &self,
         request: ImportedServiceUpdateRequest,
-        validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
+        validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         self.update_imported_service_with_policy(request, |catalog, transaction| match transaction
             .and_then(|transaction| transaction.policy)
@@ -338,7 +339,7 @@ impl ManagedStore {
         &self,
         request: ImportedServiceUpdateRequest,
         validate: impl FnOnce(
-            &ImportedCatalog,
+            &Arc<ImportedCatalog>,
             Option<super::ImportedTypeTransaction<'_>>,
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<(ImportedMutationResult<T>, super::ImportedTypeEffects), ManagedStoreError> {
@@ -361,7 +362,7 @@ impl ManagedStore {
         unconfirmed: Option<UnconfirmedImportChange>,
         prepared: Result<P, ManagedStoreError>,
         validate: impl FnOnce(
-            &ImportedCatalog,
+            &Arc<ImportedCatalog>,
             Option<super::ImportedTypeTransaction<'_>>,
             P,
         ) -> Result<T, ManagedStoreError>,
@@ -622,7 +623,7 @@ impl ManagedStore {
     pub async fn write_imported_preview<T>(
         &self,
         request: ImportedPreviewWriteRequest,
-        validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
+        validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         self.write_prepared_imported_preview(request, None, None, validate)
             .await
@@ -631,7 +632,7 @@ impl ManagedStore {
         &self,
         request: ImportedPreviewWriteRequest,
         upload: &crate::PreparedImportedDocumentUpload,
-        validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
+        validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         self.write_prepared_imported_preview(request, Some(upload), None, validate)
             .await
@@ -643,7 +644,7 @@ impl ManagedStore {
         request: ImportedPreviewWriteRequest,
         upload: Option<&crate::PreparedImportedDocumentUpload>,
         usage: Option<&crate::imports::ImportedTypeUsage>,
-        validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
+        validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
         validate_preview_context(&request.config_revision, &request.credential_versions)?;
@@ -962,8 +963,8 @@ fn validate_action_capacity(actions: &[ImportedActionWrite]) -> Result<(), Manag
             "retired import action count exceeds retention limit",
         ));
     }
-    bounded_json(&active, IMPORT_MAX_MANIFEST_BYTES)?;
-    bounded_json(&retired, IMPORT_MAX_RETIRED_ACTION_BYTES)?;
+    check_json_size(&active, IMPORT_MAX_MANIFEST_BYTES)?;
+    check_json_size(&retired, IMPORT_MAX_RETIRED_ACTION_BYTES)?;
     Ok(())
 }
 fn validate_retained_actions(
@@ -990,12 +991,41 @@ fn validate_retained_actions(
     }
     Ok(())
 }
+// The catalog and action lists are checked but never stored as one JSON
+// value. Use the same compact serializer as bounded_json, without allocating
+// a second catalog just to measure its length.
+#[derive(Default)]
+struct JsonLength(usize);
+
+impl std::io::Write for JsonLength {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_json_size<T: Serialize + ?Sized>(value: &T, max: usize) -> Result<(), ManagedStoreError> {
+    let mut count = JsonLength::default();
+    serde_json::to_writer(&mut count, value)
+        .map_err(|_| input_invalid("import data cannot be encoded"))?;
+    check_encoded_len(count.0, max)
+}
+
+fn check_encoded_len(len: usize, max: usize) -> Result<(), ManagedStoreError> {
+    if len > max {
+        return Err(input_invalid("import data exceeds size limit"));
+    }
+    Ok(())
+}
+
 fn bounded_json<T: Serialize + ?Sized>(value: &T, max: usize) -> Result<String, ManagedStoreError> {
     let json =
         serde_json::to_string(value).map_err(|_| input_invalid("import data cannot be encoded"))?;
-    if json.len() > max {
-        return Err(input_invalid("import data exceeds size limit"));
-    }
+    check_encoded_len(json.len(), max)?;
     Ok(json)
 }
 pub(super) fn invalid_data() -> ManagedStoreError {
@@ -1046,7 +1076,7 @@ async fn touch(conn: &Session, service: &str, actor: &str) -> Result<(), Managed
 }
 async fn prepare_publication<T>(
     tx: &Session,
-    validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
+    validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
 ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
     tx.execute(
         "UPDATE imported_catalog_revision SET revision=revision+1 WHERE singleton=1",
@@ -1054,7 +1084,7 @@ async fn prepare_publication<T>(
     )
     .await
     .map_err(sql_unavailable)?;
-    let catalog = catalog(tx).await?;
+    let catalog = Arc::new(catalog(tx).await?);
     let value = validate(&catalog)?;
     Ok(ImportedMutationResult { catalog, value })
 }
@@ -1142,7 +1172,7 @@ pub(super) async fn catalog(conn: &Session) -> Result<ImportedCatalog, ManagedSt
         services,
     };
     // Includes retained tombstones, but never pending manifests or plaintext.
-    bounded_json(&result, 64 * 1024 * 1024)?;
+    check_json_size(&result, 64 * 1024 * 1024)?;
     Ok(result)
 }
 pub(crate) async fn contains_service(
@@ -1352,7 +1382,7 @@ impl ManagedStore {
         ring: &CredentialKeyRing,
         contract: &crate::PreparedImportedCredentialContract,
         validate: impl FnOnce(
-            &ImportedCatalog,
+            &Arc<ImportedCatalog>,
             &ImportedSecretWriteProof,
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
@@ -1423,7 +1453,7 @@ impl ManagedStore {
     pub async fn delete_imported_secret<T>(
         &self,
         request: ImportedSecretDeleteRequest,
-        validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
+        validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
         let tx = self.begin_publication(PublicationBasis::Catalog).await?;
@@ -1733,7 +1763,7 @@ impl ManagedStore {
         request: ImportedSecretWriteRequest,
         ring: &CredentialKeyRing,
         validate: impl FnOnce(
-            &ImportedCatalog,
+            &Arc<ImportedCatalog>,
             &ImportedSecretWriteProof,
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
@@ -1918,10 +1948,24 @@ mod tests {
             status: ImportedActionStatus::Enabled,
         }
     }
-    fn accept(_: &ImportedCatalog) -> Result<(), ManagedStoreError> {
+    #[test]
+    fn size_only_validation_counts_compact_json_bytes_at_the_exact_limit() {
+        let data = serde_json::json!([{"label": "🎫 \\ \" \n", "nested": [1, 0.12345678901234567, -0.0, null]}, {}]);
+        let bytes = serde_json::to_vec(&data).unwrap().len();
+        for limit in [bytes - 1, bytes, bytes + 1] {
+            let checked = check_json_size(&data, limit);
+            assert_eq!(checked.is_ok(), limit >= bytes);
+            assert_eq!(
+                checked.err().map(|e| e.to_string()),
+                bounded_json(&data, limit).err().map(|e| e.to_string())
+            );
+        }
+    }
+
+    fn accept(_: &Arc<ImportedCatalog>) -> Result<(), ManagedStoreError> {
         Ok(())
     }
-    fn reject(_: &ImportedCatalog) -> Result<(), ManagedStoreError> {
+    fn reject(_: &Arc<ImportedCatalog>) -> Result<(), ManagedStoreError> {
         Err(input_invalid("candidate rejected"))
     }
     fn update(catalog: &ImportedCatalog) -> ImportedServiceUpdateRequest {
@@ -2254,10 +2298,11 @@ mod tests {
             ImportedCatalog::default()
         );
         let result = store
-            .create_imported_service(definition(), "admin", |c| Ok(c.services.len()))
+            .create_imported_service(definition(), "admin", |c| Ok(Arc::clone(c)))
             .await
             .unwrap();
-        assert_eq!(result.value, 1);
+        assert!(Arc::ptr_eq(&result.value, &result.catalog));
+        assert_eq!(result.value.services.len(), 1);
         assert_eq!(result.catalog.revision, 1);
         assert_eq!(
             result.catalog.services[0].status,
@@ -2268,7 +2313,7 @@ mod tests {
         tx.rollback().await.unwrap();
         drop(store);
         let reopened = config.store();
-        assert_eq!(reopened.imported_catalog().await.unwrap(), result.catalog);
+        assert_eq!(reopened.imported_catalog().await.unwrap(), *result.catalog);
         assert!(
             reopened
                 .create_imported_service(definition(), "admin", accept)
@@ -2391,7 +2436,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(store.imported_catalog().await.unwrap(), saved);
+            assert_eq!(store.imported_catalog().await.unwrap(), *saved);
             for (purpose, version) in &saved.services[0].slot_versions {
                 assert!(
                     store
@@ -2463,7 +2508,7 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("remove personal credentials"));
-        assert_eq!(store.imported_catalog().await.unwrap(), catalog);
+        assert_eq!(store.imported_catalog().await.unwrap(), *catalog);
     }
 
     #[tokio::test]
@@ -2522,7 +2567,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().await.unwrap(), catalog);
+        assert_eq!(store.imported_catalog().await.unwrap(), *catalog);
         let disabled = store
             .update_imported_service(update(&catalog), accept)
             .await
@@ -2561,7 +2606,7 @@ mod tests {
         }
         assert_eq!(catalog.services[0].definition, original.definition);
         assert_eq!(catalog.services[0].actions, original.actions);
-        assert_eq!(store.imported_catalog().await.unwrap(), catalog);
+        assert_eq!(store.imported_catalog().await.unwrap(), *catalog);
     }
 
     #[tokio::test]
@@ -2623,7 +2668,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().await.unwrap(), retired);
+        assert_eq!(store.imported_catalog().await.unwrap(), *retired);
         assert!(
             store
                 .create_imported_service(definition(), "admin", accept)
@@ -2656,7 +2701,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().await.unwrap(), accepted);
+        assert_eq!(store.imported_catalog().await.unwrap(), *accepted);
         let mut request = update(&accepted);
         request.actions[0].status = ImportedActionStatus::Retired;
         // New mapping first exercises transaction ordering against the SQL index.
@@ -2714,7 +2759,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().await.unwrap(), replaced_twice);
+        assert_eq!(store.imported_catalog().await.unwrap(), *replaced_twice);
     }
     #[tokio::test]
     async fn near_limit_catalog_can_replace_many_actions_without_spending_live_capacity_on_tombstones()
@@ -2776,7 +2821,7 @@ mod tests {
 
         drop(store);
         let reopened = config.store();
-        assert_eq!(reopened.imported_catalog().await.unwrap(), replaced);
+        assert_eq!(reopened.imported_catalog().await.unwrap(), *replaced);
     }
 
     #[test]
@@ -2860,7 +2905,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().await.unwrap(), accepted);
+        assert_eq!(store.imported_catalog().await.unwrap(), *accepted);
         assert!(
             store
                 .imported_preview("observability")
@@ -3148,7 +3193,7 @@ mod tests {
             store.active_credential_key_ids().await.unwrap(),
             vec!["new"]
         );
-        assert_eq!(store.imported_catalog().await.unwrap(), retired);
+        assert_eq!(store.imported_catalog().await.unwrap(), *retired);
         assert_eq!(
             store
                 .resolve_imported_secret_for_test(
@@ -3274,7 +3319,7 @@ mod tests {
             store.create_imported_service(other, "admin", accept).await,
             Err(ManagedStoreError::RightMissing)
         ));
-        assert_eq!(store.imported_catalog().await.unwrap(), draft);
+        assert_eq!(store.imported_catalog().await.unwrap(), *draft);
     }
     #[tokio::test]
     async fn personal_discovery_rotation_invalidates_observation_and_acceptance_without_service_change()
@@ -3346,7 +3391,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(store.imported_catalog().await.unwrap(), observed);
+        assert_eq!(store.imported_catalog().await.unwrap(), *observed);
         assert!(
             store
                 .imported_preview("observability")
@@ -3532,7 +3577,7 @@ mod tests {
                 .await,
             Err(ManagedStoreError::RightMissing)
         ));
-        assert_eq!(store.imported_catalog().await.unwrap(), draft);
+        assert_eq!(store.imported_catalog().await.unwrap(), *draft);
         observation.actor = "admin".into();
         let observed = store
             .write_imported_preview(observation, accept)

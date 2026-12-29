@@ -430,7 +430,7 @@ fn record(
     }
 }
 
-// The fixture supplies the transaction result directly. Match SQLite's
+// The fixture supplies the transaction result directly. Match PostgreSQL's
 // ORDER BY action, even for proposals supplied in a different order.
 fn stored(mut record: ImportedServiceRecord) -> ImportedServiceRecord {
     record
@@ -804,10 +804,10 @@ async fn publish_actions(
         .unwrap();
     let mut runtime = base
         .with_imported_catalog(
-            ImportedCatalog {
+            Arc::new(ImportedCatalog {
                 revision: 1,
                 services: vec![stored(record)],
-            },
+            }),
             prepared,
         )
         .unwrap();
@@ -2540,10 +2540,10 @@ async fn publish_retained(
     );
     let prepared = base.prepare_imported_service_change(&record, None).await?;
     base.with_imported_catalog(
-        ImportedCatalog {
+        Arc::new(ImportedCatalog {
             revision: 1,
             services: vec![stored(record)],
-        },
+        }),
         prepared,
     )
 }
@@ -2605,10 +2605,10 @@ async fn imported_catalog_publication_resolves_configured_implicit_types() {
         );
         let prepared = base.prepare_imported_service_change(&record, None).await?;
         base.with_imported_catalog(
-            ImportedCatalog {
+            Arc::new(ImportedCatalog {
                 revision: 1,
                 services: vec![stored(record)],
-            },
+            }),
             prepared,
         )
     };
@@ -3005,10 +3005,10 @@ async fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
             .await
             .unwrap();
         base.with_imported_catalog(
-            ImportedCatalog {
+            Arc::new(ImportedCatalog {
                 revision: base.import_catalog_revision() + 1,
                 services: vec![stored(record)],
-            },
+            }),
             prepared,
         )
         .unwrap()
@@ -3082,10 +3082,10 @@ async fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
     assert!(
         refreshed
             .with_imported_catalog(
-                ImportedCatalog {
+                Arc::new(ImportedCatalog {
                     revision: 5,
                     services: vec![mismatch]
-                },
+                }),
                 prepared
             )
             .is_err()

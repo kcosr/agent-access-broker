@@ -164,7 +164,7 @@ pub(super) fn assemble(
         }
         if let Some(&(old, runtime)) = prior.get(name)
             && old == record
-            && imports::same_actions(old, record)
+            && imports::same_action_number_signs(old, record)
             && runtime.imported_credential_contracts.get(name)
                 == imported_credential_contracts.get(name)
             && let Some(descriptor) = runtime.services.get(name)

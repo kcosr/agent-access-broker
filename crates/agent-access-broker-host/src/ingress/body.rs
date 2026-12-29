@@ -1,4 +1,7 @@
 //! Transport admission precedes every ordinary body extractor.
+mod discovery;
+pub(crate) use discovery::DiscoveryLength;
+
 use super::guards::{REQUEST_PERMIT, SOURCE_RATE_CHARGED};
 use super::request_lifetime::RequestLifetime;
 use crate::handlers::common::{
@@ -409,7 +412,15 @@ async fn admit_body_inner(
                 } else {
                     response
                 };
-                let (parts, body) = response.into_parts();
+                let (mut parts, body) = response.into_parts();
+                if let Some(DiscoveryLength(length)) = parts.extensions.remove() {
+                    let body = if request_method == Method::HEAD {
+                        Body::empty()
+                    } else {
+                        discovery::watch(body, retained, length, idle)
+                    };
+                    return Response::from_parts(parts, body);
+                }
                 // Gateway HTTP framing can finish delivery without another body
                 // poll. Release this transport lease at that boundary; any
                 // unfinished upload/disposal owner retains its separate clone.

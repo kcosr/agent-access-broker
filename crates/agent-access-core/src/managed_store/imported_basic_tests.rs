@@ -310,7 +310,7 @@ async fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_
         .unwrap()
         .catalog;
     let proof = crate::PreparedImportedCredentialContract::for_test(
-        catalog.clone(),
+        (*catalog).clone(),
         "observability",
         ImportedCredentialPurpose::Execution,
         false,

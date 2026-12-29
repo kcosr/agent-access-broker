@@ -1766,9 +1766,11 @@ edits retain uploaded bytes. Changing
 the draft away from upload deletes the row in that same update transaction.
 
 Portal import writers take the import turn before preparing descriptors and
-discovery data. They then take the policy publication lock and open the SQLite
-write transaction. A grant writer or file reload needs only the publication
-lock. Before applying a prepared change the Broker rechecks the configuration,
+discovery data. They then take the policy publication lock and open the
+PostgreSQL transaction. Grant writers use a separate queue. Neither a grant
+writer nor a file reload needs the import turn. Catch-up waits release the
+publication lock and transaction. Before applying a prepared change the
+Broker rechecks the configuration,
 catalog, active administrator, applicable token or browser session and current
 grant confirmation requirements. A grant change completed during preparation
 remains in effect. Once a commit is possible, the writer finishes publication
