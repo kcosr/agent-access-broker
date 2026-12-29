@@ -142,6 +142,7 @@ impl ImportedAdapter for PlannedCommand {
         _: &BuildContext<'_>,
     ) -> Result<ImportedProvider, ProviderBuildError> {
         Ok(ImportedProvider::Command(Arc::new(PlannedProvider {
+            pause_scope: None,
             actions: actions
                 .iter()
                 .map(|action| (action.action.clone(), declared_authority(action)))
@@ -161,6 +162,7 @@ impl ImportedAdapter for PlannedCommand {
 }
 
 struct PlannedProvider {
+    pause_scope: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     actions: BTreeMap<String, ImportedActionAuthority>,
 }
 
@@ -170,6 +172,10 @@ impl Provider for PlannedProvider {
         &self,
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
+        if let Some(gate) = &self.pause_scope {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         // Like the adapter, only enabled actions are built.
         let authority = self.actions.get(request.action()).ok_or_else(|| {
             ProviderError::deny(ReasonCode::InputInvalid, "unknown command import action")
@@ -1131,6 +1137,71 @@ async fn unreadable_command_authority_retains_mixed_mode_grants_without_admittin
         ReasonCode::ServiceActionDenied
     );
     assert_eq!(discovered(&runtime, &caller, "issue.corrupt"), None);
+}
+
+#[tokio::test]
+async fn held_command_scope_uses_the_current_band_and_reports_its_generation() {
+    let action = "issue.search";
+    let mut prepared_on = runtime(
+        vec![grant(
+            "group:support",
+            action,
+            "service",
+            10,
+            &["p-ops"],
+            &[],
+        )],
+        true,
+    );
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let provider = PlannedProvider {
+        pause_scope: Some(gate.clone()),
+        actions: actions()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.definition.action.clone(),
+                    declared_authority(&entry.definition),
+                )
+            })
+            .collect(),
+    };
+    Arc::make_mut(&mut prepared_on.providers).insert(SERVICE.into(), Arc::new(provider));
+
+    let mut current = prepared_on.clone();
+    current.policy_snapshot = Arc::new(ArcSwap::from(prepared_on.policy_snapshot()));
+    let live = Arc::new(ArcSwap::from_pointee(prepared_on.clone()));
+    let host = Arc::downgrade(&live);
+    prepared_on.bind_managed_decisions(move || host.upgrade().map(|host| host.load_full()));
+    let publish = async {
+        gate.0.notified().await;
+        live.store(Arc::new(current));
+        let mut config = import_config();
+        config.policy.grants = vec![grant(
+            "group:support",
+            action,
+            "per_user",
+            20,
+            &["p-ops"],
+            &[],
+        )];
+        live.load()
+            .policy_snapshot
+            .store(Arc::new(PolicySnapshot::from_config(&config, 3)));
+        gate.1.notify_one();
+    };
+    let identity = identity(None);
+    let (decision, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(prepare(&prepared_on, &identity, action, json!({})), publish)
+    })
+    .await
+    .unwrap();
+    let decision = decision.unwrap();
+    assert_eq!(
+        passed(&decision),
+        [("per_user".into(), finite(&["OPS"]), Some(20))]
+    );
+    assert_eq!(decision.finalize_context.policy_generation, 3);
 }
 
 #[tokio::test]

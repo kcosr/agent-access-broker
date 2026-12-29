@@ -4006,7 +4006,7 @@ honoring the accepted queue, rounded up to whole seconds. They may change as
 settings and competing arrivals change. Wait at least that duration before
 retrying a rejected request; do not repeat calls that are still pending.
 
-Observed cancellation, owner abandonment, shutdown or runtime publication before
+Observed cancellation, owner abandonment, shutdown or configuration reload before
 rate admission removes the request without a charge and returns the original
 service/action's `operation_cancelled` envelope with `executionState:
 "not_dispatched"` and `retrySafe: true`. This only proves that resubmission cannot

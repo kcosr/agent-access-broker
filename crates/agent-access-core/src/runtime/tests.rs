@@ -425,6 +425,7 @@ fn runtime_with_replaced_config(runtime: &BrokerRuntime, config: BrokerConfig) -
         imported_credential_contracts: runtime.imported_credential_contracts.clone(),
         imported_gateway_diagnostics: runtime.imported_gateway_diagnostics.clone(),
         import_dispatch: runtime.import_dispatch.clone(),
+        import_actions: runtime.import_actions.clone(),
         command_registry: runtime.command_registry.clone(),
         scoped_mcp: runtime.scoped_mcp.clone(),
         oauth: runtime.oauth.clone(),
@@ -439,6 +440,7 @@ fn runtime_with_replaced_config(runtime: &BrokerRuntime, config: BrokerConfig) -
         services: Arc::clone(&runtime.services),
         resource_types: Arc::clone(&runtime.resource_types),
         policy_snapshot,
+        managed_decisions: Default::default(),
         policy_mutation_lock: Arc::clone(&runtime.policy_mutation_lock),
         identity_sources: Arc::clone(&runtime.identity_sources),
         managed_store: runtime.managed_store.clone(),
@@ -2340,6 +2342,7 @@ fn static_lookup(access: Option<&LookupAccess>) -> Option<&ExecutionCredential> 
 }
 
 struct LookupTraceProvider {
+    pause_scope: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     observations: Arc<Mutex<Vec<CredentialObservation>>>,
     service: String,
     action: String,
@@ -2371,6 +2374,7 @@ impl Default for LookupTraceProvider {
 impl LookupTraceProvider {
     fn new(service: &str, action: &str, scope_type: &str, input_name: &str) -> Self {
         Self {
+            pause_scope: None,
             observations: Arc::new(Mutex::new(Vec::new())),
             service: service.to_string(),
             action: action.to_string(),
@@ -2453,6 +2457,10 @@ impl Provider for LookupTraceProvider {
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
         self.record("pre_scope", static_lookup(request.lookup_access()));
+        if let Some(barrier) = &self.pause_scope {
+            barrier.0.notify_one();
+            barrier.1.notified().await;
+        }
         self.local_scopes(request.action(), request.inputs())
             .map(ScopeResolution::resources)
     }
@@ -2652,6 +2660,89 @@ impl Provider for DependencyPolicyTraceProvider {
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
         self.record("execution", request.execution().static_credential());
         Ok(ProviderResult::new(json!({"status": "present"})))
+    }
+}
+
+impl AsRef<BrokerRuntime> for BrokerRuntime {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+#[tokio::test]
+async fn held_scope_lookup_uses_current_grants_without_repeating_lookup_or_switching_accounts() {
+    for swap_catalog in [false, true] {
+        let user = lookup_trace_grant("per_user", Some(20), &["project-PROJ"]);
+        let other = lookup_trace_grant("service", Some(10), &["project-ENG"]);
+        let winner = lookup_trace_grant("service", Some(30), &["project-PROJ"]);
+        let personal = vec![user.clone()];
+        let shared = vec![user.clone(), other];
+        for (before, after, expected, lookup) in [
+            (personal.clone(), vec![], 403, "per-user-token"),
+            (personal.clone(), personal.clone(), 200, "per-user-token"),
+            (personal.clone(), vec![user, winner], 409, "per-user-token"),
+            (shared.clone(), personal.clone(), 409, "lookup-token"),
+            (shared.clone(), shared, 200, "lookup-token"),
+        ] {
+            let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+            let provider = Arc::new(LookupTraceProvider {
+                pause_scope: Some(gate.clone()),
+                ..Default::default()
+            });
+            let observations = provider.observations();
+            let mut config = base_fake_config();
+            configure_lookup_trace_jira(&mut config);
+            configure_lookup_trace_service(&mut config, "service");
+            configure_lookup_trace_lookup(&mut config, "lookup-token");
+            configure_lookup_trace_per_user(&mut config, "per-user-token");
+            config.policy.grants = before;
+            let runtime = BrokerRuntime::with_providers(config.clone(), vec![provider]).unwrap();
+            let active = Arc::new(ArcSwap::from_pointee(runtime.clone()));
+            let host = Arc::downgrade(&active);
+            runtime.bind_managed_decisions(move || host.upgrade().map(|host| host.load_full()));
+            config.policy.grants = after;
+            let replacement = Arc::new(PolicySnapshot::from_config(&config, 27));
+            let change = async {
+                gate.0.notified().await;
+                if swap_catalog {
+                    // An unrelated catalog publication detaches its policy handle,
+                    // then the grant publisher edits the new runtime only.
+                    let mut next = runtime.clone();
+                    Arc::make_mut(&mut next.imported_catalog).revision += 1;
+                    next.policy_snapshot = Arc::new(ArcSwap::from(runtime.policy_snapshot()));
+                    active.store(Arc::new(next));
+                }
+                active.load().policy_snapshot.store(replacement);
+                gate.1.notify_one();
+            };
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(invoke_lookup_trace(&runtime, "PROJ"), change)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                response.status, expected,
+                "{lookup} pre-scope lookup, catalog swap = {swap_catalog}"
+            );
+            if expected == 409 {
+                assert_eq!(
+                    response.envelope.reason_code,
+                    Some(ReasonCode::VersionConflict.into())
+                );
+                assert_eq!(
+                    response.envelope.result,
+                    Some(json!({"executionState":"not_dispatched","retrySafe":true}))
+                );
+            }
+            let mut observed = vec![("pre_scope", lookup)];
+            if expected == 200 {
+                observed.extend([
+                    ("execution_lookup", "per-user-token"),
+                    ("execution", "per-user-token"),
+                ]);
+            }
+            assert_lookup_observations(&observations, &observed);
+        }
     }
 }
 
@@ -8540,6 +8631,7 @@ async fn per_user_credential_mode_is_selected_and_unconfigured_mode_fails_closed
         imported_credential_contracts: runtime.imported_credential_contracts.clone(),
         imported_gateway_diagnostics: runtime.imported_gateway_diagnostics.clone(),
         import_dispatch: runtime.import_dispatch.clone(),
+        import_actions: runtime.import_actions.clone(),
         command_registry: runtime.command_registry.clone(),
         scoped_mcp: runtime.scoped_mcp.clone(),
         oauth: runtime.oauth.clone(),
@@ -8551,6 +8643,7 @@ async fn per_user_credential_mode_is_selected_and_unconfigured_mode_fails_closed
         services: runtime.services.clone(),
         resource_types: runtime.resource_types.clone(),
         policy_snapshot,
+        managed_decisions: Default::default(),
         policy_mutation_lock: runtime.policy_mutation_lock.clone(),
         identity_sources: runtime.identity_sources.clone(),
         managed_store: None,

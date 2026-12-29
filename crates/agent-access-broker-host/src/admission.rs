@@ -177,7 +177,7 @@ pub(crate) async fn admit(
     let epoch = match state
         .reloadable
         .shared_invocations
-        .runtime_epoch(|| Arc::ptr_eq(&state.reloadable.current(), snapshot))
+        .runtime_epoch(|| state.reloadable.current().same_lifecycle(snapshot))
     {
         Ok(epoch) => epoch,
         Err(removal) => {
@@ -220,7 +220,15 @@ pub(crate) async fn admit(
     let resolver_service = service.clone();
     let resolver_permits = permits.clone();
     let resolver_registration = registration.clone();
+    let selected = snapshot.clone();
+    let selected_service = service.clone();
+    let selected_action = context.operation.action.clone();
     let request = InvocationAdmissionRequest {
+        selection_current: Arc::new(move || {
+            selected
+                .runtime
+                .queued_action_current(&selected_service, &selected_action)
+        }),
         epoch,
         principal,
         max_wait: snapshot
@@ -243,7 +251,7 @@ pub(crate) async fn admit(
                     .runtime
                     .effective_invocation_limit(&principal, &service)
                     .await
-                    .map(|effective| effective.limit())
+                    .map(Into::into)
             })
         }),
     };

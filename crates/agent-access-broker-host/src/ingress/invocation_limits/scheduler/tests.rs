@@ -3,6 +3,48 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
 
 mod aggregate;
+mod managed;
+
+fn limits(
+    service: Option<InvocationLimit>,
+    cap: Option<InvocationLimit>,
+) -> Arc<ConfiguredInvocationLimits> {
+    let mut config = agent_access_core::parse_broker_config_raw(
+        "limits.toml",
+        r#"
+[identity]
+mode = "anonymous"
+authority = "toml"
+[policy]
+authority = "toml"
+default_decision = "deny"
+[limits]
+upload_spool_dir = "upload-spool"
+"#,
+        &Arc::new(agent_access_core::BackendRegistry::empty()),
+    )
+    .unwrap();
+    if let Some(limit) = service {
+        config.limits.invocations.services.insert(
+            "jira".into(),
+            agent_access_core::InvocationLimitConfig {
+                requests: u64::from(limit.requests()),
+                window: format!("{}s", limit.window_seconds()),
+                max_wait: None,
+            },
+        );
+    }
+    if let Some(limit) = cap {
+        config.limits.invocations.aggregate.insert(
+            "jira".into(),
+            agent_access_core::AggregateInvocationLimitConfig {
+                requests: u64::from(limit.requests()),
+                window: format!("{}s", limit.window_seconds()),
+            },
+        );
+    }
+    Arc::new(ConfiguredInvocationLimits::from_config(&config))
+}
 
 struct Cancellation(CancellationToken);
 impl AdmissionCancellation for Cancellation {
@@ -19,7 +61,7 @@ impl AdmissionCancellation for Cancellation {
     }
 }
 fn resolver(limit: InvocationLimit) -> InvocationLimitResolver {
-    Arc::new(move || Box::pin(async move { Ok(limit) }))
+    Arc::new(move || Box::pin(async move { Ok(PrincipalSetting::Override(limit)) }))
 }
 fn request(
     limiter: &InvocationLimiter,
@@ -27,6 +69,7 @@ fn request(
     max_wait: u64,
 ) -> InvocationAdmissionRequest {
     InvocationAdmissionRequest {
+        selection_current: Arc::new(|| true),
         epoch: limiter.runtime_epoch(|| true).unwrap(),
         principal: "alice".into(),
         service: "jira".into(),
@@ -177,7 +220,7 @@ async fn publication_fences_initial_reads_and_preserves_admitted_history() {
     let waiter = spawn(&limiter, request(&limiter, rate, 20));
     queued(&limiter, 1).await;
     let stale = request(&limiter, rate, 0);
-    limiter.publish_runtime(&BTreeMap::new(), |epoch| assert_eq!(epoch, 1));
+    limiter.publish_configured(Arc::default(), |epoch| assert_eq!(epoch, 1));
     for result in [waiter.await.unwrap(), limiter.admit(stale).await] {
         let Err(InvocationAdmissionError::Cancelled(removal)) = result else {
             panic!("old snapshot cannot admit");
@@ -225,6 +268,7 @@ fn request_after_close(
     rate: InvocationLimit,
 ) -> InvocationAdmissionRequest {
     InvocationAdmissionRequest {
+        selection_current: Arc::new(|| true),
         epoch: 0,
         principal: "alice".into(),
         service: "jira".into(),
@@ -297,7 +341,7 @@ async fn successful_key_updates_refresh_only_that_key_and_failed_updates_keep_op
         Arc::new(move || {
             let value = *rate.lock().unwrap();
             reads.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move { Ok(value) })
+            Box::pin(async move { Ok(PrincipalSetting::Override(value)) })
         })
     };
     let mut initial = request(&limiter, limit(1, 10), 10);
@@ -344,9 +388,9 @@ async fn stale_store_read_cannot_reset_a_newer_window() {
                 if reads.fetch_add(1, Ordering::SeqCst) == 0 {
                     started.notify_one();
                     release.notified().await;
-                    Ok(limit(1, 60))
+                    Ok(PrincipalSetting::Override(limit(1, 60)))
                 } else {
-                    Ok(limit(2, 10))
+                    Ok(PrincipalSetting::Override(limit(2, 10)))
                 }
             })
         })
@@ -398,7 +442,7 @@ async fn changed_window_resets_history_once_and_reforecasts_pending_fifo() {
         let rate = rate.clone();
         Arc::new(move || {
             let value = *rate.lock().unwrap();
-            Box::pin(async move { Ok(value) })
+            Box::pin(async move { Ok(PrincipalSetting::Override(value)) })
         })
     };
     let mut initial = request(&limiter, limit(1, 10), 20);
@@ -438,7 +482,7 @@ async fn lower_request_count_keeps_history_and_refuses_a_now_infeasible_tail() {
         let rate = rate.clone();
         Arc::new(move || {
             let value = *rate.lock().unwrap();
-            Box::pin(async move { Ok(value) })
+            Box::pin(async move { Ok(PrincipalSetting::Override(value)) })
         })
     };
     for _ in 0..2 {
@@ -556,7 +600,7 @@ async fn publication_during_observation_preserves_read_fence_then_cleans_it() {
             Box::pin(async move {
                 started.notify_one();
                 release.notified().await;
-                Ok(limit(1, 10))
+                Ok(PrincipalSetting::Override(limit(1, 10)))
             })
         })
     };
@@ -569,7 +613,7 @@ async fn publication_during_observation_preserves_read_fence_then_cleans_it() {
         })
     };
     started.notified().await;
-    limiter.publish_runtime(&BTreeMap::new(), |_| {});
+    limiter.publish_configured(Arc::default(), |_| {});
     assert_eq!(
         limiter.state.lock().unwrap().scheduler.settings.len(),
         1,
@@ -605,11 +649,11 @@ async fn cancelled_ticket_keeps_its_non_cancelable_settings_read_owned_until_com
             Box::pin(async move {
                 let _keepalive = keepalive;
                 if reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Ok(rate);
+                    return Ok(PrincipalSetting::Override(rate));
                 }
                 started.notify_one();
                 release.notified().await;
-                Ok(rate)
+                Ok(PrincipalSetting::Override(rate))
             })
         })
     };
@@ -754,7 +798,7 @@ async fn granted_head_does_not_keep_its_permits_while_the_driver_waits_for_a_suc
         let keepalive = keepalive.clone();
         Box::pin(async move {
             let _keepalive = keepalive;
-            Ok(rate)
+            Ok(PrincipalSetting::Override(rate))
         })
     });
     let first = spawn(&limiter, waiting);
@@ -807,7 +851,7 @@ async fn new_admission_and_observation_fail_closed_after_a_cached_success() {
     );
     let state = limiter.state.lock().unwrap();
     let settings = &state.scheduler.settings[&("alice".into(), "jira".into())];
-    assert_eq!(settings.cached, Some((0, rate)));
+    assert_eq!(settings.cached, Some((0, PrincipalSetting::Override(rate))));
     assert_eq!(settings.revision, 0);
 }
 
@@ -841,7 +885,10 @@ async fn fresh_observation_projects_changed_settings_without_publishing_them() {
         let state = limiter.state.lock().unwrap();
         let key = ("alice".into(), "jira".into());
         let settings = &state.scheduler.settings[&key];
-        assert_eq!(settings.cached, Some((0, original)));
+        assert_eq!(
+            settings.cached,
+            Some((0, PrincipalSetting::Override(original)))
+        );
         assert_eq!(settings.revision, 0);
         assert_eq!(state.keys["alice"]["jira"].window_ns, 10 * NANOS_PER_SECOND);
         assert_eq!(state.keys["alice"]["jira"].total, 1);
@@ -901,9 +948,9 @@ async fn fresh_admission_rate_change_fences_an_older_concurrent_read() {
                 if reads.fetch_add(1, Ordering::SeqCst) == 0 {
                     started.notify_one();
                     release.notified().await;
-                    Ok(original)
+                    Ok(PrincipalSetting::Override(original))
                 } else {
-                    Ok(changed)
+                    Ok(PrincipalSetting::Override(changed))
                 }
             })
         })
@@ -977,7 +1024,7 @@ async fn initial_write_fence_observes_deadlines_and_cancellation_without_startin
             let reads = reads.clone();
             Arc::new(move || {
                 reads.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(limit(1, 10)) })
+                Box::pin(async { Ok(PrincipalSetting::Override(limit(1, 10))) })
             })
         };
         let pending = spawn(&limiter, waiting);
@@ -1044,7 +1091,7 @@ async fn initial_read_timeout_returns_while_retaining_original_permits_and_regis
                 let _registration = registration;
                 started.notify_one();
                 release.notified().await;
-                Ok(limit(1, 10))
+                Ok(PrincipalSetting::Override(limit(1, 10)))
             })
         })
     };
@@ -1132,7 +1179,7 @@ async fn deadline_elapsed_just_after_initial_read_neither_charges_nor_queues() {
                 let resolved = resolved.clone();
                 Box::pin(async move {
                     resolved.store(true, Ordering::SeqCst);
-                    Ok(rate)
+                    Ok(PrincipalSetting::Override(rate))
                 })
             });
             let result = limiter.admit(waiting).await;
