@@ -425,7 +425,10 @@ False adds no read-only ceiling. Management-token classes reject this member.
 Each service entry contains actions and optional `resources` references with
 `resourceIds` and `resourceGroupIds`. Missing resources follow grants; a present
 empty selection permits no resource access. Group membership, resource contexts,
-and enabled state resolve against the captured runtime policy snapshot.
+and enabled state resolve against one policy snapshot at the final grant
+decision. A call still waiting for scope resolution sees changes published
+during the wait. An operation already authorized keeps its grant decision
+while independent caller and credential checks continue to apply.
 
 Selected IDs are immutable on issued tokens. Policy changes do not rewrite token
 rows. Invalid stored caveats fail closed. Catalog deletion checks live token
