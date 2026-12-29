@@ -46,6 +46,11 @@ impl ActionJson {
         self.value.get().len() + self.surround.as_ref().map_or(0, |(a, b)| a.len() + b.len())
     }
 
+    #[cfg(test)]
+    pub(crate) fn shares_value_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value)
+    }
+
     pub fn decode(&self) -> serde_json::Result<serde_json::Value> {
         serde_json::from_str(&self.text(None))
     }
@@ -84,6 +89,9 @@ impl ActionJson {
 }
 
 impl Serialize for ActionJson {
+    // The HTTP paths append shared pieces directly. This owned serialization
+    // is for small metadata envelopes and parity checks only. MCP takes out
+    // the action list before serialization and admits its size separately.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if self.surround.is_none() {
             return self.value.serialize(serializer);

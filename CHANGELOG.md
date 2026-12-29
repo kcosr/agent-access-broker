@@ -13,7 +13,9 @@ All notable changes to this project are documented in this file.
 - The Broker prepares discovery schemas when it loads or changes a service.
   HTTP specs, service listings and HTTP MCP reuse them while checking current
   access. Grant changes can proceed during [import preparation](docs/imported-services.md#limits-and-admission).
-  Restart paged discovery without a cursor after upgrading.
+  Restart paged discovery without a cursor after upgrading. JSON decimal
+  parsing now preserves round trips. Rediscovery may show a change for a
+  number that was previously rounded differently.
   ([#185](https://github.com/kcosr/agent-access-broker/pull/185))
 
 ### Fixed

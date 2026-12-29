@@ -695,8 +695,11 @@ the runtime catalog, OpenAPI, the send schema, and managed credential forms all
 read the same descriptor instead of parallel per-service tables. The runtime
 prepares each executable action's capabilities and schema representations when
 it loads the configuration or accepts an import. Unchanged actions share
-encoded data across catalog edits. A label change updates the affected tool
-descriptions. A rate or grant change requires no new action schemas.
+encoded data across catalog edits. File reload can also reuse action bytes
+when the service identity, surface, preferred output format, HTTP MCP setting
+and complete action descriptor match. Reload rebuilds routes, readiness and
+policy. A label change updates the affected tool descriptions. A rate or
+grant change requires no new action schemas.
 
 After identity and management checks, discovery selects the current catalog
 and policy together. Subsequent local credential checks use that selection

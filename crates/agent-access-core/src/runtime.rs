@@ -4960,8 +4960,7 @@ impl BrokerRuntime {
 
         let service_descriptor = self.services.get(&service).cloned();
         // An action whose I/O kind this host does not serve is not admitted.
-        let Some(action_descriptor) = self.served_action_descriptor(&service, &action).cloned()
-        else {
+        let Some(action_descriptor) = self.served_action_descriptor(&service, &action) else {
             return Err(Box::new(owned::PreparationFailure::new(
                 FinalizeContext {
                     required_actions: Vec::new(),
@@ -5829,7 +5828,7 @@ impl BrokerRuntime {
                     match containment_authority {
                         Some(authority) => authority,
                         None => admitted_authority(
-                            &action_descriptor,
+                            action_descriptor,
                             &scopes,
                             search_authorization,
                             self.command_enforced(&service, &action),
@@ -5902,7 +5901,7 @@ impl BrokerRuntime {
             &identity,
             &execution_context,
             &service,
-            &action_descriptor,
+            action_descriptor,
             token_caveats.as_ref(),
             &policy.credential_mode,
         );
@@ -5912,7 +5911,7 @@ impl BrokerRuntime {
                 &identity,
                 &execution_context,
                 &service,
-                &action_descriptor,
+                action_descriptor,
                 source,
                 token_caveats.as_ref(),
                 &policy.credential_mode,
@@ -5922,7 +5921,7 @@ impl BrokerRuntime {
                 &identity,
                 &execution_context,
                 &service,
-                &action_descriptor,
+                action_descriptor,
                 &scopes,
                 token_caveats.as_ref(),
                 &policy.credential_mode,

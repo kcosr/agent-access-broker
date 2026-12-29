@@ -43,11 +43,15 @@ impl Action {
                     &spec,
                     http,
                 );
-                let schema = tool.encoded_inputs().cloned().unwrap_or_else(|| {
-                    to_raw_value(&spec.input_schema)
-                        .expect("serializable input schema")
-                        .into()
-                });
+                // MCP can relocate local references. Share its allocation
+                // when identical, otherwise catalog and capabilities can
+                // still share the unmodified input.
+                let original = to_raw_value(&spec.input_schema).expect("serializable input schema");
+                let schema = tool
+                    .encoded_inputs()
+                    .filter(|mcp| mcp.get() == original.get())
+                    .cloned()
+                    .unwrap_or_else(|| original.into());
                 let api = PreparedApiAction::prepare(&descriptor.service, &spec, &schema);
                 let detail =
                     http.then(|| detail::Detail::new(api.catalog_json(), &spec, &capability));
@@ -87,6 +91,41 @@ struct Service {
     helpers: mcp::PreparedHelpers,
     readiness: mcp::ScopedMcpReadiness,
     actions: BTreeMap<String, Arc<Action>>,
+}
+
+/// After structural equality, check the one distinction JSON number
+/// equality erases. A negative zero occupies one extra byte on the wire.
+pub(super) fn same_zero_signs(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() => {
+            a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+        }
+        (Value::Array(a), Value::Array(b)) => a.iter().zip(b).all(|(a, b)| same_zero_signs(a, b)),
+        (Value::Object(a), Value::Object(b)) => a
+            .values()
+            .zip(b.values())
+            .all(|(a, b)| same_zero_signs(a, b)),
+        _ => true,
+    }
+}
+
+fn reusable_action(a: &ActionDescriptor, b: &ActionDescriptor) -> bool {
+    std::ptr::eq(a, b)
+        || (a == b
+            && same_zero_signs(&a.input_schema, &b.input_schema)
+            && a.documentation
+                .iter()
+                .zip(&b.documentation)
+                .all(|(a, b)| same_zero_signs(a, b))
+            && a.result_schemas
+                .iter()
+                .zip(&b.result_schemas)
+                .all(|(a, b)| {
+                    same_zero_signs(a.success(), b.success())
+                        && a.error()
+                            .zip(b.error())
+                            .is_none_or(|(a, b)| same_zero_signs(a, b))
+                }))
 }
 
 impl Service {
@@ -137,7 +176,11 @@ impl Service {
                 continue;
             }
             let reusable = previous
-                .filter(|_| prior.get(action.action.as_str()).copied() == Some(action))
+                .filter(|_| {
+                    prior
+                        .get(action.action.as_str())
+                        .is_some_and(|old| reusable_action(old, action))
+                })
                 .and_then(|(old, prepared)| {
                     Some((&old.display_name, prepared.actions.get(&action.action)?))
                 });
@@ -394,6 +437,121 @@ impl BrokerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_reload_reuses_unchanged_actions_and_rebuilds_for_http_mcp() {
+        let mut config = super::super::tests::base_fake_config();
+        let original = BrokerRuntime::new(config.clone()).unwrap();
+        config.limits.max_concurrent_requests += 1;
+        let reloaded = BrokerRuntime::new_for_reload(config.clone(), &original).unwrap();
+        let cold = BrokerRuntime::new(config.clone()).unwrap();
+        for (service, entries) in &reloaded.serving.services {
+            for (name, entry) in &entries.actions {
+                let previous = &original.serving.services[service].actions[name];
+                let fresh = &cold.serving.services[service].actions[name];
+                assert!(Arc::ptr_eq(previous, entry));
+                assert_eq!(
+                    entry.capability.raw.text(None),
+                    fresh.capability.raw.text(None)
+                );
+                if let Some((invoke, _)) = &entry.invoke {
+                    assert_eq!(
+                        invoke.api.catalog_json().text(None),
+                        fresh
+                            .invoke
+                            .as_ref()
+                            .unwrap()
+                            .0
+                            .api
+                            .catalog_json()
+                            .text(None)
+                    );
+                }
+            }
+        }
+        let previous = &reloaded.serving.services["fake"].actions["echo"];
+        assert!(
+            previous
+                .invoke
+                .as_ref()
+                .unwrap()
+                .1
+                .encoded_inputs()
+                .is_none()
+        );
+        // Exercise the catalog constructor separately from listener authentication.
+        config.mcp.enabled = true;
+        let enabled = ServingCatalog::new(
+            &config,
+            &reloaded.resource_types,
+            &reloaded.services,
+            &reloaded.imported_catalog,
+            Some(&reloaded),
+            |_| true,
+        );
+        let current = &enabled.services["fake"].actions["echo"];
+        assert!(!Arc::ptr_eq(previous, current));
+        assert!(
+            current
+                .invoke
+                .as_ref()
+                .unwrap()
+                .1
+                .encoded_inputs()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn different_schema_bytes_require_new_encodings_even_for_signed_zero() {
+        let action = ActionDescriptor::new(
+            "inspect",
+            "Inspect",
+            json!({
+                "type":"object", "properties":{"k":{"type":"number","examples":[-0.0_f64]}}
+            }),
+        );
+        let mut changed = action.clone();
+        assert!(reusable_action(&action, &changed));
+        changed.input_schema["properties"]["k"]["examples"][0] = json!(0.0_f64);
+        assert_eq!(action, changed);
+        assert!(!reusable_action(&action, &changed));
+        changed.input_schema["properties"]["k"]["examples"][0] = json!(1);
+        assert!(!reusable_action(&action, &changed));
+    }
+
+    #[test]
+    fn relocated_mcp_input_does_not_duplicate_the_original_in_discovery() {
+        let mut action = ActionDescriptor::new(
+            "inspect",
+            "Inspect",
+            json!({
+                "type":"object",
+                "$defs":{"item":{"type":"string","description":"data".repeat(1024)}},
+                "properties":{"k":{"$ref":"#/$defs/item"}}
+            }),
+        );
+        action.documentation = Some(json!({"example":action.input_schema}));
+        let service = ServiceDescriptor::new("example", "Example").with_actions(vec![action]);
+        let action = &service.actions[0];
+        let encoded = Action::new(&service, action, true);
+        let (invoke, tool) = encoded.invoke.as_ref().unwrap();
+        let catalog = invoke.api.catalog_json();
+        assert!(encoded.capability.raw.shares_value_with(catalog));
+        assert_eq!(
+            catalog.decode().unwrap()["inputSchema"],
+            action.input_schema
+        );
+        assert_eq!(
+            encoded.capability.raw.decode().unwrap(),
+            json!(action.capabilities())
+        );
+        let inputs: Value = serde_json::from_str(tool.encoded_inputs().unwrap().get()).unwrap();
+        assert_eq!(
+            inputs["properties"]["k"]["$ref"],
+            "#/properties/inputs/$defs/item"
+        );
+    }
 
     #[test]
     fn identical_large_input_has_one_allocation_across_five_prepared_shapes() {

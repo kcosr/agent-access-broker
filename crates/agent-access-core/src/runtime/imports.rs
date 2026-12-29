@@ -161,10 +161,18 @@ impl CompiledImport {
 
 fn same_actions(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
     a.actions.len() == b.actions.len()
-        && a.actions
-            .iter()
-            .zip(&b.actions)
-            .all(|(l, r)| l.status == r.status && l.definition == r.definition)
+        && a.actions.iter().zip(&b.actions).all(|(l, r)| {
+            let (a, b) = (&l.definition, &r.definition);
+            l.status == r.status
+                && a == b
+                && serving::same_zero_signs(&a.input_schema, &b.input_schema)
+                && serving::same_zero_signs(&a.annotations, &b.annotations)
+                && serving::same_zero_signs(&a.source, &b.source)
+                && a.output_schema
+                    .iter()
+                    .zip(&b.output_schema)
+                    .all(|(a, b)| serving::same_zero_signs(a, b))
+        })
 }
 
 pub(super) fn validate_gateway_request_headers(
