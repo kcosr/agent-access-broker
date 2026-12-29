@@ -46,6 +46,24 @@ fn peer_definition() -> ImportedServiceDefinition {
     service
 }
 
+async fn monitor(store: &agent_access_core::ManagedStore, state: &ReloadableState) {
+    store
+        .monitor_policy(
+            &state.policy_mutation_lock,
+            || state.current().runtime.clone(),
+            |runtime, evidence| {
+                let Some(next) =
+                    state.publish_managed_catalog(&state.current(), runtime, Some(evidence))
+                else {
+                    return false;
+                };
+                next.runtime.warn_aggregate_mcp_names();
+                true
+            },
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
     let fixture = fixture().await;
@@ -82,7 +100,7 @@ async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
     barrier.release.add_permits(1);
     let response = tokio::select! {
         response = timeout(Duration::from_secs(15), create) => response.unwrap().unwrap(),
-        () = store.monitor_policy(&state.policy_mutation_lock, || state.current().runtime.clone()) => panic!("monitor stopped"),
+        () = monitor(store, &state) => panic!("monitor stopped"),
     };
     let status = response.status();
     let body = response_json(response).await;
@@ -100,8 +118,6 @@ async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
     );
 }
 
-// The catalog observer is a separate stage. Install its fully prepared
-// candidate explicitly so this test isolates the deferred write boundary.
 async fn crossed_catalog_revoke(withdraw_admin: bool) {
     let fixture = fixture().await;
     let broker = import_broker(&fixture.config).await;
@@ -112,7 +128,10 @@ async fn crossed_catalog_revoke(withdraw_admin: bool) {
     let admin = administrator(&initial.runtime).await;
     let p = initial.runtime.policy_generation();
     let c = initial.runtime.import_catalog_revision();
-    let replacement = publish_draft(&initial.runtime, peer_definition())
+    // Commit the catalog without installing it. Only the observer can
+    // publish this draft in the serving host.
+    store
+        .create_imported_service(peer_definition(), "admin", |_| Ok(()))
         .await
         .unwrap();
     let barrier = pause_before_catch_up(&state);
@@ -137,15 +156,11 @@ async fn crossed_catalog_revoke(withdraw_admin: bool) {
             .await
             .unwrap();
     }
-    {
-        let _guard = state.policy_mutation_lock.lock().await;
-        state.publish_managed_catalog(&initial, replacement);
-    }
     barrier.release.add_permits(1);
-    let response = timeout(Duration::from_secs(10), deletion)
-        .await
-        .unwrap()
-        .unwrap();
+    let response = tokio::select! {
+        response = timeout(Duration::from_secs(15), deletion) => response.unwrap().unwrap(),
+        () = monitor(store, &state) => panic!("monitor stopped"),
+    };
     let status = response.status();
     let body = response_json(response).await;
     let current = state.current();
@@ -154,7 +169,8 @@ async fn crossed_catalog_revoke(withdraw_admin: bool) {
     assert_eq!(current.runtime.import_catalog_revision(), c + 1);
     let grant = store.policy_grant("import-alice").await.unwrap();
     if withdraw_admin {
-        assert!(!status.is_success(), "{body}");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["reasonCode"], "broker_token_revoked");
         assert_eq!(grant.status, "active");
         assert_eq!(grant.version, 1);
         assert_eq!(current.runtime.policy_generation(), p);
