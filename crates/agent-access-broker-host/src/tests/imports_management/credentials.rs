@@ -46,7 +46,7 @@ async fn change_draft_delivery(
     let mut candidate = record.clone();
     candidate.definition = pending_definition(true);
     let providers = runtime
-        .prepare_imported_service_change(&candidate, None)
+        .prepare_imported_service_change(candidate.clone(), None)
         .await?;
     let mutation = runtime
         .managed_store()

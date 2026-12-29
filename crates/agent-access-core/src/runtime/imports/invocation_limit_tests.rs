@@ -144,7 +144,7 @@ async fn update(
     let mut record = runtime.imported_catalog().service(service).unwrap().clone();
     change(&mut record);
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .await
         .unwrap();
     runtime
@@ -280,7 +280,7 @@ async fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallb
     // accepted actions are unchanged. The source cap must survive that path.
     let record = runtime.imported_catalog().service("records").unwrap();
     let prepared = runtime
-        .prepare_imported_service_change(record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .await
         .unwrap();
     let refreshed = runtime

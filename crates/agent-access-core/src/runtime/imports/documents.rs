@@ -217,7 +217,7 @@ mod tests {
         runtime.config = Arc::new(config);
         runtime.imported_catalog = Arc::new(ImportedCatalog {
             revision: 7,
-            services: vec![ImportedServiceRecord {
+            services: vec![Arc::new(ImportedServiceRecord {
                 execution_version: 1,
                 gateway_routes: None,
                 definition: ImportedServiceDefinition {
@@ -244,7 +244,7 @@ mod tests {
                 created_by: String::new(),
                 updated_at: String::new(),
                 updated_by: String::new(),
-            }],
+            })],
         });
         runtime
     }
@@ -271,7 +271,10 @@ mod tests {
         assert!(!format!("{context:?}").contains("private-document-content"));
         assert!(!format!("{prepared:?}").contains("private-document-content"));
         let mut catalog = (*runtime.imported_catalog).clone();
-        catalog.services[0].definition.connection_settings.clear();
+        Arc::make_mut(&mut catalog.services[0])
+            .definition
+            .connection_settings
+            .clear();
         runtime.imported_catalog = Arc::new(catalog);
         assert!(
             runtime
@@ -297,13 +300,13 @@ mod tests {
             .prepare_imported_document_upload("inventory", Some("api.json".into()), b"{}".to_vec())
             .unwrap();
         let mut candidate = runtime.imported_catalog.services[0].clone();
-        candidate.document = Some(source.metadata().clone());
+        Arc::make_mut(&mut candidate).document = Some(source.metadata().clone());
         let providers = runtime
-            .prepare_imported_service_change(&candidate, None)
+            .prepare_imported_service_change(candidate.as_ref().clone(), None)
             .await
             .unwrap();
         let mut mismatched = candidate.clone();
-        mismatched.document = None;
+        Arc::make_mut(&mut mismatched).document = None;
         assert!(
             runtime
                 .with_imported_catalog(
@@ -316,7 +319,7 @@ mod tests {
                 .is_err()
         );
         let providers = runtime
-            .prepare_imported_service_change(&candidate, None)
+            .prepare_imported_service_change(candidate.as_ref().clone(), None)
             .await
             .unwrap();
         let published = runtime

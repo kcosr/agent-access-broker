@@ -910,7 +910,7 @@ mod tests {
             for kind in ["remote_import", "unlinked_import"] {
                 let catalog = crate::ImportedCatalog {
                     revision: 4,
-                    services: vec![retained_import(kind, status, false)],
+                    services: vec![retained_import(kind, status, false).into()],
                 };
                 assert_eq!(
                     validate_imported_gateway_bindings(&config, &catalog).unwrap_err(),
@@ -922,11 +922,10 @@ mod tests {
         // route row: the linked adapter's capability remains authoritative.
         let catalog = crate::ImportedCatalog {
             revision: 4,
-            services: vec![retained_import(
-                "remote_import",
-                crate::ImportedServiceStatus::Retired,
-                true,
-            )],
+            services: vec![
+                retained_import("remote_import", crate::ImportedServiceStatus::Retired, true)
+                    .into(),
+            ],
         };
         assert!(validate_imported_gateway_bindings(&config, &catalog).is_err());
     }
@@ -940,11 +939,14 @@ mod tests {
         );
         let catalog = crate::ImportedCatalog {
             revision: 4,
-            services: vec![retained_import(
-                "unlinked_gateway",
-                crate::ImportedServiceStatus::Retired,
-                true,
-            )],
+            services: vec![
+                retained_import(
+                    "unlinked_gateway",
+                    crate::ImportedServiceStatus::Retired,
+                    true,
+                )
+                .into(),
+            ],
         };
         validate_imported_gateway_bindings(&config, &catalog).unwrap();
         for endpoint in [

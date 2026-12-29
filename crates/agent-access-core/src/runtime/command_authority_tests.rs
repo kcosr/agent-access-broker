@@ -445,7 +445,7 @@ fn published_types(record: &ImportedServiceRecord) -> ResourceTypeRegistry {
         .with_imported(
             &ImportedCatalog {
                 revision: 1,
-                services: vec![record.clone()],
+                services: vec![record.clone().into()],
             },
             None,
         )
@@ -532,7 +532,7 @@ async fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones
     let mut base = BrokerRuntime::new(config()).await.unwrap();
     base.config = Arc::new(import_config());
     let Some(ManagedStoreError::InputInvalid(message)) = base
-        .prepare_imported_service_change(&unstated, None)
+        .prepare_imported_service_change(unstated.clone(), None)
         .await
         .err()
     else {
@@ -543,7 +543,7 @@ async fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones
     for (record, available) in [(stated, true), (unstated, false)] {
         let catalog = ImportedCatalog {
             revision: 1,
-            services: vec![record],
+            services: vec![record.into()],
         };
         let contracts = imports::resolve_credential_contracts(&config, &catalog);
         let inputs = crate::managed_store::CatalogInputs::fixture(catalog);
@@ -799,14 +799,14 @@ async fn publish_actions(
         record(&[], actions)
     };
     let prepared = base
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .await
         .unwrap();
     let mut runtime = base
         .with_imported_catalog(
             Arc::new(ImportedCatalog {
                 revision: 1,
-                services: vec![stored(record)],
+                services: vec![stored(record).into()],
             }),
             prepared,
         )
@@ -1069,7 +1069,7 @@ fn descriptors_map_declarations_to_scopes_who_checks_them_and_action_modes() {
     );
     let imported = ImportedCatalog {
         revision: 1,
-        services: vec![declaring],
+        services: vec![declaring.into()],
     };
     let services = BTreeMap::from([(SERVICE.into(), Arc::new(descriptor))]);
     for (name, command_enforced) in [
@@ -1095,7 +1095,7 @@ fn descriptors_map_declarations_to_scopes_who_checks_them_and_action_modes() {
     );
     let unlinked_imported = ImportedCatalog {
         revision: 1,
-        services: vec![unlinked_record],
+        services: vec![unlinked_record.into()],
     };
     let unlinked_services = BTreeMap::from([(SERVICE.into(), Arc::new(unlinked))]);
     let unlinked = &unlinked_services[SERVICE];
@@ -1254,7 +1254,8 @@ async fn selected_discovery_is_stable_when_the_action_retires_but_dispatch_is_no
 async fn a_changed_imported_resource_contract_cannot_reuse_the_old_action() {
     let old = runtime(vec![], true).await;
     let mut next = old.clone();
-    let record = &mut Arc::make_mut(&mut next.imported_catalog).services[0];
+    let catalog = Arc::make_mut(&mut next.imported_catalog);
+    let record = Arc::make_mut(&mut catalog.services[0]);
     record.accepted_metadata.as_mut().unwrap().resource_types[0].max_length += 1;
     next.initialize_import_dispatch(Some(&old));
     assert!(old.selection_current(&old, SERVICE, "issue.search"));
@@ -2541,11 +2542,13 @@ async fn publish_retained(
         crate::imports::ImportedCredentialPurpose::Execution,
         "fixture".into(),
     );
-    let prepared = base.prepare_imported_service_change(&record, None).await?;
+    let prepared = base
+        .prepare_imported_service_change(record.clone(), None)
+        .await?;
     base.with_imported_catalog(
         Arc::new(ImportedCatalog {
             revision: 1,
-            services: vec![stored(record)],
+            services: vec![stored(record).into()],
         }),
         prepared,
     )
@@ -2606,11 +2609,13 @@ async fn imported_catalog_publication_resolves_configured_implicit_types() {
             crate::imports::ImportedCredentialPurpose::Execution,
             "fixture".into(),
         );
-        let prepared = base.prepare_imported_service_change(&record, None).await?;
+        let prepared = base
+            .prepare_imported_service_change(record.clone(), None)
+            .await?;
         base.with_imported_catalog(
             Arc::new(ImportedCatalog {
                 revision: 1,
-                services: vec![stored(record)],
+                services: vec![stored(record).into()],
             }),
             prepared,
         )
@@ -3004,13 +3009,13 @@ async fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
     let original = runtime(vec![], false).await;
     async fn publish(base: &BrokerRuntime, record: ImportedServiceRecord) -> BrokerRuntime {
         let prepared = base
-            .prepare_imported_service_change(&record, None)
+            .prepare_imported_service_change(record.clone(), None)
             .await
             .unwrap();
         base.with_imported_catalog(
             Arc::new(ImportedCatalog {
                 revision: base.import_catalog_revision() + 1,
-                services: vec![stored(record)],
+                services: vec![stored(record).into()],
             }),
             prepared,
         )
@@ -3078,7 +3083,7 @@ async fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
         }
     }
     let prepared = refreshed
-        .prepare_imported_service_change(&edit, None)
+        .prepare_imported_service_change(edit.clone(), None)
         .await
         .unwrap();
     let mut mismatch = stored(edit.clone());
@@ -3088,7 +3093,7 @@ async fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
             .with_imported_catalog(
                 Arc::new(ImportedCatalog {
                     revision: 5,
-                    services: vec![mismatch]
+                    services: vec![mismatch.into()]
                 }),
                 prepared
             )
@@ -3127,8 +3132,9 @@ async fn a_longer_service_name_can_cross_the_aggregate_mcp_limit() {
     runtime.check_import_catalog_budgets().unwrap();
     let mut edit = runtime.imported_catalog().service(SERVICE).unwrap().clone();
     edit.definition.display_name.push('!');
-    let Err(ManagedStoreError::InputInvalid(message)) =
-        runtime.prepare_imported_service_change(&edit, None).await
+    let Err(ManagedStoreError::InputInvalid(message)) = runtime
+        .prepare_imported_service_change(edit.clone(), None)
+        .await
     else {
         panic!("longer label must exceed the exact limit")
     };

@@ -269,7 +269,7 @@ fn an_approved_oauth_binding_publishes_an_oauth_only_connection() {
             &mut effective,
             &crate::ImportedCatalog {
                 revision: 1,
-                services: vec![record(binding)],
+                services: vec![record(binding).into()],
             },
         );
         effective.credentials
@@ -350,7 +350,7 @@ fn synthesized_connections_sharing_a_registration_must_share_its_profile() {
             &mut effective,
             &crate::ImportedCatalog {
                 revision: 1,
-                services: records,
+                services: records.into_iter().map(Arc::new).collect(),
             },
         );
         crate::connections::shared_registration_errors(&effective.credentials)

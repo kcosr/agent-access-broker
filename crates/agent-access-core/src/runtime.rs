@@ -3175,6 +3175,7 @@ impl BrokerRuntime {
         writer: Option<crate::DeferredPolicyWriter>,
     ) -> Self {
         if let Some(store) = &mut self.managed_store {
+            store.import_base = writer.as_ref().map(|_| self.imported_catalog.clone());
             store.deferred_writer = writer.map(Arc::new);
         }
         self

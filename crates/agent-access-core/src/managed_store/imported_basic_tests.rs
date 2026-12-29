@@ -354,7 +354,7 @@ async fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_
         ),
         Err(ManagedStoreError::VersionConflict)
     ));
-    let mut altered = record.clone();
+    let mut altered = record.as_ref().clone();
     altered.definition.execution_bindings[0].delivery = ImportedCredentialDelivery::Bearer;
     assert!(matches!(
         proof.validate(
@@ -365,7 +365,7 @@ async fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_
         ),
         Err(ManagedStoreError::VersionConflict)
     ));
-    altered = record.clone();
+    altered = record.as_ref().clone();
     altered.accepted_metadata = Some(command_metadata(Some(ImportedCredentialKind::Token)));
     assert!(matches!(
         proof.validate(
