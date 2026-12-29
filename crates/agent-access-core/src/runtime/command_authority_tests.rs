@@ -2,6 +2,8 @@
 //! `project` type the import accepted as `ticketing_project`, registered
 //! by runtime publication, so resources and groups of that imported type
 //! type, so configured resources and groups exercise every boundary.
+#[path = "command_authority_tests/catalog_refresh.rs"]
+mod catalog_refresh;
 use super::*;
 use crate::imports::{
     CommandInvocation, CommandVerification, ImportedActionAuthority, ImportedActionResources,
@@ -524,16 +526,16 @@ async fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones
             services: vec![record],
         };
         let contracts = imports::resolve_credential_contracts(&config, &catalog);
+        let inputs = crate::managed_store::CatalogInputs::fixture(catalog);
         let built = imports::build_providers(
             &config,
-            &catalog,
+            &inputs,
             &contracts,
-            &published_types(&catalog.services[0]),
-            None,
+            &published_types(&inputs.catalog.services[0]),
+            catalog::Source::Activation(None),
             None,
             &base.network,
         )
-        .await
         .unwrap();
         assert_eq!(built.providers.contains_key(SERVICE), available);
     }

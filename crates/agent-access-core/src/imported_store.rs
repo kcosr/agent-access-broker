@@ -1092,7 +1092,7 @@ async fn preview(
     })
     .transpose()
 }
-async fn catalog(conn: &Session) -> Result<ImportedCatalog, ManagedStoreError> {
+pub(super) async fn catalog(conn: &Session) -> Result<ImportedCatalog, ManagedStoreError> {
     let services = load_records(conn, None).await?.into_values().collect();
     let result = ImportedCatalog {
         revision: revision(conn).await?,
@@ -1509,7 +1509,7 @@ impl ManagedStore {
         conn.finish(result).await
     }
 }
-fn imported_execution_credential(
+pub(super) fn imported_execution_credential(
     kind: &str,
     plaintext: String,
     requirement: &crate::imports::ImportedCredentialRequirement,

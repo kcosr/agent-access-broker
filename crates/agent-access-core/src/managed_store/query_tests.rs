@@ -423,7 +423,7 @@ async fn token_and_right_expiry_compare_imported_instants_instead_of_literal_ord
 }
 
 #[tokio::test]
-async fn policy_activation_uses_one_snapshot_for_subjects_and_grants() {
+async fn activation_uses_one_snapshot_for_subjects_grants_and_imports() {
     let (_temp, store) = identity_test_store().await;
     let blocker = store.pg_client().await;
     blocker
@@ -451,12 +451,16 @@ async fn policy_activation_uses_one_snapshot_for_subjects_and_grants() {
         blocker.batch_execute("INSERT INTO groups
             (group_id,status,created_at,created_by,updated_at,updated_by)
             VALUES ('mid-load','active','2026-01-01T00:00:00Z','admin','2026-01-01T00:00:00Z','admin');
+            UPDATE imported_catalog_revision SET revision = revision + 1;
             COMMIT").await.unwrap();
     };
-    let (pinned, ()) = tokio::join!(store.load_policy_for_activation(), change);
-    let (_, subjects) = pinned.unwrap();
+    let (pinned, ()) = tokio::join!(store.load_for_activation(true), change);
+    let (before, policy) = pinned.unwrap();
+    let (_, subjects) = policy.unwrap();
     assert!(!subjects.groups.contains("mid-load"));
-    let (_, later) = store.load_policy_for_activation().await.unwrap();
+    let (after, policy) = store.load_for_activation(true).await.unwrap();
+    let (_, later) = policy.unwrap();
+    assert_eq!(before.catalog.revision + 1, after.catalog.revision);
     assert!(later.groups.contains("mid-load"));
 }
 
@@ -489,4 +493,105 @@ async fn secret_integrity_reads_joined_pages_and_decrypts_the_final_page() {
          WHERE credential_id=(SELECT max(credential_id) FROM credentials)", &[]
     ).await.unwrap(), 1);
     assert!(verify().await.is_err());
+}
+
+#[tokio::test]
+async fn catalog_refresh_loads_transport_versions_and_ciphertext_together() {
+    use crate::imports::{
+        ImportedCredentialPurpose::Transport, ImportedCredentialRequirement,
+        ImportedDiscoveryCredential, ImportedServiceDefinition,
+    };
+
+    let (_temp, store) = identity_test_store().await;
+    let mut admin = identity_user_request("admin");
+    admin.created_by = "fixture".into();
+    admin.role = PrincipalRole::Admin;
+    store
+        .create_principal(admin, &test_execution_contexts())
+        .await
+        .unwrap();
+    let ring = key_ring_with_keys("k1", &[("k1", 7)]);
+    let write = async |service: &str, token: &str| {
+        let catalog = store.imported_catalog().await.unwrap();
+        let request = ImportedSecretWriteRequest {
+            service: service.into(),
+            purpose: Transport,
+            expected_version: catalog.service(service).unwrap().version,
+            expected_catalog_revision: catalog.revision,
+            token: token.into(),
+            username: None,
+            actor: "admin".into(),
+        };
+        let contract =
+            crate::PreparedImportedCredentialContract::for_test(catalog, service, Transport, false)
+                .unwrap();
+        store
+            .write_imported_secret(request, &ring, &contract, |_, _| Ok(()))
+            .await
+            .unwrap();
+    };
+    for service in ["first", "second"] {
+        store
+            .create_imported_service(
+                ImportedServiceDefinition {
+                    service: service.into(),
+                    display_name: service.into(),
+                    adapter_kind: "mcp_http".into(),
+                    endpoint: "https://tools.example.test/mcp".into(),
+                    connection_settings: BTreeMap::new(),
+                    execution_bindings: vec![],
+                    discovery: ImportedDiscoveryCredential::Anonymous,
+                    transport_auth: true,
+                    invocation_limit: None,
+                },
+                "admin",
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        write(service, "initial").await;
+    }
+    let pinned = query::BUSINESS_READS
+        .scope(std::cell::RefCell::default(), async {
+            let (inputs, _) = store.load_for_activation(true).await.unwrap();
+            query::BUSINESS_READS.with(|trace| {
+                assert_eq!(
+                    trace
+                        .borrow()
+                        .iter()
+                        .filter(|sql| sql.contains("FROM imported_secret_material")
+                            && sql.contains("ciphertext"))
+                        .count(),
+                    1,
+                )
+            });
+            inputs
+        })
+        .await;
+    write("first", "rotated").await;
+    let (later, _) = store.load_for_activation(true).await.unwrap();
+    let requirement = ImportedCredentialRequirement::token_header();
+    let before = &pinned.catalog.service("first").unwrap().slot_versions[&Transport];
+    let after = &later.catalog.service("first").unwrap().slot_versions[&Transport];
+    assert_ne!(before, after);
+    assert!(
+        pinned
+            .transport("first", before, &ring, &requirement)
+            .is_ok()
+    );
+    assert!(later.transport("first", after, &ring, &requirement).is_ok());
+    assert!(matches!(
+        pinned.transport("first", after, &ring, &requirement),
+        Err(ManagedStoreError::VersionConflict),
+    ));
+    let client = store.pg_client().await;
+    client.execute(
+        "UPDATE imported_secret_material SET ciphertext=set_byte(ciphertext, 0, get_byte(ciphertext,0) # 1)
+         WHERE service='first' AND purpose='transport'", &[],
+    ).await.unwrap();
+    let (corrupt, _) = store.load_for_activation(true).await.unwrap();
+    assert!(matches!(
+        corrupt.transport("first", after, &ring, &requirement),
+        Err(ManagedStoreError::CredentialDecryptFailed),
+    ));
 }

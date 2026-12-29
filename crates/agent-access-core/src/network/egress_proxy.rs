@@ -110,18 +110,24 @@ impl fmt::Debug for EgressProxyEnvironment {
 #[derive(Clone)]
 pub(crate) struct EgressProxyResolver {
     environment: Arc<EgressProxyEnvironment>,
-    global_proxy: Option<EgressProxyConfig>,
+    // A database-only import edit can build a new client long after startup.
+    // Keep the credentials of this configuration generation for that client.
+    global_proxy: Option<Arc<ProxyTarget>>,
 }
 
 impl EgressProxyResolver {
     pub(crate) fn new(
         environment: Arc<EgressProxyEnvironment>,
-        global_proxy: Option<EgressProxyConfig>,
-    ) -> Self {
-        Self {
+        global_proxy: Option<&EgressProxyConfig>,
+    ) -> Result<Self, HostConfigError> {
+        let global_proxy = global_proxy
+            .map(|config| ProxyTarget::from_application_config("network.egress_proxy", config))
+            .transpose()?
+            .map(Arc::new);
+        Ok(Self {
             environment,
             global_proxy,
-        }
+        })
     }
 
     pub(crate) fn environment(&self) -> &Arc<EgressProxyEnvironment> {
@@ -149,28 +155,21 @@ impl EgressProxyResolver {
             return ProxyTarget::from_application_config(label, config)
                 .map(|target| EgressProxySelection::proxied(EgressProxySource::Service, target));
         }
-        if let Some(config) = &self.global_proxy {
-            return ProxyTarget::from_application_config("network.egress_proxy", config)
-                .map(|target| EgressProxySelection::proxied(EgressProxySource::Global, target));
+        if let Some(proxy) = &self.global_proxy {
+            return Ok(EgressProxySelection::proxied(
+                EgressProxySource::Global,
+                proxy.as_ref().clone(),
+            ));
         }
         Ok(EgressProxySelection::direct())
     }
 
-    /// The route a command import's HTTPS requests outside `NO_PROXY` take:
-    /// the environment proxy for HTTPS, then the global proxy, and otherwise
-    /// direct. Imports have no service proxy. Resolves the global proxy's
-    /// credential references.
-    pub(super) fn command_proxy(&self) -> Result<Option<ExportedProxy>, HostConfigError> {
-        if let Some(proxy) = self.environment.proxy_for_scheme("https") {
-            return Ok(Some(ExportedProxy(proxy)));
-        }
-        self.global_proxy
-            .as_ref()
-            .map(|config| {
-                ProxyTarget::from_application_config("network.egress_proxy", config)
-                    .map(ExportedProxy)
-            })
-            .transpose()
+    /// The HTTPS route outside `NO_PROXY`. Imports have no service proxy.
+    pub(super) fn command_proxy(&self) -> Option<ExportedProxy> {
+        self.environment
+            .proxy_for_scheme("https")
+            .or_else(|| self.global_proxy.as_deref().cloned())
+            .map(ExportedProxy)
     }
 }
 
@@ -933,8 +932,11 @@ mod tests {
         environment: &[(&str, &str)],
         global_proxy: Option<EgressProxyConfig>,
     ) -> Result<Option<ExportedProxy>, HostConfigError> {
-        EgressProxyResolver::new(Arc::new(env_from(environment).unwrap()), global_proxy)
-            .command_proxy()
+        Ok(EgressProxyResolver::new(
+            Arc::new(env_from(environment).unwrap()),
+            global_proxy.as_ref(),
+        )?
+        .command_proxy())
     }
 
     #[test]
@@ -1024,6 +1026,28 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn catalog_refresh_uses_the_proxy_credentials_of_the_configuration_generation() {
+        let username = temp_proxy_secret("fixture-user");
+        let password = temp_proxy_secret("fixture-password");
+        let config = EgressProxyConfig {
+            url: "https://global-proxy.example:8443".into(),
+            username_ref: Some(format!("file:{}", username.display())),
+            password_ref: Some(format!("file:{}", password.display())),
+        };
+        let env = Arc::new(EgressProxyEnvironment::empty());
+        let resolver = EgressProxyResolver::new(env.clone(), Some(&config)).unwrap();
+        std::fs::remove_file(username).unwrap();
+        std::fs::remove_file(password).unwrap();
+
+        let base = Url::parse("https://import.example/api").unwrap();
+        let selected = resolver.resolve("import", &base, None).unwrap();
+        let proxy = resolver.command_proxy().unwrap();
+        assert!(proxy.credentials().is_some());
+        assert_eq!(selected.proxy, Some((EgressProxySource::Global, proxy.0)));
+        assert!(EgressProxyResolver::new(env, Some(&config)).is_err());
     }
 
     #[test]

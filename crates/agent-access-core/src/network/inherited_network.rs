@@ -281,7 +281,7 @@ mod tests {
     fn host_network(
         environment: &[(&str, &str)],
         global: Option<EgressProxyConfig>,
-    ) -> HostNetwork {
+    ) -> Result<HostNetwork, HostConfigError> {
         let environment = EgressProxyEnvironment::from_lookup(|name| {
             Ok(environment
                 .iter()
@@ -293,7 +293,7 @@ mod tests {
             ProviderLimits::default(),
             crate::tests::test_outbound_tls(),
             Arc::new(environment),
-            global,
+            global.as_ref(),
         )
     }
 
@@ -303,8 +303,8 @@ mod tests {
         outbound_tls: &OutboundTlsConfig,
     ) -> InheritedNetwork {
         host_network(environment, global)
-            .export_inherited_network(outbound_tls)
             .unwrap()
+            .export_inherited_network(outbound_tls)
     }
 
     fn global(url: &str) -> Option<EgressProxyConfig> {
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unresolvable_proxy_credential_fails_the_export() {
+    fn an_unresolvable_proxy_credential_fails_network_preparation() {
         let network = host_network(
             &[],
             Some(EgressProxyConfig {
@@ -588,10 +588,9 @@ mod tests {
                 password_ref: Some("env:AGENT_ACCESS_COMMAND_NETWORK_TEST_MISSING_PASSWORD".into()),
             }),
         );
-        let error = network.export_inherited_network(&custom()).unwrap_err();
         assert!(matches!(
-            error,
-            HostConfigError::MissingEnv { label, .. }
+            network,
+            Err(HostConfigError::MissingEnv { label, .. })
                 if label == "network.egress_proxy.username_ref"
         ));
     }

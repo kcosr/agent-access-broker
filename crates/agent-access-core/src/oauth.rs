@@ -3020,6 +3020,7 @@ pub(crate) mod tests {
             Arc::new(EgressProxyEnvironment::empty()),
             None,
         )
+        .unwrap()
     }
 
     #[test]

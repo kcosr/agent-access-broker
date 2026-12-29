@@ -1276,35 +1276,49 @@ pub(super) struct BuiltImportedProviders {
     pub gateway_diagnostics: BTreeMap<String, ImportedGatewayDiagnostic>,
 }
 
-/// Build a host-controlled adapter without contacting upstream. Call outside a
-/// managed transaction; token material resolution must not reenter its DB lock.
-pub(super) async fn build_providers(
+/// Build host-controlled adapters offline, after the snapshot has closed.
+pub(super) fn build_providers(
     config: &BrokerConfig,
-    catalog: &ImportedCatalog,
+    inputs: &crate::managed_store::CatalogInputs,
     contracts: &ImportedCredentialContracts,
     resource_types: &ResourceTypeRegistry,
-    store: Option<&ManagedStore>,
+    source: catalog::Source<'_>,
     ring: Option<&CredentialKeyRing>,
     network: &HostNetwork,
 ) -> Result<BuiltImportedProviders, RuntimeError> {
+    let catalog = &inputs.catalog;
     crate::imports_config::validate_imported_gateway_bindings(config, catalog)
         .map_err(|message| RuntimeError::ManagedStore { message })?;
-    for kind in &config.imports.allowed_kinds {
-        if config.providers.registry().imported_adapter(kind).is_none() {
-            tracing::warn!(
-                event = "import_adapter_unlinked",
-                kind,
-                "imports of this kind remain unavailable"
-            );
+    if let catalog::Source::Activation(_) = source {
+        for kind in &config.imports.allowed_kinds {
+            if config.providers.registry().imported_adapter(kind).is_none() {
+                tracing::warn!(
+                    event = "import_adapter_unlinked",
+                    kind,
+                    "imports of this kind remain unavailable"
+                );
+            }
+        }
+        // Each generation reports approved commands it cannot use yet.
+        for warning in crate::command_import_warnings(config) {
+            tracing::warn!(event = "command_import_config_warning", warning = %warning);
         }
     }
-    // Each generation reports approved commands it cannot use yet.
-    for warning in crate::command_import_warnings(config) {
-        tracing::warn!(event = "command_import_config_warning", warning = %warning);
-    }
+    // Only immutable deployment inputs can reuse a compiled executable.
+    // Still authenticate its same-snapshot transport and repeat graph checks.
+    let reusable = match source {
+        catalog::Source::Activation(_) => BTreeMap::new(),
+        catalog::Source::Refresh(runtime, _) => runtime
+            .imported_catalog
+            .services
+            .iter()
+            .map(|record| (&record.definition.service, (record, runtime)))
+            .collect(),
+    };
     let mut providers = BTreeMap::new();
     let mut gateway_diagnostics = BTreeMap::new();
     for record in &catalog.services {
+        source.check()?;
         let definition = &record.definition;
         if record.status != ImportedServiceStatus::Enabled
             || !destination_allowed(config, definition)
@@ -1359,13 +1373,9 @@ pub(super) async fn build_providers(
                 .get(&ImportedCredentialPurpose::Transport)
             {
                 Some(version) => Some(
-                    store
-                        .ok_or_else(|| RuntimeError::ManagedStore {
-                            message: "imported store unavailable".into(),
-                        })?
-                        .resolve_imported_secret(
+                    inputs
+                        .transport(
                             &definition.service,
-                            ImportedCredentialPurpose::Transport,
                             version,
                             ring.ok_or_else(|| RuntimeError::ManagedStore {
                                 message: "import encryption unavailable".into(),
@@ -1376,7 +1386,6 @@ pub(super) async fn build_providers(
                                     message: "import transport contract unavailable".into(),
                                 })?,
                         )
-                        .await
                         .map_err(runtime_managed_store_error)?,
                 ),
                 None => continue,
@@ -1384,6 +1393,13 @@ pub(super) async fn build_providers(
         } else {
             None
         };
+        if let Some(&(old, runtime)) = reusable.get(&definition.service)
+            && old == record
+            && let Some(executable) = runtime.imported_executable(&definition.service)
+        {
+            providers.insert(definition.service.clone(), executable);
+            continue;
+        }
         let actions = record
             .actions
             .iter()
@@ -1451,6 +1467,18 @@ pub(super) async fn build_providers(
 }
 
 impl BrokerRuntime {
+    fn imported_executable(&self, name: &str) -> Option<ImportedExecutable> {
+        if let Some(gateway) = self.gateways.get(name) {
+            return Some(ImportedExecutable::Gateway(gateway.clone()));
+        }
+        Some(ImportedExecutable::Invoke(
+            match self.command_providers.get(name) {
+                Some(command) => ImportedProvider::Command(command.clone()),
+                None => ImportedProvider::Upstream(self.providers.get(name)?.clone()),
+            },
+        ))
+    }
+
     /// The safe import-authentication projection offered by import
     /// administration; see [`import_authentication`].
     pub fn import_authentication(&self) -> serde_json::Value {
@@ -1599,14 +1627,7 @@ impl BrokerRuntime {
             .iter()
             .filter_map(|old| {
                 let name = &old.definition.service;
-                let provider = if let Some(gateway) = self.gateways.get(name) {
-                    ImportedExecutable::Gateway(gateway.clone())
-                } else {
-                    ImportedExecutable::Invoke(match self.command_providers.get(name) {
-                        Some(command) => ImportedProvider::Command(command.clone()),
-                        None => ImportedProvider::Upstream(self.providers.get(name)?.clone()),
-                    })
-                };
+                let provider = self.imported_executable(name)?;
                 Some((name.clone(), provider))
             })
             .collect::<BTreeMap<_, _>>();

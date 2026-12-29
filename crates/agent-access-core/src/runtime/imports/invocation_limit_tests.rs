@@ -9,12 +9,12 @@ use crate::{
     PrincipalWriteRequest,
 };
 
-struct Fixture {
+pub(super) struct Fixture {
     _directory: tempfile::TempDir,
-    config: BrokerConfig,
+    pub(super) config: BrokerConfig,
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let mut config = crate::runtime::tests::base_fake_config();
     config.identity.authority = "managed".into();
