@@ -807,15 +807,14 @@ async fn change(
     }
 }
 
-fn checked_record(
-    runtime: &BrokerRuntime,
+fn checked_record<'a>(
+    runtime: &'a BrokerRuntime,
     service: &str,
     versions: &Versions,
-) -> Result<ImportedServiceRecord, ManagedStoreError> {
+) -> Result<&'a ImportedServiceRecord, ManagedStoreError> {
     let record = runtime
         .imported_catalog()
         .service(service)
-        .cloned()
         .ok_or_else(|| invalid("imported service was not found"))?;
     if record.version != versions.expected_version
         || runtime.import_catalog_revision() != versions.expected_catalog_revision
