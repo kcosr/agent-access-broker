@@ -85,7 +85,7 @@ pub(super) enum Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn previous(self) -> Option<&'a BrokerRuntime> {
+    pub(super) fn previous(self) -> Option<&'a BrokerRuntime> {
         match self {
             Self::Activation(previous) => previous,
             Self::Refresh(runtime, _) => Some(runtime),
@@ -274,13 +274,13 @@ pub(super) fn assemble(
         &resource_types,
         &services,
         imported_catalog,
-        previous,
+        source,
         |name| {
             providers.contains_key(name)
                 || imported_gateways.contains_key(name)
                 || config.gateways.contains_key(name)
         },
-    ));
+    )?);
     source.check()?;
     Ok(Assembly {
         serving,

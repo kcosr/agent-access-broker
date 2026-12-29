@@ -228,15 +228,18 @@ impl ServingCatalog {
         types: &EffectiveResourceTypes,
         services: &Descriptors,
         catalog: &crate::ImportedCatalog,
-        previous: Option<&BrokerRuntime>,
+        source: catalog::Source<'_>,
         available: impl Fn(&str) -> bool,
-    ) -> Self {
+    ) -> Result<Self, catalog::CatalogBuildError> {
         // A file reload still rebuilds the descriptors, permissions, routes
         // and readiness. Only matching action encodings can be reused.
-        let previous = previous.filter(|old| old.config.mcp.enabled == config.mcp.enabled);
+        let previous = source
+            .previous()
+            .filter(|old| old.config.mcp.enabled == config.mcp.enabled);
         let services = services
             .iter()
             .map(|(name, descriptor)| {
+                source.check()?;
                 let prior = previous.and_then(|old| {
                     Some((
                         old.services.get(name)?.as_ref(),
@@ -250,14 +253,15 @@ impl ServingCatalog {
                     catalog.service(name),
                     prior,
                 );
-                (name.clone(), Arc::new(value))
+                Ok((name.clone(), Arc::new(value)))
             })
-            .collect();
-        Self {
+            .collect::<Result<_, catalog::CatalogBuildError>>()?;
+        source.check()?;
+        Ok(Self {
             routes: Arc::new(PreparedApiRoutes::new(types.registry(), &types.metadata())),
             aggregate: mcp::PreparedHelpers::new(&mcp::McpView::Aggregate, config.mcp.enabled),
             services,
-        }
+        })
     }
 
     /// Only one record can change during a local mutation. All other
@@ -496,9 +500,10 @@ mod tests {
             &reloaded.resource_types,
             &reloaded.services,
             &reloaded.imported_catalog,
-            Some(&reloaded),
+            catalog::Source::Activation(Some(&reloaded)),
             |_| true,
-        );
+        )
+        .unwrap();
         let current = &enabled.services["fake"].actions["echo"];
         assert!(!Arc::ptr_eq(previous, current));
         assert!(

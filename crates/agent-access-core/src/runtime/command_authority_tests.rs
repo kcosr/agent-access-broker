@@ -1182,14 +1182,17 @@ async fn catalog_projections_use_compiled_actions_without_revalidating_each_dest
     assert!(checked > before, "dispatch still checks the destination");
     assert!(runtime.compiled_action_current(SERVICE, action));
     assert!(!runtime.compiled_action_current(SERVICE, "unknown"));
-    runtime.serving = Arc::new(serving::ServingCatalog::new(
-        &runtime.config,
-        &runtime.resource_types,
-        &runtime.services,
-        &runtime.imported_catalog,
-        None,
-        |name| runtime.providers.contains_key(name),
-    ));
+    runtime.serving = Arc::new(
+        serving::ServingCatalog::new(
+            &runtime.config,
+            &runtime.resource_types,
+            &runtime.services,
+            &runtime.imported_catalog,
+            catalog::Source::Activation(None),
+            |name| runtime.providers.contains_key(name),
+        )
+        .unwrap(),
+    );
     runtime.check_import_catalog_budgets().unwrap();
     runtime.warn_aggregate_mcp_names();
     assert_eq!(DEFINITION_CHECKS.get(), checked);
@@ -3049,9 +3052,10 @@ async fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
             &next.resource_types,
             &next.services,
             &next.imported_catalog,
-            None,
+            catalog::Source::Activation(None),
             |s| next.providers.contains_key(s),
-        );
+        )
+        .unwrap();
         let mut rebuilt = next.clone();
         rebuilt.serving = Arc::new(cold);
         assert_eq!(

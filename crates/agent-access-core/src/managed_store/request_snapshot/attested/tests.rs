@@ -1841,7 +1841,7 @@ async fn differential_live_vs_snapshot_matrix_matches_across_domains_and_increme
         .unwrap()
         .catalog;
     let import_contract = PreparedImportedCredentialContract::for_test(
-        import_draft.clone(),
+        (*import_draft).clone(),
         "observability",
         ImportedCredentialPurpose::Execution,
         false,

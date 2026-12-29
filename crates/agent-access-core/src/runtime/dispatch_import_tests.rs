@@ -183,7 +183,7 @@ async fn publish_import(
         )])
         .unwrap();
     Arc::make_mut(&mut runtime.config).providers = crate::ProvidersConfig::new(Arc::new(registry));
-    runtime.imported_catalog = Arc::new(catalog);
+    runtime.imported_catalog = catalog;
     // A built provider marks the action executable. send() uses the real
     // host HTTP client and authorization hook, bypassing protocol handling.
     let executable = runtime.providers.values().next().unwrap().clone();

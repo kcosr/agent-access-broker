@@ -113,8 +113,8 @@ async fn edit(
         .await
         .unwrap()
         .catalog
-        .services
-        .remove(0)
+        .services[0]
+        .clone()
 }
 
 async fn check(
@@ -207,8 +207,8 @@ async fn preview(
         .await
         .unwrap()
         .catalog
-        .services
-        .remove(0)
+        .services[0]
+        .clone()
 }
 
 #[tokio::test]
@@ -274,8 +274,8 @@ async fn execution_and_transport_rotation_each_reject_the_old_selection() {
             .await
             .unwrap()
             .catalog
-            .services
-            .remove(0)
+            .services[0]
+            .clone()
     };
     write(Purpose::Execution, "first").await;
     write(Purpose::Transport, "second").await;
