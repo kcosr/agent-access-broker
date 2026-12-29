@@ -255,3 +255,132 @@ async fn unconfirmed_acceptance_checks_grants_added_during_preparation() {
     drop((first, app));
     broker.stop().await;
 }
+
+/// Receiving the control body and fetching the definition have different
+/// budgets. The successful observation must still publish exactly once.
+#[tokio::test]
+async fn remote_discovery_can_publish_after_the_request_body_deadline() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let api = format!("{}/api", server.uri());
+    let document = format!("{}/definition.json", server.uri());
+    let specification = json!({
+        "openapi":"3.1.1", "info":{"title":"Inventory","version":"1"},
+        "components":{"securitySchemes":{"access":{"type":"http","scheme":"bearer"}}},
+        "security":[{"access":[]}],
+        "paths":{"/items":{"get":{"operationId":"read_item","responses":{"204":{"description":"Empty"}}}}}
+    });
+    Mock::given(method("GET"))
+        .and(path("/definition.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(400))
+                .set_body_json(specification),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut fixture = fixture();
+    fixture.config.limits.request_body_timeout_ms = 200;
+    fixture
+        .config
+        .imports
+        .allowed_kinds
+        .push("openapi_http".into());
+    fixture
+        .config
+        .imports
+        .allowed_endpoints
+        .extend([api.clone(), document.clone()]);
+    let token = admin_token(&fixture);
+    let broker = import_broker(&fixture.config).await;
+    let app = broker.app();
+    let mut record = definition();
+    record.service = "documents".into();
+    record.adapter_kind = "openapi_http".into();
+    record.endpoint = api;
+    record.connection_settings = BTreeMap::from([
+        ("definitionUrl".into(), document),
+        ("securityScheme".into(), "access".into()),
+    ]);
+    record.discovery = ImportedDiscoveryCredential::Anonymous;
+    let (status, created) = request(
+        &app,
+        &token,
+        Method::POST,
+        "/v1/admin/imports",
+        Some(json!(record)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let before = broker.runtime().import_catalog_revision();
+    let (status, response) = request(
+        &app,
+        &token,
+        Method::POST,
+        "/v1/admin/imports/documents/discover",
+        Some(versions(&created["result"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(response["result"]["preview"]["manifestHash"].is_string());
+    assert_eq!(broker.runtime().import_catalog_revision(), before + 1);
+    server.verify().await;
+    drop(app);
+    broker.stop().await;
+}
+
+/// With imports turned off, a configured classless administrator can still
+/// clean up an existing import. This also requires the original SQLite role.
+#[tokio::test]
+async fn classless_cleanup_still_requires_the_active_store_admin() {
+    let mut fixture = fixture();
+    let config = &mut fixture.config;
+    config.imports.enabled = false;
+    config.identity.authority = "toml".into();
+    config.policy.authority = "toml".into();
+    config.management.allow_classless_admin_identities = true;
+    config.management.admin_principals = vec!["admin".into(), "alice".into()];
+    let directory = tempfile::tempdir().unwrap();
+    let principals = ["admin", "alice"]
+        .into_iter()
+        .map(|name| {
+            let file = directory.path().join(name);
+            std::fs::write(&file, format!("fixture-static-{name}")).unwrap();
+            StaticPrincipalConfig {
+                principal: name.into(),
+                token_refs: vec![format!("file:{}", file.display())],
+            }
+        })
+        .collect();
+    config.identity.sources = vec![IdentitySourceConfig {
+        name: "maintenance".into(),
+        kind: "static_principals".into(),
+        header: "Authorization".into(),
+        scheme: "Bearer".into(),
+        principals,
+    }];
+    let broker = import_broker(config).await;
+    let app = broker.app();
+    let mut body = versions(&detail(&app, "fixture-static-admin", "observability").await);
+    body["status"] = json!("disabled");
+    let path = "/v1/admin/imports/observability/status";
+    let (status, denied) = request(
+        &app,
+        "fixture-static-alice",
+        Method::POST,
+        path,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["reasonCode"], "right_missing");
+    let (status, saved) =
+        request(&app, "fixture-static-admin", Method::POST, path, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["result"]["service"]["status"], "disabled");
+    drop(app);
+    broker.stop().await;
+}

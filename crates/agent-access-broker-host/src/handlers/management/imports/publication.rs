@@ -2,6 +2,7 @@
 //! serialized current policy. Nothing in preparation may write to the store.
 use super::*;
 use crate::state::{CatalogBasis, ReloadableState};
+use tokio::time::Instant;
 
 type Commit<T> = Box<
     dyn FnOnce(BrokerRuntime, PreparedImportWriter) -> Result<(BrokerRuntime, T), ManagedStoreError>
@@ -9,7 +10,7 @@ type Commit<T> = Box<
 >;
 
 impl ManagementContext {
-    fn import_writer(&self) -> Result<PreparedImportWriter, ManagedStoreError> {
+    fn import_writer(&self, deadline: Instant) -> Result<PreparedImportWriter, ManagedStoreError> {
         if !matches!(self.policy_write_scope, Some(PolicyWriteScope::Global)) {
             return Err(ManagedStoreError::RightMissing);
         }
@@ -35,7 +36,7 @@ impl ManagementContext {
         Ok(PreparedImportWriter {
             credential,
             principal: self.identity.principal.clone(),
-            deadline: self.publication_deadline,
+            deadline,
             policy_generation: None,
             unconfirmed: None,
             discovery_usage: None,
@@ -52,12 +53,15 @@ impl ManagementContext {
         T: Send + 'static,
         F: FnOnce(BrokerRuntime) -> Result<Commit<T>, ManagedStoreError> + Send + 'static,
     {
-        let mut writer = self.import_writer()?;
+        // Body receipt and any remote discovery have finished. One publication
+        // budget now covers the import queue, preparation and writer admission.
+        let deadline = Instant::now() + state.reload_timeout;
+        let mut writer = self.import_writer(deadline)?;
         state
             .prepare_imported_service_mutation(
                 self.snapshot.clone(),
                 basis,
-                writer.deadline,
+                deadline,
                 move |runtime| {
                     let commit = prepare(runtime)?;
                     Ok(move |current: BrokerRuntime| {
