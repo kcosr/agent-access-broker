@@ -2301,7 +2301,10 @@ numbers, dots, underscores, or hyphens, excluding `.`, `..`, `export`, and
 refs and are not valid managed `grantId` values.
 
 Managed writes require `policy.authority = "managed"` and validate the full
-resource/group/grant graph before commit and runtime publication. TOML refs and TOML
+resource/group/grant graph before commit and runtime publication. Before
+any effects, a writer may yield to a [policy refresh](availability.md#policy-confirmation)
+and recheck its original authority and row conditions. An expired deadline
+or a conflicting version prevents the deferred write. TOML refs and TOML
 policy authority are read-only through these routes and return
 `policy_authority_unavailable` for writes or managed-only export. `POST
 /v1/admin/policy/grants/validate` validates a create-shaped body, including an
