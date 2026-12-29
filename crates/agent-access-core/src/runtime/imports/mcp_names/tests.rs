@@ -7,6 +7,7 @@ use crate::imports::{
 
 fn record(service: &str, names: &[&str]) -> ImportedServiceRecord {
     ImportedServiceRecord {
+        execution_version: 1,
         gateway_routes: None,
         document: None,
         definition: ImportedServiceDefinition {

@@ -934,6 +934,7 @@ pub(super) async fn publish_draft(
     definition: ImportedServiceDefinition,
 ) -> Result<BrokerRuntime, ManagedStoreError> {
     let record = agent_access_core::ImportedServiceRecord {
+        execution_version: 1,
         gateway_routes: None,
         definition: definition.clone(),
         status: ImportedServiceStatus::Draft,
@@ -1097,6 +1098,7 @@ async fn configured_connection_ids_collide_with_imports_on_startup_reload_and_wr
     let mut definition = definition();
     definition.service = "tickets".into();
     let record = agent_access_core::ImportedServiceRecord {
+        execution_version: 1,
         gateway_routes: None,
         definition: definition.clone(),
         status: ImportedServiceStatus::Draft,
@@ -1181,6 +1183,7 @@ async fn import_identity_collisions_name_both_owners_on_startup_reload_and_write
     let mut definition = definition();
     definition.service = "jira".into();
     let record = agent_access_core::ImportedServiceRecord {
+        execution_version: 1,
         gateway_routes: None,
         definition: definition.clone(),
         status: ImportedServiceStatus::Draft,

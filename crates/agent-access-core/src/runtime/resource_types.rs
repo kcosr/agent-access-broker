@@ -431,6 +431,7 @@ mod tests {
         types: Vec<ImportedResourceTypeDeclaration>,
     ) -> ImportedServiceRecord {
         ImportedServiceRecord {
+            execution_version: 1,
             gateway_routes: None,
             document: None,
             definition: ImportedServiceDefinition {

@@ -385,6 +385,7 @@ mod tests {
 
     fn gateway_record() -> ImportedServiceRecord {
         let mut record = ImportedServiceRecord {
+            execution_version: 1,
             definition: ImportedServiceDefinition {
                 service: "inventory".into(),
                 display_name: "Inventory".into(),

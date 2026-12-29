@@ -364,6 +364,7 @@ fn record(
     actions: Vec<ImportedActionRecord>,
 ) -> ImportedServiceRecord {
     ImportedServiceRecord {
+        execution_version: 1,
         gateway_routes: None,
         document: None,
         definition: ImportedServiceDefinition {

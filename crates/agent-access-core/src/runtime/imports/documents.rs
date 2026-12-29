@@ -218,6 +218,7 @@ mod tests {
         runtime.imported_catalog = Arc::new(ImportedCatalog {
             revision: 7,
             services: vec![ImportedServiceRecord {
+                execution_version: 1,
                 gateway_routes: None,
                 definition: ImportedServiceDefinition {
                     service: "inventory".into(),

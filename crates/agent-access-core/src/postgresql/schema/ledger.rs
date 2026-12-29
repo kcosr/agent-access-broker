@@ -1,9 +1,12 @@
-//! Accept only the complete checksummed migration ledger. A catalog
-//! fingerprint is installation-specific.
+//! Accept a contiguous migration prefix only. Serving requires the full
+//! ledger. A catalog fingerprint is installation-specific.
 
 use tokio_postgres::Row;
 
-use super::{Result, SchemaError, SchemaInfo, Transaction, Type, Uuid, VERSION, catalog, checksum};
+use super::{
+    BASELINE, Digest, Result, SchemaError, SchemaInfo, Sha256, Transaction, Type, Uuid, VERSION,
+    baseline_checksum, catalog, checksum,
+};
 
 pub(super) struct Record {
     pub info: SchemaInfo,
@@ -11,7 +14,8 @@ pub(super) struct Record {
 }
 
 pub(super) struct Ledger {
-    pub current: Record,
+    pub baseline: Record,
+    pub current: Option<Record>,
 }
 
 impl Ledger {
@@ -19,7 +23,7 @@ impl Ledger {
         let rows = tx
             .query_typed(
                 "SELECT version,checksum,catalog_digest,operation_id,isfinite(applied_at)
-                 FROM main.schema_migrations ORDER BY version LIMIT 2",
+                 FROM main.schema_migrations ORDER BY version LIMIT 3",
                 &[],
             )
             .await
@@ -28,20 +32,33 @@ impl Ledger {
                 Some("42703" | "42804") => SchemaError::Incompatible,
                 _ => SchemaError::Driver(error),
             })?;
-        let [only] = rows.as_slice() else {
-            return Err(if rows.is_empty() {
-                SchemaError::Incomplete
-            } else {
-                SchemaError::Incompatible
-            });
+        let (first, last) = match rows.as_slice() {
+            [] => return Err(SchemaError::Incomplete),
+            [first] => (first, None),
+            [first, last] => (first, Some(last)),
+            _ => return Err(SchemaError::Incompatible),
         };
         Ok(Self {
-            current: Record::parse(only, VERSION, checksum())?,
+            baseline: Record::parse(first, BASELINE, baseline_checksum())?,
+            current: last
+                .map(|row| Record::parse(row, VERSION, checksum()))
+                .transpose()?,
         })
     }
 
+    pub fn require_current(self) -> Result<SchemaInfo> {
+        self.current
+            .map(|record| record.info)
+            .ok_or(SchemaError::Incompatible)
+    }
+
     pub async fn check_catalog(&self, tx: &Transaction) -> Result<()> {
-        if self.current.digest != catalog(tx).await? {
+        let actual = catalog(tx).await?;
+        let matches = match &self.current {
+            None => self.baseline.digest == actual,
+            Some(current) => current.digest == self.baseline.link(actual),
+        };
+        if !matches {
             return Err(SchemaError::Drift);
         }
         Ok(())
@@ -70,10 +87,35 @@ impl Record {
         })
     }
 
-    pub async fn install(tx: &Transaction, digest: [u8; 32]) -> Result<SchemaInfo> {
+    // Bind the predecessor's operation and catalog to the new fingerprint.
+    // Its exact structural image can no longer be computed after the upgrade.
+    fn link(&self, digest: [u8; 32]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(self.info.operation_id.as_bytes())
+            .chain_update(self.digest)
+            .chain_update(digest)
+            .finalize()
+            .into()
+    }
+
+    pub async fn install_baseline(tx: &Transaction, digest: [u8; 32]) -> Result<Self> {
+        Self::append(tx, BASELINE, baseline_checksum(), digest).await
+    }
+
+    pub async fn install_current(&self, tx: &Transaction) -> Result<SchemaInfo> {
+        let digest = self.link(catalog(tx).await?);
+        Ok(Self::append(tx, VERSION, checksum(), digest).await?.info)
+    }
+
+    async fn append(
+        tx: &Transaction,
+        version: &'static str,
+        checksum: &str,
+        digest: [u8; 32],
+    ) -> Result<Self> {
         let info = SchemaInfo {
-            version: VERSION,
-            checksum: checksum().to_owned(),
+            version,
+            checksum: checksum.to_owned(),
             operation_id: Uuid::new_v4(),
         };
         if tx
@@ -81,7 +123,7 @@ impl Record {
                 "INSERT INTO main.schema_migrations(version,checksum,catalog_digest,operation_id)
                  VALUES ($1,$2,$3,$4)",
                 &[
-                    (&info.version, Type::TEXT),
+                    (&version, Type::TEXT),
                     (&info.checksum, Type::TEXT),
                     (&digest.as_slice(), Type::BYTEA),
                     (&info.operation_id, Type::UUID),
@@ -92,6 +134,6 @@ impl Record {
         {
             return Err(SchemaError::Incomplete);
         }
-        Ok(info)
+        Ok(Self { info, digest })
     }
 }

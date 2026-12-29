@@ -302,18 +302,27 @@ agent-access-broker store migrate
 ```
 
 Run this command as the schema owner with the original deployment ID.
-With the current `001_managed_postgresql` baseline, `store migrate` verifies
-an existing stopped installation without modifying the schema or snapshot
-revision. Fresh initialization and SQLite import install `001_managed_postgresql`
-directly, including `main.request_snapshot_revision` (with per-domain revision
-counters), the covered statement triggers, and the partial active-token index
-on `main.broker_tokens`. The command refuses an uninitialized, unrecognized,
-incomplete, active or pending deployment. After an interrupted run, check
-the reported schema before proceeding.
+The new binary upgrades an intact `001_managed_postgresql` store to
+`002_import_execution_version` in one transaction. The migration records
+each imported service's current version in `main.imported_services.execution_version`
+and updates its request-snapshot trigger. It preserves the existing policy,
+catalog and request revisions, the request tag and all per-domain counters.
+Fresh initialization and SQLite import install both ledger entries in the
+final transaction.
+
+Keep every candidate stopped until approval and verification finish. The
+two schema versions require different binaries and cannot serve a rolling
+upgrade. Run `store migrate` again after an interrupted upgrade. It checks
+the ledger and catalog before applying a missing migration, and verifies
+an already upgraded database without changing its operation ID. Confirm the
+reported schema is `002_import_execution_version`. The command refuses an
+uninitialized, unrecognized, incomplete, active or pending deployment.
 
 Ensure service-role grants cover the schema objects when the schema owner and
-service account differ. In particular, the trigger functions need the writer
-to have `SELECT` on `main.request_snapshot_revision` (including `singleton`)
+service account differ. For column-level grants, include `SELECT`, `INSERT`
+and `UPDATE` on `main.imported_services.execution_version`. The trigger
+functions need the writer to have `SELECT` on `main.request_snapshot_revision`
+(including `singleton`)
 and `UPDATE` on `revision`, `tag`, `identities_revision`, `attested_revision`,
 `oauth_revision`, `imports_revision`, `resources_revision`,
 `credentials_revision`, and `limits_revision`, along with function execution

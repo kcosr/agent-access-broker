@@ -21,7 +21,9 @@ use ledger::{Ledger, Record};
 #[cfg(test)]
 mod tests;
 
-pub const VERSION: &str = "001_managed_postgresql";
+const BASELINE: &str = "001_managed_postgresql";
+pub const VERSION: &str = "002_import_execution_version";
+const EXECUTION_VERSION: &str = include_str!("schema/import_execution_version.sql");
 const REQUEST_SNAPSHOT: &str = include_str!("schema/request_snapshot.sql");
 // Managed tables, indexes, and control structures installed before bulk data
 // import. Business triggers and request-snapshot triggers run afterward so
@@ -103,25 +105,35 @@ impl From<DeploymentError> for SchemaError {
 
 type Result<T> = std::result::Result<T, SchemaError>;
 
-fn script_checksum() -> String {
+fn script_checksum(extra: &[&str]) -> String {
     let mut hash = Sha256::new();
-    for sql in SCHEMA.iter().copied().chain([
-        ownership::SEED_SQL,
-        SEED,
-        SEED_STREAM,
-        TRIGGERS,
-        REQUEST_SNAPSHOT,
-        PRIVILEGES,
-    ]) {
+    for sql in SCHEMA
+        .iter()
+        .copied()
+        .chain([
+            ownership::SEED_SQL,
+            SEED,
+            SEED_STREAM,
+            TRIGGERS,
+            REQUEST_SNAPSHOT,
+            PRIVILEGES,
+        ])
+        .chain(extra.iter().copied())
+    {
         hash.update((sql.len() as u64).to_be_bytes());
         hash.update(sql.as_bytes());
     }
     format!("{:x}", hash.finalize())
 }
 
+fn baseline_checksum() -> &'static str {
+    static VALUE: OnceLock<String> = OnceLock::new();
+    VALUE.get_or_init(|| script_checksum(&[]))
+}
+
 pub fn checksum() -> &'static str {
     static VALUE: OnceLock<String> = OnceLock::new();
-    VALUE.get_or_init(script_checksum)
+    VALUE.get_or_init(|| script_checksum(&[EXECUTION_VERSION]))
 }
 
 /// Per-domain monotonic counters on `main.request_snapshot_revision`.
@@ -315,7 +327,19 @@ pub(super) async fn seal(tx: &Transaction, digest: [u8; 32]) -> Result<SchemaInf
     if current_revision(tx).await? != (0, DomainRevisions::default()) {
         return Err(SchemaError::Integrity);
     }
-    Record::install(tx, digest).await
+    let baseline = Record::install_baseline(tx, digest).await?;
+    install_execution_version(tx, &baseline).await
+}
+
+/// All paths, including fresh provisioning and import, install the same 002
+/// over a verified 001 in the final offline transaction.
+async fn install_execution_version(tx: &Transaction, baseline: &Record) -> Result<SchemaInfo> {
+    let before = current_revision(tx).await?;
+    tx.batch_execute(EXECUTION_VERSION).await?;
+    if current_revision(tx).await? != before {
+        return Err(SchemaError::Integrity);
+    }
+    baseline.install_current(tx).await
 }
 
 async fn current_revision(tx: &Transaction) -> Result<(i64, DomainRevisions)> {
@@ -355,7 +379,7 @@ async fn require_owner(tx: &Transaction) -> Result<()> {
 
 /// Lightweight recheck after full admission, including during renewal.
 pub(crate) async fn check_ledger(tx: &Transaction) -> Result<SchemaInfo> {
-    Ok(Ledger::read(tx).await?.current.info)
+    Ledger::read(tx).await?.require_current()
 }
 
 /// Admission for an existing store. No configuration can turn it into init.
@@ -365,7 +389,7 @@ pub(crate) async fn admit(tx: &Transaction) -> Result<SchemaInfo> {
     ledger.check_catalog(tx).await?;
     singletons(tx).await?;
     current_revision(tx).await?;
-    Ok(ledger.current.info)
+    ledger.require_current()
 }
 
 /// Published grants and compiled imports have independent versions. The
@@ -457,7 +481,9 @@ pub(crate) async fn admit_snapshot_header(
                   AND EXISTS(SELECT FROM main.request_snapshot_revision WHERE singleton)
                   AND EXISTS(SELECT FROM main.broker_ownership WHERE singleton)
                   AND EXISTS(SELECT FROM main.deployment_approval WHERE singleton)) AS singletons_ok,
-                 ((SELECT count(*) FROM ledger) = 1
+                 ((SELECT count(*) FROM ledger) = 2
+                  AND EXISTS(SELECT FROM ledger WHERE version = $3 AND checksum = $4
+                             AND finite AND operation_id <> '00000000-0000-0000-0000-000000000000')
                   AND EXISTS(SELECT FROM ledger WHERE version = $1 AND checksum = $2
                              AND finite AND operation_id <> '00000000-0000-0000-0000-000000000000')) AS ledger_ok,
                  d.deployment_id, d.configuration_revision, d.key_set_revision,
@@ -473,7 +499,12 @@ pub(crate) async fn admit_snapshot_header(
                ON r.singleton AND r.revision >= 0
               AND r.tag <> '00000000-0000-0000-0000-000000000000'
              WHERE d.singleton",
-            &[(&VERSION, Type::TEXT), (&checksum(), Type::TEXT)],
+            &[
+                (&VERSION, Type::TEXT),
+                (&checksum(), Type::TEXT),
+                (&BASELINE, Type::TEXT),
+                (&baseline_checksum(), Type::TEXT),
+            ],
         )
         .await
         .map_err(|error| match error.code().map(|code| code.code()) {
@@ -637,7 +668,11 @@ pub async fn migrate(driver: &Driver, expected_deployment_id: Uuid) -> Result<Sc
         let owner = OfflineOwner::read(tx).await?;
         integrity(tx).await?;
         require_owner(tx).await?;
-        Ok((ledger.current.info, deployment, owner))
+        let info = match ledger.current {
+            Some(record) => record.info,
+            None => install_execution_version(tx, &ledger.baseline).await?,
+        };
+        Ok((info, deployment, owner))
     })
     .await?;
     confirm(tx, driver, &deployment, owner, info, || true).await

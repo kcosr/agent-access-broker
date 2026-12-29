@@ -233,8 +233,8 @@ async fn credential_material_rewrap_and_imported_service_existence() {
         "UPDATE main.credential_secret_material SET secret_nonce='next'",
         "UPDATE main.credential_secret_material SET secret_ciphertext='updated'",
         "INSERT INTO main.imported_services
-            (service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
-            VALUES ('gitlab','{}','draft',1,'t','admin','t','admin')",
+            (service,definition_json,status,version,execution_version,created_at,created_by,updated_at,updated_by)
+            VALUES ('gitlab','{}','draft',1,1,'t','admin','t','admin')",
         "UPDATE main.imported_services SET service='other'",
         "DELETE FROM main.imported_services",
     ] {
@@ -430,7 +430,7 @@ async fn coverage_tracks_the_complete_schema_and_projection_columns() {
         ),
         (
             "imported_services",
-            "service,definition_json,status,version,accepted_metadata_json",
+            "service,definition_json,status,version,accepted_metadata_json,execution_version",
             "created_at,created_by,updated_at,updated_by",
         ),
         (
@@ -750,8 +750,8 @@ async fn domain_revisions_advance_only_affected_domains_and_enforce_nonnegative_
     assert_domain_delta(
         &tx,
         "INSERT INTO main.imported_services
-            (service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
-         VALUES ('tools','{}','draft',1,'t','admin','t','admin')",
+            (service,definition_json,status,version,execution_version,created_at,created_by,updated_at,updated_by)
+         VALUES ('tools','{}','draft',1,1,'t','admin','t','admin')",
         |d| DomainRevisions {
             imports: d.imports + 1,
             ..d

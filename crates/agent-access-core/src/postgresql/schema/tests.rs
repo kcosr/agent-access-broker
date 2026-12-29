@@ -58,7 +58,7 @@ async fn fresh_store_is_explicit_once_and_refuses_a_live_migration() {
                      AND imports_revision=0 AND resources_revision=0
                      AND credentials_revision=0 AND limits_revision=0
                     FROM main.request_snapshot_revision)
-             AND (SELECT count(*)=1 FROM main.schema_migrations)
+             AND (SELECT count(*)=2 FROM main.schema_migrations)
              AND NOT EXISTS(SELECT FROM main.principals)
              AND NOT EXISTS(SELECT FROM main.broker_mutation)
              AND NOT EXISTS(SELECT FROM main.oauth_refresh_permits)
@@ -140,6 +140,9 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
         "ALTER FUNCTION main.request_snapshot_broker_tokens() SECURITY DEFINER",
         "GRANT SELECT ON main.request_snapshot_revision TO PUBLIC",
         "UPDATE main.schema_migrations SET catalog_digest=sha256(''::bytea) WHERE version LIKE '001%'",
+        "UPDATE main.schema_migrations SET catalog_digest=sha256(''::bytea) WHERE version LIKE '002%'",
+        "UPDATE main.schema_migrations SET operation_id=gen_random_uuid() WHERE version LIKE '001%'",
+        "ALTER FUNCTION main.request_snapshot_imported_services() SECURITY DEFINER",
         "DROP TRIGGER request_snapshot_update ON main.principal_identity_tokens",
         "ALTER FUNCTION main.request_snapshot_principal_username_bindings() SECURITY DEFINER",
         "DROP INDEX main.idx_broker_tokens_active_agent_invoke",
@@ -172,6 +175,8 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
         "UPDATE main.schema_migrations SET operation_id='00000000-0000-0000-0000-000000000000' WHERE version LIKE '001%'",
         "UPDATE main.schema_migrations SET version='unknown' WHERE version LIKE '001%'",
         "DELETE FROM main.schema_migrations WHERE version LIKE '001%'",
+        "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '002%'",
+        "DELETE FROM main.schema_migrations WHERE version LIKE '002%'",
         "INSERT INTO main.schema_migrations(version,checksum,catalog_digest,operation_id)
          SELECT '002_future',checksum,catalog_digest,gen_random_uuid() FROM main.schema_migrations LIMIT 1",
     ] {
@@ -290,8 +295,8 @@ async fn digest_indexes_store_full_long_keys_and_scope_active_sources() {
     ).await.unwrap();
     assert_eq!(row.get::<_, String>(0), "one");
     tx.batch_execute(
-        "INSERT INTO main.imported_services(service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
-             VALUES ('service','{}','draft',1,'t','admin','t','admin')"
+        "INSERT INTO main.imported_services(service,definition_json,status,version,execution_version,created_at,created_by,updated_at,updated_by)
+             VALUES ('service','{}','draft',1,1,'t','admin','t','admin')"
     ).await.unwrap();
     let source = serde_json::to_string(&selector).unwrap();
     tx.execute_typed(
@@ -434,11 +439,16 @@ async fn lost_final_commit_reply_requires_an_exact_ordered_readback() {
     use tokio::time::Instant;
 
     async fn replace_current(tx: &Transaction) -> SchemaInfo {
-        let digest = catalog(tx).await.unwrap();
-        tx.batch_execute("DELETE FROM main.schema_migrations WHERE version LIKE '001%'")
+        tx.batch_execute("DELETE FROM main.schema_migrations WHERE version LIKE '002%'")
             .await
             .unwrap();
-        Record::install(tx, digest).await.unwrap()
+        Ledger::read(tx)
+            .await
+            .unwrap()
+            .baseline
+            .install_current(tx)
+            .await
+            .unwrap()
     }
 
     let (db, owner, approval) = empty().await;
