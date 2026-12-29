@@ -101,7 +101,7 @@ fn run(
                     .runtime()
                     .prepared_capability_escaped_len(&service.service, &action.action)
                     .ok_or(MISSING_SERVICE)?;
-                extra.add(bytes.get().len(), escaped)?;
+                extra.add(bytes.encoded_len(), escaped)?;
             }
             let commas = service.actions.len().saturating_sub(1);
             extra.add(commas, commas)?;

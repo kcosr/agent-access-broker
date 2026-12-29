@@ -24,7 +24,7 @@ fn canonical<T: Serialize>(value: &T) -> Bytes {
 struct Operation {
     path: Arc<str>,
     key: Bytes,
-    body: Bytes,
+    body: ActionJson,
 }
 
 impl Operation {
@@ -32,26 +32,47 @@ impl Operation {
         Self {
             path: path.into(),
             key: encode(path),
-            body: encode(value),
+            body: ActionJson::whole(to_raw_value(value).expect("encoded operation")),
         }
     }
 }
 
 #[derive(Clone)]
 pub struct PreparedApiAction {
-    catalog: Arc<RawValue>,
+    catalog: ActionJson,
     operation: Option<Operation>,
-    send: Option<SendVariant>,
+    send: Option<PreparedSend>,
+}
+
+#[derive(Clone)]
+enum PreparedSend {
+    Fixed(ActionJson),
+    Indexed(SendVariant),
 }
 
 impl PreparedApiAction {
-    pub fn new(service: &str, action: &ApiActionSpec) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(service: &str, action: &ApiActionSpec) -> Self {
+        Self::prepare(
+            service,
+            action,
+            &to_raw_value(&action.input_schema).unwrap().into(),
+        )
+    }
+
+    pub(crate) fn prepare(service: &str, action: &ApiActionSpec, input: &Arc<RawValue>) -> Self {
         let action_json = serde_json::to_value(action).expect("API action serializes");
-        let catalog = to_raw_value(&action_json).expect("encoded action").into();
+        let catalog = ActionJson::share(to_raw_value(&action_json).expect("encoded action"), input);
         drop(action_json);
-        let operation = openapi_action(service, action)
-            .map(|(path, item)| Operation::new(&path, &item["post"]));
-        let send = supported_action_io(&action.io).then(|| prepare_send(service, action));
+        let operation = openapi_action(service, action).map(|(path, item)| Operation {
+            key: encode(&path),
+            path: path.into(),
+            body: ActionJson::share(
+                to_raw_value(&item["post"]).expect("encoded operation"),
+                input,
+            ),
+        });
+        let send = supported_action_io(&action.io).then(|| prepare_send(service, action, input));
         Self {
             catalog,
             operation,
@@ -60,35 +81,39 @@ impl PreparedApiAction {
     }
 
     /// Canonical action bytes for deriving additional prepared metadata.
-    pub fn catalog_json(&self) -> &str {
-        self.catalog.get()
+    pub(crate) fn catalog_json(&self) -> &ActionJson {
+        &self.catalog
     }
 }
 
-fn prepare_send(service: &str, action: &ApiActionSpec) -> SendVariant {
+fn prepare_send(service: &str, action: &ApiActionSpec, input: &Arc<RawValue>) -> PreparedSend {
     let mut variant = invoke_send_variant(service, action);
     let references = relocate_variant(&mut variant, 0);
+    if references == 0 {
+        return PreparedSend::Fixed(ActionJson::share(
+            to_raw_value(&variant).expect("encoded send variant"),
+            input,
+        ));
+    }
     let bytes = encode(&variant);
     let mut offsets = Vec::with_capacity(references);
-    if references != 0 {
-        // Only a reference visited by the schema walker can differ. Literal
-        // examples and even strings identical to a relocated pointer survive.
-        variant["properties"]["inputs"] = send_inputs_schema_for_action(action);
-        assert_eq!(relocate_variant(&mut variant, 1), references);
-        let other = encode(&variant);
-        assert_eq!(bytes.len(), other.len());
-        for (offset, (&zero, &one)) in bytes.iter().zip(other.iter()).enumerate() {
-            if zero != one {
-                assert_eq!((zero, one), (b'0', b'1'));
-                offsets.push(offset);
-            }
+    // Only a reference visited by the schema walker can differ. Literal
+    // examples and even strings identical to a relocated pointer survive.
+    variant["properties"]["inputs"] = send_inputs_schema_for_action(action);
+    assert_eq!(relocate_variant(&mut variant, 1), references);
+    let other = encode(&variant);
+    assert_eq!(bytes.len(), other.len());
+    for (offset, (&zero, &one)) in bytes.iter().zip(other.iter()).enumerate() {
+        if zero != one {
+            assert_eq!((zero, one), (b'0', b'1'));
+            offsets.push(offset);
         }
-        assert_eq!(offsets.len(), references);
     }
-    SendVariant {
+    assert_eq!(offsets.len(), references);
+    PreparedSend::Indexed(SendVariant {
         bytes,
         offsets: offsets.into(),
-    }
+    })
 }
 
 /// Service metadata independent of the authorized action list. A scope can
@@ -126,7 +151,7 @@ impl ApiServiceSelection<'_> {
         document.literal(r#"{"actions":["#);
         for (i, action) in self.actions.iter().enumerate() {
             comma(document, i);
-            document.raw(action.catalog.clone());
+            action.catalog.append(document);
         }
         document.literal("]");
         if let Some(availability) = &self.availability {
@@ -177,7 +202,7 @@ pub struct PreparedApiRoute {
     catalog: Bytes,
     method: String,
     operation: Operation,
-    without_auth: Option<Bytes>,
+    without_auth: Option<ActionJson>,
     send: Option<Bytes>,
 }
 
@@ -190,7 +215,7 @@ impl PreparedApiRoute {
                 .as_object_mut()
                 .expect("route operation")
                 .remove("security");
-            encode(&method)
+            ActionJson::whole(to_raw_value(&method).expect("encoded route"))
         });
         Self {
             access: route.access,
@@ -395,7 +420,10 @@ impl PreparedApiRoutes {
             .filter_map(|a| a.send.as_ref())
         {
             comma(&mut result, index);
-            result.variant(variant, index);
+            match variant {
+                PreparedSend::Fixed(json) => json.append(&mut result),
+                PreparedSend::Indexed(variant) => result.variant(variant, index),
+            }
             index += 1;
         }
         for variant in routes.iter().filter_map(|r| r.send.as_ref()) {
@@ -426,8 +454,8 @@ impl PreparedApiRoutes {
             .filter(|_| browser)
             .unwrap_or(&mode.root);
         enum Item<'a> {
-            Methods(BTreeMap<&'a str, &'a Bytes>),
-            Whole(&'a Bytes),
+            Methods(BTreeMap<&'a str, &'a ActionJson>),
+            Whole(&'a ActionJson),
         }
         let mut paths = BTreeMap::new();
         for action in services
@@ -467,7 +495,7 @@ impl PreparedApiRoutes {
             result.push(key.clone());
             result.literal(":");
             match item {
-                Item::Whole(bytes) => result.push(bytes.clone()),
+                Item::Whole(bytes) => bytes.append(&mut result),
                 Item::Methods(methods) => {
                     result.literal("{");
                     for (i, (method, bytes)) in methods.into_iter().enumerate() {
@@ -478,7 +506,7 @@ impl PreparedApiRoutes {
                             result.json(method);
                         }
                         result.literal(":");
-                        result.push(bytes.clone());
+                        bytes.append(&mut result);
                     }
                     result.literal("}");
                 }

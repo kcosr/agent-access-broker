@@ -2,14 +2,16 @@
 //! credential evidence or provider handles belong in these values. Select the
 //! caller's view on the same runtime before looking up any bytes.
 use super::*;
-use crate::{ApiServiceSelection, PreparedApiAction, PreparedApiRoutes, PreparedApiService, mcp};
+use crate::{
+    ActionJson, ApiServiceSelection, PreparedApiAction, PreparedApiRoutes, PreparedApiService, mcp,
+};
 use serde_json::value::{RawValue, to_raw_value};
 
 mod detail;
 pub use detail::PreparedActionDetail;
 
 struct Capability {
-    raw: Arc<RawValue>,
+    raw: Arc<ActionJson>,
     escaped: usize,
     digest: [u8; 32],
 }
@@ -28,30 +30,40 @@ impl Action {
     fn new(descriptor: &ServiceDescriptor, action: &ActionDescriptor, http: bool) -> Self {
         let capability = action.capabilities();
         let raw = to_raw_value(&capability).expect("serializable action capabilities");
-        let encoded = Capability {
-            digest: Sha256::digest(raw.get().as_bytes()).into(),
-            escaped: detail::escaped_len(raw.get()),
-            raw: raw.into(),
-        };
+        let mut input = None;
         let invoke = if descriptor.surface == ServiceSurface::Invoke {
             crate::api_action_spec(&descriptor.service, action).map(|mut spec| {
                 mcp::apply_action_output_content_preference(
                     &mut spec,
                     descriptor.preferred_output_content_format,
                 );
-                let api = PreparedApiAction::new(&descriptor.service, &spec);
-                let detail =
-                    http.then(|| detail::Detail::new(api.catalog_json(), &spec, &capability));
                 let tool = mcp::PreparedAction::new(
                     &descriptor.service,
                     &descriptor.display_name,
                     &spec,
                     http,
                 );
+                let schema = tool.encoded_inputs().cloned().unwrap_or_else(|| {
+                    to_raw_value(&spec.input_schema)
+                        .expect("serializable input schema")
+                        .into()
+                });
+                let api = PreparedApiAction::prepare(&descriptor.service, &spec, &schema);
+                let detail =
+                    http.then(|| detail::Detail::new(api.catalog_json(), &spec, &capability));
+                input = Some(schema);
                 (Arc::new(Invoke { api, detail }), tool)
             })
         } else {
             None
+        };
+        let encoded = Capability {
+            digest: Sha256::digest(raw.get().as_bytes()).into(),
+            escaped: detail::escaped_len(raw.get()),
+            raw: Arc::new(match input {
+                Some(schema) => ActionJson::share(raw, &schema),
+                None => ActionJson::whole(raw),
+            }),
         };
         Self {
             capability: Arc::new(encoded),
@@ -173,17 +185,27 @@ impl ServingCatalog {
         types: &EffectiveResourceTypes,
         services: &Descriptors,
         catalog: &crate::ImportedCatalog,
+        previous: Option<&BrokerRuntime>,
         available: impl Fn(&str) -> bool,
     ) -> Self {
+        // A file reload still rebuilds the descriptors, permissions, routes
+        // and readiness. Only matching action encodings can be reused.
+        let previous = previous.filter(|old| old.config.mcp.enabled == config.mcp.enabled);
         let services = services
             .iter()
             .map(|(name, descriptor)| {
+                let prior = previous.and_then(|old| {
+                    Some((
+                        old.services.get(name)?.as_ref(),
+                        old.serving.services.get(name)?.as_ref(),
+                    ))
+                });
                 let value = Service::prepare(
                     config,
                     descriptor,
                     available(name),
                     catalog.service(name),
-                    None,
+                    prior,
                 );
                 (name.clone(), Arc::new(value))
             })
@@ -306,7 +328,7 @@ impl BrokerRuntime {
             .get(action)
             .map(Arc::as_ref)
     }
-    pub fn prepared_capability(&self, service: &str, action: &str) -> Option<&Arc<RawValue>> {
+    pub fn prepared_capability(&self, service: &str, action: &str) -> Option<&Arc<ActionJson>> {
         Some(&self.prepared_action(service, action)?.capability.raw)
     }
     pub fn prepared_capability_digest(&self, service: &str, action: &str) -> Option<&[u8; 32]> {
@@ -366,5 +388,38 @@ impl BrokerRuntime {
             .services
             .get(service)
             .is_some_and(|s| s.readiness.ready)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_large_input_has_one_allocation_across_five_prepared_shapes() {
+        let action = ActionDescriptor::new(
+            "inspect",
+            "Inspect",
+            json!({
+                "type":"object", "properties":{"k":{"type":"string","description":"📎".repeat(4096)}}
+            }),
+        );
+        let service = ServiceDescriptor::new("example", "Example").with_actions(vec![action]);
+        let action = &service.actions[0];
+        let encoded = Action::new(&service, action, true);
+        let (invoke, tool) = encoded.invoke.as_ref().unwrap();
+        let input = tool.encoded_inputs().unwrap();
+        assert_eq!(Arc::strong_count(input), 5);
+        let raw = &encoded.capability.raw;
+        let expected = serde_json::to_vec(&action.capabilities()).unwrap();
+        assert_eq!(raw.encoded_len(), expected.len());
+        assert_eq!(serde_json::to_vec(raw).unwrap(), expected);
+        assert_eq!(raw.decode().unwrap(), json!(action.capabilities()));
+        let mut doc = crate::JsonDocument::new();
+        raw.append(&mut doc);
+        assert_eq!(doc.len(), Some(expected.len()));
+        assert_eq!(doc.into_chunks().flatten().collect::<Vec<_>>(), expected);
+        let catalog = invoke.api.catalog_json().decode().unwrap();
+        assert_eq!(catalog["inputSchema"], action.input_schema);
     }
 }

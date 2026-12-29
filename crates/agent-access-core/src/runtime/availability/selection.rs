@@ -1,7 +1,7 @@
 //! Keep the policy and the descriptor registry that authorized a discovery
 //! response together. Only small fields and selected JSON leaves outlive it.
 use super::*;
-use serde_json::value::RawValue;
+use crate::ActionJson;
 
 pub struct DiscoverySelection<'a> {
     original: &'a BrokerRuntime,
@@ -313,15 +313,15 @@ struct ServiceFields {
     resource_scopes: BTreeMap<String, ResourceScopeCapabilities>,
 }
 
-/// A service selected for delivery. No runtime, client, or credential is
-/// retained by a response waiting on live limits or on a slow reader.
+/// A service selected for delivery. Once live limits have been read, the
+/// response retains no runtime, client or credential while streaming.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedDiscoveredService {
     pub service: String,
     #[serde(flatten)]
     fields: ServiceFields,
-    pub actions: Vec<Arc<RawValue>>,
+    pub actions: Vec<Arc<ActionJson>>,
     pub availability: ServiceAvailability,
     #[serde(skip)]
     pub scoped_mcp_ready: bool,
@@ -341,7 +341,7 @@ impl PreparedDiscoveredService {
             if index > 0 {
                 document.literal(",");
             }
-            document.raw(action);
+            action.append(document);
         }
         document.literal("],\"availability\":");
         document.json(&self.availability);

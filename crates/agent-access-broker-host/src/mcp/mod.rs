@@ -1298,7 +1298,7 @@ pub(crate) async fn handle(
                     Ok(skeleton) => output::detail(skeleton, extra, limit, text, |mut value| {
                         let list = value.get_mut("actions")?.as_array_mut()?;
                         for action in actions {
-                            list.push(serde_json::from_str(action.get()).ok()?);
+                            list.push(action.decode().ok()?);
                         }
                         Some(value)
                     }),

@@ -37,6 +37,10 @@ struct ActionData {
 }
 
 impl PreparedAction {
+    pub(crate) fn encoded_inputs(&self) -> Option<&Arc<serde_json::value::RawValue>> {
+        self.data.body.as_deref()?.encoded_inputs()
+    }
+
     /// Build from the canonical spec with its service-resolved content default.
     pub fn new(
         service: &str,

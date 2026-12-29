@@ -1175,6 +1175,7 @@ async fn catalog_projections_use_compiled_actions_without_revalidating_each_dest
         &runtime.resource_types,
         &runtime.services,
         &runtime.imported_catalog,
+        None,
         |name| runtime.providers.contains_key(name),
     ));
     runtime.check_import_catalog_budgets().unwrap();
@@ -2988,6 +2989,7 @@ fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
             &next.resource_types,
             &next.services,
             &next.imported_catalog,
+            None,
             |s| next.providers.contains_key(s),
         );
         let mut rebuilt = next.clone();
@@ -3001,11 +3003,13 @@ fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
             assert_eq!(
                 next.prepared_api_action(SERVICE, name)
                     .unwrap()
-                    .catalog_json(),
+                    .catalog_json()
+                    .text(None),
                 rebuilt
                     .prepared_api_action(SERVICE, name)
                     .unwrap()
                     .catalog_json()
+                    .text(None)
             );
         }
     }

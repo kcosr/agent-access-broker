@@ -77,7 +77,7 @@ impl Length {
 
 #[derive(Debug)]
 pub(super) struct Payload {
-    raw: Box<RawValue>,
+    raw: Arc<RawValue>,
     len: Length,
     digest: [u8; 32],
 }
@@ -87,7 +87,7 @@ impl Payload {
         Self {
             len: Length::new(raw.get()),
             digest: Sha256::digest(raw.get().as_bytes()).into(),
-            raw,
+            raw: raw.into(),
         }
     }
 }
@@ -218,6 +218,13 @@ pub(super) struct Body {
 }
 
 impl Body {
+    pub(super) fn encoded_inputs(&self) -> Option<&Arc<RawValue>> {
+        match &self.input {
+            Input::Action { inputs, .. } => Some(&inputs.raw),
+            Input::Helper(_) => None,
+        }
+    }
+
     pub fn action(mut definition: Value, service: &str, spec: &ApiActionSpec) -> Self {
         let target = ToolTarget::Action {
             service: service.to_owned(),

@@ -31,6 +31,10 @@ fn synthetic_lengths_and_served_bytes_match_all_renderers() {
             ActionDescriptor::new("download", "Download", json!({"type":"object"})).raw_download(),
         ]);
     let mut spec = api_service_spec(&descriptor, true).unwrap();
+    // Exercise both the shared payload and the position-dependent form.
+    for action in &mut spec.actions {
+        action.input_schema["description"] = json!("🧰\"".repeat(400));
+    }
     spec.actions[0].documentation = Some(json!({"example":"\\\n", "name":null}));
     spec.actions[2].result_schemas = Some(ApiResultSchemas {
         success: Arc::new(json!({"type":"object","properties":{"size":{"type":"integer"}}})),
@@ -188,7 +192,9 @@ fn dense_references_are_shared_and_only_visited_positions_change_width() {
         "default":"#/oneOf/1/properties/inputs"
     });
     let spec = api_action_spec("demo", &ActionDescriptor::new("view", "View", schema)).unwrap();
-    let variant = prepare_send("demo", &spec);
+    let PreparedSend::Indexed(variant) = PreparedApiAction::new("demo", &spec).send.unwrap() else {
+        panic!("expected indexed references")
+    };
     assert_eq!(variant.offsets.len(), 2050);
     for index in [0, 9, 10, 99, 100, 999, 1000] {
         let mut expected = invoke_send_variant("demo", &spec);
@@ -237,7 +243,9 @@ fn send_offsets_follow_the_post_multipart_schema_and_anchor_walker() {
     let descriptor = ActionDescriptor::new("upload", "Upload", inputs)
         .multipart_upload(attachment_upload_plan(&["project"], Some(1)));
     let spec = api_action_spec("demo", &descriptor).unwrap();
-    let variant = prepare_send("demo", &spec);
+    let PreparedSend::Indexed(variant) = PreparedApiAction::new("demo", &spec).send.unwrap() else {
+        panic!("expected indexed references")
+    };
     assert_eq!(variant.offsets.len(), 3);
     let mut expected = invoke_send_variant("demo", &spec);
     assert!(

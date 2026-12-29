@@ -39,12 +39,14 @@ pub(super) struct Detail {
 
 impl Detail {
     pub(super) fn new(
-        json: &str,
+        encoded: &ActionJson,
         spec: &crate::ApiActionSpec,
         capability: &ActionCapabilities,
     ) -> Self {
         // Check the actual encoded action independently against the provider
         // projection. A request must still have live access to both views.
+        let text = encoded.text(None);
+        let json = text.as_ref();
         let matches =
             serde_json::from_str::<ActionCapabilities>(json).is_ok_and(|v| &v == capability);
         let fields: BTreeMap<&str, &RawValue> =
@@ -74,7 +76,7 @@ impl Detail {
 
     pub(super) fn select<'a>(
         &'a self,
-        json: &'a str,
+        json: &'a ActionJson,
         keep_results: bool,
         preference: Option<OutputContentFormat>,
     ) -> PreparedActionDetail<'a> {
@@ -126,7 +128,7 @@ impl Detail {
 
 /// Selected catalog action before adding the service and MCP tool information.
 pub struct PreparedActionDetail<'a> {
-    json: &'a str,
+    json: &'a ActionJson,
     size: Size,
     omit: Option<Range<usize>>,
     replace: Option<Option<OutputContentFormat>>,
@@ -150,15 +152,8 @@ impl PreparedActionDetail<'_> {
 
     /// Decode only after the complete helper response passed its byte check.
     pub fn into_value(self) -> Value {
-        let mut detail: Value = if let Some(range) = self.omit {
-            let mut selected = String::with_capacity(self.json.len() - range.len());
-            selected.push_str(&self.json[..range.start]);
-            selected.push_str(&self.json[range.end..]);
-            serde_json::from_str(&selected)
-        } else {
-            serde_json::from_str(self.json)
-        }
-        .expect("prepared catalog action");
+        let mut detail: Value =
+            serde_json::from_str(&self.json.text(self.omit)).expect("prepared catalog action");
         let fields = detail.as_object_mut().expect("action object");
         fields.remove("scopedMcpName");
         if let Some(format) = self.replace {
@@ -177,9 +172,10 @@ mod tests {
     use super::*;
     #[test]
     fn detail_lengths_match_the_visible_object_and_escaped_text() {
-        let action = ActionDescriptor::new(
+        let mut action = ActionDescriptor::new(
             "inspect", "Scan \"quotes\" and 🧭\n", json!({"type":"object","properties":{"résumé":{"type":"string","default":"\\\",\\\"resultSchemas\\\":"}}}),
         ).result_schemas(ActionResultSchemas::new(json!({"type":"object","description":"🧪 \"answer\""})));
+        action.input_schema["description"] = json!("🧭".repeat(1024));
         let mut spec = crate::api_action_spec("sample", &action).unwrap();
         spec.output_content_formats =
             vec![OutputContentFormat::Text, OutputContentFormat::Markdown];

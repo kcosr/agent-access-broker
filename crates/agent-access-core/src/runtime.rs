@@ -2671,6 +2671,7 @@ impl BrokerRuntime {
             &resource_types,
             &services,
             &imported_catalog,
+            previous,
             |name| provider_map.contains_key(name) || gateways.contains_key(name),
         ));
         let mut runtime = Self {
