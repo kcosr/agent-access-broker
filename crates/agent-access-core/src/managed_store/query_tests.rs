@@ -592,8 +592,9 @@ async fn catalog_refresh_loads_transport_versions_and_ciphertext_together() {
         Err(ManagedStoreError::EncryptionKeyMissing(_))
     ));
     assert!(matches!(
-        missing.map_err(CatalogBuildError::transport),
-        Err(CatalogBuildError::Invalid(_))
+        missing.map_err(|error| CatalogBuildError::transport(error).for_service("first")),
+        Err(CatalogBuildError::Invalid(info)) if info.reason == "encryption_key_missing"
+            && info.service.as_deref() == Some("first")
     ));
     let client = store.pg_client().await;
     client.execute(
@@ -607,8 +608,9 @@ async fn catalog_refresh_loads_transport_versions_and_ciphertext_together() {
         Err(ManagedStoreError::CredentialDecryptFailed)
     ));
     assert!(matches!(
-        failure.map_err(CatalogBuildError::transport),
-        Err(CatalogBuildError::Invalid(_))
+        failure.map_err(|error| CatalogBuildError::transport(error).for_service("bad\nname")),
+        Err(CatalogBuildError::Invalid(info)) if info.reason == "credential_decrypt_failed"
+            && info.service.is_none()
     ));
 }
 

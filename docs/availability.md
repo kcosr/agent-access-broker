@@ -229,9 +229,12 @@ A cancelled or interrupted validation supplies no proof about the graph.
 The owner retries an operational failure under the original age limit.
 If two checked reads of the same authoritative graph fail validation,
 the owner refuses managed decisions even with no age limit. Inspect
-`broker_policy_refresh_invalid`, correct the underlying configuration or
-data through supported management operations and verify that a validated
-replacement installs. A broken graph can prevent even an unrelated grant
+`broker_policy_refresh_invalid` for the rejected generation, import revision,
+reason and, where known, service ID. A missing encryption key or a transport
+slot that cannot be decrypted can invalidate the entire candidate. Distribute
+and approve the required keys on every instance before using a new key.
+Correct the underlying configuration or data through supported management
+operations and verify that a validated replacement installs. A broken graph can prevent even an unrelated grant
 edit. Use the stopped recovery procedure if a valid repair cannot be
 published. A confirmed regression, lost authority, contradictory write
 receipt or uncertain publication still requires fresh activation. Do not
@@ -243,7 +246,10 @@ not change readiness, release ownership or trigger takeover. Inspect
 the serving Broker. Check `policyConfirmation.available` even when a check
 is pending or delayed. Watch `broker_policy_confirmation` events for delays,
 expiry and recovery. Use `broker_policy_refresh_failed` and
-`broker_policy_refresh_installed` to track retries and progress.
+`broker_policy_refresh_installed` to track retries and progress. A
+`candidate_expired` failure means preparation exceeded the permitted age.
+Investigate `broker_policy_refresh_validation_panicked` immediately. An
+interrupted validator never confirms a new policy or extends its deadline.
 Check PostgreSQL connectivity, slow snapshot reads and
 data pool contention.
 

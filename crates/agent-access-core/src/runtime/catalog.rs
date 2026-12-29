@@ -8,15 +8,44 @@ use crate::managed_store::CatalogInputs;
 /// rejecting it. Preserve operational errors until the observer can retry.
 #[derive(Debug)]
 pub(crate) enum CatalogBuildError {
-    Invalid(RuntimeError),
+    Invalid(Box<CatalogRejection>),
     Failed(ManagedStoreError),
 }
 
+/// Keep detailed activation diagnostics private. The running owner can
+/// report only a fixed reason and a previously validated service ID.
+#[derive(Debug)]
+pub(crate) struct CatalogRejection {
+    error: RuntimeError,
+    pub(crate) reason: &'static str,
+    pub(crate) service: Option<String>,
+}
+
 impl CatalogBuildError {
-    pub(super) fn invalid(message: impl Into<String>) -> Self {
-        Self::Invalid(RuntimeError::ManagedStore {
-            message: message.into(),
-        })
+    fn rejected(reason: &'static str, error: RuntimeError) -> Self {
+        Self::Invalid(Box::new(CatalogRejection {
+            error,
+            reason,
+            service: None,
+        }))
+    }
+
+    pub(super) fn invalid(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::rejected(
+            reason,
+            RuntimeError::ManagedStore {
+                message: message.into(),
+            },
+        )
+    }
+
+    pub(super) fn for_service(mut self, service: &str) -> Self {
+        if let Self::Invalid(info) = &mut self
+            && agent_access_provider::is_service_name(service)
+        {
+            info.service = Some(service.to_owned());
+        }
+        self
     }
 
     /// This classification is specific to offline resolution of a slot
@@ -30,9 +59,10 @@ impl CatalogBuildError {
             | ManagedStoreError::EncryptionKeyInvalid(_)
             | ManagedStoreError::VersionConflict
             | ManagedStoreError::InputInvalid(_)
-            | ManagedStoreError::SchemaInvalid(_) => {
-                Self::Invalid(runtime_managed_store_error(error))
-            }
+            | ManagedStoreError::SchemaInvalid(_) => Self::rejected(
+                error.reason_code().as_str(),
+                runtime_managed_store_error(error),
+            ),
             error => Self::Failed(error),
         }
     }
@@ -42,7 +72,7 @@ impl CatalogBuildError {
 impl From<CatalogBuildError> for RuntimeError {
     fn from(error: CatalogBuildError) -> Self {
         match error {
-            CatalogBuildError::Invalid(error) => error,
+            CatalogBuildError::Invalid(info) => info.error,
             CatalogBuildError::Failed(error) => runtime_managed_store_error(error),
         }
     }
@@ -103,18 +133,20 @@ pub(super) fn assemble(
             imported_catalog,
             previous.map(|previous| &*previous.resource_types),
         )
-        .map_err(CatalogBuildError::invalid)?;
+        .map_err(|error| CatalogBuildError::invalid("resource_types", error))?;
     let imported_credential_contracts =
         imports::resolve_credential_contracts(config, imported_catalog);
     let mut services = build_service_descriptors(config, &provider_map, &resource_types)
-        .map_err(CatalogBuildError::Invalid)?;
+        .map_err(|error| CatalogBuildError::rejected("descriptors", error))?;
     for record in &imported_catalog.services {
         source.check()?;
         let name = &record.definition.service;
         if let Some(owner) = imported_service_collision(config, &services, name) {
-            return Err(CatalogBuildError::invalid(format!(
-                "retained imported service {name} collides with {owner}"
-            )));
+            return Err(CatalogBuildError::invalid(
+                "service_collision",
+                format!("retained imported service {name} collides with {owner}"),
+            )
+            .for_service(name));
         }
         let descriptor = imports::descriptor_with_contract(
             record,
@@ -133,7 +165,7 @@ pub(super) fn assemble(
         &mut invocation_limit_errors,
     );
     crate::finish_validation(invocation_limit_errors)
-        .map_err(|error| CatalogBuildError::Invalid(error.into()))?;
+        .map_err(|error| CatalogBuildError::rejected("invocation_limits", error.into()))?;
 
     let imports::BuiltImportedProviders {
         providers: imported_providers,
@@ -179,11 +211,12 @@ pub(super) fn assemble(
         config.providers.registry(),
     );
     if !connection_errors.is_empty() {
-        return Err(CatalogBuildError::Invalid(RuntimeError::Config(
-            ConfigError::Invalid {
+        return Err(CatalogBuildError::rejected(
+            "connections",
+            RuntimeError::Config(ConfigError::Invalid {
                 errors: connection_errors,
-            },
-        )));
+            }),
+        ));
     }
 
     source.check()?;
@@ -196,7 +229,10 @@ pub(super) fn assemble(
         PolicySnapshot::from_config(&retention, 0)
     } else {
         let (state, subjects) = policy.ok_or_else(|| {
-            CatalogBuildError::invalid("managed policy authority requires managed store")
+            CatalogBuildError::invalid(
+                "policy_missing",
+                "managed policy authority requires managed store",
+            )
         })?;
         validated_policy_snapshot(
             &retention,
@@ -206,7 +242,7 @@ pub(super) fn assemble(
             state,
             &subjects,
         )
-        .map_err(CatalogBuildError::Invalid)?
+        .map_err(|error| CatalogBuildError::rejected("policy_validation", error))?
     };
     Ok(Assembly {
         resource_types,
@@ -283,7 +319,7 @@ impl BrokerRuntime {
         next.imported_gateway_diagnostics = Arc::new(assembly.imported_gateway_diagnostics);
         next.policy_snapshot = assembly.policy_snapshot;
         next.finish_catalog(Some(self))
-            .map_err(CatalogBuildError::Invalid)?;
+            .map_err(|error| CatalogBuildError::rejected("catalog_budget", error))?;
         source.check()?;
         Ok(next)
     }

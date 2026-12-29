@@ -18,7 +18,7 @@ enum Payload {
     Match,
     Regression,
     Catalog(Box<BrokerRuntime>),
-    Invalid,
+    Invalid(&'static str, Option<String>),
     Policy(Arc<PolicySnapshot>),
 }
 
@@ -29,7 +29,7 @@ struct Candidate {
 
 enum Outcome {
     Continue,
-    Failed,
+    Failed(&'static str),
     Invalid,
     Retire,
 }
@@ -136,7 +136,11 @@ impl ManagedStore {
                 }
                 self.finish_refresh(&base, ticket, candidate, &mut rejected, &install_catalog)
             } else {
-                Outcome::Failed
+                Outcome::Failed(match result {
+                    Some(Ok(Err(error))) => error.reason_code().as_str(),
+                    Some(Err(error)) if error.is_panic() => "worker_panicked",
+                    _ => "worker_cancelled",
+                })
             };
             match outcome {
                 Outcome::Continue => {
@@ -150,9 +154,10 @@ impl ManagedStore {
                     return;
                 }
                 Outcome::Invalid => retry = Span::from_secs(30),
-                Outcome::Failed => {
+                Outcome::Failed(reason) => {
                     tracing::warn!(
                         event = "broker_policy_refresh_failed",
+                        reason,
                         generation = ticket.installed.0.generation,
                         catalog = ticket.installed.0.catalog,
                         retry_ms = retry.as_millis() as u64,
@@ -211,7 +216,7 @@ impl ManagedStore {
             ) => {
                 return Ok(Candidate {
                     versions,
-                    payload: Payload::Invalid,
+                    payload: Payload::Invalid("managed_records", None),
                 });
             }
             Err(error) => return Err(error),
@@ -221,11 +226,11 @@ impl ManagedStore {
         let store = self.clone();
         let payload = tokio::task::spawn_blocking(move || {
             if graph.revision.generation != versions.generation {
-                return Ok(Payload::Invalid);
+                return Ok(Payload::Invalid("policy_revision", None));
             }
             if let Some(inputs) = inputs {
                 if inputs.catalog.revision != versions.catalog {
-                    return Ok(Payload::Invalid);
+                    return Ok(Payload::Invalid("catalog_revision", None));
                 }
                 let cancelled = || {
                     stop.is_cancelled()
@@ -234,18 +239,29 @@ impl ManagedStore {
                 };
                 return match base.prepare_catalog_refresh(inputs, graph, subjects, cancelled) {
                     Ok(runtime) => Ok(Payload::Catalog(Box::new(runtime))),
-                    Err(CatalogBuildError::Invalid(_)) => Ok(Payload::Invalid),
+                    Err(CatalogBuildError::Invalid(info)) => {
+                        Ok(Payload::Invalid(info.reason, info.service))
+                    }
                     Err(CatalogBuildError::Failed(error)) => Err(error),
                 };
             }
             // This validator only checks the graph against immutable inputs.
             Ok(match base.prepare_policy_refresh(graph, &subjects) {
                 Ok(policy) => Payload::Policy(policy),
-                Err(_) => Payload::Invalid,
+                Err(_) => Payload::Invalid("policy_validation", None),
             })
         })
         .await
-        .map_err(|_| ManagedStoreError::StorageFailure)??;
+        .map_err(|error| {
+            if error.is_panic() {
+                tracing::error!(
+                    event = "broker_policy_refresh_validation_panicked",
+                    generation = versions.generation,
+                    catalog = versions.catalog
+                );
+            }
+            ManagedStoreError::StorageFailure
+        })??;
         Ok(Candidate { versions, payload })
     }
 
@@ -294,13 +310,17 @@ impl ManagedStore {
                 }
                 let state = policy.state.lock().unwrap();
                 return if ticket.current(self, &state) {
-                    Outcome::Failed
+                    Outcome::Failed(if ticket.fresh(self) {
+                        "publication_refused"
+                    } else {
+                        "candidate_expired"
+                    })
                 } else {
                     // A newer publication or confirmation superseded this read.
                     Outcome::Continue
                 };
             }
-            Payload::Invalid => {
+            Payload::Invalid(reason, service) => {
                 // One stale or transiently incomplete graph is not evidence
                 // against the incumbent. Confirm on a second checked read.
                 let key = (versions, base.config_generation());
@@ -313,6 +333,8 @@ impl ManagedStore {
                     state.invalid = Some(versions);
                     tracing::error!(
                         event = "broker_policy_refresh_invalid",
+                        reason,
+                        service = service.as_deref(),
                         generation = versions.generation,
                         catalog = versions.catalog,
                     );
@@ -329,7 +351,7 @@ impl ManagedStore {
             }
             Payload::Policy(snapshot) => {
                 if !ticket.fresh(self) {
-                    return Outcome::Failed;
+                    return Outcome::Failed("candidate_expired");
                 }
                 // A later completed observation may already be ahead of
                 // this read. Install this coherent intermediate generation

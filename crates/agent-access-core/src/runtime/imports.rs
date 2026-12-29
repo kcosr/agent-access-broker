@@ -1330,7 +1330,7 @@ pub(super) fn build_providers(
 ) -> Result<BuiltImportedProviders, CatalogBuildError> {
     let catalog = &inputs.catalog;
     crate::imports_config::validate_imported_gateway_bindings(config, catalog)
-        .map_err(CatalogBuildError::invalid)?;
+        .map_err(|error| CatalogBuildError::invalid("gateway_bindings", error))?;
     if let catalog::Source::Activation(_) = source {
         for kind in &config.imports.allowed_kinds {
             if config.providers.registry().imported_adapter(kind).is_none() {
@@ -1420,17 +1420,25 @@ pub(super) fn build_providers(
                             &definition.service,
                             version,
                             ring.ok_or_else(|| {
-                                CatalogBuildError::invalid("import encryption unavailable")
+                                CatalogBuildError::invalid(
+                                    "encryption_key_missing",
+                                    "import encryption unavailable",
+                                )
+                                .for_service(&definition.service)
                             })?,
                             contract
                                 .requirement(ImportedCredentialPurpose::Transport)
                                 .ok_or_else(|| {
                                     CatalogBuildError::invalid(
+                                        "transport_contract",
                                         "import transport contract unavailable",
                                     )
+                                    .for_service(&definition.service)
                                 })?,
                         )
-                        .map_err(CatalogBuildError::transport)?,
+                        .map_err(|error| {
+                            CatalogBuildError::transport(error).for_service(&definition.service)
+                        })?,
                 ),
                 None => continue,
             }
