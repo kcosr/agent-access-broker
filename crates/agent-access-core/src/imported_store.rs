@@ -179,6 +179,13 @@ pub struct ImportedMutationResult<T> {
     pub value: T,
 }
 
+/// Only a committed edit has a replacement catalog. A confirmation refusal
+/// lets the management handler attach its classification preview.
+pub enum PreparedImportOutcome<T> {
+    Committed(ImportedMutationResult<T>, super::ImportedTypeEffects),
+    ConfirmationRequired(&'static str),
+}
+
 impl ManagedStore {
     pub async fn imported_catalog(&self) -> Result<ImportedCatalog, ManagedStoreError> {
         let conn = self.begin(Class::Snapshot).await?;
@@ -270,7 +277,7 @@ impl ManagedStore {
         let json = bounded_json(&definition, 32768)?;
         let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
-            require_import_admin(&tx, actor).await?;
+            self.require_import_admin(&tx, actor).await?;
             require_discovery_owner(&definition, actor)?;
             require_unused_service_identity(&tx, &definition.service).await?;
             if service_record(&tx, &definition.service).await?.is_some() {
@@ -335,16 +342,46 @@ impl ManagedStore {
             Option<super::ImportedTypeTransaction<'_>>,
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<(ImportedMutationResult<T>, super::ImportedTypeEffects), ManagedStoreError> {
+        match self
+            .update_prepared_import(request, None, Ok(()), |catalog, transaction, ()| {
+                validate(catalog, transaction)
+            })
+            .await?
+        {
+            PreparedImportOutcome::Committed(result, effects) => Ok((result, effects)),
+            PreparedImportOutcome::ConfirmationRequired(message) => Err(input_invalid(message)),
+        }
+    }
+
+    /// Give confirmation priority over any offline preparation error.
+    /// Check current grants under the transaction guard before any effect.
+    pub(crate) async fn update_prepared_import<T, P>(
+        &self,
+        request: ImportedServiceUpdateRequest,
+        unconfirmed: Option<UnconfirmedImportChange>,
+        prepared: Result<P, ManagedStoreError>,
+        validate: impl FnOnce(
+            &ImportedCatalog,
+            Option<super::ImportedTypeTransaction<'_>>,
+            P,
+        ) -> Result<T, ManagedStoreError>,
+    ) -> Result<PreparedImportOutcome<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
         let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
-            require_import_admin(&tx, &request.actor).await?;
+            self.require_import_admin(&tx, &request.actor).await?;
             let old = require_version(
                 &tx,
                 &request.definition.service,
                 request.expected_version,
                 request.expected_catalog_revision,
             ).await?;
+            if let Some(change) = unconfirmed
+                && let Some(message) = change.missing_confirmation(&tx, &request.definition.service).await?
+            {
+                return Ok(PreparedImportOutcome::ConfirmationRequired(message));
+            }
+            let prepared = prepared?;
             let newly_enabled = request.status == ImportedServiceStatus::Enabled
                 && old.status != ImportedServiceStatus::Enabled;
             if request.definition != old.definition || newly_enabled {
@@ -572,9 +609,14 @@ impl ManagedStore {
                 bind![&request.definition.service],
             ).await
             .map_err(sql_unavailable)?;
-            let result = prepare_publication(&tx, |catalog| validate(catalog, transaction)).await?;
-            Ok((result, effects))
+            let result = prepare_publication(&tx, |catalog| validate(catalog, transaction, prepared)).await?;
+            Ok(PreparedImportOutcome::Committed(result, effects))
         }.await;
+        if matches!(staged, Ok(PreparedImportOutcome::ConfirmationRequired(_))) {
+            // A normal refusal must never create a mutation receipt.
+            tx.rollback().await?;
+            return staged;
+        }
         finish(tx, staged).await
     }
     pub async fn write_imported_preview<T>(
@@ -582,7 +624,7 @@ impl ManagedStore {
         request: ImportedPreviewWriteRequest,
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
-        self.write_imported_preview_inner(request, None, validate)
+        self.write_prepared_imported_preview(request, None, None, validate)
             .await
     }
     pub async fn write_imported_document_preview<T>(
@@ -591,13 +633,16 @@ impl ManagedStore {
         upload: &crate::PreparedImportedDocumentUpload,
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
-        self.write_imported_preview_inner(request, Some(upload), validate)
+        self.write_prepared_imported_preview(request, Some(upload), None, validate)
             .await
     }
-    async fn write_imported_preview_inner<T>(
+    /// Recheck the resource facts used during discovery before storing its
+    /// preview, upload and quarantine in one transaction.
+    pub async fn write_prepared_imported_preview<T>(
         &self,
         request: ImportedPreviewWriteRequest,
         upload: Option<&crate::PreparedImportedDocumentUpload>,
+        usage: Option<&crate::imports::ImportedTypeUsage>,
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
@@ -605,7 +650,7 @@ impl ManagedStore {
         let manifest = bounded_json(&request.manifest, IMPORT_MAX_MANIFEST_BYTES)?;
         let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
-            require_import_admin(&tx, &request.actor).await?;
+            self.require_import_admin(&tx, &request.actor).await?;
             let record = require_version(
                 &tx,
                 &request.service,
@@ -613,6 +658,14 @@ impl ManagedStore {
                 request.expected_catalog_revision,
             )
             .await?;
+            if let Some(usage) = usage
+                && !usage.is_empty()
+                && super::imported_resource_types::type_usage(&tx, usage.keys().map(String::as_str))
+                    .await?
+                    != *usage
+            {
+                return Err(ManagedStoreError::VersionConflict);
+            }
             require_discovery_owner(&record.definition, &request.actor)?;
             if record.status == ImportedServiceStatus::Retired {
                 return Err(input_invalid(
@@ -773,16 +826,6 @@ pub(super) async fn oauth_admission_version(
         .is_some_and(|r| r.version == version && r.status != ImportedServiceStatus::Retired))
 }
 
-async fn require_import_admin(conn: &Session, actor: &str) -> Result<(), ManagedStoreError> {
-    let principal = principal_by_id_without_groups(conn, actor).await?;
-    if principal.status != "active" {
-        return Err(ManagedStoreError::PrincipalDisabled);
-    }
-    if principal.role != PrincipalRole::Admin {
-        return Err(ManagedStoreError::RightMissing);
-    }
-    Ok(())
-}
 async fn discovery_versions(
     conn: &Session,
     record: &ImportedServiceRecord,
@@ -1316,7 +1359,7 @@ impl ManagedStore {
         validate_actor(&request.actor)?;
         let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
-            require_import_admin(&tx, &request.actor).await?;
+            self.require_import_admin(&tx, &request.actor).await?;
             let record = require_version(
                 &tx,
                 &request.service,
@@ -1385,7 +1428,7 @@ impl ManagedStore {
         validate_actor(&request.actor)?;
         let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
-            require_import_admin(&tx, &request.actor).await?;
+            self.require_import_admin(&tx, &request.actor).await?;
             require_version(
                 &tx,
                 &request.service,
@@ -1782,6 +1825,7 @@ mod tests {
     use agent_access_provider::test_support::bearer_credential;
     use serde_json::json;
     include!("managed_store/imported_store_golden_tests.rs");
+    include!("managed_store/import_writer_tests.rs");
     include!("managed_store/command_imports_store_tests.rs");
     include!("managed_store/imported_basic_tests.rs");
     include!("managed_store/imported_document_tests.rs");

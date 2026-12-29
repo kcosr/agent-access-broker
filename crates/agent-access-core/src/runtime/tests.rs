@@ -420,7 +420,7 @@ fn runtime_with_replaced_config(runtime: &BrokerRuntime, config: BrokerConfig) -
         import_dispatch: runtime.import_dispatch.clone(),
         import_actions: runtime.import_actions.clone(),
         command_registry: runtime.command_registry.clone(),
-        scoped_mcp: runtime.scoped_mcp.clone(),
+        serving: runtime.serving.clone(),
         oauth: runtime.oauth.clone(),
         invocation_limits: Arc::new(crate::ConfiguredInvocationLimits::from_config(&config)),
         execution_context_registry: crate::ConfiguredExecutionContexts::from_config(
@@ -3989,12 +3989,14 @@ async fn search_token_options_preserve_authored_contexts_and_report_effective_pr
     );
     missing_scope.resources = ResourceSelection::default();
     let mut policy_snapshot = runtime.policy_snapshot.load_full().as_ref().clone();
-    policy_snapshot.grants.push(RuntimePolicyGrant::from_toml(
+    let mut grants = policy_snapshot.grants.to_vec();
+    grants.push(RuntimePolicyGrant::from_toml(
         policy_snapshot.grants.len(),
         0,
         "group:agents",
         &missing_scope,
     ));
+    policy_snapshot.grants = grants.into();
     runtime.policy_snapshot.store(Arc::new(policy_snapshot));
 
     let options = runtime.agent_token_options_for_identity(&agent_one_identity());
@@ -8743,7 +8745,7 @@ async fn per_user_credential_mode_is_selected_and_unconfigured_mode_fails_closed
         import_dispatch: runtime.import_dispatch.clone(),
         import_actions: runtime.import_actions.clone(),
         command_registry: runtime.command_registry.clone(),
-        scoped_mcp: runtime.scoped_mcp.clone(),
+        serving: runtime.serving.clone(),
         oauth: runtime.oauth.clone(),
         invocation_limits: runtime.invocation_limits.clone(),
         execution_context_registry: runtime.execution_context_registry.clone(),

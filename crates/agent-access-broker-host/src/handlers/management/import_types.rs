@@ -10,7 +10,7 @@
 use agent_access_core::imports::{
     IMPORT_TYPE_RESOURCE_SAMPLE, ImportedDiscovery, ImportedResourceTypeChange,
     ImportedResourceTypeChangeKind, ImportedResourceTypeOutcome, ImportedServiceMetadata,
-    ImportedTypeAcceptance, ImportedTypePreview, command_action_resource_type,
+    ImportedTypeAcceptance, ImportedTypePreview, ImportedTypeUsage, command_action_resource_type,
 };
 use agent_access_core::{
     BrokerRuntime, ImportedPreview, ImportedServiceRecord, ImportedTypeEffects, ManagedStore,
@@ -32,10 +32,10 @@ pub(super) async fn plan_discovery(
     store: &ManagedStore,
     record: &ImportedServiceRecord,
     discovery: &mut ImportedDiscovery,
-) -> Result<(), ManagedStoreError> {
+) -> Result<Option<ImportedTypeUsage>, ManagedStoreError> {
     check_adapter_discovery(discovery)?;
     let Some(proposed) = &discovery.service_metadata else {
-        return Ok(());
+        return Ok(None);
     };
     let accepted = record.accepted_metadata.as_ref();
     let usage = store
@@ -68,7 +68,7 @@ pub(super) async fn plan_discovery(
     }
     discovery.service_metadata = Some(preview.target);
     discovery.resource_type_changes = preview.changes;
-    Ok(())
+    Ok(Some(usage))
 }
 
 /// Only the host records type change decisions; an adapter that fills them

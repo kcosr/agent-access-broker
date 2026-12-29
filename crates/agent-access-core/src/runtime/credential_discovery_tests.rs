@@ -27,6 +27,61 @@ async fn summary(runtime: &BrokerRuntime) -> DiscoveredService {
 }
 
 #[tokio::test]
+async fn mcp_service_projection_and_access_share_one_credential_observation() {
+    let config = jira_config();
+    let path = config.credentials.service["jira"]
+        .token_ref
+        .as_ref()
+        .unwrap()
+        .strip_prefix("file:")
+        .unwrap()
+        .to_owned();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    let selected = runtime.discovery_selection().unwrap();
+    let (services, access) = selected
+        .services_with_discovery(&identity, &context, None, "jira")
+        .await;
+    let access = access.unwrap();
+    let jira = services
+        .iter()
+        .find(|s| s.descriptor.service == "jira")
+        .unwrap();
+    assert_eq!(jira.actions[0].action, "issue.view");
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        access.actions(Some("ENG"), None, None).unwrap().actions,
+        ["issue.view"]
+    );
+    let page = access
+        .resource_access(&ResourceAccessQuery::default())
+        .unwrap();
+    assert_eq!(page.availability.state, AvailabilityState::Available);
+    assert!(!page.access.is_empty());
+
+    // No observation survives into another request.
+    let next = runtime.discovery_selection().unwrap();
+    let (services, access) = next
+        .services_with_discovery(&identity, &context, Some("jira"), "jira")
+        .await;
+    assert!(services[0].actions.is_empty());
+    let access = access.unwrap();
+    assert!(
+        access
+            .actions(Some("ENG"), None, None)
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    let page = access
+        .resource_access(&ResourceAccessQuery::default())
+        .unwrap();
+    assert_eq!(page.availability.state, AvailabilityState::Unavailable);
+    assert!(page.access.is_empty());
+}
+
+#[tokio::test]
 async fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing() {
     let config = jira_config();
     let path = config.credentials.service["jira"]
@@ -56,6 +111,19 @@ async fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_mis
     assert!(service.resource_scopes.is_empty());
     let identity = agent_one_identity();
     let context = default_execution_context();
+    let selection = runtime.discovery_selection().unwrap();
+    let prepared = selection
+        .services(&identity, &context, Some("jira"))
+        .await
+        .pop()
+        .unwrap()
+        .prepared()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&prepared).unwrap(),
+        serde_json::to_vec(&service).unwrap()
+    );
+    assert!(prepared.actions.is_empty());
     let discovery = runtime
         .service_discovery(&identity, &context, "jira")
         .await
@@ -387,10 +455,21 @@ async fn discovery_checks_managed_material_without_recording_use_and_fails_close
             principal_kind: Some(crate::PrincipalKind::User),
             ..agent_one_identity()
         };
-        runtime
-            .service_capabilities(&identity, &default_execution_context(), "jira")
+        let context = default_execution_context();
+        let expected = runtime
+            .service_capabilities(&identity, &context, "jira")
             .await
-            .unwrap()
+            .unwrap();
+        let selection = runtime.discovery_selection().unwrap();
+        let visible = selection.services(&identity, &context, Some("jira")).await;
+        let prepared = visible[0].prepared().unwrap();
+        // The prepared view must match the owned projection even when the
+        // credential is missing, disabled, expired or unreadable.
+        assert_eq!(
+            serde_json::to_vec(&prepared).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        expected
     };
     let store = runtime.managed_store().unwrap();
     store
@@ -554,4 +633,88 @@ async fn native_input_denials_before_policy_follow_caller_discovery() {
         issue_view_denial(&runtime, agent_one_identity()).await,
         PROVIDER
     );
+}
+
+#[tokio::test]
+async fn discovery_checks_confirmation_before_selection_and_keeps_admitted_bytes() {
+    let mut config = managed_policy_fake_config().await;
+    seed_managed_policy_grant(
+        &config,
+        ManagedPolicyGrantSeed {
+            grant_id: "visible",
+            grant_order: 0,
+            subjects: vec!["group:anonymous"],
+            service: "fake",
+            actions: vec!["echo"],
+            resources: json!({"resourceIds":["fake-project-TEST"]}),
+            credential_mode: "service",
+            priority: None,
+            version: 1,
+            generation: 7,
+        },
+    )
+    .await;
+    // The test owner already exists. Bind a new driver with an age limit
+    // to that same owner, as in the live registration tests.
+    let owner = configured_store(&config);
+    let settings = config.postgresql.as_mut().unwrap();
+    settings.policy_max_age = Some(Duration::from_secs(30));
+    let driver = crate::postgresql::driver::Driver::new(settings);
+    let store = Arc::new(crate::StorageScope::new(driver)).bind(owner.term().clone());
+    let inputs = RuntimeInputs::from_process(&config, false, None, false, None).unwrap();
+    let runtime = BrokerRuntime::new_with_audit_registry(
+        config,
+        Arc::new(AuditRuntimeRegistry::new()),
+        Some(store),
+        &inputs,
+    )
+    .await
+    .unwrap();
+    let caller = IdentityContext::anonymous();
+    let context = default_execution_context();
+    let assert_unavailable = || {
+        assert_eq!(
+            runtime.discovery_selection().err().unwrap().reason_code(),
+            ReasonCode::ManagedStoreUnavailable
+        );
+        let admin = runtime.ungoverned_discovery_selection().unwrap();
+        assert_eq!(admin.all_services().len(), 1);
+        assert!(admin.policy_service_names(&caller, &context).is_empty());
+    };
+    runtime.publish_policy_versions();
+    assert_unavailable();
+    runtime
+        .managed_store()
+        .unwrap()
+        .activate_request_snapshot()
+        .await;
+    // The read confirmed a pair. A matching grant generation alone
+    // cannot authorize a different catalog even while that read is fresh.
+    let mut mismatched = runtime.clone();
+    Arc::make_mut(&mut mismatched.imported_catalog).revision += 1;
+    assert_eq!(
+        mismatched
+            .discovery_selection()
+            .err()
+            .unwrap()
+            .reason_code(),
+        ReasonCode::ManagedStoreUnavailable
+    );
+    let admitted = runtime.discovery_selection().unwrap();
+    assert_eq!(
+        admitted.policy_service_names(&caller, &context),
+        BTreeSet::from(["fake"])
+    );
+    let capability = admitted
+        .services(&caller, &context, Some("fake"))
+        .await
+        .pop()
+        .unwrap()
+        .prepared()
+        .unwrap();
+    let bytes = serde_json::to_vec(&capability).unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_unavailable();
+    assert_eq!(serde_json::to_vec(&capability).unwrap(), bytes);
 }

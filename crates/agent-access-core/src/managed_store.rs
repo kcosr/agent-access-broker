@@ -30,6 +30,8 @@ mod imported_store;
 pub(crate) use catalog_inputs::CatalogInputs;
 pub use imported_store::*;
 mod import_dispatch;
+mod import_writer;
+pub use import_writer::UnconfirmedImportChange;
 mod imported_documents;
 mod imported_gateway_routes;
 pub use imported_documents::ImportedDocumentMetadata;

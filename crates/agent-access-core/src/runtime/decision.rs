@@ -56,6 +56,29 @@ impl BrokerRuntime {
             .filter(|active| active.config_generation == self.config_generation)
     }
 
+    /// A managed publication may have detached the catalog of the admitted
+    /// request before a file reload retired its whole lifecycle. Its last
+    /// policy can describe a different catalog. Never project them together.
+    pub(super) fn check_discovery_catalog(
+        &self,
+        live: Option<&Active>,
+    ) -> Result<(), ProviderError> {
+        if live.is_none()
+            && self.managed_decisions.current.get().is_some()
+            && self
+                .managed_decisions
+                .retired
+                .get()
+                .is_none_or(|(_, catalog)| *catalog != self.import_catalog_revision())
+        {
+            return Err(ProviderError::deny(
+                ReasonCode::VersionConflict,
+                "discovery catalog retired before selection",
+            ));
+        }
+        Ok(())
+    }
+
     /// Sample both handles while the confirmation lock excludes publication.
     /// Keep the lock out of grant selection, provider work and credentials.
     pub(super) fn decision_context(

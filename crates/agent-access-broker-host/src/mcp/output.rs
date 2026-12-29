@@ -5,30 +5,49 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 pub(super) const WIRE_RESERVE: usize = 8192;
-struct Capped {
-    bytes: Vec<u8>,
-    limit: usize,
+/// Count compact JSON bytes, optionally including a copy embedded inside
+/// a JSON string. Compact JSON contains no unescaped control characters.
+struct Counter {
+    remaining: usize,
+    text_copy: bool,
 }
-impl Write for Capped {
+impl Write for Counter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::other("MCP serialization limit"));
+        let mut remaining = self.remaining.checked_sub(bytes.len());
+        if self.text_copy {
+            let escapes = bytes
+                .iter()
+                .filter(|byte| matches!(**byte, b'"' | b'\\'))
+                .count();
+            remaining = remaining
+                .and_then(|n| n.checked_sub(bytes.len()))
+                .and_then(|n| n.checked_sub(escapes));
         }
-        self.bytes.extend_from_slice(bytes);
+        self.remaining = remaining.ok_or_else(|| io::Error::other("MCP serialization limit"))?;
         Ok(bytes.len())
     }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
-pub(super) fn serialize<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, ()> {
-    let mut writer = Capped {
-        bytes: Vec::new(),
-        limit,
-    };
-    serde_json::to_writer(&mut writer, value).map_err(|_| ())?;
-    Ok(writer.bytes)
+
+/// The final SDK serialization check must not buffer a second copy of the page.
+pub(super) fn check_size(value: &impl Serialize, limit: usize) -> Result<(), ()> {
+    serde_json::to_writer(
+        Counter {
+            remaining: limit,
+            text_copy: false,
+        },
+        value,
+    )
+    .map_err(|_| ())
 }
+
+fn serialize(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, ()> {
+    crate::bounded_json::serialize(value, limit).map_err(|_| ())
+}
+
 /// The only constructor for downstream tool results. Every text block is a
 /// representation of data retained in structured content, including errors.
 fn tool_result(
@@ -58,9 +77,9 @@ fn bounded_result(
     text_override: Option<String>,
 ) -> Result<CallToolResult, ()> {
     // Retain the source cap, then count the representation actually delivered.
-    serialize(&value, limit)?;
+    check_size(&value, limit)?;
     let result = tool_result(value, error, include_text_copy, text_override);
-    serialize(&result, limit.saturating_sub(WIRE_RESERVE))?;
+    check_size(&result, limit.saturating_sub(WIRE_RESERVE))?;
     Ok(result)
 }
 pub(super) fn result(
@@ -84,59 +103,80 @@ pub(super) fn resource_access_too_complex(include_text_copy: bool) -> CallToolRe
     )
 }
 
-/// Preflight the structured value and optional escaped text copy before
-/// allocating that copy. The final serializer still checks the complete wrapper.
+pub(super) const DISCOVERY_TOO_LARGE: &str =
+    "Discovery result exceeds MCP response limit; use narrower discovery";
+
+/// Prepared JSON omitted from a small, dynamic response skeleton. The escaped
+/// length includes the original bytes but excludes the surrounding string quotes.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ExtraBytes {
+    pub raw: usize,
+    pub escaped: usize,
+}
+
+impl ExtraBytes {
+    pub fn add(&mut self, raw: usize, escaped: usize) -> Result<(), &'static str> {
+        self.raw = self.raw.checked_add(raw).ok_or(DISCOVERY_TOO_LARGE)?;
+        self.escaped = self
+            .escaped
+            .checked_add(escaped)
+            .ok_or(DISCOVERY_TOO_LARGE)?;
+        Ok(())
+    }
+
+    fn fits(self, skeleton: &Value, limit: usize, text_copy: bool) -> bool {
+        // Subtract the null placeholder once per copy. All wrapper bytes,
+        // including quotes around an optional text copy, remain charged.
+        let overhead = serialize(&tool_result(Value::Null, false, text_copy, None), 1024)
+            .expect("fixed MCP wrapper fits")
+            .len()
+            - if text_copy { 8 } else { 4 };
+        let Some(remaining) = limit
+            .checked_sub(WIRE_RESERVE)
+            .and_then(|n| n.checked_sub(overhead))
+            .and_then(|n| n.checked_sub(self.raw))
+            .and_then(|n| n.checked_sub(if text_copy { self.escaped } else { 0 }))
+        else {
+            return false;
+        };
+        // The delivery charge always includes the complete source, so this
+        // also bounds source bytes before materializing prepared fields.
+        serde_json::to_writer(
+            Counter {
+                remaining,
+                text_copy,
+            },
+            skeleton,
+        )
+        .is_ok()
+    }
+}
+
+/// Neither the full schema value nor its optional text copy is constructed on
+/// overflow. The ordinary bounded SDK check still runs on the completed result.
+pub(super) fn detail(
+    skeleton: Value,
+    extra: ExtraBytes,
+    limit: usize,
+    text_copy: bool,
+    materialize: impl FnOnce(Value) -> Option<Value>,
+) -> CallToolResult {
+    if extra.fits(&skeleton, limit, text_copy)
+        && let Some(value) = materialize(skeleton)
+        && let Ok(result) = result(value, false, limit, text_copy)
+    {
+        return result;
+    }
+    message(DISCOVERY_TOO_LARGE, text_copy)
+}
+
 pub(super) fn resource_access_result(
     value: Value,
     limit: usize,
     include_text_copy: bool,
 ) -> CallToolResult {
-    struct Counter {
-        count: usize,
-        maximum: usize,
-        include_text_copy: bool,
-    }
-    impl Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let escapes = if self.include_text_copy {
-                bytes
-                    .iter()
-                    .filter(|byte| matches!(**byte, b'"' | b'\\'))
-                    .count()
-            } else {
-                0
-            };
-            self.count = bytes
-                .len()
-                .checked_mul(if self.include_text_copy { 2 } else { 1 })
-                .and_then(|size| size.checked_add(escapes))
-                .and_then(|size| self.count.checked_add(size))
-                .filter(|size| *size <= self.maximum)
-                .ok_or_else(|| io::Error::other("resource access MCP limit"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    // Subtract the placeholder's bytes once per represented copy. Quotes around
-    // text, resultType and any future SDK wrapper fields remain in overhead.
-    let overhead = serialize(
-        &tool_result(Value::Null, false, include_text_copy, None),
-        1024,
-    )
-    .expect("fixed MCP wrapper fits")
-    .len()
-        - if include_text_copy { 8 } else { 4 };
-    let maximum = limit
-        .min(agent_access_core::RESOURCE_ACCESS_MAX_RESPONSE_BYTES)
-        .saturating_sub(WIRE_RESERVE);
-    let mut counter = Counter {
-        count: overhead,
-        maximum,
-        include_text_copy,
-    };
-    if overhead > maximum || serde_json::to_writer(&mut counter, &value).is_err() {
+    let limit = limit.min(agent_access_core::RESOURCE_ACCESS_MAX_RESPONSE_BYTES);
+    if !ExtraBytes::default().fits(&value, limit, include_text_copy) {
         return resource_access_too_complex(include_text_copy);
     }
     result(value, false, limit, include_text_copy)
@@ -206,7 +246,7 @@ pub(super) fn broker(
                     .clone(),
             ));
         }
-        if serialize(&normal, limit.saturating_sub(WIRE_RESERVE)).is_ok() {
+        if check_size(&normal, limit.saturating_sub(WIRE_RESERVE)).is_ok() {
             return normal;
         }
     }
@@ -246,6 +286,58 @@ pub(super) fn broker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_detail_counts_live_fields_and_both_copy_modes_before_materializing() {
+        let mut skeleton =
+            json!({"service":"demo","actions":[],"limits":{"observedAt":"界\n\\\""}});
+        let actions = json!([{"description":"a\\\"b","schema":{"type":"object"}},{"description":"界\n\\\"".repeat(200)}]);
+        let inserted = actions.to_string();
+        let extra = ExtraBytes {
+            raw: inserted.len() - 2,
+            escaped: serde_json::to_vec(&inserted).unwrap().len() - 4,
+        };
+        let mut complete = skeleton.clone();
+        complete["actions"] = actions;
+        for copy in [false, true] {
+            let expected = tool_result(complete.clone(), false, copy, None);
+            let exact = serde_json::to_vec(&expected).unwrap().len() + WIRE_RESERVE;
+            let refused = detail(skeleton.clone(), extra, exact - 1, copy, |_| {
+                panic!("decoded oversized capabilities")
+            });
+            assert_eq!(refused.is_error, Some(true));
+            assert_eq!(
+                refused.structured_content.unwrap()["error"]["message"],
+                DISCOVERY_TOO_LARGE
+            );
+            for limit in [exact, exact + 1] {
+                let result = detail(skeleton.clone(), extra, limit, copy, |_| {
+                    Some(complete.clone())
+                });
+                assert_eq!(
+                    serde_json::to_vec(&result).unwrap(),
+                    serde_json::to_vec(&expected).unwrap()
+                );
+            }
+        }
+        skeleton["limits"]["remaining"] = json!(99);
+        let limit = serde_json::to_vec(&tool_result(complete, false, true, None))
+            .unwrap()
+            .len()
+            + WIRE_RESERVE;
+        assert!(
+            detail(skeleton, extra, limit, true, |_| panic!(
+                "ignored dynamic limits"
+            ))
+            .is_error
+            .unwrap()
+        );
+        let mut overflow = ExtraBytes {
+            raw: usize::MAX,
+            escaped: usize::MAX,
+        };
+        assert!(overflow.add(1, 1).is_err());
+    }
 
     #[test]
     fn resource_access_preflight_counts_full_escaped_wrapper_and_preserves_markers() {

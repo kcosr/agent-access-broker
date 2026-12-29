@@ -5,7 +5,9 @@ use agent_access_provider::ActionIo;
 use agent_access_provider::presentation::{OutputContentFormat, validate_body_fields};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+mod prepared;
 mod registry;
+pub use prepared::*;
 pub use registry::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +79,24 @@ pub fn check_declared_arguments(
     arguments: &Map<String, Value>,
     schema: &Value,
 ) -> Result<(), ArgumentError> {
-    let declared = schema.get("properties").and_then(Value::as_object);
+    check_argument_keys(
+        arguments,
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|properties| properties.keys().map(String::as_str)),
+    )
+}
+
+fn check_argument_keys<'a>(
+    arguments: &Map<String, Value>,
+    declared: impl Iterator<Item = &'a str> + Clone,
+) -> Result<(), ArgumentError> {
     let rejected: Vec<&str> = arguments
         .keys()
         .map(String::as_str)
-        .filter(|key| !declared.is_some_and(|declared| declared.contains_key(*key)))
+        .filter(|key| !declared.clone().any(|name| name == *key))
         .collect();
     if rejected.is_empty() {
         return Ok(());
@@ -104,10 +119,7 @@ pub fn check_declared_arguments(
             message.push_str(" and others");
         }
     }
-    let mut accepted: Vec<&str> = declared
-        .into_iter()
-        .flat_map(|declared| declared.keys().map(String::as_str))
-        .collect();
+    let mut accepted = declared.collect::<Vec<_>>();
     accepted.sort_unstable();
     if accepted.is_empty() {
         message.push_str("; this tool accepts no arguments");
@@ -168,12 +180,23 @@ pub fn apply_action_output_content_preference(
         return;
     };
     if !action.output_content_formats.is_empty() {
-        action.default_output_content_format =
-            if action.output_content_formats.contains(&preference) {
-                Some(preference)
-            } else {
-                action.native_output_content_format
-            };
+        action.default_output_content_format = preferred_format(
+            &action.output_content_formats,
+            action.native_output_content_format,
+            preference,
+        );
+    }
+}
+
+fn preferred_format(
+    formats: &[OutputContentFormat],
+    native: Option<OutputContentFormat>,
+    preference: OutputContentFormat,
+) -> Option<OutputContentFormat> {
+    if formats.contains(&preference) {
+        Some(preference)
+    } else {
+        native
     }
 }
 
@@ -208,18 +231,19 @@ pub fn merge_action_content_detail(detail: &mut Value, action: &ApiActionSpec) {
     }
 }
 
-fn add_presentation_properties(properties: &mut Value, action: &ApiActionSpec) {
-    if !action.output_content_formats.is_empty() {
-        let default = action
-            .default_output_content_format
-            .map(|format| format.as_str())
-            .unwrap_or("markdown");
-        properties["outputContentFormat"] = json!({
-            "type":"string",
-            "enum":action.output_content_formats,
-            "description": format!("Exact format for every returned rich body; unsupported selections fail before execution. Omit to use this connection's preference (currently resolves to {default}).")
-        });
+fn presentation_property(
+    formats: &[OutputContentFormat],
+    default: Option<OutputContentFormat>,
+) -> Option<Value> {
+    if formats.is_empty() {
+        return None;
     }
+    let default = default.map(|format| format.as_str()).unwrap_or("markdown");
+    Some(json!({
+        "type":"string",
+        "enum":formats,
+        "description": format!("Exact format for every returned rich body; unsupported selections fail before execution. Omit to use this connection's preference (currently resolves to {default}).")
+    }))
 }
 
 fn helper_description<'a>(name: &str, local: &'a str, mode: ProjectionMode) -> &'a str {
@@ -317,13 +341,50 @@ pub fn tool_name(service: &str, action: &str) -> String {
         .collect()
 }
 
+// Both output paths use this shape. HTTP publication can retain the relocated
+// inputs independently of the preference-dependent presentation property.
+fn http_input<'a, T: Serialize + ?Sized>(
+    inputs: &'a T,
+    output_content_format: Option<&'a T>,
+) -> impl Serialize + 'a {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Properties<'a, T: ?Sized> {
+        inputs: &'a T,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_content_format: Option<&'a T>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Schema<'a, T: ?Sized> {
+        additional_properties: bool,
+        properties: Properties<'a, T>,
+        required: [&'static str; 1],
+        r#type: &'static str,
+    }
+    Schema {
+        additional_properties: false,
+        properties: Properties {
+            inputs,
+            output_content_format,
+        },
+        required: ["inputs"],
+        r#type: "object",
+    }
+}
+
 pub fn input_schema(action: &ApiActionSpec, mode: ProjectionMode) -> Value {
     if mode == ProjectionMode::Http {
         let mut inputs = action.input_schema.clone();
         crate::api::relocate_local_schema_refs(&mut inputs, "#/properties/inputs");
-        let mut properties = json!({"inputs": inputs});
-        add_presentation_properties(&mut properties, action);
-        return json!({"type":"object", "additionalProperties":false, "properties":properties, "required":["inputs"]});
+        let preference = presentation_property(
+            &action.output_content_formats,
+            action.default_output_content_format,
+        );
+        let mut schema = serde_json::to_value(http_input(&Value::Null, preference.as_ref()))
+            .expect("HTTP MCP input serializes");
+        schema["properties"]["inputs"] = inputs;
+        return schema;
     }
     let mut inputs = action.input_schema.clone();
     // Metadata is produced from local file snapshots, never supplied by the agent.
@@ -376,7 +437,12 @@ pub fn input_schema(action: &ApiActionSpec, mode: ProjectionMode) -> Value {
     if action.supports_json_file_output() {
         properties["outputPath"] = json_output_path_schema();
     }
-    add_presentation_properties(&mut properties, action);
+    if let Some(property) = presentation_property(
+        &action.output_content_formats,
+        action.default_output_content_format,
+    ) {
+        properties["outputContentFormat"] = property;
+    }
     // Keep the top level a plain object: clients that render input schemas as
     // type declarations replace one with a top-level oneOf/anyOf/allOf by an
     // untyped map, hiding every argument. `not` forbids sending both inputs
@@ -574,6 +640,13 @@ pub fn validate_helper_arguments_for_view(
     view: &McpView,
 ) -> Result<(), ArgumentError> {
     validate_helper_arguments(name, arguments, mode)?;
+    validate_helper_view(arguments, view)
+}
+
+fn validate_helper_view(
+    arguments: &Map<String, Value>,
+    view: &McpView,
+) -> Result<(), ArgumentError> {
     if view.service().is_some_and(|service| {
         arguments
             .get("service")
@@ -596,11 +669,22 @@ pub fn validate_helper_arguments(
         .ok_or(ProjectionError("unknown discovery helper"))?;
     let schema = &definition["inputSchema"];
     check_declared_arguments(arguments, schema)?;
-    for key in schema["required"]
-        .as_array()
-        .expect("static required fields")
-    {
-        if !arguments.contains_key(key.as_str().expect("static field name")) {
+    validate_helper_values(
+        arguments,
+        schema["required"]
+            .as_array()
+            .expect("static required fields")
+            .iter()
+            .map(|key| key.as_str().expect("static field name")),
+    )
+}
+
+fn validate_helper_values<'a>(
+    arguments: &Map<String, Value>,
+    required: impl Iterator<Item = &'a str>,
+) -> Result<(), ArgumentError> {
+    for key in required {
+        if !arguments.contains_key(key) {
             return Err(
                 ProjectionError("invalid tool arguments: required field is missing").into(),
             );
@@ -768,7 +852,7 @@ mod tests {
         })).unwrap()
     }
 
-    fn catalog() -> ApiCatalog {
+    pub(super) fn catalog() -> ApiCatalog {
         let mut catalog = crate::empty_catalog(json!({}));
         catalog.services.push(crate::ApiServiceSpec {
             availability: None,
@@ -783,7 +867,7 @@ mod tests {
         catalog
     }
 
-    fn content_action() -> ApiActionSpec {
+    pub(super) fn content_action() -> ApiActionSpec {
         let mut action = action("issue.view", json!({"type":"json"}));
         action.output_content_formats = vec![
             OutputContentFormat::Markdown,

@@ -854,12 +854,20 @@ mod tests {
             let subscriber = tracing_subscriber::registry().with(EventCaptureLayer {
                 events: events.clone(),
             });
+            let descriptors = BTreeMap::from([(
+                "inventory".to_owned(),
+                Arc::new(descriptor(
+                    &catalog.services[0],
+                    &config,
+                    config.providers.registry().resource_types(),
+                )),
+            )]);
             let built = tracing::subscriber::with_default(subscriber, || {
                 build_providers(
                     &config,
                     &crate::managed_store::CatalogInputs::fixture(catalog.clone()),
                     &contracts,
-                    config.providers.registry().resource_types(),
+                    &descriptors,
                     catalog::Source::Activation(None),
                     None,
                     &runtime.network,
@@ -886,7 +894,7 @@ mod tests {
                 &config,
                 &crate::managed_store::CatalogInputs::fixture(catalog.clone()),
                 &contracts,
-                config.providers.registry().resource_types(),
+                &descriptors,
                 catalog::Source::Refresh(&runtime, &|| false),
                 None,
                 &runtime.network,

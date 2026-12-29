@@ -73,7 +73,20 @@ fn assert_same_graph(candidate: &BrokerRuntime, cold: &BrokerRuntime) {
         cold.resource_type_metadata()
     );
     assert_eq!(candidate.services, cold.services);
-    assert_eq!(candidate.scoped_mcp, cold.scoped_mcp);
+    for (service, descriptor) in candidate.services.iter() {
+        assert_eq!(
+            candidate.scoped_mcp_diagnostics(service),
+            cold.scoped_mcp_diagnostics(service)
+        );
+        for action in &descriptor.actions {
+            let bytes = |runtime: &BrokerRuntime| {
+                runtime
+                    .prepared_api_action(service, &action.action)
+                    .map(|a| a.catalog_json().text(None).into_owned())
+            };
+            assert_eq!(bytes(candidate), bytes(cold));
+        }
+    }
     assert_eq!(candidate.invocation_limits, cold.invocation_limits);
     assert_eq!(
         candidate.imported_credential_contracts,

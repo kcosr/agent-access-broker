@@ -111,6 +111,7 @@ pub(super) struct Assembly {
     pub(super) command_providers: BTreeMap<String, Arc<dyn crate::imports::CommandProvider>>,
     pub(super) imported_gateways: BTreeMap<String, Arc<dyn agent_access_provider::GatewayProtocol>>,
     pub(super) imported_gateway_diagnostics: BTreeMap<String, imports::ImportedGatewayDiagnostic>,
+    pub(super) serving: Arc<serving::ServingCatalog>,
     pub(super) policy_snapshot: Arc<ArcSwap<PolicySnapshot>>,
 }
 
@@ -174,7 +175,7 @@ pub(super) fn assemble(
         config,
         &inputs,
         &imported_credential_contracts,
-        resource_types.registry(),
+        &services,
         source,
         ring,
         network,
@@ -244,7 +245,22 @@ pub(super) fn assemble(
         )
         .map_err(|error| CatalogBuildError::rejected("policy_validation", error))?
     };
+    source.check()?;
+    let serving = Arc::new(serving::ServingCatalog::new(
+        config,
+        &resource_types,
+        &services,
+        imported_catalog,
+        previous,
+        |name| {
+            providers.contains_key(name)
+                || imported_gateways.contains_key(name)
+                || config.gateways.contains_key(name)
+        },
+    ));
+    source.check()?;
     Ok(Assembly {
+        serving,
         resource_types,
         imported_credential_contracts,
         imported_catalog: inputs.catalog,
@@ -317,6 +333,7 @@ impl BrokerRuntime {
         next.imported_catalog = Arc::new(assembly.imported_catalog);
         next.imported_credential_contracts = Arc::new(assembly.imported_credential_contracts);
         next.imported_gateway_diagnostics = Arc::new(assembly.imported_gateway_diagnostics);
+        next.serving = assembly.serving;
         next.policy_snapshot = assembly.policy_snapshot;
         next.finish_catalog(Some(self))
             .map_err(|error| CatalogBuildError::rejected("catalog_budget", error))?;
@@ -326,7 +343,6 @@ impl BrokerRuntime {
 
     pub(super) fn finish_catalog(&mut self, previous: Option<&Self>) -> Result<(), RuntimeError> {
         self.initialize_import_dispatch(previous);
-        self.initialize_scoped_mcp_readiness(None);
         self.check_import_catalog_budgets()
             .map_err(runtime_managed_store_error)
     }

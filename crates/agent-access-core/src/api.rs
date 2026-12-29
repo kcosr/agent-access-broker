@@ -9,7 +9,13 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 mod access_keys;
+mod action_json;
+pub use action_json::ActionJson;
+mod document;
 mod imports;
+mod prepared;
+pub use document::JsonDocument;
+pub use prepared::*;
 mod schema_refs;
 pub(crate) use schema_refs::relocate_local_schema_refs;
 
@@ -313,12 +319,20 @@ pub fn api_service_spec(
     descriptor: &ServiceDescriptor,
     scoped_mcp_ready: bool,
 ) -> Option<ApiServiceSpec> {
+    api_service_selection(descriptor, scoped_mcp_ready, descriptor.actions.iter())
+}
+
+/// Project only selected actions, applying the same service presentation
+/// preference as a complete catalog. The caller supplies visible scopes.
+pub(crate) fn api_service_selection<'a>(
+    descriptor: &ServiceDescriptor,
+    scoped_mcp_ready: bool,
+    actions: impl Iterator<Item = &'a ActionDescriptor>,
+) -> Option<ApiServiceSpec> {
     if !matches!(descriptor.surface, ServiceSurface::Invoke) {
         return None;
     }
-    let actions = descriptor
-        .actions
-        .iter()
+    let actions = actions
         .filter_map(|action| {
             let mut spec = api_action_spec(&descriptor.service, action)?;
             crate::mcp::apply_action_output_content_preference(
@@ -498,130 +512,9 @@ pub fn openapi_from_catalog(
     let mut paths = serde_json::Map::new();
     for service in &catalog.services {
         for action in &service.actions {
-            let path = format!("/v1/invoke/{}/{}", service.service, action.action);
-            let (media, schema_path) = match &action.io {
-                ActionIo::MultipartUpload { .. } => (
-                    "multipart/form-data",
-                    "/schema/properties/request/contentSchema/properties/inputs",
-                ),
-                ActionIo::Json | ActionIo::RawDownload { .. } => {
-                    ("application/json", "/schema/properties/inputs")
-                }
-                // An I/O kind this host does not serve gets no operation.
-                _ => continue,
-            };
-            let mut request_content = action_request_body_content(action);
-            if let Some(inputs) = request_content
-                .get_mut(media)
-                .and_then(|content| content.pointer_mut(schema_path))
-            {
-                relocate_local_schema_refs(
-                    inputs,
-                    &format!(
-                        "#/paths/{}/post/requestBody/content/{}{schema_path}",
-                        json_pointer_escape(&path),
-                        json_pointer_escape(media)
-                    ),
-                );
+            if let Some((path, operation)) = openapi_action(&service.service, action) {
+                paths.insert(path, operation);
             }
-            // An action with result schemas types the envelope's `result`.
-            let typed_envelope = crate::output_schema::result_payload_schema(action)
-                .map(crate::output_schema::envelope_schema);
-            let mut responses = match &typed_envelope {
-                Some(envelope) => json!({
-                    "200": {
-                        "description": "Broker response",
-                        "content": {"application/json": {"schema": envelope}}
-                    },
-                    "default": {
-                        "description": "Broker error envelope",
-                        "content": {"application/json": {"schema": envelope}}
-                    }
-                }),
-                None => json!({
-                    "200": {
-                        "description": "Broker response",
-                        "content": {
-                            "application/json": {
-                                "schema": envelope_schema(action.response_kind)
-                            }
-                        }
-                    }
-                }),
-            };
-            if matches!(action.io, ActionIo::RawDownload { .. }) {
-                let metadata = match &typed_envelope {
-                    Some(envelope) => json!({
-                        "description": "Base64-encoded JSON ResponseEnvelope metadata; contentSchema describes the decoded envelope, whose result is the download metadata",
-                        "schema": {
-                            "type": "string",
-                            "contentEncoding": "base64",
-                            "contentMediaType": "application/json",
-                            "contentSchema": envelope
-                        }
-                    }),
-                    None => json!({
-                        "description": "Base64-encoded JSON ResponseEnvelope metadata",
-                        "schema": { "type": "string" }
-                    }),
-                };
-                let error_envelope = typed_envelope
-                    .clone()
-                    .unwrap_or_else(|| envelope_schema(ResponseKind::ResponseEnvelope));
-                responses = json!({
-                    "200": {
-                        "description": "Raw download stream",
-                        "headers": {
-                            RESULT_METADATA_HEADER: metadata,
-                            "Content-Disposition": {
-                                "description": "Download disposition without a filename parameter; filename metadata remains in the response envelope",
-                                "schema": { "type": "string", "const": "attachment" }
-                            },
-                            "X-Content-Type-Options": {
-                                "description": "Prevents browser media-type sniffing of the download",
-                                "schema": { "type": "string", "const": "nosniff" }
-                            }
-                        },
-                        "content": {
-                            "application/octet-stream": {
-                                "schema": { "type": "string", "format": "binary" }
-                            }
-                        }
-                    },
-                    "4XX": {
-                        "description": "Broker error envelope",
-                        "content": {
-                            "application/json": {
-                                "schema": error_envelope
-                            }
-                        }
-                    }
-                });
-            }
-            let mut operation = json!({
-                "post": {
-                    "operationId": format!("invoke.{}.{}", service.service, action.action),
-                    "x-agent-access-read-only": action.read_only,
-                    "x-agent-access-sensitive-output-pointers": action.sensitive_output_pointers,
-                    "requestBody": {
-                        "required": true,
-                        "content": request_content
-                    },
-                    "responses": responses
-                }
-            });
-            if let Some(documentation) = &action.documentation {
-                operation["post"]["x-agent-access-documentation"] = documentation.clone();
-            }
-            if let Some(resource_type) = &action.listing_of {
-                operation["post"]["x-agent-access-listing-of"] = json!(resource_type);
-            }
-            if !action.companion_read_actions.is_empty() {
-                operation["post"]["x-agent-access-companion-read-actions"] =
-                    json!(action.companion_read_actions);
-            }
-            operation["post"]["description"] = json!(action.description);
-            paths.insert(path, operation);
         }
     }
     for route in &catalog.routes {
@@ -630,89 +523,246 @@ pub fn openapi_from_catalog(
             .entry(route.route.clone())
             .or_insert_with(|| json!({}));
         if let Value::Object(object) = entry {
-            let mut operation = serde_json::Map::from_iter([
-                ("operationId".to_string(), json!(route.operation)),
-                ("parameters".to_string(), route_parameters(route)),
-                (
-                    "responses".to_string(),
-                    json!({
-                        "200": {
-                            "description": "Broker response",
-                            "content": {
-                                "application/json": {
-                                    "schema": route_response_schema(route, &resource_type_ids)
-                                }
-                            }
-                        }
-                    }),
-                ),
-            ]);
-            if let Some(errors) = identity_management_error_responses(&route.operation) {
-                let responses = operation.get_mut("responses").expect("route responses");
-                for (status, description) in errors {
-                    responses[status] = json!({"description":description,"content":{"application/json":{"schema":envelope_schema(ResponseKind::ManagementEnvelope)}}});
-                }
-            }
-            if matches!(
-                route.operation.as_str(),
-                "resource_access.describe"
-                    | "admin.policy.effective_access"
-                    | "tokens.effective_access"
-                    | "admin.tokens.effective_access_principal_agent"
-                    | "tokens.options"
-                    | "admin.principals.agent_tokens.options"
-            ) {
-                operation.get_mut("responses").expect("route responses")["422"] = json!({
-                    "description":"The complete resource-access response exceeds its byte limit (resource_access_too_complex); no partial result is returned.",
-                    "content":{"application/json":{"schema":envelope_schema(
-                        if route.response_kind == ResponseKind::ManagementEnvelope { ResponseKind::ManagementEnvelope }
-                        else { ResponseKind::ResponseEnvelope }
-                    )}}
-                });
-            }
-            if route.access == RouteAccess::BrowserManagement {
-                operation.insert("description".into(), json!("Requires a signed-in browser session; writes require the configured CSRF header. Broker API tokens cannot use this personal OAuth route."));
-                if matches!(auth, RenderAuthMode::Include) {
-                    operation.insert("security".into(), json!([{"browserSession": []}]));
-                }
-            }
-            if route.browser_session_only {
-                operation.insert("description".into(), json!("Requires a signed-in browser session; writes require the configured CSRF header. A bearer token, the person's own included, is refused."));
-                if matches!(auth, RenderAuthMode::Include) {
-                    operation.insert("security".into(), json!([{"browserSession": []}]));
-                }
-            }
-            if let Some(schema) = &route.request_body_schema {
-                operation.insert(
-                    "requestBody".to_string(),
-                    json!({
-                        "required": route.body_required,
-                        "content": {
-                            "application/json": { "schema": schema }
-                        }
-                    }),
-                );
-            }
-            if matches!(route.request_body_kind, RequestBodyKind::RawJson) {
-                operation.insert(
-                    "x-agent-access-request-body-kind".into(),
-                    json!(route.request_body_kind),
-                );
-                if let Some(body) = operation.get_mut("requestBody") {
-                    body["description"] = json!(
-                        "Send the original UTF-8 JSON bytes without parsing or reserialization. Generic JSON send does not support this route; use an exact-byte upload client."
-                    );
-                }
-            }
-            if !route.sensitive_response_pointers.is_empty() {
-                operation.insert(
-                    "x-agent-access-sensitive-output-pointers".to_string(),
-                    json!(route.sensitive_response_pointers),
-                );
-            }
-            object.insert(method, Value::Object(operation));
+            object.insert(method, openapi_route(route, &resource_type_ids, auth));
         }
     }
+    let mut document = openapi_root(
+        &catalog.version,
+        auth,
+        identity_headers,
+        browser_cookie_name,
+        catalog.routes.iter().any(browser_route),
+    );
+    document["paths"] = Value::Object(paths);
+    document
+}
+
+fn browser_route(route: &HttpRouteSpec) -> bool {
+    route.access == RouteAccess::BrowserManagement || route.browser_session_only
+}
+
+fn openapi_action(service: &str, action: &ApiActionSpec) -> Option<(String, Value)> {
+    let path = format!("/v1/invoke/{}/{}", service, action.action);
+    let (media, schema_path) = match &action.io {
+        ActionIo::MultipartUpload { .. } => (
+            "multipart/form-data",
+            "/schema/properties/request/contentSchema/properties/inputs",
+        ),
+        ActionIo::Json | ActionIo::RawDownload { .. } => {
+            ("application/json", "/schema/properties/inputs")
+        }
+        // An I/O kind this host does not serve gets no operation.
+        _ => return None,
+    };
+    let mut request_content = action_request_body_content(action);
+    if let Some(inputs) = request_content
+        .get_mut(media)
+        .and_then(|content| content.pointer_mut(schema_path))
+    {
+        relocate_local_schema_refs(
+            inputs,
+            &format!(
+                "#/paths/{}/post/requestBody/content/{}{schema_path}",
+                json_pointer_escape(&path),
+                json_pointer_escape(media)
+            ),
+        );
+    }
+    // An action with result schemas types the envelope's `result`.
+    let typed_envelope = crate::output_schema::result_payload_schema(action)
+        .map(crate::output_schema::envelope_schema);
+    let mut responses = match &typed_envelope {
+        Some(envelope) => json!({
+            "200": {
+                "description": "Broker response",
+                "content": {"application/json": {"schema": envelope}}
+            },
+            "default": {
+                "description": "Broker error envelope",
+                "content": {"application/json": {"schema": envelope}}
+            }
+        }),
+        None => json!({
+            "200": {
+                "description": "Broker response",
+                "content": {
+                    "application/json": {
+                        "schema": envelope_schema(action.response_kind)
+                    }
+                }
+            }
+        }),
+    };
+    if matches!(action.io, ActionIo::RawDownload { .. }) {
+        let metadata = match &typed_envelope {
+            Some(envelope) => json!({
+                "description": "Base64-encoded JSON ResponseEnvelope metadata; contentSchema describes the decoded envelope, whose result is the download metadata",
+                "schema": {
+                    "type": "string",
+                    "contentEncoding": "base64",
+                    "contentMediaType": "application/json",
+                    "contentSchema": envelope
+                }
+            }),
+            None => json!({
+                "description": "Base64-encoded JSON ResponseEnvelope metadata",
+                "schema": { "type": "string" }
+            }),
+        };
+        let error_envelope = typed_envelope
+            .clone()
+            .unwrap_or_else(|| envelope_schema(ResponseKind::ResponseEnvelope));
+        responses = json!({
+            "200": {
+                "description": "Raw download stream",
+                "headers": {
+                    RESULT_METADATA_HEADER: metadata,
+                    "Content-Disposition": {
+                        "description": "Download disposition without a filename parameter; filename metadata remains in the response envelope",
+                        "schema": { "type": "string", "const": "attachment" }
+                    },
+                    "X-Content-Type-Options": {
+                        "description": "Prevents browser media-type sniffing of the download",
+                        "schema": { "type": "string", "const": "nosniff" }
+                    }
+                },
+                "content": {
+                    "application/octet-stream": {
+                        "schema": { "type": "string", "format": "binary" }
+                    }
+                }
+            },
+            "4XX": {
+                "description": "Broker error envelope",
+                "content": {
+                    "application/json": {
+                        "schema": error_envelope
+                    }
+                }
+            }
+        });
+    }
+    let mut operation = json!({
+        "post": {
+            "operationId": format!("invoke.{}.{}", service, action.action),
+            "x-agent-access-read-only": action.read_only,
+            "x-agent-access-sensitive-output-pointers": action.sensitive_output_pointers,
+            "requestBody": {
+                "required": true,
+                "content": request_content
+            },
+            "responses": responses
+        }
+    });
+    if let Some(documentation) = &action.documentation {
+        operation["post"]["x-agent-access-documentation"] = documentation.clone();
+    }
+    if let Some(resource_type) = &action.listing_of {
+        operation["post"]["x-agent-access-listing-of"] = json!(resource_type);
+    }
+    if !action.companion_read_actions.is_empty() {
+        operation["post"]["x-agent-access-companion-read-actions"] =
+            json!(action.companion_read_actions);
+    }
+    operation["post"]["description"] = json!(action.description);
+    Some((path, operation))
+}
+
+fn openapi_route(
+    route: &HttpRouteSpec,
+    resource_type_ids: &[String],
+    auth: RenderAuthMode,
+) -> Value {
+    let mut operation = serde_json::Map::from_iter([
+        ("operationId".to_string(), json!(route.operation)),
+        ("parameters".to_string(), route_parameters(route)),
+        (
+            "responses".to_string(),
+            json!({
+                "200": {
+                    "description": "Broker response",
+                    "content": {
+                        "application/json": {
+                            "schema": route_response_schema(route, resource_type_ids)
+                        }
+                    }
+                }
+            }),
+        ),
+    ]);
+    if let Some(errors) = identity_management_error_responses(&route.operation) {
+        let responses = operation.get_mut("responses").expect("route responses");
+        for (status, description) in errors {
+            responses[status] = json!({"description":description,"content":{"application/json":{"schema":envelope_schema(ResponseKind::ManagementEnvelope)}}});
+        }
+    }
+    if matches!(
+        route.operation.as_str(),
+        "resource_access.describe"
+            | "admin.policy.effective_access"
+            | "tokens.effective_access"
+            | "admin.tokens.effective_access_principal_agent"
+            | "tokens.options"
+            | "admin.principals.agent_tokens.options"
+    ) {
+        operation.get_mut("responses").expect("route responses")["422"] = json!({
+            "description":"The complete resource-access response exceeds its byte limit (resource_access_too_complex); no partial result is returned.",
+            "content":{"application/json":{"schema":envelope_schema(
+                if route.response_kind == ResponseKind::ManagementEnvelope { ResponseKind::ManagementEnvelope }
+                else { ResponseKind::ResponseEnvelope }
+            )}}
+        });
+    }
+    if route.access == RouteAccess::BrowserManagement {
+        operation.insert("description".into(), json!("Requires a signed-in browser session; writes require the configured CSRF header. Broker API tokens cannot use this personal OAuth route."));
+        if matches!(auth, RenderAuthMode::Include) {
+            operation.insert("security".into(), json!([{"browserSession": []}]));
+        }
+    }
+    if route.browser_session_only {
+        operation.insert("description".into(), json!("Requires a signed-in browser session; writes require the configured CSRF header. A bearer token, the person's own included, is refused."));
+        if matches!(auth, RenderAuthMode::Include) {
+            operation.insert("security".into(), json!([{"browserSession": []}]));
+        }
+    }
+    if let Some(schema) = &route.request_body_schema {
+        operation.insert(
+            "requestBody".to_string(),
+            json!({
+                "required": route.body_required,
+                "content": {
+                    "application/json": { "schema": schema }
+                }
+            }),
+        );
+    }
+    if matches!(route.request_body_kind, RequestBodyKind::RawJson) {
+        operation.insert(
+            "x-agent-access-request-body-kind".into(),
+            json!(route.request_body_kind),
+        );
+        if let Some(body) = operation.get_mut("requestBody") {
+            body["description"] = json!(
+                "Send the original UTF-8 JSON bytes without parsing or reserialization. Generic JSON send does not support this route; use an exact-byte upload client."
+            );
+        }
+    }
+    if !route.sensitive_response_pointers.is_empty() {
+        operation.insert(
+            "x-agent-access-sensitive-output-pointers".to_string(),
+            json!(route.sensitive_response_pointers),
+        );
+    }
+    Value::Object(operation)
+}
+
+fn openapi_root(
+    version: &str,
+    auth: RenderAuthMode,
+    identity_headers: &[String],
+    browser_cookie_name: &str,
+    browser: bool,
+) -> Value {
     let (components, security) = if matches!(auth, RenderAuthMode::Include) {
         let mut headers = identity_headers.iter().cloned().collect::<BTreeSet<_>>();
         if headers.is_empty() {
@@ -738,11 +788,7 @@ pub fn openapi_from_catalog(
         }
         // Defined whenever a listed route names it: the browser-management
         // routes and every route that takes a browser session only.
-        if catalog
-            .routes
-            .iter()
-            .any(|r| r.access == RouteAccess::BrowserManagement || r.browser_session_only)
-        {
+        if browser {
             schemes.insert(
                 "browserSession".into(),
                 json!({"type":"apiKey","in":"cookie","name":browser_cookie_name}),
@@ -761,9 +807,9 @@ pub fn openapi_from_catalog(
         "openapi": "3.1.0",
         "info": {
             "title": "Agent Access Broker Runtime API",
-            "version": catalog.version
+            "version": version
         },
-        "paths": paths,
+        "paths": {},
         "components": components,
         "security": security
     })
@@ -872,12 +918,7 @@ pub fn send_schema_from_catalog(catalog: &ApiCatalog) -> Value {
             .filter(|action| supported_action_io(&action.io))
         {
             let mut variant = invoke_send_variant(&service.service, action);
-            if let Some(inputs) = variant.pointer_mut("/properties/inputs") {
-                relocate_local_schema_refs(
-                    inputs,
-                    &format!("#/oneOf/{}/properties/inputs", variants.len()),
-                );
-            }
+            relocate_variant(&mut variant, variants.len());
             variants.push(variant);
         }
     }
@@ -888,6 +929,18 @@ pub fn send_schema_from_catalog(catalog: &ApiCatalog) -> Value {
     {
         variants.push(http_send_variant(route));
     }
+    send_schema(variants)
+}
+
+fn relocate_variant(variant: &mut Value, index: usize) -> usize {
+    variant
+        .pointer_mut("/properties/inputs")
+        .map_or(0, |inputs| {
+            relocate_local_schema_refs(inputs, &format!("#/oneOf/{index}/properties/inputs"))
+        })
+}
+
+fn send_schema(variants: Vec<Value>) -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Agent Access CLI send request",
