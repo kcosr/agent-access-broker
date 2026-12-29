@@ -202,6 +202,7 @@ pub(crate) type MicrosoftOidcTestComponents =
 
 #[derive(Clone)]
 pub(crate) struct RuntimeSnapshot {
+    pub(crate) prepared_spec: Arc<crate::handlers::spec::PreparedSpecConfig>,
     /// Cloned only for a managed edit. Every configuration publication,
     /// even a same-settings refresh, supersedes directory and writer reads.
     pub(crate) lifecycle: Arc<()>,
@@ -657,6 +658,7 @@ impl RuntimeSnapshot {
     ) -> Arc<Self> {
         runtime.retain_audit_lock(&state_locks);
         Arc::new(Self {
+            prepared_spec: Arc::new(crate::handlers::spec::PreparedSpecConfig::new(runtime.config())),
             generation,
             lifecycle: Arc::new(()),
             caller_security_epoch: 1,
