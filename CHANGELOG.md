@@ -15,6 +15,7 @@ All notable changes to this project are documented in this file.
 - Preserve compatible queued invocations through managed import edits. Recheck
   current grants after waits and recalculate affected service rates without
   resetting unrelated queues or shared caps. See [imported services](docs/imported-services.md).
+  ([#181](https://github.com/kcosr/agent-access-broker/pull/181))
 
 ### Removed
 

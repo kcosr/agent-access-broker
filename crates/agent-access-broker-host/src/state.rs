@@ -619,8 +619,16 @@ impl RuntimeSnapshot {
 
     fn bind_decisions(&self, active: &Arc<ArcSwap<Self>>) {
         let active = Arc::downgrade(active);
-        self.runtime
-            .bind_managed_decisions(move || active.upgrade().map(|current| current.load_full()));
+        let resolver = Arc::downgrade(&self.source_resolver);
+        let epoch = self.caller_security_epoch;
+        let generation = self.generation;
+        self.runtime.bind_managed_decisions(move || {
+            let current = active.upgrade()?.load_full();
+            (generation == current.generation
+                && epoch == current.caller_security_epoch
+                && resolver.ptr_eq(&Arc::downgrade(&current.source_resolver)))
+            .then_some(current)
+        });
     }
 
     pub(crate) fn resolve_execution_context(
@@ -1215,6 +1223,10 @@ impl ReloadableState {
         snapshot: &Arc<RuntimeSnapshot>,
         runtime: BrokerRuntime,
     ) -> Arc<RuntimeSnapshot> {
+        assert!(
+            runtime.caller_security_binding() == snapshot.runtime.caller_security_binding(),
+            "managed changes cannot replace the caller security binding"
+        );
         let next = Arc::new(RuntimeSnapshot {
             runtime,
             ..(**snapshot).clone()
