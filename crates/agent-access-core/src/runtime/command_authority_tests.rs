@@ -1155,7 +1155,7 @@ async fn unreadable_command_authority_retains_mixed_mode_grants_without_admittin
 
 #[tokio::test]
 async fn catalog_projections_use_compiled_actions_without_revalidating_each_destination() {
-    let mut runtime = runtime(vec![], true);
+    let mut runtime = runtime(vec![], true).await;
     let action = "issue.search";
     let before = DEFINITION_CHECKS.get();
     assert!(runtime.imported_action_available(SERVICE, action));
