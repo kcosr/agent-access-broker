@@ -686,11 +686,25 @@ fn validate_format(
 /// pieces, and dropping the body releases every unconsumed reference.
 pub(crate) fn json_body(document: JsonDocument) -> Option<axum::response::Response> {
     let length = document.len()?;
-    let stream = futures_util::stream::iter(
-        document
-            .into_chunks()
-            .map(Ok::<_, std::convert::Infallible>),
-    );
+    // Each body item can become a separate HTTP/2 DATA frame. Group adjacent
+    // schema pieces, punctuation and reference indices only as the socket
+    // asks for them. A single large piece passes through without copying.
+    let limit = length.min(16 * 1024);
+    let mut pieces = document.into_chunks().peekable();
+    let frames = std::iter::from_fn(move || {
+        let first = pieces.next()?;
+        let Some(second) = pieces.next_if(|p| first.len() + p.len() <= limit) else {
+            return Some(first);
+        };
+        let mut frame = bytes::BytesMut::with_capacity(limit);
+        frame.extend_from_slice(&first);
+        frame.extend_from_slice(&second);
+        while let Some(piece) = pieces.next_if(|p| frame.len() + p.len() <= limit) {
+            frame.extend_from_slice(&piece);
+        }
+        Some(frame.freeze())
+    });
+    let stream = futures_util::stream::iter(frames.map(Ok::<_, std::convert::Infallible>));
     axum::response::Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json")
@@ -956,6 +970,29 @@ max_concurrent_requests_per_principal = 1
         assert_eq!(Arc::strong_count(&raw), 2);
         drop(response);
         assert_eq!(Arc::strong_count(&raw), 1);
+    }
+
+    #[tokio::test]
+    async fn transport_groups_tiny_fragments_without_buffering_the_whole_document() {
+        use futures_util::StreamExt;
+        let mut document = JsonDocument::new();
+        document.literal("[0");
+        for _ in 0..20_000 {
+            document.literal(",");
+            document.literal("1");
+        }
+        document.literal("]");
+        let expected = format!("[0{}]", ",1".repeat(20_000));
+        let response = json_body(document).unwrap();
+        assert_eq!(
+            response.headers()[CONTENT_LENGTH],
+            expected.len().to_string()
+        );
+        let mut stream = response.into_body().into_data_stream();
+        for expected in expected.as_bytes().chunks(16 * 1024) {
+            assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), expected);
+        }
+        assert!(stream.next().await.is_none());
     }
 
     fn access(visibility_all: bool) -> SpecAccess {

@@ -705,7 +705,8 @@ After identity and management checks, discovery selects the current catalog
 and policy together. Subsequent local credential checks use that selection
 throughout the response. The Broker assembles only the permitted operations,
 routes and actions. It assigns JSON-send variant indices in visible order.
-HTTP clients with slow readers retain selected bytes and admission permits
+The HTTP transport groups adjacent JSON pieces into chunks of up to 16 KiB
+as it sends them. Slow readers retain selected bytes and admission permits
 until the response finishes or is dropped. The Broker keeps no caller-specific
 catalog between requests. Invocations independently check current authority
 and the original dispatch fences.

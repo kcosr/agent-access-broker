@@ -1653,12 +1653,18 @@ async fn invoke_admitted(
         permits,
     } = admitted;
 
-    let action_descriptor = snapshot
-        .runtime
-        .service_descriptor(&context.operation.service)
-        .and_then(|service| service.action(&context.operation.action).cloned());
-    let raw_result_action = action_supports_raw_result(action_descriptor.as_ref());
-    let exports_secrets = action_exports_secrets(action_descriptor.as_ref());
+    let (raw_result_action, exports_secrets) = {
+        let service = snapshot
+            .runtime
+            .service_descriptor(&context.operation.service);
+        let action = service
+            .as_ref()
+            .and_then(|s| s.action(&context.operation.action));
+        (
+            action_supports_raw_result(action),
+            action_exports_secrets(action),
+        )
+    };
     if raw_result_requested && !raw_result_action {
         let response = snapshot
             .runtime
