@@ -165,7 +165,7 @@ pub(super) fn check(
     }
     let openapi =
         crate::openapi_from_catalog(catalog, crate::RenderAuthMode::Omit, &[], "broker_session");
-    let send = crate::send_schema_from_catalog(&catalog);
+    let send = crate::send_schema_from_catalog(catalog);
     for value in [
         serde_json::to_value(catalog)
             .map_err(|_| ManagedStoreError::InputInvalid("catalog cannot be encoded".into()))?,
