@@ -58,6 +58,10 @@ fn declared_authority(action: &ImportedActionDefinition) -> ImportedActionAuthor
 struct PlannedCommand;
 static PLANNED_COMMAND: PlannedCommand = PlannedCommand;
 
+thread_local! {
+    static DEFINITION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[async_trait::async_trait]
 impl ImportedAdapter for PlannedCommand {
     fn credential_contract(
@@ -80,6 +84,7 @@ impl ImportedAdapter for PlannedCommand {
         ImportEndpointForm::Command
     }
     fn validate_definition(&self, definition: &ImportedServiceDefinition) -> Result<(), String> {
+        DEFINITION_CHECKS.set(DEFINITION_CHECKS.get() + 1);
         definition.validate()
     }
     fn sensitive_output_pointers(&self) -> &'static [&'static str] {
@@ -1137,6 +1142,24 @@ async fn unreadable_command_authority_retains_mixed_mode_grants_without_admittin
         ReasonCode::ServiceActionDenied
     );
     assert_eq!(discovered(&runtime, &caller, "issue.corrupt"), None);
+}
+
+#[tokio::test]
+async fn catalog_projections_use_compiled_actions_without_revalidating_each_destination() {
+    let mut runtime = runtime(vec![], true);
+    let action = "issue.search";
+    let before = DEFINITION_CHECKS.get();
+    assert!(runtime.imported_action_available(SERVICE, action));
+    let checked = DEFINITION_CHECKS.get();
+    assert!(checked > before, "dispatch still checks the destination");
+    assert!(runtime.compiled_action_current(SERVICE, action));
+    assert!(!runtime.compiled_action_current(SERVICE, "unknown"));
+    runtime.initialize_scoped_mcp_readiness(None);
+    runtime.check_import_catalog_budgets().unwrap();
+    runtime.warn_aggregate_mcp_names();
+    assert_eq!(DEFINITION_CHECKS.get(), checked);
+    runtime.retire_import_dispatch();
+    assert!(!runtime.compiled_action_current(SERVICE, action));
 }
 
 #[tokio::test]

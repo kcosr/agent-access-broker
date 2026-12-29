@@ -862,7 +862,7 @@ impl BrokerRuntime {
     }
 
     pub fn imported_action_available(&self, service: &str, action: &str) -> bool {
-        self.queued_action_current(service, action)
+        self.compiled_action_current(service, action)
             && (!self.import_dispatch.contains_key(service)
                 || self.imported_service_dispatchable(service))
     }
@@ -946,8 +946,9 @@ impl BrokerRuntime {
                                     }
                                     _ => false,
                                 }
-                                && destination_allowed(&old.config, &record.definition)
-                                    == destination_allowed(&self.config, &record.definition)
+                                && (Arc::ptr_eq(&old.config, &self.config)
+                                    || destination_allowed(&old.config, &record.definition)
+                                        == destination_allowed(&self.config, &record.definition))
                                 && adapter_context(&old.config, record).command
                                     == adapter_context(&self.config, record).command
                                 && old.imported_executable_available(name)
@@ -1105,7 +1106,11 @@ impl BrokerRuntime {
                     .validate()
                     .map_err(|errors| ManagedStoreError::InputInvalid(errors.join("; ")))?;
             }
-            let required = record.status == ImportedServiceStatus::Enabled
+            // prepared.validate proved every other record and executable
+            // identical under this configuration. Only the edited service
+            // needs its destination checked again in the transaction.
+            let required = *name == changed_service
+                && record.status == ImportedServiceStatus::Enabled
                 && destination_allowed(&config, &record.definition)
                 && (!record.definition.transport_auth
                     || record
@@ -1137,7 +1142,7 @@ impl BrokerRuntime {
                 )
             })?;
             if record.status != ImportedServiceStatus::Enabled
-                || !destination_allowed(&config, &record.definition)
+                || (*name == changed_service && !destination_allowed(&config, &record.definition))
             {
                 return Err(ManagedStoreError::InputInvalid(
                     "prepared provider is not an enabled permitted import".into(),
@@ -1210,7 +1215,7 @@ impl BrokerRuntime {
             .filter_map(|service| {
                 let mut descriptor = (**service).clone();
                 descriptor.actions.retain(|action| {
-                    self.imported_action_available(&descriptor.service, &action.action)
+                    self.compiled_action_current(&descriptor.service, &action.action)
                 });
                 (!descriptor.actions.is_empty())
                     .then(|| {
