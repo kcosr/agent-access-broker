@@ -8,7 +8,7 @@ use crate::handlers::management::common::{
     management_admin_authorized, read_management_authority, restrict_management_authority,
 };
 use crate::observability;
-use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
+use crate::state::{AppState, ReloadableState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{
     ApiServiceSelection, BrokerConfig, BrokerResponse, BrokerTokenClass, EXECUTION_CONTEXT_HEADER,
     ErrorBody, ExecutionContext, GovernedOperationContext, IdentityContext, JsonDocument,
@@ -87,7 +87,17 @@ struct SpecContext {
     browser_session: Option<BrowserSession>,
     source: SourceContext,
     execution_context: Option<ExecutionContext>,
-    _permits: RequestPermits,
+    permits: RequestPermits,
+}
+
+impl SpecContext {
+    // Keep the latest compatible catalog reached between waits. If a file
+    // reload retires this lifecycle during the next wait, its last policy
+    // may match this catalog but no longer match the admission catalog.
+    fn after_wait(mut self, state: &ReloadableState) -> Self {
+        self.snapshot = crate::admission::after_wait(state, self.snapshot, None);
+        self
+    }
 }
 
 struct SpecAccess {
@@ -150,13 +160,14 @@ async fn spec_document_response(
     }
     let mut context = match spec_context(&state, remote_addr, &headers, request_id, document).await
     {
-        Ok(context) => context,
+        Ok(context) => context.after_wait(&state.reloadable),
         Err(response) => return *response,
     };
     let (access, mut managed) = match spec_access(&context, &query, document).await {
         Ok(access) => access,
         Err(response) => return envelope_response(*response).into_response(),
     };
+    context = context.after_wait(&state.reloadable);
     if should_resolve_execution_context(&access) {
         context.execution_context = match resolve_execution_context_or_response(
             &context.snapshot,
@@ -233,6 +244,7 @@ async fn spec_document_response(
         // This is the single discovery decision, after identity and authority
         // waits and before the first credential read. Do not resolve indices
         // against another runtime after it.
+        let context = context.after_wait(&state.reloadable);
         let runtime = &context.snapshot.runtime;
         let selected = if should_resolve_execution_context(&access) {
             runtime.discovery_selection()
@@ -251,7 +263,7 @@ async fn spec_document_response(
                 if let Some(vary) = &context.snapshot.prepared_spec.vary {
                     headers.insert(VARY, vary.clone());
                 }
-                response
+                super::data::retain_discovery_permits(response, Arc::new(context.permits))
             });
         Ok::<_, agent_access_provider::ProviderError>(rendered)
     })
@@ -406,7 +418,7 @@ async fn spec_context(
         browser_session: resolved.browser_session,
         source,
         execution_context: None,
-        _permits: RequestPermits {
+        permits: RequestPermits {
             _global: global_permit,
             _principal: principal_permit,
         },
@@ -752,6 +764,138 @@ fn spec_error_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::TestBroker;
+
+    async fn spec_broker() -> TestBroker {
+        let directory = crate::tests::test_temp_dir();
+        let token = directory.join("token");
+        crate::test_support::write_private_file(&token, b"fixture-spec-token").unwrap();
+        let path = directory.join("spec.toml");
+        let config = format!(
+            r#"[deployment]
+environment = "test"
+enable_fake_service = true
+[providers.fake]
+[identity]
+mode = "required"
+authority = "toml"
+[[identity.sources]]
+name = "spec-reader"
+type = "static_principals"
+header = "Authorization"
+scheme = "Bearer"
+[[identity.sources.principals]]
+principal = "reader"
+token_refs = ["file:{}"]
+[policy]
+authority = "toml"
+default_decision = "deny"
+[limits]
+upload_spool_dir = "{}"
+max_concurrent_requests_per_principal = 1
+"#,
+            token.display(),
+            directory.join("spool").display()
+        );
+        crate::test_support::write_private_file(&path, config.as_bytes()).unwrap();
+        TestBroker::start_with(TestBroker::builder_at(path)).await
+    }
+
+    #[tokio::test]
+    async fn a_held_spec_body_keeps_the_reader_slot_until_drop_or_completion() {
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        async fn get(broker: &TestBroker, document: &str) -> axum::response::Response {
+            let request = Request::builder()
+                .uri(format!("/v1/spec/{document}"))
+                .extension(ConnectInfo(
+                    "127.0.0.1:41081".parse::<SocketAddr>().unwrap(),
+                ))
+                .header(agent_access_provider::REQUEST_ID_HEADER, "spec-held")
+                .header("Authorization", "Bearer fixture-spec-token")
+                .body(Body::empty())
+                .unwrap();
+            broker.app().oneshot(request).await.unwrap()
+        }
+
+        let broker = spec_broker().await;
+        for document in ["catalog", "openapi.json", "send-schema.json"] {
+            let held = get(&broker, document).await;
+            assert_eq!(held.status(), StatusCode::OK);
+            let mut body = held.into_body();
+            assert!(body.frame().await.unwrap().unwrap().is_data());
+            let denied = get(&broker, document).await;
+            assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+            let bytes = axum::body::to_bytes(denied.into_body(), 32_768)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["reasonCode"],
+                "concurrency_limited"
+            );
+            drop(body);
+            let next = get(&broker, document).await;
+            assert_eq!(next.status(), StatusCode::OK);
+            let length = next.headers()[CONTENT_LENGTH]
+                .to_str()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut stream = next.into_body();
+            let mut received = 0;
+            while let Some(frame) = stream.frame().await {
+                received += frame.unwrap().into_data().unwrap().len();
+            }
+            assert_eq!(received, length);
+            assert!(
+                broker
+                    .state()
+                    .shared_ingress
+                    .try_principal_concurrency("reader", 1)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn spec_keeps_the_latest_same_lifecycle_snapshot_across_authority_and_reload() {
+        let broker = spec_broker().await;
+        let state = AppState {
+            reloadable: broker.state(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer fixture-spec-token"),
+        );
+        let mut context = spec_context(
+            &state,
+            "127.0.0.1:41081".parse().unwrap(),
+            &headers,
+            "spec-rebind".into(),
+            "catalog",
+        )
+        .await
+        .unwrap();
+        // Model a request admitted on an older managed snapshot of the
+        // same lifecycle. The next publication is a real file reload.
+        let published = state.reloadable.current();
+        context.snapshot = Arc::new((*published).clone());
+        let rebound = context.after_wait(&state.reloadable);
+        assert!(Arc::ptr_eq(&rebound.snapshot, &published));
+        let running = broker.running();
+        let config = std::fs::read_to_string(running.config_path()).unwrap();
+        running
+            .rewrite_config(config.replace("per_principal = 1", "per_principal = 2"))
+            .unwrap();
+        assert!(running.reload().await.unwrap().is_success());
+        assert!(!published.same_lifecycle(&state.reloadable.current()));
+        let retained = rebound.after_wait(&state.reloadable);
+        assert!(Arc::ptr_eq(&retained.snapshot, &published));
+        assert!(retained.snapshot.runtime.discovery_selection().is_ok());
+    }
 
     #[tokio::test]
     async fn streamed_get_and_head_have_the_exact_json_length() {
