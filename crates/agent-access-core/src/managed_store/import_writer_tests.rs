@@ -344,10 +344,6 @@ fn prepared_edit_skips_identical_action_writes_and_preserves_exact_numbers() {
         writer.update_imported_service(update(&accepted), reject),
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert!(matches!(
-        store.imported_preview_for(&draft, "observability"),
-        Err(ManagedStoreError::VersionConflict)
-    ));
     store
         .connection
         .lock()
@@ -390,4 +386,32 @@ fn prepared_edit_skips_identical_action_writes_and_preserves_exact_numbers() {
             .unwrap()
             .is_sign_positive()
     );
+}
+
+#[test]
+fn intervening_publication_hides_the_preview_without_failing_the_read() {
+    let (_temp, _config, store, _ring) = fixture();
+    let draft = store
+        .create_imported_service(gateway_definition(), "admin", accept)
+        .unwrap()
+        .catalog;
+    let admitted = prepared_store(&store, &draft)
+        .write_imported_preview(gateway_pending(&draft), accept)
+        .unwrap()
+        .catalog;
+    let read = |catalog: &ImportedCatalog| {
+        store
+            .imported_preview_for(catalog, "observability")
+            .unwrap()
+    };
+    assert!(read(&admitted).is_some());
+    let mut neighbour = definition();
+    neighbour.service = "zulu".into();
+    let current = prepared_store(&store, &admitted)
+        .create_imported_service(neighbour, "admin", accept)
+        .unwrap()
+        .catalog;
+    assert!(Arc::ptr_eq(&admitted.services[0], &current.services[0]));
+    assert!(read(&admitted).is_none());
+    assert!(read(&current).is_none());
 }

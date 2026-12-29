@@ -134,10 +134,7 @@ impl ManagedStore {
             .query_map([service], |row| row.get::<_, String>(0))
             .map_err(sql_unavailable)?;
         for row in rows {
-            let actions: Vec<String> = serde_json::from_str(&row.map_err(sql_unavailable)?)
-                .map_err(|_| {
-                    ManagedStoreError::SchemaInvalid("policy grant actions are malformed".into())
-                })?;
+            let actions = policy_grant_actions(&row.map_err(sql_unavailable)?)?;
             let message = match change {
                 Bindings => {
                     "credential binding changes affect existing grants; confirmAffectedGrants is required"

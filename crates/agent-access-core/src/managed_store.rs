@@ -8900,15 +8900,19 @@ fn policy_grant_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Manage
     })
 }
 
+fn policy_grant_actions(json: &str) -> Result<Vec<String>, ManagedStoreError> {
+    serde_json::from_str(json).map_err(|_| {
+        ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
+    })
+}
+
 fn policy_grant_from_row(
     conn: &Connection,
     row: ManagedPolicyGrantRow,
 ) -> Result<ManagedPolicyGrantRecord, ManagedStoreError> {
     let subjects = policy_grant_subjects(conn, &row.grant_id, &row.status)?;
     let execution_contexts = policy_grant_contexts(conn, &row.grant_id)?;
-    let actions = serde_json::from_str(&row.actions_json).map_err(|_| {
-        ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
-    })?;
+    let actions = policy_grant_actions(&row.actions_json)?;
     let crate::ObjectOnly(resources) = serde_json::from_str(&row.resources_json).map_err(|_| {
         ManagedStoreError::SchemaInvalid("policy grant resource scopes are malformed".to_string())
     })?;

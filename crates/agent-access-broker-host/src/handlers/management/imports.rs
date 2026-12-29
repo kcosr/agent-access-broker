@@ -368,34 +368,6 @@ fn behavioral_annotations(annotations: &Value) -> Value {
     }
     annotations
 }
-#[derive(Default)]
-struct AffectedGrants {
-    all: Vec<String>,
-    by_action: BTreeMap<String, Vec<String>>,
-}
-
-fn affected_grants(
-    store: &ManagedStore,
-    service: &str,
-) -> Result<AffectedGrants, ManagedStoreError> {
-    let mut result = AffectedGrants::default();
-    for grant in store
-        .policy_grants()?
-        .into_iter()
-        .filter(|grant| grant.status != "deleted" && grant.service == service)
-    {
-        for action in grant.actions {
-            result
-                .by_action
-                .entry(action)
-                .or_default()
-                .push(grant.grant_id.clone());
-        }
-        result.all.push(grant.grant_id);
-    }
-    Ok(result)
-}
-
 pub(crate) async fn list(
     State(state): State<AppState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
@@ -490,7 +462,7 @@ pub(crate) async fn preview(
         let catalog = runtime.imported_catalog();
         let record = catalog.service(&service).ok_or_else(|| invalid("imported service was not found"))?;
         let preview = store.imported_preview_for(catalog, &service)?.filter(|preview| preview.config_revision == config_revision);
-        let affected = affected_grants(&store, &service)?;
+        let affected = store.imported_grant_summary(&service)?;
         let unavailable = runtime.imported_service_unavailable_reason(&service);
         let warnings = preview_scoped_mcp_warnings(&runtime, record, preview.as_ref())?;
         let type_changes = super::import_types::type_changes(&store, &runtime, record, preview.as_ref())?;
@@ -1215,9 +1187,9 @@ pub(crate) async fn discover(
     let target = Some(json!({"service":service}));
     let prepared = (|| {
         let versions = parse_versions(body)?;
-        let record = current_record(&context, &service)?.clone();
-        check_versions(&context, &record, &versions)?;
-        Ok::<_, ManagedStoreError>((record, versions))
+        let record = current_record(&context, &service)?;
+        check_versions(&context, record, &versions)?;
+        Ok::<_, ManagedStoreError>((record.clone(), versions))
     })();
     let (record, versions) = match prepared {
         Ok(v) => v,
@@ -1295,14 +1267,14 @@ pub(crate) async fn document_put(
                 "uploaded import documents require application/json",
             ));
         }
-        let record = current_record(&context, &service)?.clone();
-        check_versions(&context, &record, &versions)?;
+        let record = current_record(&context, &service)?;
+        check_versions(&context, record, &versions)?;
         let document = context.snapshot.runtime.prepare_imported_document_upload(
             &service,
             filename,
             body.to_vec(),
         )?;
-        Ok::<_, ManagedStoreError>((record, versions, document))
+        Ok::<_, ManagedStoreError>((record.clone(), versions, document))
     })();
     let (record, versions, document) = match prepared {
         Ok(prepared) => prepared,
@@ -1448,7 +1420,7 @@ async fn publish_discovery(
                     let response = (|| {
                         let preview =
                             store.imported_preview_for(&mutation.catalog, &service_for_store)?;
-                        let affected = affected_grants(store, &service_for_store)?;
+                        let affected = store.imported_grant_summary(&service_for_store)?;
                         let mut response =
                             record_result(&mutation.value, &mutation.catalog, &service_for_store);
                         let record = mutation

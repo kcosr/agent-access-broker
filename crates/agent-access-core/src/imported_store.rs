@@ -203,6 +203,14 @@ pub enum PreparedImportOutcome<T> {
     ConfirmationRequired(&'static str),
 }
 
+/// Advisory grant IDs for the import preview. Commit checks current grants
+/// separately in the write transaction.
+#[derive(Default)]
+pub struct ImportedGrantSummary {
+    pub all: Vec<String>,
+    pub by_action: BTreeMap<String, Vec<String>>,
+}
+
 impl ManagedStore {
     pub fn imported_catalog(&self) -> Result<ImportedCatalog, ManagedStoreError> {
         catalog(&self.connection.lock().unwrap())
@@ -238,6 +246,34 @@ impl ManagedStore {
         }
         discovery_versions(&conn, &record)
     }
+    pub fn imported_grant_summary(
+        &self,
+        service: &str,
+    ) -> Result<ImportedGrantSummary, ManagedStoreError> {
+        let conn = self.connection.lock().unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT grant_id, actions_json FROM policy_grants
+             WHERE service = ?1 AND status != 'deleted' ORDER BY grant_order",
+            )
+            .map_err(sql_unavailable)?;
+        let mut rows = statement.query([service]).map_err(sql_unavailable)?;
+        let mut summary = ImportedGrantSummary::default();
+        while let Some(row) = rows.next().map_err(sql_unavailable)? {
+            let id: String = row.get(0).map_err(sql_unavailable)?;
+            let actions: String = row.get(1).map_err(sql_unavailable)?;
+            for action in super::policy_grant_actions(&actions)? {
+                summary
+                    .by_action
+                    .entry(action)
+                    .or_default()
+                    .push(id.clone());
+            }
+            summary.all.push(id);
+        }
+        Ok(summary)
+    }
+
     pub fn imported_preview(
         &self,
         service: &str,
@@ -251,8 +287,9 @@ impl ManagedStore {
         current_preview(&conn, &record, revision(&conn)?, preview)
     }
 
-    /// Use the same catalog as the service view or the just-committed
-    /// discovery. Check its currency even if there is no preview.
+    /// An intervening edit invalidates the preview, even if the requested
+    /// service did not change. The admitted service view remains readable.
+    /// Acceptance requires a present preview and rechecks both versions.
     pub fn imported_preview_for(
         &self,
         catalog: &ImportedCatalog,
@@ -263,7 +300,7 @@ impl ManagedStore {
             .ok_or_else(|| input_invalid("imported service was not found"))?;
         let conn = self.connection.lock().unwrap();
         if revision(&conn)? != catalog.revision {
-            return Err(ManagedStoreError::VersionConflict);
+            return Ok(None);
         }
         let Some(preview) = preview(&conn, service)? else {
             return Ok(None);
