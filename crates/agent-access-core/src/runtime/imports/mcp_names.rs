@@ -110,9 +110,7 @@ impl BrokerRuntime {
                 service
                     .actions
                     .iter()
-                    .filter(|action| {
-                        self.imported_action_available(&service.service, &action.action)
-                    })
+                    .filter(|action| self.compiled_action_current(&service.service, &action.action))
                     .map(|action| (service.service.as_str(), action.action.as_str()))
             });
         let Ok(issues) = aggregate_name_issues(identities) else {
