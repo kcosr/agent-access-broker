@@ -61,10 +61,9 @@ pub(super) async fn call_tool(
     if !agent_access_core::mcp::valid_scoped_name(name) {
         return Err(UnknownToolError.into());
     }
-    // Aggregate helpers allow anonymous discovery. Scoped service detail
-    // checks readiness on its dedicated control endpoint. Other scoped
-    // helpers need the Broker to check the view before forwarding.
-    if name == "services_describe"
+    // Aggregate helpers use their own access rules. Both detail endpoints
+    // validate the scoped view themselves before returning any data.
+    if matches!(name, "services_describe" | "actions_describe")
         || (matches!(view, McpView::Aggregate) && agent_access_core::mcp::is_helper(name))
     {
         return super::discovery::call(
@@ -103,7 +102,8 @@ pub(super) async fn call_tool(
     }
     let options = response_options(settings, &args, &action)?;
     let (args, action, inputs) = tokio::task::spawn_blocking(move || {
-        let inputs = resolve_inputs(&args, &action)?;
+        let mut args = args;
+        let inputs = resolve_inputs(&mut args, &action)?;
         Ok::<_, anyhow::Error>((args, action, inputs))
     })
     .await
@@ -317,17 +317,17 @@ fn response_options(
     })
 }
 
-fn resolve_inputs(args: &Arguments, action: &StdioAction) -> Result<Value> {
+fn resolve_inputs(args: &mut Arguments, action: &StdioAction) -> Result<Value> {
     resolve_inputs_with_env(args, action, |name| std::env::var(name))
 }
 
 fn resolve_inputs_with_env(
-    args: &Arguments,
+    args: &mut Arguments,
     action: &StdioAction,
     read_env: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
 ) -> Result<Value> {
-    let inputs = match (&args.inputs, &args.request_file) {
-        (Some(inputs), None) => inputs.clone(),
+    let inputs = match (args.inputs.take(), &args.request_file) {
+        (Some(inputs), None) => inputs,
         (None, Some(path)) => serde_json::from_slice(&read_local_file(path, MAX_JSON_BYTES)?)
             .map_err(|_| anyhow::anyhow!("requestFile must contain valid JSON"))?,
         _ => bail!("provide exactly one of inputs or requestFile"),
@@ -335,7 +335,7 @@ fn resolve_inputs_with_env(
     if !inputs.is_object() {
         bail!("action inputs must be a JSON object");
     }
-    let mut envelope = json!({"inputs":inputs});
+    let mut envelope = Value::Object(Map::from_iter([("inputs".into(), inputs)]));
     if args.request_file.is_none() {
         for pointer in &action.sensitive_input_pointers {
             if crate::json_pointer_or_descendant_exists(&envelope, pointer) {
@@ -990,9 +990,11 @@ mod tests {
                 projected.is_valid(&request),
                 "secret-only {field} update is valid before injection"
             );
-            let inputs =
-                resolve_inputs(&args(request.clone()), &StdioAction::new("gitlab", &action))
-                    .unwrap();
+            let inputs = resolve_inputs(
+                &mut args(request.clone()),
+                &StdioAction::new("gitlab", &action),
+            )
+            .unwrap();
             assert_eq!(inputs[field], secret, "must inject the selected {field}");
             assert!(
                 original.is_valid(&inputs),
@@ -1113,23 +1115,26 @@ mod tests {
     fn environment_secret_sources_resolve_and_fail_closed_with_bounded_values() {
         let mut action = StdioAction::new("jira-team", &action());
         action.sensitive_input_pointers = vec!["/inputs/token".into()];
-        let arguments = args(json!({"inputs":{},"secretSources":[{
-            "pointer":"/inputs/token","source":{"type":"env","name":"MCP_TEST_SECRET"}
-        }]}));
-        let resolved = resolve_inputs_with_env(&arguments, &action, |name| {
+        let arguments = || {
+            args(json!({"inputs":{},"secretSources":[{
+                "pointer":"/inputs/token","source":{"type":"env","name":"MCP_TEST_SECRET"}
+            }]}))
+        };
+        let resolved = resolve_inputs_with_env(&mut arguments(), &action, |name| {
             assert_eq!(name, "MCP_TEST_SECRET");
             Ok("environment-secret".into())
         })
         .unwrap();
         assert_eq!(resolved["token"], "environment-secret");
-        let missing =
-            resolve_inputs_with_env(&arguments, &action, |_| Err(std::env::VarError::NotPresent))
-                .unwrap_err();
+        let missing = resolve_inputs_with_env(&mut arguments(), &action, |_| {
+            Err(std::env::VarError::NotPresent)
+        })
+        .unwrap_err();
         assert_eq!(
             missing.to_string(),
             "secret source environment variable is not set"
         );
-        let at_limit = resolve_inputs_with_env(&arguments, &action, |_| {
+        let at_limit = resolve_inputs_with_env(&mut arguments(), &action, |_| {
             Ok("x".repeat(MAX_SECRET_BYTES as usize))
         })
         .unwrap();
@@ -1137,7 +1142,7 @@ mod tests {
             at_limit["token"].as_str().unwrap().len(),
             MAX_SECRET_BYTES as usize
         );
-        let oversized = resolve_inputs_with_env(&arguments, &action, |_| {
+        let oversized = resolve_inputs_with_env(&mut arguments(), &action, |_| {
             Ok("x".repeat(MAX_SECRET_BYTES as usize + 1))
         })
         .unwrap_err();
@@ -1151,7 +1156,7 @@ mod tests {
         std::fs::write(&file, br#"{"issue":"ABC-1"}"#).unwrap();
         assert_eq!(
             resolve_inputs(
-                &args(json!({"requestFile":file})),
+                &mut args(json!({"requestFile":file})),
                 &StdioAction::new("jira-team", &action())
             )
             .unwrap()["issue"],
@@ -1162,14 +1167,14 @@ mod tests {
         assert!(read_local_file(Path::new("relative.json"), 100).is_err());
         assert!(
             resolve_inputs(
-                &args(json!({"inputs":{},"requestFile":file})),
+                &mut args(json!({"inputs":{},"requestFile":file})),
                 &StdioAction::new("jira-team", &action())
             )
             .is_err()
         );
         assert!(
             resolve_inputs(
-                &args(json!({"inputs":null})),
+                &mut args(json!({"inputs":null})),
                 &StdioAction::new("jira-team", &action())
             )
             .is_err()
@@ -1180,14 +1185,14 @@ mod tests {
     fn sensitive_values_require_local_sources_and_stdin_is_rejected() {
         let mut action = StdioAction::new("jira-team", &action());
         action.sensitive_input_pointers = vec!["/inputs/token".into()];
-        assert!(resolve_inputs(&args(json!({"inputs":{"token":"secret"}})), &action).is_err());
+        assert!(resolve_inputs(&mut args(json!({"inputs":{"token":"secret"}})), &action).is_err());
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("secret");
         std::fs::write(&file, "local-secret").unwrap();
         let source = json!({"pointer":"/inputs/token","source":{"type":"file","path":file}});
         assert_eq!(
             resolve_inputs(
-                &args(json!({"inputs":{},"secretSources":[source.clone()]})),
+                &mut args(json!({"inputs":{},"secretSources":[source.clone()]})),
                 &action
             )
             .unwrap()["token"],
@@ -1195,13 +1200,13 @@ mod tests {
         );
         assert!(
             resolve_inputs(
-                &args(json!({"inputs":{},"secretSources":[source.clone(),source]})),
+                &mut args(json!({"inputs":{},"secretSources":[source.clone(),source]})),
                 &action
             )
             .is_err()
         );
-        assert!(resolve_inputs(&args(json!({"inputs":{},"secretSources":[{"pointer":"/inputs/token","source":{"type":"stdin"}}]})),&action).is_err());
-        assert!(resolve_inputs(&args(json!({"inputs":{},"secretSources":[{"pointer":"/inputs/other","source":{"type":"file","path":file}}]})),&action).is_err());
+        assert!(resolve_inputs(&mut args(json!({"inputs":{},"secretSources":[{"pointer":"/inputs/token","source":{"type":"stdin"}}]})),&action).is_err());
+        assert!(resolve_inputs(&mut args(json!({"inputs":{},"secretSources":[{"pointer":"/inputs/other","source":{"type":"file","path":file}}]})),&action).is_err());
     }
 
     #[tokio::test]
@@ -1602,24 +1607,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_action_detail_uses_one_fresh_prepared_detail_after_readiness() {
+    async fn scoped_action_detail_checks_readiness_in_one_request() {
         let server = MockServer::start().await;
         let mut fresh = action();
         fresh.scoped_mcp_name = Some("CurrentName".into());
         fresh.input_schema = json!({"type":"object","properties":{"newField":{"type":"boolean"}}});
-        Mock::given(method("GET"))
-            .and(path("/v1/spec/catalog"))
-            .and(query_param("op", "resolve"))
-            .and(query_param("service", "jira-team"))
-            .and(query_param("name", "actions_describe"))
-            .respond_with(resolution(
-                Some("jira-team"),
-                "actions_describe",
-                json!({"helper":"actions_describe"}),
-            ))
-            .expect(1)
-            .mount(&server)
-            .await;
         Mock::given(method("GET"))
             .and(path("/v1/spec/catalog"))
             .and(query_param("op", "describe"))

@@ -466,9 +466,8 @@ impl SelectedTool {
         encoded
     }
 
-    /// Append directly into the admitted page, keeping the pinned SDK's
-    /// field order for HTTP and the compact, sorted catalog order for stdio.
-    pub fn write_encoded(&self, out: &mut Vec<u8>) {
+    /// Keep SDK field order for HTTP and compact catalog order for stdio.
+    pub(super) fn write_encoded(&self, out: &mut Vec<u8>) {
         let start = out.len();
         let tool = Tool {
             name: &self.name,

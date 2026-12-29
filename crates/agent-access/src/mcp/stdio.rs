@@ -52,11 +52,11 @@ async fn request(
             let message = body["error"]["message"].as_str().unwrap_or_default();
             match message {
                 "format must be json" => bail!(UNSUPPORTED),
-                STDIO_VIEW_ERROR => bail!(STDIO_VIEW_ERROR),
+                STDIO_VIEW_ERROR | mcp::STDIO_RESPONSE_LIMIT | mcp::CATALOG_WORK_LIMIT => {
+                    bail!("{message}")
+                }
                 STDIO_CURSOR_ERROR if op == "list" => return Err(InputError(message.into()).into()),
-                "action is not visible or does not exist"
-                | "action detail is unavailable in the caller-visible catalog; request service capabilities or refresh discovery"
-                | "discovery data changed between requests; retry discovery"
+                mcp::STDIO_ACTION_ERROR | mcp::STDIO_DETAIL_ERROR | mcp::STDIO_SELECTION_ERROR
                     if op == "describe" =>
                 {
                     return Err(InputError(message.into()).into());
@@ -67,7 +67,15 @@ async fn request(
         if op == "describe" {
             return Err(BrokerFailure { status, body }.into());
         }
-        bail!("broker catalog request rejected (HTTP {status})");
+        match (status, body["reasonCode"].as_str()) {
+            (503, Some("managed_store_unavailable")) => {
+                bail!("broker catalog unavailable (HTTP 503, managed_store_unavailable)")
+            }
+            (409, Some("version_conflict")) => {
+                bail!("broker catalog changed (HTTP 409, version_conflict). Restart discovery")
+            }
+            _ => bail!("broker catalog request rejected (HTTP {status})"),
+        }
     }
 
     // Decode the single bounded page directly into SDK tools. Never retry as
@@ -321,6 +329,60 @@ mod tests {
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert_eq!(error.message, STDIO_CURSOR_ERROR);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn size_refusals_are_distinct_without_echoing_arbitrary_broker_text() {
+        for (message, expected) in [
+            (mcp::STDIO_RESPONSE_LIMIT, mcp::STDIO_RESPONSE_LIMIT),
+            (mcp::CATALOG_WORK_LIMIT, mcp::CATALOG_WORK_LIMIT),
+            (
+                "internal details",
+                "broker catalog request rejected (HTTP 400)",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(denial(message)))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let settings = settings(&server);
+            let view = McpView::Aggregate;
+            let list_error = list(&settings, &view, OutputSchemas::Off, None)
+                .await
+                .unwrap_err();
+            assert_eq!(list_error.message, expected);
+            let error = resolve(&settings, &view, OutputSchemas::Off, "fake_echo")
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_policy_refusal_reaches_the_client_without_retry_or_private_details() {
+        let server = MockServer::start().await;
+        let mut body = denial("internal details");
+        body["reasonCode"] = json!("managed_store_unavailable");
+        body["decision"] = json!("error");
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = list(
+            &settings(&server),
+            &McpView::Aggregate,
+            OutputSchemas::Off,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "broker catalog unavailable (HTTP 503, managed_store_unavailable)"
+        );
     }
 
     #[tokio::test]

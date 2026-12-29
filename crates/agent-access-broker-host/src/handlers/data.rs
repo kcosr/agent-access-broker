@@ -399,7 +399,7 @@ enum ServicesView {
 }
 
 fn services_view(query: Option<&str>) -> Result<ServicesView, &'static str> {
-    let mut fields = strict_query_fields(query, &["summary", "service", "prefix"])?;
+    let mut fields = projection_fields(query, &[], &["summary", "service", "prefix"])?;
     if fields.is_empty() {
         return Ok(ServicesView::Full);
     }
@@ -1011,12 +1011,39 @@ fn discovery_query_fields(
     query_fields(query, allowed)
 }
 
-/// Validate opt-in query formats before the form decoder can discard empty
-/// fields or substitute replacement characters for invalid UTF-8.
-pub(super) fn strict_query_fields(
+/// Ordinary JSON ignores unrelated query parameters. A request using the
+/// new options must be unambiguous, including fields before the selector.
+pub(super) fn projection_fields(
     query: Option<&str>,
-    allowed: &[&str],
+    ordinary: &[&str],
+    projection: &[&str],
 ) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut fields = BTreeMap::new();
+    let mut unknown = false;
+    let mut strict = false;
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if projection.contains(&name.as_ref()) {
+            strict = true;
+        } else if !ordinary.contains(&name.as_ref()) {
+            unknown = true;
+            continue;
+        } else if name == "format" && value == agent_access_core::mcp::STDIO_FORMAT {
+            strict = true;
+        }
+        if fields
+            .insert(name.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return Err("discovery query fields must not be repeated");
+        }
+    }
+    if !strict {
+        return Ok(fields);
+    }
+    if unknown || fields.values().any(String::is_empty) {
+        return Err("discovery query contains an unknown or empty field");
+    }
+    // The form decoder skips empty fields and replaces invalid UTF-8.
     if let Some(raw) = query.filter(|raw| !raw.is_empty()) {
         let malformed = raw.split('%').skip(1).any(|suffix| {
             !suffix
@@ -1033,7 +1060,7 @@ pub(super) fn strict_query_fields(
             return Err("discovery query is malformed");
         }
     }
-    query_fields(query, allowed)
+    Ok(fields)
 }
 
 fn query_fields(
@@ -2499,8 +2526,13 @@ mod tests {
 
     #[test]
     fn strict_discovery_query_decodes_each_key_and_value_once() {
+        assert!(matches!(
+            super::services_view(Some("unrelated=&")),
+            Ok(super::ServicesView::Full)
+        ));
+        assert!(super::services_view(Some("unrelated=x&summary=true")).is_err());
         let fields =
-            super::strict_query_fields(Some("p%72efix=a+b%2B%26%3D%2520%C3%A9"), &["prefix"])
+            super::projection_fields(Some("p%72efix=a+b%2B%26%3D%2520%C3%A9"), &[], &["prefix"])
                 .unwrap();
         assert_eq!(fields["prefix"], "a b+&=%20é");
         for invalid in [
@@ -2510,7 +2542,7 @@ mod tests {
             "prefix=a&",
         ] {
             assert!(
-                super::strict_query_fields(Some(invalid), &["prefix"]).is_err(),
+                super::projection_fields(Some(invalid), &[], &["prefix"]).is_err(),
                 "{invalid}"
             );
         }

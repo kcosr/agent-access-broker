@@ -146,7 +146,7 @@ impl PreparedAction {
     }
 }
 
-const VIEW_ERROR: ProjectionError = ProjectionError("service view is unavailable");
+const VIEW_ERROR: ProjectionError = ProjectionError(super::STDIO_VIEW_ERROR);
 
 /// Helper metadata specific to one view. The five constant output contracts
 /// are independent of service names and do not retain any runtime state.
