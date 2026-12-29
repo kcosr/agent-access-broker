@@ -165,26 +165,34 @@ instance observes PostgreSQL independently using the existing request
 snapshot poll. A standby still has to win ownership and validate its view
 before it can serve. Never edit tables directly to propagate a change.
 
-On a higher policy generation with the same import revision, the owner
-reads grants, groups, resources and subjects in one checked snapshot.
-It validates the graph away from serving requests and installs the whole
-replacement at once. Until then, the last confirmed policy stays eligible
-within its original freshness limit. This means a removal observed from
-PostgreSQL takes effect at publication, not at the first poll. A grant
-edit alone leaves the request cache warm. Changed request evidence,
-including credential and resource material, is checked independently.
-This version still requires fresh activation on a confirmed external
-catalog change.
+When the policy generation or import revision advances, the owner reads
+grants, groups, resources and subjects from one checked database snapshot.
+For an import change that same read includes the full catalog and encrypted
+transport slots. The owner closes the transaction before building the
+replacement. It validates the combined graph with the activation checks
+and publishes it in one operation. This keeps the same owner, listener,
+queues and configuration. No configuration file is reread.
+
+The last confirmed policy stays eligible within its original freshness
+limit while a replacement is prepared. A grant removal observed through
+PostgreSQL takes effect at publication. A grant edit alone keeps the
+request cache warm. Credential, resource and import evidence is checked
+independently. A disabled service or changed credential can therefore stop
+a particular send before the new policy is published.
 
 A later local edit cannot be overwritten by an older read. During a burst
 the owner may install a validated intermediate generation and proceed to
 the next one. A management operation needing a newer basis may wait for
 catch-up before any effect. It keeps its authority, version conditions and
-deadline. A conflicting client version still fails. Never assume a grant
+deadline. A conflicting client version still fails. An import creation can use
+the updated catalog. A prepared edit or discovery result retains its
+original preconditions. Never assume a grant
 deletion took effect without a successful response. Account disable and
 token revocation remain available independently of the refresh queue.
 
-A slow or failed read logs a warning and retries with backoff. With no
+The owner retries failed reads and operational build failures with backoff.
+A build that takes longer than the configured age cannot be installed.
+Allow enough time for a full catalog load and validation as well as polling. With no
 `[postgresql].policy_max_age`, stale grants can remain usable indefinitely
 during a persistent read failure. Set a limit to bound that risk. Age is
 measured from the start of the last successful check or installed
