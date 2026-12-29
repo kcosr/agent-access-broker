@@ -265,6 +265,8 @@ impl Marker {
 const PENDING: u8 = 0;
 const APPLIED: u8 = 1;
 const NOT_APPLIED: u8 = 2;
+// Still pending, but the caller can no longer finish recovery.
+const INTERRUPTED: u8 = 3;
 struct Receipt {
     written: Marker,
     // None here means we observed an empty table, never "not yet read".
@@ -274,6 +276,14 @@ struct Receipt {
 }
 
 impl PendingMutation {
+    pub(super) fn needs_recovery(&self) -> bool {
+        self.0
+            .lock()
+            .expect("pending mutation")
+            .as_ref()
+            .is_some_and(|r| r.result.load(Ordering::Acquire) == INTERRUPTED)
+    }
+
     fn settle(&self, receipt: &Arc<Receipt>, applied: bool) {
         let mut pending = self.0.lock().expect("pending mutation");
         if pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, receipt)) {
@@ -316,6 +326,11 @@ impl PendingMutation {
         } else {
             // A missing or displaced proof is not a rollback. Keep affected
             // data invalid and require a fresh activation before more writes.
+            tracing::error!(
+                event = "broker_mutation_receipt_mismatch",
+                generation = previous.written.term.generation,
+                missing = observed.is_none(),
+            );
             permit.term().poison();
             return Err(DriverError::replaced());
         }
@@ -717,7 +732,14 @@ impl Session {
         struct WakeIfPending<'a>(&'a Receipt);
         impl Drop for WakeIfPending<'_> {
             fn drop(&mut self) {
-                if self.0.result.load(Ordering::Acquire) == PENDING {
+                // Do not overwrite a result concurrently settled by another writer.
+                if self.0.result.load(Ordering::Acquire) == PENDING
+                    && self
+                        .0
+                        .result
+                        .compare_exchange(PENDING, INTERRUPTED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
                     self.0.requests.wake_for_pending();
                 }
             }
@@ -730,6 +752,7 @@ impl Session {
                 // Resolve only the exact ID. Never reissue the business
                 // operation, even if the readback itself is interrupted.
                 if receipt.result.load(Ordering::Acquire) == PENDING
+                    && permit.can_commit()
                     && let Ok(next) = Box::pin(store.driver().begin(Class::Exclusive)).await
                 {
                     if receipt.result.load(Ordering::Acquire) == PENDING

@@ -435,7 +435,8 @@ receipt confirms the write. The exact previous receipt confirms rollback.
 An empty table counts as a match only if it was empty before the write.
 If the check fails, the Broker keeps affected cache entries invalid and can
 retry the check without a new request. A conflicting receipt or an
-unexpectedly missing row requires a fresh activation. The Broker never
+unexpectedly missing row logs `broker_mutation_receipt_mismatch` and
+requires a fresh activation through the normal election. The Broker never
 replays the mutation. A successor cannot use this single receipt to settle
 the previous owner's outstanding requests.
 
