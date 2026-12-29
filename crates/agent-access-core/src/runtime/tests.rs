@@ -14,6 +14,8 @@ mod credential_discovery;
 mod identity_path_controls;
 #[path = "issuance_context_tests.rs"]
 mod issuance_contexts;
+#[path = "policy_refresh_tests.rs"]
+mod policy_refresh;
 #[path = "trusted_user_tests.rs"]
 mod trusted_user;
 use crate::{

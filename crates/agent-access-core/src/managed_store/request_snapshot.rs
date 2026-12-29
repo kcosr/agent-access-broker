@@ -70,7 +70,9 @@ impl Revision {
             tag: row.try_get(1).map_err(|_| DriverError::failed())?,
         })
     }
-    async fn read(tx: &Transaction) -> Result<(Self, schema::PolicyVersions), DriverError> {
+    pub(super) async fn read(
+        tx: &Transaction,
+    ) -> Result<(Self, schema::PolicyVersions), DriverError> {
         let row = tx
             .query_typed_one(crate::postgresql::driver::REVISION_SQL, &[])
             .await?;
