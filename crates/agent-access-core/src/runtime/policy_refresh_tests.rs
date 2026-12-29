@@ -74,7 +74,11 @@ async fn policy_refresh_keeps_serving_through_a_locked_reader_then_enforces_the_
     store.activate_request_snapshot().await;
     assert_eq!(runtime.policy_confirmation_status()["state"], "delayed");
     let publication = PublicationLock::new(());
-    let monitor = store.monitor_policy(&publication, || runtime.clone());
+    let monitor = store.monitor_policy(
+        &publication,
+        || runtime.clone(),
+        |_, _| panic!("unexpected catalog change"),
+    );
     let check = async {
         // Observe the real blocked reader, then hold through its lock timeout.
         reader_waiting(&db).await;
@@ -131,31 +135,77 @@ async fn policy_refresh_rejects_a_confirmed_invalid_graph_until_a_local_repair()
         assert_eq!(invoke(&runtime).await, 403);
     };
     tokio::select! {
-        _ = store.monitor_policy(&publication, || runtime.clone()) => panic!("repairable error retired the owner"),
+        _ = store.monitor_policy(&publication, || runtime.clone(), |_, _| panic!("unexpected catalog change")) => panic!("repairable error retired the owner"),
         result = tokio::time::timeout(Duration::from_secs(12), check) => result.unwrap(),
     }
 }
 
 #[tokio::test]
-async fn policy_refresh_retires_on_confirmed_history_regression_or_unsupported_catalog_change() {
-    for sql in [
-        "UPDATE policy_revisions SET generation=6 WHERE id=1",
-        "UPDATE imported_catalog_revision SET revision=revision+1 WHERE singleton=1",
-    ] {
-        let runtime = fixture().await;
-        let store = runtime.managed_store().unwrap();
-        store.pg_client().await.batch_execute(sql).await.unwrap();
-        store.activate_request_snapshot().await;
-        assert!(runtime.policy_available());
-        let publication = PublicationLock::new(());
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            store.monitor_policy(&publication, || runtime.clone()),
+async fn policy_refresh_retires_on_confirmed_history_regression() {
+    let runtime = fixture().await;
+    let store = runtime.managed_store().unwrap();
+    store
+        .pg_client()
+        .await
+        .batch_execute("UPDATE policy_revisions SET generation=6 WHERE id=1")
+        .await
+        .unwrap();
+    store.activate_request_snapshot().await;
+    assert!(runtime.policy_available());
+    let publication = PublicationLock::new(());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        store.monitor_policy(
+            &publication,
+            || runtime.clone(),
+            |_, _| panic!("unexpected catalog change"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!store.term().serving());
+    assert_eq!(runtime.policy_generation(), 7);
+}
+
+#[tokio::test]
+async fn policy_refresh_publishes_joint_catalog_and_policy_in_one_owner() {
+    let runtime = fixture().await;
+    let store = runtime.managed_store().unwrap();
+    store
+        .pg_client()
+        .await
+        .batch_execute(
+            "BEGIN;
+         UPDATE policy_grants SET status='disabled',version=3 WHERE grant_id='grant-active';
+         UPDATE policy_revisions SET generation=8 WHERE id=1;
+         UPDATE imported_catalog_revision SET revision=revision+1 WHERE singleton=1;
+         COMMIT",
         )
         .await
         .unwrap();
-        assert!(!store.term().serving());
-        assert_eq!(runtime.policy_generation(), 7);
+    store.activate_request_snapshot().await;
+    assert_eq!(invoke(&runtime).await, 200);
+    let publication = PublicationLock::new(());
+    let installed = ArcSwap::from_pointee(runtime.clone());
+    let monitor = store.monitor_policy(
+        &publication,
+        || (*installed.load_full()).clone(),
+        |next, evidence| {
+            let next = Arc::new(next);
+            evidence.try_publish(&next, || installed.store(next.clone()))
+        },
+    );
+    let check = async {
+        store.await_policy_catch_up(8, 1).await.unwrap();
+        let current = installed.load_full();
+        assert!(store.term().accepts_work());
+        assert_eq!(current.policy_generation(), 8);
+        assert_eq!(current.import_catalog_revision(), 1);
+        assert_eq!(invoke(&current).await, 403);
+    };
+    tokio::select! {
+        _ = monitor => panic!("valid catalog change retired the owner"),
+        result = tokio::time::timeout(Duration::from_secs(12),check) => result.unwrap(),
     }
 }
 
@@ -232,7 +282,7 @@ async fn policy_refresh_publishes_intermediate_reads_but_never_overwrites_a_loca
             }
         };
         tokio::select! {
-            _ = store.monitor_policy(&publication, current) => panic!("ordinary race retired the owner"),
+            _ = store.monitor_policy(&publication, current, |_, _| panic!("unexpected catalog change")) => panic!("ordinary race retired the owner"),
             result = tokio::time::timeout(Duration::from_secs(12),check) => result.unwrap(),
         }
     }

@@ -100,6 +100,7 @@ pub use resources::*;
 pub(crate) mod commit_fault;
 mod credential_rewrap;
 mod policy_confirmation;
+pub use policy_confirmation::CatalogEvidence;
 mod query;
 mod request_snapshot;
 pub(super) mod rewrap;

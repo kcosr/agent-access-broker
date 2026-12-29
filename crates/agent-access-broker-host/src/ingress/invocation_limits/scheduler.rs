@@ -374,12 +374,16 @@ impl InvocationLimiter {
         &self,
         limits: Arc<ConfiguredInvocationLimits>,
         changed_services: &[String],
-        publish: impl FnOnce(),
-    ) {
+        publish: impl FnOnce() -> bool,
+    ) -> bool {
         let previous = {
             let mut state = self.state.lock().unwrap();
+            // An observed candidate can lose its ticket. Leave both the
+            // defaults and every queue untouched in that case.
+            if !publish() {
+                return false;
+            }
             let previous = std::mem::replace(&mut state.scheduler.limits, limits);
-            publish();
             for service in changed_services {
                 if let Some(queue) = state.scheduler.services.get_mut(service) {
                     queue.check_selections = true;
@@ -389,6 +393,7 @@ impl InvocationLimiter {
             previous
         };
         drop(previous);
+        true
     }
 
     pub(crate) fn close(&self) {

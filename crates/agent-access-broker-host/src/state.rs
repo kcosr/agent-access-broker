@@ -1324,23 +1324,28 @@ impl ReloadableState {
         &self,
         snapshot: &Arc<RuntimeSnapshot>,
         runtime: BrokerRuntime,
-    ) -> Arc<RuntimeSnapshot> {
+        observed: Option<agent_access_core::CatalogEvidence<'_>>,
+    ) -> Option<Arc<RuntimeSnapshot>> {
         let next = Arc::new(RuntimeSnapshot {
             runtime,
             ..(**snapshot).clone()
         });
         let (changed, retire) = snapshot.runtime.prepare_dispatch_retirement(&next.runtime);
-        self.shared_invocations.publish_managed(
-            next.runtime.shared_invocation_limits(),
-            &changed,
-            || {
-                next.runtime.with_policy_publication(|| {
+        self.shared_invocations
+            .publish_managed(next.runtime.shared_invocation_limits(), &changed, || {
+                let install = || {
                     self.active.store(next.clone());
                     retire();
-                })
-            },
-        );
-        next
+                };
+                match observed {
+                    Some(evidence) => evidence.try_publish(&next.runtime, install),
+                    None => {
+                        next.runtime.with_policy_publication(install);
+                        true
+                    }
+                }
+            })
+            .then_some(next)
     }
 
     /// Own the complete DB commit and runtime publication even when the HTTP
@@ -1410,7 +1415,9 @@ impl ReloadableState {
                 pending.0 = None;
                 return Ok(result);
             }
-            let next = state.publish_managed_catalog(&snapshot, runtime);
+            let next = state
+                .publish_managed_catalog(&snapshot, runtime, None)
+                .expect("local catalog publication cannot be superseded");
             pending.0 = None;
             next.runtime.warn_aggregate_mcp_names();
             Ok(result)

@@ -7,7 +7,7 @@ fn configured(rate: InvocationLimit) -> Arc<InvocationLimiter> {
 }
 
 fn edit(limiter: &InvocationLimiter, rate: InvocationLimit) {
-    limiter.publish_managed(limits(Some(rate), None), &["jira".into()], || {});
+    limiter.publish_managed(limits(Some(rate), None), &["jira".into()], || true);
 }
 
 fn default_request(limiter: &InvocationLimiter, wait: u64) -> InvocationAdmissionRequest {
@@ -159,6 +159,7 @@ async fn action_retirement_removes_only_that_ticket_without_a_charge() {
     queued(&limiter, 2).await;
     limiter.publish_managed(limits(Some(limit(2, 10)), None), &["jira".into()], || {
         current.store(false, Ordering::Release);
+        true
     });
     let Err(InvocationAdmissionError::Resolution {
         error,
@@ -287,7 +288,7 @@ async fn removing_a_service_limit_restores_the_global_default_and_config_replace
     let limiter = configured(limit(1, 10));
     let global = limits(None, None);
     let fallback = global.service_limit("jira");
-    limiter.publish_managed(global, &["jira".into()], || {});
+    limiter.publish_managed(global, &["jira".into()], || true);
     let observed = forecast(&limiter).await;
     assert_eq!(observed.requests, fallback.requests());
     assert_eq!(observed.window_seconds, fallback.window_seconds());

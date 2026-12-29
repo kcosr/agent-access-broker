@@ -115,7 +115,9 @@ impl ManagedStore {
     pub(crate) fn snapshot_import_current(&self, record: &ImportedServiceRecord) -> Option<bool> {
         self.snapshot_import(record).map(|result| {
             result.is_ok_and(|entry| {
-                entry.execution_version == record.execution_version && entry.version == record.version && entry.definition == record.definition
+                entry.execution_version == record.execution_version
+                    && entry.version == record.version
+                    && entry.definition == record.definition
             })
         })
     }
