@@ -63,9 +63,13 @@ impl BrokerRuntime {
     ) -> Result<(Option<Active>, Arc<PolicySnapshot>), ProviderError> {
         let capture = || {
             let live = self.current_managed_runtime();
+            let retired = self.managed_decisions.retired.get();
+            let detached = live.is_none()
+                && retired.is_none()
+                && self.managed_decisions.current.get().is_some();
             let (snapshot, catalog) = if let Some(current) = &live {
                 (current.policy_snapshot(), current.import_catalog_revision())
-            } else if let Some((policy, catalog)) = self.managed_decisions.retired.get() {
+            } else if let Some((policy, catalog)) = retired {
                 (policy.clone(), *catalog)
             } else {
                 (self.policy_snapshot(), self.import_catalog_revision())
@@ -74,9 +78,9 @@ impl BrokerRuntime {
                 generation: snapshot.generation(),
                 catalog,
             };
-            (versions, (live, snapshot))
+            (versions, (live, snapshot, detached))
         };
-        let (available, (live, snapshot)) = if let Some(store) = self
+        let (available, (live, snapshot, detached)) = if let Some(store) = self
             .managed_store()
             .filter(|_| self.config().policy.authority == "managed")
         {
@@ -84,10 +88,7 @@ impl BrokerRuntime {
         } else {
             (true, capture().1)
         };
-        if live.is_none()
-            && self.managed_decisions.current.get().is_some()
-            && self.managed_decisions.retired.get().is_none()
-        {
+        if detached {
             return Err(ProviderError::deny(
                 ReasonCode::VersionConflict,
                 "authorization owner retired before authorization",
