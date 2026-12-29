@@ -22,6 +22,20 @@ pub(super) struct Fixture {
     pub(super) runtime: BrokerRuntime,
     pub(super) tokens: BTreeMap<String, String>,
 }
+
+impl Fixture {
+    pub(super) async fn restart(&self) -> BrokerRuntime {
+        install(BrokerRuntime::new(self.config.clone()).await.unwrap())
+    }
+}
+
+/// Direct restart and edit fixtures bypass the host's publication step.
+/// Install the versions only when the test adopts a successful candidate.
+fn install(runtime: BrokerRuntime) -> BrokerRuntime {
+    runtime.publish_policy_versions();
+    runtime
+}
+
 pub(super) fn definition() -> ImportedServiceDefinition {
     ImportedServiceDefinition {
         service: "observability".into(),
@@ -390,7 +404,7 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
         )
         .await
         .unwrap();
-    let disabled = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    let disabled = fixture.restart().await;
     assert!(!disabled.imported_action_available("observability", "inspect"));
     assert!(
         disabled
@@ -428,7 +442,7 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
         )
         .await
         .unwrap();
-    let retired = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    let retired = fixture.restart().await;
     assert_eq!(
         retired.imported_catalog().services[0].status,
         ImportedServiceStatus::Retired
@@ -802,7 +816,7 @@ async fn disabled_grants_can_narrow_retained_references_but_cannot_be_reactivate
         )
         .await
         .unwrap();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    let runtime = fixture.restart().await;
     runtime
         .patch_managed_policy_grant(agent_access_core::ManagedPolicyGrantPatchRequest {
             grant_id: "retained-disabled".into(),
@@ -1057,7 +1071,7 @@ pub(super) async fn publish_draft(
             runtime.with_imported_catalog(catalog.clone(), prepared)
         })
         .await
-        .map(|mutation| mutation.value)
+        .map(|mutation| install(mutation.value))
 }
 
 /// The validation errors a runtime that must not start reports.

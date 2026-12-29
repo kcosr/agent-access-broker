@@ -663,3 +663,156 @@ async fn principal_access_administrative_token_and_credential_cleanup_remain_ava
             .is_empty()
     );
 }
+
+fn deferred_store(
+    store: &ManagedStore,
+    token: &BrokerTokenRecord,
+    scope: PolicyWriteScope,
+    browser_session: bool,
+) -> ManagedStore {
+    let mut writer = store.clone();
+    writer.deferred_writer = Some(Arc::new(DeferredPolicyWriter {
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        actor: Some(DeferredPolicyActor {
+            principal: token.principal_id.clone(),
+            token_id: token.token_id.clone(),
+            token_class: token.token_class.clone(),
+            browser_session,
+            scope,
+        }),
+    }));
+    writer
+}
+
+#[tokio::test]
+async fn deferred_policy_writer_accepts_a_system_manager_and_rechecks_assignments_across_tasks() {
+    let (_temp, store) = identity_test_store().await;
+    access_principal(
+        &store,
+        "automation",
+        "system",
+        PrincipalRole::ServicePolicyManager,
+        None,
+    )
+    .await
+    .unwrap();
+    store
+        .put_service_policy_management_assignment(ServicePolicyManagementAssignmentPutRequest {
+            service: "fake".into(),
+            principal_id: "automation".into(),
+            created_by: "test".into(),
+        })
+        .await
+        .unwrap();
+    let issued = access_token(&store, "automation", BrokerTokenClass::UserManage)
+        .await
+        .unwrap();
+    let scope = store
+        .management_authority("automation")
+        .await
+        .unwrap()
+        .policy_write_scope;
+    let writer = deferred_store(&store, &issued.record, scope, false);
+    let create = |id: &str| {
+        let mut request = policy_grant_create_request(id.into());
+        request.created_by = "automation".into();
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            writer
+                .create_policy_grant(request, |_, _, _, _| Ok(()))
+                .await
+        })
+    };
+    create("allowed").await.unwrap().unwrap();
+    let p = store.policy_revision().await.unwrap().generation;
+    assert!(
+        store
+            .delete_service_policy_management_assignment("fake", "automation")
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        create("removed").await.unwrap(),
+        Err(ManagedStoreError::RightMissing)
+    ));
+    assert_eq!(store.policy_revision().await.unwrap().generation, p);
+}
+
+#[tokio::test]
+async fn deferred_policy_writer_rechecks_cookie_login_and_password_with_a_live_token() {
+    let (_temp, store) = identity_test_store().await;
+    access_principal(&store, "alice", "user", PrincipalRole::Admin, None)
+        .await
+        .unwrap();
+    let method = store
+        .enable_local_password(
+            &local_password_hasher_for_test(27),
+            local_write("first-password"),
+        )
+        .await
+        .unwrap()
+        .method;
+    let issued = store
+        .issue_browser_session(
+            &broker_token_hasher_for_test(71),
+            BrowserSessionIssueRequest {
+                principal_id: "alice".into(),
+                login_method: "local_password".into(),
+                login_method_id: Some(method.login_method_id),
+                ttl_seconds: 3600,
+                password_change_required: false,
+                created_by: "alice".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let writer = deferred_store(&store, &issued.record, PolicyWriteScope::Global, true);
+    let db = store.pg_client().await;
+    let p = store.policy_revision().await.unwrap().generation;
+    // Test-only changes isolate cookie-specific denials without revoking the token.
+    for (deny, restore) in [
+        (
+            "UPDATE browser_sessions SET password_change_required=1",
+            "UPDATE browser_sessions SET password_change_required=0",
+        ),
+        (
+            "UPDATE principal_login_methods SET status='disabled'",
+            "UPDATE principal_login_methods SET status='active'",
+        ),
+        (
+            "UPDATE principal_login_methods SET must_change_password=1",
+            "UPDATE principal_login_methods SET must_change_password=0",
+        ),
+    ] {
+        db.batch_execute(deny).await.unwrap();
+        assert!(matches!(
+            writer.begin_publication(PublicationBasis::Policy).await,
+            Err(ManagedStoreError::BrokerTokenRevoked)
+        ));
+        db.batch_execute(restore).await.unwrap();
+        writer
+            .begin_publication(PublicationBasis::Policy)
+            .await
+            .unwrap()
+            .rollback()
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.policy_revision().await.unwrap().generation, p);
+}
+
+#[tokio::test]
+async fn deferred_policy_writer_expires_before_business_effects() {
+    let (_temp, store) = identity_test_store().await;
+    let p = store.policy_revision().await.unwrap().generation;
+    let mut writer = store.clone();
+    writer.deferred_writer = Some(Arc::new(DeferredPolicyWriter {
+        deadline: tokio::time::Instant::now(),
+        actor: None,
+    }));
+    assert!(matches!(
+        writer.create_policy_grant(policy_grant_create_request("late".into()), |_, _, _, _| panic!("expired write reached validation")).await,
+        Err(ManagedStoreError::Unavailable(error)) if error == "managed publication wait expired"
+    ));
+    assert_eq!(store.policy_revision().await.unwrap().generation, p);
+}

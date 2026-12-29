@@ -452,7 +452,7 @@ impl CommandPermit {
             .map_err(|error| match error {
                 crate::ManagedStoreError::VersionConflict => ProviderError::deny(
                     ReasonCode::ServiceActionDenied,
-                    "imported command is no longer available",
+                    "imported service changed or is unavailable; repeat discovery",
                 ),
                 _ => Self::authority_failure(error.reason_code()),
             })?;

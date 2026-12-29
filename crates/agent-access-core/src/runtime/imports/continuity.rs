@@ -75,7 +75,11 @@ impl BrokerRuntime {
             .get(service)
             .and_then(|actions| actions.get(action))
             .cloned();
-        let command_enforced = selected.is_some() && self.command_enforced(service, action);
+        // The prepared command map already identifies executable command
+        // imports. HTTP admissions need no catalog scan or endpoint parse.
+        let command_enforced = selected.is_some()
+            && self.command_providers.contains_key(service)
+            && self.command_enforced(service, action);
         move || {
             if selected
                 .as_ref()

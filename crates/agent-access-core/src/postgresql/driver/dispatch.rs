@@ -27,7 +27,8 @@ pub(crate) const SERVICE_LIMIT_SQL: &str =
 // The same primary observation is used on promotion, during routine polls
 // and when a long preload would delay a policy check.
 pub(crate) const REVISION_SQL: &str =
-    "SELECT r.revision, r.tag, p.generation AS policy_generation, i.revision AS catalog_revision
+    "SELECT r.revision, r.tag, p.generation AS policy_generation, i.revision AS catalog_revision,
+            r.imports_revision, r.resources_revision, r.oauth_revision
        FROM main.request_snapshot_revision AS r
        JOIN main.policy_revisions AS p ON p.id = 1
        JOIN main.imported_catalog_revision AS i ON i.singleton = 1

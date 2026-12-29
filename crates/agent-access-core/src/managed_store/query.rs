@@ -356,7 +356,8 @@ impl PendingMutation {
                  RETURNING singleton
              )
              SELECT r.revision, r.tag, prior.singleton IS TRUE AS had_prior,
-                    prior.holder_id, prior.generation, prior.operation_id
+                    prior.holder_id, prior.generation, prior.operation_id,
+                    r.imports_revision, r.resources_revision, r.oauth_revision
              FROM written JOIN main.request_snapshot_revision r USING (singleton)
              LEFT JOIN main.broker_mutation prior USING (singleton)";
         let term = permit.term().id();
@@ -529,11 +530,9 @@ impl ManagedStore {
                 return Err(ManagedStoreError::StaleOwner);
             }
             if tx.class() == Class::Exclusive {
-                let (number, tag, locked) = permit.checked_writer(&tx).await?;
+                let (revision, locked) = permit.checked_writer(&tx).await?;
                 self.binding.pending.resolve(&tx, &permit).await?;
-                self.binding
-                    .requests
-                    .observe_writer(Revision { number, tag });
+                self.binding.requests.observe_writer(revision);
                 if let Some(publication) = publication {
                     publication.check(self, locked)?;
                 }

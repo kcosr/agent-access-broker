@@ -1441,7 +1441,7 @@ pub(super) async fn mint_application_key(
 /// it came from is still that person's and active; the password was not
 /// set after the sign-in; and neither the session nor the method must
 /// change its password first.
-async fn live_browser_session(
+pub(super) async fn live_browser_session(
     conn: &Session,
     principal_id: &str,
     session_token_id: &str,

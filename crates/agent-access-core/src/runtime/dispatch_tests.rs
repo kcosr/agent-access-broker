@@ -7,9 +7,22 @@ use wiremock::{
     matchers::{method, path},
 };
 
+#[path = "dispatch_import_tests.rs"]
+mod imports;
+
 const PROFILE: &str = "gitlab-access-token";
 
 async fn snapshot_runtime(server: &MockServer, mode: &str) -> (BrokerRuntime, String) {
+    let pair = managed_runtime(server, mode).await;
+    pair.0
+        .managed_store()
+        .unwrap()
+        .activate_request_snapshot()
+        .await;
+    pair
+}
+
+async fn managed_runtime(server: &MockServer, mode: &str) -> (BrokerRuntime, String) {
     let mut config = git_connection_config(&[PROFILE], &[]).await;
     config
         .managed_store
@@ -111,11 +124,6 @@ async fn snapshot_runtime(server: &MockServer, mode: &str) -> (BrokerRuntime, St
     store_git_material(&runtime, "gitlab", PROFILE).await;
     store_git_material(&runtime, "git_transport", "git-bearer-token").await;
     let token = agent_token(&runtime, "agent-one").await;
-    runtime
-        .managed_store()
-        .unwrap()
-        .activate_request_snapshot()
-        .await;
     Mock::given(method("GET"))
         .and(path("/api/v4/projects/sip%2Fservice"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({

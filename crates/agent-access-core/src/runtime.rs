@@ -3133,6 +3133,18 @@ impl BrokerRuntime {
         self.managed_store.as_ref()
     }
 
+    /// Attach authority to the writer's private runtime, including any clones
+    /// it passes into another task. Clear it before publishing a replacement.
+    pub fn with_deferred_policy_writer(
+        mut self,
+        writer: Option<crate::DeferredPolicyWriter>,
+    ) -> Self {
+        if let Some(store) = &mut self.managed_store {
+            store.deferred_writer = writer.map(Arc::new);
+        }
+        self
+    }
+
     pub async fn create_managed_policy_grant(
         &self,
         request: ManagedPolicyGrantCreateRequest,

@@ -233,53 +233,38 @@ pub(super) async fn management_authority_conn(
     })
 }
 
-/// An already admitted portal write that had to yield before effects. Carry
-/// this only inside the mutation owner's future, never on a runtime that
-/// might be published to later callers.
+/// Authority retained for the original portal intent, without token material.
+pub struct DeferredPolicyActor {
+    pub principal: String,
+    pub token_id: String,
+    pub token_class: BrokerTokenClass,
+    pub browser_session: bool,
+    pub scope: PolicyWriteScope,
+}
+
+/// A portal write that yielded before effects. The checked transaction
+/// verifies this authority and the original waiting deadline.
 pub struct DeferredPolicyWriter {
     pub deadline: tokio::time::Instant,
-    pub actor: Option<(crate::IdentityContext, PolicyWriteScope)>,
-}
-
-tokio::task_local! {
-    static DEFERRED_WRITER: Arc<DeferredPolicyWriter>;
-}
-
-impl DeferredPolicyWriter {
-    pub async fn run<T>(check: Option<Self>, write: impl Future<Output = T>) -> T {
-        match check {
-            Some(check) => DEFERRED_WRITER.scope(Arc::new(check), write).await,
-            None => write.await,
-        }
-    }
+    pub actor: Option<DeferredPolicyActor>,
 }
 
 impl ManagedStore {
-    /// Only a deferred publisher rechecks the original authority. Run inside
-    /// the exclusive transaction so a token or role change cannot intervene.
+    /// Recheck inside the exclusive transaction so a token, login or role
+    /// change cannot intervene between the decision and the mutation.
     pub(super) async fn recheck_policy_writer(
         &self,
         tx: &Session,
     ) -> Result<(), ManagedStoreError> {
-        let Ok(check) = DEFERRED_WRITER.try_with(Arc::clone) else {
+        let Some(check) = &self.deferred_writer else {
             return Ok(());
         };
-        if let Some((identity, original)) = &check.actor {
-            let source = identity
-                .source
-                .as_ref()
-                .ok_or(ManagedStoreError::BrokerTokenNotFound)?;
+        if let Some(actor) = &check.actor {
             let token = broker_token_by_id_principal_class(
                 tx,
-                source
-                    .token_id
-                    .as_deref()
-                    .ok_or(ManagedStoreError::BrokerTokenNotFound)?,
-                &identity.principal,
-                source
-                    .token_class
-                    .clone()
-                    .ok_or(ManagedStoreError::BrokerTokenClassDenied)?,
+                &actor.token_id,
+                &actor.principal,
+                actor.token_class.clone(),
             )
             .await?;
             if token.revoked_at.is_some() {
@@ -291,18 +276,24 @@ impl ManagedStore {
             if token.paused_at.is_some() {
                 return Err(ManagedStoreError::BrokerTokenPaused);
             }
-            let current =
-                management_authority_conn(self.microsoft_directory, tx, &identity.principal)
-                    .await?;
-            if current.principal.kind != "user" {
-                return Err(ManagedStoreError::BrokerTokenClassDenied);
+            if actor.browser_session
+                && !access_keys::live_browser_session(tx, &actor.principal, &actor.token_id).await?
+            {
+                return Err(ManagedStoreError::BrokerTokenRevoked);
             }
-            match (&current.policy_write_scope, original) {
-                (PolicyWriteScope::Global, _) => (),
+            let current =
+                management_authority_conn(self.microsoft_directory, tx, &actor.principal).await?;
+            match (&current.policy_write_scope, &actor.scope) {
+                (PolicyWriteScope::Global, _) if current.principal.kind == "user" => (),
                 (
                     PolicyWriteScope::Services { services },
                     PolicyWriteScope::Services { services: admitted },
-                ) if !admitted.is_empty() && admitted.is_subset(services) => (),
+                ) if token.token_class == BrokerTokenClass::UserManage
+                    && !admitted.is_empty()
+                    && admitted.is_subset(services) =>
+                {
+                    ()
+                }
                 _ => return Err(ManagedStoreError::RightMissing),
             }
         }

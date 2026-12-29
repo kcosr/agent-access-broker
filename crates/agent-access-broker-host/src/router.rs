@@ -60,11 +60,10 @@ use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 use std::sync::Arc;
 
-/// The public router over one runtime, outside any serving lifecycle, for
-/// host tests that route requests to a specific runtime instance, such as a
-/// superseded generation's runtime.
+/// Test state for routing through a particular runtime, including a
+/// superseded instance whose live authorization source is still owned.
 #[cfg(test)]
-pub(crate) fn runtime_router(runtime: agent_access_core::BrokerRuntime) -> Router {
+pub(crate) fn runtime_state(runtime: agent_access_core::BrokerRuntime) -> Arc<ReloadableState> {
     /// The serving defaults of `--reload-timeout-ms` and
     /// `--shutdown-timeout-ms`.
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -77,7 +76,7 @@ pub(crate) fn runtime_router(runtime: agent_access_core::BrokerRuntime) -> Route
         runtime.with_config_generation(1),
         agent_access_core::StateLockSet::empty(),
     );
-    let state = Arc::new(ReloadableState::from_snapshot(
+    Arc::new(ReloadableState::from_snapshot(
         std::path::PathBuf::new(),
         backends,
         crate::broker_build_status(),
@@ -86,8 +85,7 @@ pub(crate) fn runtime_router(runtime: agent_access_core::BrokerRuntime) -> Route
         TIMEOUT,
         TIMEOUT,
         audit_registry,
-    ));
-    public_router(state).0
+    ))
 }
 
 /// The public router and the HTTP MCP endpoint it serves.

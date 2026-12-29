@@ -392,6 +392,30 @@ pub(crate) async fn admit(tx: &Transaction) -> Result<SchemaInfo> {
     ledger.require_current()
 }
 
+/// Request stamp and the counters needed to tell a catalog-only or resource
+/// edit from a possible change to delegated access. All come from one row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RequestRevision {
+    pub(crate) number: i64,
+    pub(crate) tag: uuid::Uuid,
+    pub(crate) imports: i64,
+    pub(crate) resources: i64,
+    pub(crate) oauth: i64,
+}
+
+impl RequestRevision {
+    pub(crate) fn decode(row: &tokio_postgres::Row) -> std::result::Result<Self, DriverError> {
+        let invalid = |_| DriverError::failed();
+        Ok(Self {
+            number: row.try_get("revision").map_err(invalid)?,
+            tag: row.try_get("tag").map_err(invalid)?,
+            imports: row.try_get("imports_revision").map_err(invalid)?,
+            resources: row.try_get("resources_revision").map_err(invalid)?,
+            oauth: row.try_get("oauth_revision").map_err(invalid)?,
+        })
+    }
+}
+
 /// Published grants and compiled imports have independent versions. The
 /// imports domain in the request snapshot tracks execution data instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -15,7 +15,7 @@ use super::{
     Confirmation, LocalDeployment, OwnershipError, RESERVE, Result, TermId, Transaction, WATCHDOG,
 };
 use crate::postgresql::driver::{Class, Driver, UsageLookup};
-use crate::postgresql::schema::PolicyVersions;
+use crate::postgresql::schema::{PolicyVersions, RequestRevision};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -525,7 +525,7 @@ impl Permit {
     pub(crate) async fn checked_writer(
         &self,
         tx: &Transaction,
-    ) -> Result<(i64, uuid::Uuid, PolicyVersions)> {
+    ) -> Result<(RequestRevision, PolicyVersions)> {
         if !self.can_commit() || tx.class() != Class::Exclusive {
             return Err(OwnershipError::Closed);
         }
@@ -533,8 +533,7 @@ impl Permit {
         let row = tx.authority_snapshot(id.holder_id, id.generation).await?;
         let revision = row.as_ref().and_then(|r| {
             Some((
-                r.try_get("revision").ok()?,
-                r.try_get("tag").ok()?,
+                RequestRevision::decode(r).ok()?,
                 PolicyVersions::decode(r).ok()?,
             ))
         });

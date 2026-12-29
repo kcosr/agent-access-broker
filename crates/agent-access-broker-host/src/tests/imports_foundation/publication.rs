@@ -36,7 +36,6 @@ async fn wait_for_rollback(state: &ReloadableState, barrier: &McpAdmissionBarrie
     timeout(Duration::from_secs(10), barrier.reached.notified())
         .await
         .expect("writer saw drift");
-    assert!(state.portal_publishers.try_lock().is_err());
     assert!(state.policy_mutation_lock.try_lock().is_ok());
 }
 
@@ -64,8 +63,7 @@ async fn monitor(store: &agent_access_core::ManagedStore, state: &ReloadableStat
         .await;
 }
 
-#[tokio::test]
-async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
+async fn import_after_grant(delete_while_waiting: bool) {
     let fixture = fixture().await;
     let broker = import_broker(&fixture.config).await;
     let state = broker.state();
@@ -82,6 +80,7 @@ async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
         .unwrap();
     let barrier = pause_before_catch_up(&state);
     let app = broker.app();
+    let admin_header = format!("Bearer {}", admin.token);
     let create = tokio::spawn(async move {
         authed_json_request(
             app,
@@ -95,8 +94,36 @@ async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
         .await
     });
     wait_for_rollback(&state, &barrier).await;
+    assert!(state.portal_import_publishers.try_lock().is_err());
+    assert!(state.portal_policy_publishers.try_lock().is_ok());
     assert_eq!(runtime.policy_generation(), p);
     assert_eq!(store.imported_catalog().await.unwrap().revision, c);
+    if delete_while_waiting {
+        // No observer is running. The writer must absorb the peer's P and
+        // apply a local revocation even while the import awaits that P.
+        let response = timeout(
+            Duration::from_secs(10),
+            authed_json_request(
+                broker.app(),
+                Method::DELETE,
+                "/v1/admin/policy/grants/import-alice?expectedVersion=1",
+                "revoke-ahead-of-import",
+                "Authorization",
+                admin_header,
+                None,
+            ),
+        )
+        .await
+        .expect("grant deletion stalled behind deferred import");
+        let status = response.status();
+        let body = response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            store.policy_grant("import-alice").await.unwrap().status,
+            "deleted"
+        );
+        assert_eq!(runtime.policy_generation(), p + 2);
+    }
     barrier.release.add_permits(1);
     let response = tokio::select! {
         response = timeout(Duration::from_secs(15), create) => response.unwrap().unwrap(),
@@ -106,7 +133,10 @@ async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
     let body = response_json(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let current = state.current();
-    assert_eq!(current.runtime.policy_generation(), p + 1);
+    assert_eq!(
+        current.runtime.policy_generation(),
+        p + 1 + u64::from(delete_while_waiting)
+    );
     assert_eq!(current.runtime.import_catalog_revision(), c + 1);
     assert_eq!(store.imported_catalog().await.unwrap().revision, c + 1);
     assert!(
@@ -116,6 +146,78 @@ async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
             .service("toolbox")
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn import_intent_waits_for_the_policy_observer_and_commits_once() {
+    import_after_grant(false).await;
+}
+
+#[tokio::test]
+async fn import_waiting_on_policy_does_not_block_a_grant_deletion() {
+    import_after_grant(true).await;
+}
+
+#[tokio::test]
+async fn unprepared_import_create_resolves_on_the_new_catalog() {
+    let fixture = fixture().await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let initial = state.current();
+    initial.runtime.publish_policy_versions();
+    let admin = administrator(&initial.runtime).await;
+    let c = initial.runtime.import_catalog_revision();
+    // The peer has committed but its publication is still outstanding.
+    let store = initial.runtime.managed_store().unwrap();
+    store
+        .create_imported_service(peer_definition(), "admin", |_| Ok(()))
+        .await
+        .unwrap();
+    let barrier = pause_before_catch_up(&state);
+    let app = broker.app();
+    let create = tokio::spawn(async move {
+        let mut requested = definition();
+        requested.service = "second".into();
+        authed_json_request(
+            app,
+            Method::POST,
+            "/v1/admin/imports",
+            "create-after-import",
+            "Authorization",
+            format!("Bearer {}", admin.token),
+            Some(&json!(requested).to_string()),
+        )
+        .await
+    });
+    wait_for_rollback(&state, &barrier).await;
+    barrier.release.add_permits(1);
+    let response = tokio::select! {
+        response = timeout(Duration::from_secs(15), create) => response.unwrap().unwrap(),
+        () = monitor(store, &state) => panic!("monitor stopped"),
+    };
+    let status = response.status();
+    let body = response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let current = state.current();
+    assert_eq!(current.runtime.import_catalog_revision(), c + 2);
+    for service in ["toolbox", "second"] {
+        assert!(
+            current
+                .runtime
+                .imported_catalog()
+                .service(service)
+                .is_some()
+        );
+    }
+    // An already prepared operation keeps the original catalog fence.
+    assert!(matches!(
+        state
+            .imported_service_mutation::<(), _, _>(initial, |_| async move {
+                panic!("ran stale prepared import")
+            })
+            .await,
+        Err(ManagedStoreError::VersionConflict)
+    ));
 }
 
 async fn crossed_catalog_revoke(withdraw_admin: bool) {
@@ -149,6 +251,7 @@ async fn crossed_catalog_revoke(withdraw_admin: bool) {
         .await
     });
     wait_for_rollback(&state, &barrier).await;
+    assert!(state.portal_policy_publishers.try_lock().is_err());
     assert_eq!(store.policy_revision().await.unwrap().generation, p);
     if withdraw_admin {
         store

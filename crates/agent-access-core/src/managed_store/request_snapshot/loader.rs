@@ -304,7 +304,13 @@ impl Records {
         if approved.pending || !approved.admits(&deployment) {
             return Err(ManagedStoreError::StaleOwner);
         }
-        let revision = Revision { number, tag };
+        let revision = Revision {
+            number,
+            tag,
+            imports: domains.imports,
+            resources: domains.resources,
+            oauth: domains.oauth,
+        };
         let allow_incremental = on_header(Header {
             revision,
             policy_versions,
