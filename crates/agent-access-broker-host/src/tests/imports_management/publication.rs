@@ -384,3 +384,66 @@ async fn classless_cleanup_still_requires_the_active_store_admin() {
     drop(app);
     broker.stop().await;
 }
+
+#[tokio::test]
+async fn service_detail_pairs_the_live_limit_with_the_selected_catalog_and_rejects_retirement() {
+    let fixture = fixture();
+    let token = admin_token(&fixture);
+    let broker = import_broker(&fixture.config).await;
+    let admitted = broker.state().current();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", fixture.tokens["alice"])
+            .parse()
+            .unwrap(),
+    );
+    let identity = admitted.runtime.resolve_identity(&headers).unwrap();
+    let context = ExecutionContext::new("default").unwrap();
+    let select = || {
+        crate::handlers::data::select_service_detail(
+            &admitted.runtime,
+            &identity,
+            &context,
+            "observability",
+            "held-detail".into(),
+        )
+    };
+    let current = detail(&broker.app(), &token, "observability").await;
+    let mut patch = versions(&current);
+    patch["definition"] = current["service"]["definition"].clone();
+    patch["definition"]["displayName"] = json!("Rate-limited observations");
+    patch["definition"]["invocationLimit"] = json!({"requests":7, "windowSeconds":60});
+    let (status, result) =
+        request(&broker.app(), &token, Method::PATCH, SERVICE, Some(patch)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    // The host still owns the earlier admission. Selection follows the active
+    // catalog and carries its rate resolver into the subsequent live read.
+    let (selected, capabilities) = select().unwrap();
+    assert_eq!(
+        serde_json::to_value(capabilities).unwrap()["displayName"],
+        "Rate-limited observations"
+    );
+    let limit = |runtime: &BrokerRuntime| {
+        runtime
+            .configured_invocation_limits()
+            .service_limit("observability")
+            .requests()
+    };
+    assert_ne!(limit(&admitted.runtime), 7);
+    assert_eq!(limit(&selected), 7);
+    let mut config = fixture.config.clone();
+    config.limits.max_concurrent_requests += 1;
+    timeout(WAIT, broker.reload_config(&config)).await.unwrap();
+    let retired = select()
+        .err()
+        .expect("admitted catalog is no longer current");
+    assert_eq!(retired.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(*retired).await["reasonCode"],
+        "version_conflict"
+    );
+    drop((selected, admitted));
+    broker.stop().await;
+}

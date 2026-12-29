@@ -7,8 +7,8 @@ use crate::ingress::invocation_limits::{
 use crate::ingress::source::auth_source_key;
 use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
-    BrokerResponse, IdentityContext, InvocationLimit, JsonDocument, OperationContext,
-    PreparedDiscoveredService, SourceContext, new_broker_request_id,
+    BrokerResponse, BrokerRuntime, IdentityContext, InvocationLimit, JsonDocument,
+    OperationContext, PreparedDiscoveredService, SourceContext, new_broker_request_id,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -73,6 +73,7 @@ pub(crate) async fn service_detail(
     snapshot: &Arc<RuntimeSnapshot>,
     identity: &IdentityContext,
     service: PreparedDiscoveredService,
+    selected_runtime: &BrokerRuntime,
 ) -> Result<ServiceDetail, InvocationObservationError> {
     let limiter = &state.reloadable.shared_invocations;
     let epoch = limiter
@@ -106,7 +107,7 @@ pub(crate) async fn service_detail(
     }
     let principal = identity.principal.clone();
     let service_name = service.service.clone();
-    let runtime = snapshot.runtime.clone();
+    let runtime = selected_runtime.clone();
     let max_wait = runtime
         .configured_invocation_limits()
         .max_wait(&service_name);
@@ -130,9 +131,8 @@ pub(crate) async fn service_detail(
             resolve_limit,
         )
         .await?;
-    let configured = snapshot.runtime.limits();
-    let aggregate = snapshot
-        .runtime
+    let configured = selected_runtime.limits();
+    let aggregate = selected_runtime
         .configured_invocation_limits()
         .aggregate_limit(&service.service);
     let capacity = ServiceCapacity {

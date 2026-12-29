@@ -24,6 +24,55 @@ impl Drop for ReleaseContextWorker {
 }
 
 #[tokio::test]
+async fn streamed_discovery_holds_the_principal_lease_through_delivery_or_drop() {
+    let fixture = limit_fixture(|config| {
+        config.limits.max_concurrent_requests = 3;
+        config.limits.max_concurrent_requests_per_principal = 1;
+    })
+    .await;
+    let in_flight = || {
+        fixture
+            .state
+            .shared_ingress
+            .principal_in_flight_requests("alice")
+    };
+    for uri in ["/v1/services", "/v1/capabilities"] {
+        let request = |token: &str| {
+            authed_json_request(
+                fixture.app.clone(),
+                Method::GET,
+                uri,
+                "streamed-discovery",
+                "Authorization",
+                format!("Bearer {token}"),
+                None,
+            )
+        };
+        let response = request(ALICE).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(in_flight(), 1);
+        let mut body = response.into_body();
+        assert!(
+            http_body_util::BodyExt::frame(&mut body)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(in_flight(), 1);
+        assert_eq!(request(ALICE).await.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(request(BOB).await.status(), StatusCode::OK);
+        drop(body);
+        assert_eq!(in_flight(), 0);
+
+        let next = request(ALICE).await;
+        assert_eq!(next.status(), StatusCode::OK);
+        assert_eq!(in_flight(), 1);
+        let _ = response_json(next).await;
+        assert_eq!(in_flight(), 0);
+    }
+}
+
+#[tokio::test]
 async fn live_detail_is_private_nonmutating_and_separate_from_static_discovery() {
     let fixture = limit_fixture(|config| {
         set_fake_limit(config, 2, "10s");

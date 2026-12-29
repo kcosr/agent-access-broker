@@ -7,10 +7,10 @@ use crate::handlers::common::{
 use crate::observability;
 use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{
-    BrokerResponse, ErrorBody, ExecutionContext, GovernedIdentityFailureContext,
+    BrokerResponse, BrokerRuntime, ErrorBody, ExecutionContext, GovernedIdentityFailureContext,
     GovernedOperationContext, IdentityContext, IdentitySummary, InvokeRequest, JsonDocument,
-    OperationContext, ResourceAccessQuery, ResponseEnvelope, SourceContext, new_broker_request_id,
-    upload_spool_file_prefix,
+    OperationContext, PreparedDiscoveredService, ResourceAccessQuery, ResponseEnvelope,
+    SourceContext, new_broker_request_id, upload_spool_file_prefix,
 };
 use agent_access_provider::{
     BrokerBodyPart, BrokerBodyPartSpec, Decision, ProviderError, ProviderReason,
@@ -421,6 +421,7 @@ async fn services_response(
                 };
                 services_document(&context, &selection, include_identity)
                     .and_then(super::spec::json_body)
+                    .map(|response| retain_discovery_permits(response, context._permits))
                     .unwrap_or_else(|| {
                         envelope_response(discovery_unavailable_envelope(request_id))
                             .into_response()
@@ -529,6 +530,33 @@ fn service_detail_no_store(mut response: axum::response::Response) -> axum::resp
     response
 }
 
+/// A managed publication may have landed after the admission rebind. Resolve
+/// limits against the runtime that supplied these capabilities.
+pub(crate) fn select_service_detail(
+    runtime: &BrokerRuntime,
+    identity: &IdentityContext,
+    context: &ExecutionContext,
+    service: &str,
+    request_id: String,
+) -> Result<(BrokerRuntime, PreparedDiscoveredService), Box<axum::response::Response>> {
+    let selection = runtime.discovery_selection().map_err(|error| {
+        Box::new(discovery_selection_error(
+            request_id.clone(),
+            service.to_owned(),
+            error,
+        ))
+    })?;
+    let Some(selected) = selection.services(identity, context, Some(service)).pop() else {
+        let denied = not_found_envelope(request_id, new_broker_request_id(), service.to_owned());
+        return Err(Box::new(envelope_response(denied).into_response()));
+    };
+    let Some(capabilities) = selected.prepared() else {
+        let unavailable = discovery_unavailable_envelope(request_id);
+        return Err(Box::new(envelope_response(unavailable).into_response()));
+    };
+    Ok((selection.runtime().clone(), capabilities))
+}
+
 async fn service_detail_response(
     state: &AppState,
     service: String,
@@ -608,33 +636,25 @@ async fn service_detail_response(
     // cancels its JoinHandle. It returns the admitted context with static data.
     let permits = context._permits.clone();
     let owner = state.reloadable.clone();
+    let selection_request_id = request_id.clone();
     let static_detail = tokio::task::spawn_blocking(move || {
         let mut context = context;
         context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
-        let capabilities = {
-            let selection = context
-                .snapshot
-                .runtime
-                .discovery_selection()
-                .map_err(|_| ())?;
-            selection
-                .services(
-                    &context.identity,
-                    context
-                        .execution_context
-                        .as_ref()
-                        .expect("governed discovery resolves an execution context"),
-                    Some(&service),
-                )
-                .pop()
-                .map(|selected| selected.prepared().ok_or(()))
-                .transpose()?
-        };
-        Ok::<_, ()>((context, service, capabilities))
+        let (runtime, capabilities) = select_service_detail(
+            &context.snapshot.runtime,
+            &context.identity,
+            context
+                .execution_context
+                .as_ref()
+                .expect("governed discovery resolves an execution context"),
+            &service,
+            selection_request_id,
+        )?;
+        Ok::<_, Box<axum::response::Response>>((context, service, runtime, capabilities))
     })
     .await;
     let response = match static_detail {
-        Ok(Ok((context, service, Some(capabilities)))) => {
+        Ok(Ok((context, service, runtime, capabilities))) => {
             let state = state.clone();
             // Managed limit reads also contain a noncancelable store worker.
             // Keep the admitted context alive until that read finishes if the
@@ -646,6 +666,7 @@ async fn service_detail_response(
                     &context.snapshot,
                     &context.identity,
                     capabilities,
+                    &runtime,
                 )
                 .await
             })
@@ -679,13 +700,8 @@ async fn service_detail_response(
                 }
             }
         }
-        Ok(Ok((_, service, None))) => envelope_response(not_found_envelope(
-            request_id,
-            new_broker_request_id(),
-            service,
-        ))
-        .into_response(),
-        Ok(Err(())) | Err(_) => {
+        Ok(Err(response)) => *response,
+        Err(_) => {
             tracing::warn!(event = "discovery_unavailable", cause = "static_worker");
             envelope_response(discovery_unavailable_envelope(request_id)).into_response()
         }
@@ -695,7 +711,9 @@ async fn service_detail_response(
     retain_discovery_permits(response, permits)
 }
 
-fn retain_discovery_permits(
+/// Keep both admission leases until the response ends or is dropped. The
+/// wrapper forwards trailers and the original body errors unchanged.
+pub(super) fn retain_discovery_permits(
     response: axum::response::Response,
     permits: Arc<RequestPermits>,
 ) -> axum::response::Response {
