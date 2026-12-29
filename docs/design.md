@@ -47,9 +47,10 @@ listing, canonical dispatch targets and action details. `/mcp/<service>` and
 `mcp serve --service <service>` select an immutable view and preserve raw provider
 names; transport mode independently determines local-file capabilities. Pure
 adapter naming hooks derive imported names from accepted metadata. Readiness is
-computed before caller filtering and published with the immutable runtime,
-without a name table, extra discovery or credential lookup. HTTP routes share
-one endpoint and bind sessions to the view. Output-schema advertisement is a
+computed before caller filtering and published with the immutable runtime.
+Each HTTP request resolves name conflicts over the caller's visible actions.
+HTTP routes share one endpoint and bind sessions to the view.
+Output-schema advertisement is a
 third, per-connection projection dimension. For each admitted HTTP request,
 the Broker takes `outputSchemas` from the query first, then from the issuing
 application's `.mcp` setting for a Broker token issued through an application,
@@ -59,7 +60,9 @@ built-in defaults are off. Presentation-default reloads preserve HTTP sessions
 and admitted selections; stdio retains its selection until restart. When selected, a tool
 whose action declares result schemas advertises an `outputSchema` that core
 composes from the catalog entry for its transport and helpers carry core-owned
-schemas; otherwise none is composed. Readiness and publication budgets measure
+schemas. The Broker prepares HTTP tool definitions before serving and retains
+stdio size measurements for admission. The stdio adapter builds its own tools
+from the caller's catalog. Readiness and publication budgets measure
 the schema-bearing projection. Current authorization, credential
 selection, revision fences, limits and audit remain in their existing owners.
 See the [MCP contract](mcp.md) for connection setup, naming, readiness and transport
@@ -690,8 +693,19 @@ configuration's descriptor (a `ServiceProvider`), so offline configuration
 validation, TOML and managed policy validation, runtime admission, discovery,
 the runtime catalog, OpenAPI, the send schema, and managed credential forms all
 read the same descriptor instead of parallel per-service tables. The runtime
-validates every descriptor once per configuration generation and caches it; the
-per-request path never rebuilds an action catalog.
+prepares each executable action's capabilities and schema representations when
+it loads the configuration or accepts an import. Unchanged actions share
+encoded data across catalog edits. A label change updates the affected tool
+descriptions. A rate or grant change requires no new action schemas.
+
+After identity and management checks, discovery selects the current catalog
+and policy together. Subsequent local credential checks use that selection
+throughout the response. The Broker assembles only the permitted operations,
+routes and actions. It assigns JSON-send variant indices in visible order.
+HTTP clients with slow readers retain selected bytes and admission permits
+until the response finishes or is dropped. The Broker keeps no caller-specific
+catalog between requests. Invocations independently check current authority
+and the original dispatch fences.
 
 Validation rejects a descriptor before activation (and in offline `config
 validate`) when an action's input schema is not an object schema that compiles

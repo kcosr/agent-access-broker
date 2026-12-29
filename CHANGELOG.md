@@ -10,6 +10,12 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The Broker prepares discovery schemas when it loads or changes a service.
+  HTTP specs, service listings and HTTP MCP reuse them while checking current
+  access. Grant changes can proceed during [import preparation](docs/imported-services.md#limits-and-admission).
+  Restart paged discovery without a cursor after upgrading.
+  ([#185](https://github.com/kcosr/agent-access-broker/pull/185))
+
 ### Fixed
 
 - Preserve compatible queued invocations through managed import edits. Recheck
