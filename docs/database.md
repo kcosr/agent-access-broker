@@ -428,7 +428,10 @@ empty selection permits no resource access. Group membership, resource contexts,
 and enabled state resolve against one policy snapshot at the final grant
 decision. A call still waiting for scope resolution sees changes published
 during the wait. An operation already authorized keeps its grant decision
-while independent caller and credential checks continue to apply.
+while independent caller and credential checks continue to apply. A call
+admitted under a configuration that has since been reloaded uses that
+configuration’s last published policy. This includes grant changes up to
+the reload, even if an intervening import edit replaced the runtime.
 
 Selected IDs are immutable on issued tokens. Policy changes do not rewrite token
 rows. Invalid stored caveats fail closed. Catalog deletion checks live token

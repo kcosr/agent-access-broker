@@ -1020,9 +1020,11 @@ actions.
   declares execution and dedicated-slot material requirements; core uses it for
   encrypted persistence, personal profiles, local availability and management
   input descriptions. Basic uses existing username/token storage and SDK
-  placement. Prepared credential writes check the exact import record in the
-  store and retain the admitted snapshot under the host publication lock,
-  including personal and administered writes.
+  placement. Prepared credential writes check the exact import record in
+  the store. Personal and administrator-managed personal credentials can be
+  saved across unrelated catalog edits within one configuration. The host
+  checks the selected service under its publication lock. Writes to shared
+  import slots also retain their catalog revision precondition.
 
   URL and uploaded JSON sources enter that same compiler. The generic adapter
   source contract selects retained document input without core interpreting
