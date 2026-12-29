@@ -91,7 +91,11 @@ impl BrokerRuntime {
         }
     }
 
-    pub(super) fn queued_action_current(&self, service: &str, action: &str) -> bool {
+    /// The projection of this runtime already has validated executables.
+    /// Only enabled actions on those executables have a fence. Use it when
+    /// building the catalog and its diagnostics so each action doesn't parse
+    /// the whole destination allowlist again. Dispatch also checks the service.
+    pub(in crate::runtime) fn compiled_action_current(&self, service: &str, action: &str) -> bool {
         self.import_actions.get(service).is_none_or(|actions| {
             actions
                 .get(action)
