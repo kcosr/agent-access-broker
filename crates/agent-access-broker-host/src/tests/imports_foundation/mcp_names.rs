@@ -36,7 +36,7 @@ async fn commit(
             |catalog| runtime.with_imported_catalog(catalog.clone(), prepared),
         )
         .await
-        .map(|result| result.value)
+        .map(|result| install(result.value))
 }
 
 async fn create(runtime: &BrokerRuntime, service: &str) -> BrokerRuntime {
@@ -49,15 +49,15 @@ async fn create(runtime: &BrokerRuntime, service: &str) -> BrokerRuntime {
         .prepare_imported_service_change(&record, None)
         .await
         .unwrap();
-    runtime
+    let mutation = runtime
         .managed_store()
         .unwrap()
         .create_imported_service(record.definition, "admin", |catalog| {
             runtime.with_imported_catalog(catalog.clone(), prepared)
         })
         .await
-        .unwrap()
-        .value
+        .unwrap();
+    install(mutation.value)
 }
 
 fn accept(runtime: &BrokerRuntime, service: &str, name: &str) -> ImportedServiceRecord {
@@ -164,7 +164,7 @@ async fn retained_overlength_import_survives_restart_and_supports_recovery() {
         })
         .await
         .unwrap();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    let runtime = fixture.restart().await;
     assert!(runtime.imported_action_available("legacy_import", &"a".repeat(128)));
     let mut catalog = agent_access_core::empty_catalog(json!({}));
     catalog.services = runtime.api_services_all();

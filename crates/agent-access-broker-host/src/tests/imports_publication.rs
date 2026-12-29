@@ -38,11 +38,9 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             name: "X-Execution-Token".into(),
         };
     }
-    let mut catalog = store
-        .create_imported_service(definition, "admin", |_| Ok(()))
+    let mut setup = imports_foundation::publish_draft(&fixture.runtime, definition)
         .await
-        .unwrap()
-        .catalog;
+        .unwrap();
     for (purpose, token) in [
         (ImportedCredentialPurpose::Execution, "import-service-token"),
         (
@@ -50,7 +48,8 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             "import-transport-initial",
         ),
     ] {
-        catalog = store
+        let catalog = setup.imported_catalog();
+        store
             .write_imported_secret(
                 ImportedSecretWriteRequest {
                     service: "transported".into(),
@@ -62,17 +61,16 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
                     actor: "admin".into(),
                 },
                 ring,
-                &BrokerRuntime::new(fixture.config.clone())
-                    .await
-                    .unwrap()
+                &setup
                     .prepare_imported_secret_contract("transported", purpose)
                     .unwrap(),
                 |_, _| Ok(()),
             )
             .await
-            .unwrap()
-            .catalog;
+            .unwrap();
+        setup = fixture.restart().await;
     }
+    let catalog = setup.imported_catalog();
     let record = catalog.service("transported").unwrap();
     store
         .update_imported_service(
@@ -93,7 +91,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
         )
         .await
         .unwrap();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    let runtime = fixture.restart().await;
     runtime
         .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
             grant_id: Some("transported-alice".into()),
