@@ -432,6 +432,11 @@ while independent caller and credential checks continue to apply. A call
 admitted under a configuration that has since been reloaded uses that
 configuration’s last published policy. This includes grant changes up to
 the reload, even if an intervening import edit replaced the runtime.
+On PostgreSQL this final policy and import revision still need valid
+confirmation on the serving term. A call spanning a file reload and a
+subsequent managed edit can be refused before authorization because the
+old configuration no longer has matching evidence. See
+[policy confirmation](availability.md#policy-confirmation).
 
 Selected IDs are immutable on issued tokens. Policy changes do not rewrite token
 rows. Invalid stored caveats fail closed. Catalog deletion checks live token
