@@ -716,12 +716,9 @@ async fn a_file_reload_cannot_revive_a_detached_pre_revocation_policy() {
     config.limits.max_concurrent_requests += 1;
     broker.reload_config(&config).await;
     assert!(state.current().generation > second.generation);
-    let stale = held().await;
-    assert_eq!(stale.status, 409);
-    assert_eq!(
-        stale.envelope.reason_code,
-        Some(ReasonCode::VersionConflict.into())
-    );
+    // It still gets the ordinary grant denial from the final policy
+    // of the prior configuration, even though its own pointer is stale.
+    assert_eq!(held().await.status, 403);
     drop((first, second, state));
     broker.stop().await;
 }
@@ -1046,6 +1043,15 @@ pub(super) async fn publish_draft(
     runtime: &BrokerRuntime,
     definition: ImportedServiceDefinition,
 ) -> Result<BrokerRuntime, ManagedStoreError> {
+    commit_draft(runtime, definition).await.map(install)
+}
+
+/// Commit and prepare the replacement without publishing it. Drift tests
+/// hold this gap open to let a management writer observe the committed row.
+async fn commit_draft(
+    runtime: &BrokerRuntime,
+    definition: ImportedServiceDefinition,
+) -> Result<BrokerRuntime, ManagedStoreError> {
     let record = agent_access_core::ImportedServiceRecord {
         execution_version: 1,
         gateway_routes: None,
@@ -1071,7 +1077,7 @@ pub(super) async fn publish_draft(
             runtime.with_imported_catalog(catalog.clone(), prepared)
         })
         .await
-        .map(|mutation| install(mutation.value))
+        .map(|mutation| mutation.value)
 }
 
 /// The validation errors a runtime that must not start reports.

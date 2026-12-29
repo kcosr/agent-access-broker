@@ -4,7 +4,13 @@
 use super::*;
 use std::sync::OnceLock;
 
-pub(super) type ManagedDecisions = Arc<OnceLock<Box<dyn Fn() -> Option<Active> + Send + Sync>>>;
+pub(super) type ManagedDecisions = Arc<DecisionSource>;
+
+#[derive(Default)]
+pub(super) struct DecisionSource {
+    current: OnceLock<Box<dyn Fn() -> Option<Active> + Send + Sync>>,
+    retired: OnceLock<(Arc<PolicySnapshot>, u64)>,
+}
 
 /// Pin the host snapshot without cloning its runtime or introducing a host
 /// dependency. The host pointer and the runtime in it have one lifetime.
@@ -27,11 +33,26 @@ impl BrokerRuntime {
         current: impl Fn() -> Option<Arc<S>> + Send + Sync + 'static,
     ) {
         self.managed_decisions
+            .current
             .get_or_init(|| Box::new(move || current().map(|active| Active(active))));
     }
 
+    /// Close one configuration under the publication lock. A request that
+    /// already owns that configuration must retain its final policy, including
+    /// grants withdrawn on a subsequent managed replacement. Retaining just
+    /// the policy avoids keeping providers, store locks or a host cycle alive.
+    pub fn replace_configured_decisions(&mut self, previous: &Self) {
+        previous.managed_decisions.retired.get_or_init(|| {
+            (
+                previous.policy_snapshot(),
+                previous.import_catalog_revision(),
+            )
+        });
+        self.managed_decisions = Default::default();
+    }
+
     pub(crate) fn current_managed_runtime(&self) -> Option<Active> {
-        self.managed_decisions.get()?()
+        self.managed_decisions.current.get()?()
             .filter(|active| active.config_generation == self.config_generation)
     }
 
@@ -42,32 +63,37 @@ impl BrokerRuntime {
     ) -> Result<(Option<Active>, Arc<PolicySnapshot>), ProviderError> {
         let capture = || {
             let live = self.current_managed_runtime();
-            let snapshot = live.as_deref().unwrap_or(self).policy_snapshot();
-            (live, snapshot)
+            let retired = self.managed_decisions.retired.get();
+            let detached = live.is_none()
+                && retired.is_none()
+                && self.managed_decisions.current.get().is_some();
+            let (snapshot, catalog) = if let Some(current) = &live {
+                (current.policy_snapshot(), current.import_catalog_revision())
+            } else if let Some((policy, catalog)) = retired {
+                (policy.clone(), *catalog)
+            } else {
+                (self.policy_snapshot(), self.import_catalog_revision())
+            };
+            let versions = crate::postgresql::schema::PolicyVersions {
+                generation: snapshot.generation(),
+                catalog,
+            };
+            (versions, (live, snapshot, detached))
         };
-        let (available, (live, snapshot)) = if let Some(store) = self
+        let (available, (live, snapshot, detached)) = if let Some(store) = self
             .managed_store()
             .filter(|_| self.config().policy.authority == "managed")
         {
-            store.with_current_policy(|| {
-                let (live, snapshot) = capture();
-                let versions = crate::postgresql::schema::PolicyVersions {
-                    generation: snapshot.generation(),
-                    catalog: live.as_deref().unwrap_or(self).import_catalog_revision(),
-                };
-                (versions, (live, snapshot))
-            })
+            store.with_current_policy(capture)
         } else {
-            (true, capture())
+            (true, capture().1)
         };
-        // Standalone runtimes have no host. A previously bound runtime,
-        // however, can retain a detached policy after a catalog edit.
-        // Never fall back to it after a file reload or host retirement.
-        if self.managed_decisions.get().is_some() && live.is_none() {
+        if detached {
             return Err(ProviderError::deny(
                 ReasonCode::VersionConflict,
-                "configuration changed before authorization",
-            ));
+                "authorization owner retired before authorization",
+            )
+            .with_result(json!({"executionState":"not_dispatched","retrySafe":true})));
         }
         if !available {
             return Err(ProviderError::error(
