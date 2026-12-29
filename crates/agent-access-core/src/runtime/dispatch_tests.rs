@@ -417,7 +417,7 @@ async fn snapshot_service_redirect_and_retry_recheck_the_exact_caller_before_sen
 }
 
 #[tokio::test]
-async fn policy_confirmation_cannot_cross_generations_during_live_registration() {
+async fn policy_confirmation_uses_current_grants_after_live_registration() {
     let mut config = managed_policy_fake_config().await;
     config
         .managed_store
@@ -466,6 +466,38 @@ async fn policy_confirmation_cannot_cross_generations_during_live_registration()
         assert!(runtime.policy_available());
         assert_eq!(runtime.policy_confirmation_status()["state"], "confirmed");
 
+        let invoke = || {
+            Box::pin(runtime.invoke(
+                context(agent_one_identity(), "fake", "echo"),
+                InvokeRequest::new(json!({"project":"TEST","message":"hello"})),
+            ))
+        };
+        // No request proof is installed. This request waits on registration
+        // while a real portal edit retains access under a new policy.
+        let mut retained = invoke();
+        assert!(futures_util::poll!(&mut retained).is_pending());
+        let previous_generation = runtime.policy_generation();
+        let grant = runtime
+            .patch_managed_policy_grant(ManagedPolicyGrantPatchRequest {
+                grant_id: grant.grant_id,
+                expected_version: grant.version,
+                subjects: None,
+                execution_contexts: None,
+                service: None,
+                actions: None,
+                resources: None,
+                credential_mode: None,
+                priority: Some(Some(10)),
+                status: None,
+                description: None,
+                updated_by: "admin".into(),
+            })
+            .await
+            .unwrap()
+            .grant;
+        assert!(runtime.policy_generation() > previous_generation);
+        assert_eq!(retained.await.status, 200);
+
         // Production edits swap policy and versions under one lock. Give
         // the synthetic writer its own binding to exercise each boundary
         // independently, including a stale waiter during an ArcSwap.
@@ -480,34 +512,25 @@ async fn policy_confirmation_cannot_cross_generations_during_live_registration()
             })
             .await
             .unwrap();
-        let invoke = || {
-            Box::pin(runtime.invoke(
-                context(agent_one_identity(), "fake", "echo"),
-                InvokeRequest::new(json!({"project":"TEST","message":"hello"})),
-            ))
-        };
-        // No request proof is installed. Both wait on live registration
-        // after capturing the generation that still allowed echo.
+        // Split a publication artificially: an unconfirmed mixed pair
+        // must never authorize. Normal publishers hold one mutex across
+        // these steps, so a waiting reader sees the completed install.
         let (mut gap, mut after) = (invoke(), invoke());
         assert!(futures_util::poll!(&mut gap).is_pending());
         assert!(futures_util::poll!(&mut after).is_pending());
         runtime.policy_snapshot.store(writer.policy_snapshot());
-        assert_eq!(runtime.policy_available(), !enforce);
+        assert!(!runtime.policy_available());
         let in_gap = gap.await;
+        assert_eq!(in_gap.status, 503);
+        assert_eq!(
+            in_gap.envelope.reason_code,
+            Some(ReasonCode::ManagedStoreUnavailable.into())
+        );
         runtime.publish_policy_versions();
+        assert!(runtime.policy_available());
+        assert_eq!(after.await.status, 403);
         store.activate_request_snapshot().await;
         assert!(runtime.policy_available());
-        for response in [in_gap, after.await] {
-            if enforce {
-                assert_eq!(response.status, 503);
-                assert_eq!(
-                    response.envelope.reason_code,
-                    Some(ReasonCode::ManagedStoreUnavailable.into())
-                );
-            } else {
-                assert_eq!(response.status, 200);
-            }
-        }
         assert_eq!(invoke().await.status, 403);
     }
 }
@@ -532,12 +555,12 @@ async fn snapshot_registration_cannot_be_reused_for_another_identity_route_or_re
             assert!(!runtime.snapshot_registration("gitlab", &classless));
             assert!(
                 runtime
-                    .selected_dispatch("gitlab", &classless, "service", None)
+                    .selected_dispatch("gitlab", "read", &classless, "service", None)
                     .is_none()
             );
             assert!(
                 runtime
-                    .selected_dispatch("gitlab", &identity, "per_user", None)
+                    .selected_dispatch("gitlab", "read", &identity, "per_user", None)
                     .is_none()
             );
             prepare_git(&runtime, &token).await

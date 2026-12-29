@@ -177,7 +177,7 @@ pub(crate) async fn admit(
     let epoch = match state
         .reloadable
         .shared_invocations
-        .runtime_epoch(|| Arc::ptr_eq(&state.reloadable.current(), snapshot))
+        .runtime_epoch(|| state.reloadable.current().same_lifecycle(snapshot))
     {
         Ok(epoch) => epoch,
         Err(removal) => {
@@ -223,7 +223,15 @@ pub(crate) async fn admit(
     // Queue drivers are shared. Each settings read borrows the permit
     // captured by its own admitted request.
     let resolver_permit = agent_access_core::postgresql::ownership::Permit::current();
+    let selected = snapshot.clone();
+    let selected_service = service.clone();
+    let selected_action = context.operation.action.clone();
     let request = InvocationAdmissionRequest {
+        selection_current: Arc::new(move || {
+            selected
+                .runtime
+                .queued_action_current(&selected_service, &selected_action)
+        }),
         epoch,
         principal,
         max_wait: snapshot
@@ -250,7 +258,7 @@ pub(crate) async fn admit(
                     Some(permit) => permit.scope(work).await,
                     None => work.await,
                 }
-                .map(|effective| effective.limit())
+                .map(Into::into)
             })
         }),
     };

@@ -16,7 +16,7 @@ async fn dispatch_passes_a_busy_writer_but_stops_after_committed_displacement() 
         (id.holder_id, id.generation + 1),
     ] {
         let row = driver
-            .dispatch_snapshot(holder, generation)
+            .dispatch_snapshot(holder, generation, None)
             .await
             .unwrap()
             .unwrap();

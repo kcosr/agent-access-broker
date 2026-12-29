@@ -79,8 +79,8 @@ type GatewayIdentityRecheck =
 type GatewayDispatchRecheck =
     Pin<Box<dyn Future<Output = Result<GatewayDispatchIdentity, ProviderError>> + Send>>;
 
-/// The current authority checked by the identity read. Keep
-/// its snapshot through the await and reject intervening publication before send.
+/// The current authority actually checked by the identity read. Keep
+/// its lifecycle through the await. The operation checks its selected import separately.
 struct GatewayDispatchIdentity {
     identity: IdentityContext,
     snapshot: Arc<RuntimeSnapshot>,
@@ -89,7 +89,7 @@ struct GatewayDispatchIdentity {
 
 impl GatewayDispatchIdentity {
     fn validate(&self, expected: &IdentityContext) -> Result<(), ProviderError> {
-        if &self.identity == expected && Arc::ptr_eq(&self.snapshot, &self.reloadable.current()) {
+        if &self.identity == expected && self.snapshot.same_lifecycle(&self.reloadable.current()) {
             Ok(())
         } else {
             Err(gateway_identity_error(IdentityFailure::Invalid))

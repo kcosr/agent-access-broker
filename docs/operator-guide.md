@@ -1830,8 +1830,9 @@ A client timeout may leave the request queued or executing until the Broker
 observes the disconnect; reconcile a mutation before resubmitting it.
 
 Managed override changes reforecast pending requests without extending deadlines.
-Runtime publication, including reload or imported-catalog replacement, cancels
-pending admission without dispatch; failed reloads change nothing. Already
+Managed import edits preserve compatible queued requests. A successful
+configuration reload cancels pending admission without dispatch. Failed
+reloads leave the queues unchanged. Already
 admitted operations keep their existing ownership. Personal and shared histories
 survive reloads and count-only changes. Lowering a count below current usage holds
 new admission until enough history expires. A window change resets that history;

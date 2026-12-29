@@ -60,14 +60,14 @@ pub(crate) async fn service_detail(
 ) -> Result<ServiceDetail, InvocationObservationError> {
     let limiter = &state.reloadable.shared_invocations;
     let epoch = limiter
-        .runtime_epoch(|| Arc::ptr_eq(&state.reloadable.current(), snapshot))
+        .runtime_epoch(|| state.reloadable.current().same_lifecycle(snapshot))
         .map_err(|_| InvocationObservationError::RuntimePublished)?;
     let scoped_mcp_ready = snapshot.runtime.scoped_mcp_ready(&service.service);
     // The anonymous bucket aggregates strangers and is not private caller
     // state. Preserve static anonymous discovery without exposing that bucket.
     if !identity.authenticated {
         limiter
-            .runtime_epoch(|| Arc::ptr_eq(&state.reloadable.current(), snapshot))
+            .runtime_epoch(|| state.reloadable.current().same_lifecycle(snapshot))
             .map_err(|_| InvocationObservationError::RuntimePublished)?;
         return Ok(ServiceDetail {
             service,
@@ -102,7 +102,7 @@ pub(crate) async fn service_detail(
             runtime
                 .effective_invocation_limit(&principal, &service_name)
                 .await
-                .map(|effective| effective.limit())
+                .map(Into::into)
         })
     });
     let observed = limiter
@@ -128,7 +128,7 @@ pub(crate) async fn service_detail(
             .principal_in_flight_requests(&identity.principal),
     };
     limiter
-        .runtime_epoch(|| Arc::ptr_eq(&state.reloadable.current(), snapshot))
+        .runtime_epoch(|| state.reloadable.current().same_lifecycle(snapshot))
         .map_err(|_| InvocationObservationError::RuntimePublished)?;
     Ok(ServiceDetail {
         service,

@@ -2839,14 +2839,15 @@ bodies, proxies or network loss; a client timeout does not prove cancellation.
 Reconcile a mutation's outcome before resubmitting it. Once admitted, its charge
 remains and existing operation ownership applies.
 
-Managed override updates reforecast affected pending requests without extending
-their deadlines. Runtime publication, including reload and imported-catalog
-replacement, cancels pending admission; already-admitted operations retain their
-existing snapshot behavior. Failed reloads leave requests unchanged. Personal and
+Managed overrides and imported service rates reforecast affected pending
+requests without extending deadlines. A managed catalog edit preserves
+compatible queued work. A successful configuration reload still cancels pending
+admission. Failed reloads leave requests unchanged. Personal and
 shared history is held in memory per broker process and survives reloads. When
 only `requests` changes, existing history is evaluated against the new value;
 lowering it below current usage prevents admission until enough history expires.
-Changing a window resets that history. Removing a shared cap discards its
+The next charge with a different window starts a new history. Changing
+and reverting the window before another charge preserves the original history. Removing a shared cap discards its
 history, and enabling one starts empty; traffic while disabled is not reconstructed.
 Restart clears all rate history. A cap does not coordinate other Broker processes
 or persist a vendor quota across these reset boundaries.

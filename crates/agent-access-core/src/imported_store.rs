@@ -81,6 +81,21 @@ pub struct ImportedServiceRecord {
     pub updated_at: String,
     pub updated_by: String,
 }
+impl ImportedServiceRecord {
+    pub(crate) fn same_execution_contract(
+        &self,
+        definition: &ImportedServiceDefinition,
+        metadata: Option<&ImportedServiceMetadata>,
+    ) -> bool {
+        self.definition.same_execution(definition)
+            && match (self.accepted_metadata.as_ref(), metadata) {
+                (None, None) => true,
+                (Some(old), Some(new)) => old.same_execution(new),
+                _ => false,
+            }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedCatalog {
@@ -248,7 +263,7 @@ impl ManagedStore {
         definition.validate().map_err(input_invalid)?;
         validate_actor(actor)?;
         let json = bounded_json(&definition, 32768)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
             require_import_admin(&tx, actor).await?;
             require_discovery_owner(&definition, actor)?;
@@ -316,7 +331,7 @@ impl ManagedStore {
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<(ImportedMutationResult<T>, super::ImportedTypeEffects), ManagedStoreError> {
         validate_actor(&request.actor)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
             require_import_admin(&tx, &request.actor).await?;
             let old = require_version(
@@ -577,7 +592,7 @@ impl ManagedStore {
         validate_actor(&request.actor)?;
         validate_preview_context(&request.config_revision, &request.credential_versions)?;
         let manifest = bounded_json(&request.manifest, IMPORT_MAX_MANIFEST_BYTES)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
             require_import_admin(&tx, &request.actor).await?;
             let record = require_version(
@@ -1287,7 +1302,7 @@ impl ManagedStore {
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
             require_import_admin(&tx, &request.actor).await?;
             let record = require_version(
@@ -1356,7 +1371,7 @@ impl ManagedStore {
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self.begin_publication(PublicationBasis::Catalog).await?;
         let staged = async {
             require_import_admin(&tx, &request.actor).await?;
             require_version(
@@ -1900,6 +1915,144 @@ mod tests {
             actor: "admin".into(),
         }
     }
+    // Seed a matching installed pair. Subsequent store-level commits simulate
+    // a peer with no runtime publication in this process.
+    async fn publication_fixture() -> (ManagedStore, ImportedServiceUpdateRequest) {
+        let (_temp, _config, store, _) = fixture().await;
+        store
+            .create_imported_service(definition(), "admin", accept)
+            .await
+            .unwrap();
+        store
+            .create_policy_grant(
+                super::super::tests::policy_grant_create_request("first".into()),
+                |_, _, _, _| Ok(()),
+            )
+            .await
+            .unwrap();
+        store
+            .pg_client()
+            .await
+            .batch_execute(
+                "UPDATE main.policy_revisions SET generation = 13 WHERE id = 1;
+             UPDATE main.imported_catalog_revision SET revision = 9 WHERE singleton = 1;",
+            )
+            .await
+            .unwrap();
+        store.install_test_versions(13, 9);
+        let mut rename = update(&store.imported_catalog().await.unwrap());
+        rename.status = ImportedServiceStatus::Draft;
+        rename.definition.display_name = "Updated".into();
+        (store, rename)
+    }
+
+    async fn last_commit(store: &ManagedStore) -> Uuid {
+        store
+            .pg_client()
+            .await
+            .query_one(
+                "SELECT operation_id FROM main.broker_mutation WHERE singleton",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    #[tokio::test]
+    async fn publication_guard_rejects_an_import_copying_stale_policy() {
+        use super::super::tests::policy_grant_create_request;
+        let (store, rename) = publication_fixture().await;
+        store
+            .create_policy_grant(
+                policy_grant_create_request("second".into()),
+                |_, _, _, _| Ok(()),
+            )
+            .await
+            .unwrap();
+        let before = last_commit(&store).await;
+        query::BUSINESS_READS
+            .scope(Default::default(), async {
+                let crossed = store.update_imported_service(rename.clone(), accept).await;
+                assert!(matches!(
+                    crossed,
+                    Err(ManagedStoreError::PublicationBehind {
+                        generation: 14,
+                        catalog: 9
+                    })
+                ));
+                query::BUSINESS_READS.with(|trace| assert!(trace.borrow().is_empty()));
+            })
+            .await;
+        assert_eq!(last_commit(&store).await, before);
+        assert_eq!(store.imported_catalog().await.unwrap().revision, 9);
+
+        // The grant writer reconstructs all policy rows, including the peer's
+        // grant. Its retained references must come from those same locked rows.
+        let next = store
+            .create_policy_grant(
+                policy_grant_create_request("third".into()),
+                |grants, basis, _, _| {
+                    assert_eq!(basis.previous.len(), 2);
+                    assert_eq!(basis.previous[1].grant_id, "second");
+                    assert_eq!(grants.len(), 3);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(next.revision.generation, 15);
+        store.install_test_versions(15, 9);
+        let renamed = store.update_imported_service(rename, accept).await.unwrap();
+        assert_eq!(renamed.catalog.revision, 10);
+    }
+
+    #[tokio::test]
+    async fn publication_guard_yields_revoke_before_effects_and_preserves_preconditions() {
+        let (store, rename) = publication_fixture().await;
+        store
+            .update_imported_service(rename.clone(), accept)
+            .await
+            .unwrap();
+        let before = last_commit(&store).await;
+        let revoke = ManagedPolicyGrantStatusRequest {
+            grant_id: "first".into(),
+            expected_version: 1,
+            updated_by: "admin".into(),
+        };
+        query::BUSINESS_READS
+            .scope(Default::default(), async {
+                let crossed = store
+                    .delete_policy_grant(revoke.clone(), |_, _, _, _| Ok(()))
+                    .await;
+                assert!(matches!(
+                    crossed,
+                    Err(ManagedStoreError::PublicationBehind {
+                        generation: 13,
+                        catalog: 10
+                    })
+                ));
+                query::BUSINESS_READS.with(|trace| assert!(trace.borrow().is_empty()));
+            })
+            .await;
+        assert_eq!(last_commit(&store).await, before);
+        assert_eq!(store.active_policy_grants().await.unwrap().len(), 1);
+        assert_eq!(store.policy_revision().await.unwrap().generation, 13);
+        // Independent writers still run while the installed catalog lags.
+        store.test_writer().await.commit().await.unwrap();
+        store.install_test_versions(13, 10);
+        assert!(matches!(
+            store.update_imported_service(rename, accept).await,
+            Err(ManagedStoreError::VersionConflict)
+        ));
+        let removed = store
+            .delete_policy_grant(revoke, |_, _, _, _| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(removed.revision.generation, 14);
+        assert!(removed.active_grants.is_empty());
+    }
+
     #[tokio::test]
     async fn rejected_imports_roll_back_and_reuse_the_writer_connection() {
         async fn backend(store: &ManagedStore) -> i64 {

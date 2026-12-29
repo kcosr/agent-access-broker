@@ -63,12 +63,11 @@ impl State {
             }
             if !covers(versions, prior) {
                 if start >= completed {
-                    self.recheck = Some(Elapsed::now());
-                    return true;
+                    return self.recheck.replace(Elapsed::now()).is_none();
                 }
                 // Crossed samples that overlap a publication are only a
                 // reason to read again. Never synthesize a hybrid target.
-                if !covers(prior, versions) {
+                if !covers(prior, versions) && !self.requested {
                     self.requested = true;
                     return true;
                 }
@@ -119,11 +118,14 @@ impl State {
     }
 
     fn allows(&self, store: &ManagedStore, versions: PolicyVersions) -> bool {
+        // The live context is sampled under this same mutex. Even with
+        // no age limit a different *installed* pair is never its evidence.
         self.invalid.is_none()
+            && self
+                .published
+                .is_none_or(|(installed, _)| installed == versions)
             && store.driver().policy_max_age().is_none_or(|max| {
-                self.published
-                    .is_some_and(|(installed, _)| installed == versions)
-                    && self.age().is_some_and(|age| age < max)
+                self.published.is_some() && self.age().is_some_and(|age| age < max)
             })
     }
 
@@ -159,6 +161,17 @@ fn check_due(store: &ManagedStore) -> Span {
     poll + (poll / 2).min(Span::from_secs(5))
 }
 
+impl ManagedStore {
+    pub(crate) fn with_current_policy<T>(
+        &self,
+        capture: impl FnOnce() -> (PolicyVersions, T),
+    ) -> Option<T> {
+        let state = self.binding.policy.state.lock().unwrap();
+        let (versions, context) = capture();
+        state.allows(self, versions).then_some(context)
+    }
+}
+
 impl BrokerRuntime {
     /// Bind an activated or replacement runtime to the term's observations.
     /// Local edits keep at most the prior deadline. Only a database read
@@ -170,7 +183,7 @@ impl BrokerRuntime {
     /// Install an in-place edit and its versions under the same local lock.
     /// A request capturing the new ArcSwap value can only check it after its
     /// generation was installed. No database work occurs under this lock.
-    pub(crate) fn with_policy_publication<T>(&self, install: impl FnOnce() -> T) -> T {
+    pub fn with_policy_publication<T>(&self, install: impl FnOnce() -> T) -> T {
         let Some(store) = self.managed_store() else {
             return install();
         };
@@ -195,29 +208,7 @@ impl BrokerRuntime {
     /// Check only for a new policy decision. A transfer already authorized
     /// retains the Broker's existing independent dispatch safeguards.
     pub fn policy_available(&self) -> bool {
-        self.policy_version_available(self.policy_generation())
-    }
-
-    pub(crate) fn policy_version_available(&self, generation: u64) -> bool {
-        let Some(store) = self.managed_store() else {
-            return true;
-        };
-        if self.config().policy.authority != "managed" {
-            return true;
-        }
-        let state = store.binding.policy.state.lock().unwrap();
-        // A waiting request can hold an older snapshot of the same runtime.
-        // Its decision cannot borrow the replacement's confirmation.
-        if store.driver().policy_max_age().is_some() && generation != self.policy_generation() {
-            return false;
-        }
-        state.allows(
-            store,
-            PolicyVersions {
-                generation,
-                catalog: self.import_catalog_revision(),
-            },
-        )
+        self.require_policy().is_ok()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -242,12 +233,10 @@ impl BrokerRuntime {
         let (state, age, available) = {
             let policy = store.binding.policy.state.lock().unwrap();
             let (state, age, available) = policy.status(store);
-            if store.driver().policy_max_age().is_some()
-                && policy.published.is_some_and(|(expected, _)| {
-                    expected.generation != self.policy_generation()
-                        || expected.catalog != self.import_catalog_revision()
-                })
-            {
+            if policy.published.is_some_and(|(expected, _)| {
+                expected.generation != self.policy_generation()
+                    || expected.catalog != self.import_catalog_revision()
+            }) {
                 ("delayed", age, false)
             } else {
                 (state, age, available)
@@ -263,6 +252,29 @@ impl BrokerRuntime {
 }
 
 impl ManagedStore {
+    #[cfg(test)]
+    pub(super) fn install_test_versions(&self, generation: u64, catalog: u64) {
+        self.binding
+            .policy
+            .state
+            .lock()
+            .unwrap()
+            .publish(PolicyVersions {
+                generation,
+                catalog,
+            });
+    }
+
+    pub(super) fn installed_policy_versions(&self) -> Option<PolicyVersions> {
+        self.binding
+            .policy
+            .state
+            .lock()
+            .unwrap()
+            .published
+            .map(|(pair, _)| pair)
+    }
+
     pub(super) fn observe_policy(
         &self,
         versions: PolicyVersions,

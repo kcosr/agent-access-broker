@@ -373,7 +373,9 @@ impl BrokerRuntime {
         crate::test_support::pause_command_dispatch(service).await;
         // The import fence in execute_prepared_invoke is checked after
         // this last wait, immediately before the command hook.
-        let permit = permit.authorize_launch(deadline).await?;
+        let permit = permit
+            .authorize_selection(deadline, Some((record, Some(action))))
+            .await?;
         let invocation =
             CommandInvocation::new(action.to_owned(), read_only, encoded, deadline, permit)
                 .with_facts(admitted.facts.clone())
@@ -762,7 +764,13 @@ impl BrokerRuntime {
         }
         .encode()?;
         let facts = CommandProcessFacts::new();
-        let permit = permit.authorize_launch(deadline).await?;
+        let record = self
+            .imported_catalog
+            .service(service)
+            .ok_or_else(imported_service_changed)?;
+        let permit = permit
+            .authorize_selection(deadline, Some((record, None)))
+            .await?;
         let mut verification = CommandVerification::new(request, deadline, permit)
             .with_facts(facts.clone())
             .with_secrets(secrets);

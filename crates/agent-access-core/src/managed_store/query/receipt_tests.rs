@@ -180,6 +180,51 @@ async fn recover_on_worker(store: &ManagedStore, receipt: &Receipt) {
 }
 
 #[tokio::test]
+async fn publication_guard_settles_unchanged_interruption_before_considering_drift() {
+    let store = ManagedFixture::new().await.store();
+    store.install_test_versions(0, 0);
+    drop(lose_reply(&store, &store.fixture().config(), Mutation::Unchanged).await);
+    let receipt = pending(&store);
+    assert_eq!(receipt.result.load(Ordering::Acquire), INTERRUPTED);
+    store
+        .pg_client()
+        .await
+        .batch_execute("UPDATE main.imported_catalog_revision SET revision = 1 WHERE singleton = 1")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.begin_publication(PublicationBasis::Policy).await,
+        Err(ManagedStoreError::PublicationBehind {
+            generation: 0,
+            catalog: 1
+        })
+    ));
+    assert_eq!(receipt.result.load(Ordering::Acquire), APPLIED);
+    assert!(store.term().can_commit());
+}
+
+#[tokio::test]
+async fn publication_guard_never_reclassifies_a_contradictory_receipt_as_drift() {
+    let store = ManagedFixture::new().await.store();
+    store.install_test_versions(0, 0);
+    drop(lose_reply(&store, &store.fixture().config(), Mutation::Reject).await);
+    store
+        .pg_client()
+        .await
+        .batch_execute(
+            "UPDATE main.policy_revisions SET generation = 1 WHERE id = 1;
+         INSERT INTO main.broker_mutation VALUES (true, gen_random_uuid(), 1, gen_random_uuid())",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.begin_publication(PublicationBasis::Catalog).await,
+        Err(ManagedStoreError::StaleOwner)
+    ));
+    assert!(!store.term().can_commit());
+}
+
+#[tokio::test]
 async fn later_writer_stops_before_business_sql_on_a_foreign_marker() {
     let store = ManagedFixture::new().await.store();
     let commit = lose_reply(&store, &store.fixture().config(), Mutation::Reject).await;
