@@ -505,10 +505,11 @@ provide no access.
 ## Runtime consistency and search
 
 Resources, groups, and grants are published together in an immutable policy
-snapshot. Each authorization decision uses one captured snapshot. A saved change
-affects subsequent requests; a request already using an older snapshot can
-finish. Effective-access previews use the same policy semantics and refresh
-after mutations.
+snapshot. Requests that wait for admission or scope resolution use the
+current snapshot at the final grant decision. An already authorized operation
+can finish under that decision. Independent credential and resource checks
+still apply. Effective-access previews use the same policy semantics and
+refresh after mutations.
 
 Private endpoint bindings receive a final dispatch check against resource ID,
 alias/type, resource/material versions, enabled state, and context. A changed
