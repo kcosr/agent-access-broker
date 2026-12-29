@@ -8,6 +8,10 @@ fn fixture() -> ApiCatalog {
     let service = &mut catalog.services[0];
     service.display_name = "Café \"привет\"\\\n".into();
     let mut action = content_action();
+    // The shortest decimal for this f64 used to reparse as 1.0. Both the
+    // SDK page and the action detail must preserve the schema and its length.
+    action.input_schema["properties"]["threshold"] =
+        json!({"type":"number","minimum":0.9999999999999999_f64});
     action.result_schemas = Some(crate::ApiResultSchemas {
         success: Arc::new(json!({
             "type":"object",

@@ -665,7 +665,9 @@ impl RuntimeSnapshot {
     ) -> Arc<Self> {
         runtime.retain_audit_lock(&state_locks);
         Arc::new(Self {
-            prepared_spec: Arc::new(crate::handlers::spec::PreparedSpecConfig::new(runtime.config())),
+            prepared_spec: Arc::new(crate::handlers::spec::PreparedSpecConfig::new(
+                runtime.config(),
+            )),
             generation,
             lifecycle: Arc::new(()),
             caller_security_epoch: 1,
