@@ -523,13 +523,18 @@ pub(super) async fn put_connection_credential(
     };
     let result = match contract {
         Some(contract) => {
-            // The imported snapshot and publication fence stay owned until the
-            // blocking write finishes, even if this response waiter is canceled.
-            // Store validation also checks the prepared import definition and
-            // revisions in its transaction.
+            // Keep the exact admitted service through the serialized save.
+            // The transaction independently checks the prepared contract.
+            let admitted = context.snapshot.clone();
             state
                 .reloadable
                 .token_store_call_from_snapshot(context.snapshot.clone(), move |runtime| {
+                    if !runtime.shares_import_catalog(&admitted.runtime)
+                        && runtime.imported_catalog().service(&write.service)
+                            != admitted.runtime.imported_catalog().service(&write.service)
+                    {
+                        return Err(ManagedStoreError::VersionConflict);
+                    }
                     let store = runtime.managed_store().ok_or_else(|| {
                         ManagedStoreError::Unavailable("managed store is unavailable".into())
                     })?;

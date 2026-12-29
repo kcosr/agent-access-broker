@@ -1481,9 +1481,10 @@ and request-validation path. Basic execution and definition-fetch credentials ar
 username/token records. Local validation rejects invalid material before an
 opaque credential reaches the adapter; availability checks neither contact the
 upstream nor record credential use. Service-slot and personal credential writes
-bind their derived input contract to the current import record and admitted
-runtime snapshot, preventing a concurrent draft change from repurposing a new
-credential. Form encoding changes request representation, never grant scope or
+bind their derived input contract to the admitted import record and
+configuration. A personal save can cross an unrelated catalog edit only
+when the current service record still matches exactly. A concurrent draft
+change cannot repurpose a new credential. Form encoding changes request representation, never grant scope or
 the downstream JSON tool contract.
 
 An uploaded Swagger/OpenAPI definition is administrator-supplied input, bounded
