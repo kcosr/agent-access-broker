@@ -443,8 +443,10 @@ the reload, even if an intervening import edit replaced the runtime.
 On PostgreSQL this final policy and import revision still need valid
 confirmation on the serving term. A call spanning a file reload and a
 subsequent managed edit can be refused before authorization because the
-old configuration no longer has matching evidence. See
-[policy confirmation](availability.md#policy-confirmation).
+old configuration no longer has matching evidence. A managed file reload
+also closes the prior admission generation. Its old permit cannot start
+another upstream send. Existing transfers retain their separate checks.
+See [policy confirmation](availability.md#policy-confirmation).
 
 Selected IDs are immutable on issued tokens. Policy changes do not rewrite token
 rows. Invalid stored caveats fail closed. Catalog deletion checks live token
