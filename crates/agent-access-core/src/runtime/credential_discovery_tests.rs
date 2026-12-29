@@ -55,6 +55,18 @@ fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing()
     assert!(service.resource_scopes.is_empty());
     let identity = agent_one_identity();
     let context = default_execution_context();
+    let selection = runtime.discovery_selection().unwrap();
+    let prepared = selection
+        .services(&identity, &context, Some("jira"))
+        .pop()
+        .unwrap()
+        .prepared()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&prepared).unwrap(),
+        serde_json::to_vec(&service).unwrap()
+    );
+    assert!(prepared.actions.is_empty());
     let discovery = runtime
         .service_discovery(&identity, &context, "jira")
         .unwrap();

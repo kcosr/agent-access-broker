@@ -2,6 +2,9 @@
 //! Results live for one discovery request; execution always resolves again.
 use super::*;
 
+mod selection;
+pub use selection::{DiscoverySelection, PreparedDiscoveredService, SelectedService};
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AvailabilityState {
@@ -45,8 +48,8 @@ impl std::ops::Deref for DiscoveredService {
     }
 }
 
-pub(super) struct AvailableService {
-    pub descriptor: ServiceDescriptor,
+pub(super) struct AvailableService<'a> {
+    pub descriptor: SelectedService<'a>,
     pub availability: ServiceAvailability,
     pub clauses: BTreeMap<String, Vec<EffectiveAccessClause>>,
     pub complex_actions: BTreeSet<String>,
@@ -137,7 +140,7 @@ impl BrokerRuntime {
         context: &ExecutionContext,
         snapshot: &PolicySnapshot,
         selected: Option<&str>,
-    ) -> Vec<AvailableService> {
+    ) -> Vec<AvailableService<'_>> {
         let Ok(token) = parsed_agent_invoke_token_caveats(identity) else {
             return Vec::new();
         };
@@ -183,14 +186,15 @@ impl BrokerRuntime {
         .unwrap_or(false)
     }
 
-    fn available_service_descriptor(
+    fn available_service_descriptor<'a>(
         &self,
-        mut descriptor: ServiceDescriptor,
+        mut descriptor: SelectedService<'a>,
         identity: &IdentityContext,
         context: &ExecutionContext,
         snapshot: &PolicySnapshot,
         token: Option<&ParsedAgentInvokeTokenCaveats<'_>>,
-    ) -> AvailableService {
+    ) -> AvailableService<'a> {
+        let service = &descriptor.descriptor.service;
         let mut checks = BTreeMap::new();
         let mut clauses = BTreeMap::new();
         let mut complex_actions = BTreeSet::new();
@@ -202,18 +206,12 @@ impl BrokerRuntime {
         for action in actions {
             let scoped = action.resource_scope.is_some();
             let location = self
-                .action_containment_scope(&descriptor.service, &action.action)
+                .action_containment_scope(service, &action.action)
                 .is_some();
             let unscoped_modes = if scoped {
                 Vec::new()
             } else {
-                self.scope_free_action_modes(
-                    snapshot,
-                    identity,
-                    context,
-                    &descriptor.service,
-                    &action.action,
-                )
+                self.scope_free_action_modes(snapshot, identity, context, service, &action.action)
             };
             let mut available = false;
             let mut compound_budget = resource_access::CompoundProjectionBudget::default();
@@ -226,7 +224,7 @@ impl BrokerRuntime {
                         snapshot,
                         identity,
                         context,
-                        &descriptor.service,
+                        service,
                         &action.action,
                         token,
                         |selected| selected == mode,
@@ -247,7 +245,7 @@ impl BrokerRuntime {
                         snapshot,
                         identity,
                         context,
-                        &descriptor.service,
+                        service,
                         &action.action,
                         token,
                         |selected| selected == mode,
@@ -260,7 +258,7 @@ impl BrokerRuntime {
                         snapshot,
                         identity,
                         context,
-                        &descriptor.service,
+                        service,
                         &action.action,
                         token,
                         |selected| selected == mode,
@@ -277,7 +275,7 @@ impl BrokerRuntime {
                         snapshot,
                         identity,
                         context,
-                        &descriptor.service,
+                        service,
                         &action.action,
                     ) {
                         PreScopeLookupPlan::UsePerUserCredential => needed.push("per_user"),
@@ -296,7 +294,7 @@ impl BrokerRuntime {
                         .entry((needed_mode, static_lookup))
                         .or_insert_with(|| {
                             self.check_discovery_credential(
-                                &descriptor.service,
+                                service,
                                 needed_mode,
                                 identity,
                                 static_lookup,
@@ -357,11 +355,8 @@ impl BrokerRuntime {
             descriptor
                 .actions
                 .iter()
-                .any(|action| action.resource_scope.as_ref() == Some(name))
+                .any(|action| action.resource_scope.as_ref() == Some(*name))
         });
-        if descriptor.actions.is_empty() {
-            descriptor.credentials.verification_inputs.clear();
-        }
         let state = if requirements.is_empty() {
             AvailabilityState::Available
         } else if !descriptor.actions.is_empty() {

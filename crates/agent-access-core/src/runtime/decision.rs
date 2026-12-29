@@ -9,7 +9,7 @@ pub(super) type ManagedDecisions = Arc<DecisionSource>;
 #[derive(Default)]
 pub(super) struct DecisionSource {
     current: OnceLock<Box<dyn Fn() -> Option<Active> + Send + Sync>>,
-    retired: OnceLock<Arc<PolicySnapshot>>,
+    retired: OnceLock<(Arc<PolicySnapshot>, u64)>,
 }
 
 /// Pin the host snapshot without cloning its runtime or introducing a host
@@ -42,16 +42,41 @@ impl BrokerRuntime {
     /// grants withdrawn on a subsequent managed replacement. Retaining just
     /// the policy avoids keeping providers, store locks or a host cycle alive.
     pub fn replace_configured_decisions(&mut self, previous: &Self) {
-        previous
-            .managed_decisions
-            .retired
-            .get_or_init(|| previous.policy_snapshot());
+        previous.managed_decisions.retired.get_or_init(|| {
+            (
+                previous.policy_snapshot(),
+                previous.import_catalog_revision(),
+            )
+        });
         self.managed_decisions = Default::default();
     }
 
     pub(crate) fn current_managed_runtime(&self) -> Option<Active> {
         self.managed_decisions.current.get()?()
             .filter(|active| active.config_generation == self.config_generation)
+    }
+
+    /// A managed publication may have detached the catalog of the admitted
+    /// request before a file reload retired its whole lifecycle. Its last
+    /// policy can describe a different catalog. Never project them together.
+    pub(super) fn check_discovery_catalog(
+        &self,
+        live: Option<&Active>,
+    ) -> Result<(), ProviderError> {
+        if live.is_none()
+            && self.managed_decisions.current.get().is_some()
+            && self
+                .managed_decisions
+                .retired
+                .get()
+                .is_none_or(|(_, catalog)| *catalog != self.import_catalog_revision())
+        {
+            return Err(ProviderError::deny(
+                ReasonCode::VersionConflict,
+                "discovery catalog retired before selection",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn decision_context(
@@ -66,7 +91,7 @@ impl BrokerRuntime {
             self.managed_decisions
                 .retired
                 .get()
-                .cloned()
+                .map(|(policy, _)| policy.clone())
                 .ok_or_else(|| {
                     ProviderError::deny(
                         ReasonCode::VersionConflict,
