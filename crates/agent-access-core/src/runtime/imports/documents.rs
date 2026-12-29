@@ -299,7 +299,7 @@ mod tests {
         let mut candidate = runtime.imported_catalog.services[0].clone();
         Arc::make_mut(&mut candidate).document = Some(source.metadata().clone());
         let providers = runtime
-            .prepare_imported_service_change(&candidate, None)
+            .prepare_imported_service_change(candidate.as_ref().clone(), None)
             .unwrap();
         let mut mismatched = candidate.clone();
         Arc::make_mut(&mut mismatched).document = None;
@@ -315,7 +315,7 @@ mod tests {
                 .is_err()
         );
         let providers = runtime
-            .prepare_imported_service_change(&candidate, None)
+            .prepare_imported_service_change(candidate.as_ref().clone(), None)
             .unwrap();
         let published = runtime
             .with_imported_catalog(

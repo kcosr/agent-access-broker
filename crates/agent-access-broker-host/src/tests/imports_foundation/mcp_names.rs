@@ -25,7 +25,7 @@ fn commit(
     runtime: &BrokerRuntime,
     record: ImportedServiceRecord,
 ) -> Result<BrokerRuntime, ManagedStoreError> {
-    let prepared = runtime.prepare_imported_service_change(&record, None)?;
+    let prepared = runtime.prepare_imported_service_change(record.clone(), None)?;
     runtime
         .managed_store()
         .unwrap()
@@ -43,7 +43,7 @@ fn create(runtime: &BrokerRuntime, service: &str) -> BrokerRuntime {
     record.actions.clear();
     record.slot_versions.clear();
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     runtime
         .managed_store()

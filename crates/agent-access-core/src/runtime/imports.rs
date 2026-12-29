@@ -910,84 +910,83 @@ impl BrokerRuntime {
         Arc::ptr_eq(&self.imported_catalog, &replacement.imported_catalog)
     }
 
+    /// All services share these inputs. A portal edit keeps the same config.
+    fn same_dispatch_environment(&self, old: &Self) -> bool {
+        if old.managed_store.as_ref().map(ManagedStore::path)
+            != self.managed_store.as_ref().map(ManagedStore::path)
+        {
+            return false;
+        }
+        if Arc::ptr_eq(&old.config, &self.config) {
+            return true;
+        }
+        let headers = |config: &BrokerConfig| {
+            config
+                .identity
+                .sources
+                .iter()
+                .map(|source| source.header.to_ascii_lowercase())
+                .collect::<BTreeSet<_>>()
+        };
+        let (before, after) = (&old.config, &self.config);
+        headers(before) == headers(after)
+            && ProviderLimits::from(&before.limits) == ProviderLimits::from(&after.limits)
+            && before.network.outbound_tls.trust == after.network.outbound_tls.trust
+            && before.network.outbound_tls.ca_certificate
+                == after.network.outbound_tls.ca_certificate
+            && match (&before.network.egress_proxy, &after.network.egress_proxy) {
+                (None, None) => true,
+                (Some(old), Some(new)) => {
+                    old.url == new.url
+                        && old.username_ref == new.username_ref
+                        && old.password_ref == new.password_ref
+                }
+                _ => false,
+            }
+    }
+
+    fn same_dispatch_service(&self, old: &Self, record: &ImportedServiceRecord) -> bool {
+        let name = &record.definition.service;
+        let Some(prior) = old.imported_catalog.service(name) else {
+            return false;
+        };
+        if old.imported_executable_available(name) != self.imported_executable_available(name) {
+            return false;
+        }
+        if Arc::ptr_eq(&old.config, &self.config) {
+            return std::ptr::eq(prior, record) || prior.same_service_execution(record);
+        }
+        let binding = |config: &BrokerConfig| {
+            config
+                .imports
+                .gateway_bindings
+                .get(name)
+                .map(|binding| binding.fingerprint())
+        };
+        prior == record
+            && destination_allowed(&old.config, &record.definition)
+                == destination_allowed(&self.config, &record.definition)
+            && adapter_context(&old.config, record).command
+                == adapter_context(&self.config, record).command
+            && binding(&old.config) == binding(&self.config)
+    }
+
     /// Reuse per-service fences across unrelated edits and configuration reloads.
     pub(super) fn initialize_import_dispatch(&mut self, previous: Option<&Self>) {
+        let previous = previous.filter(|old| self.same_dispatch_environment(old));
         self.import_dispatch = Arc::new(
             self.imported_catalog
                 .services
                 .iter()
                 .map(|record| {
                     let name = &record.definition.service;
-                    let prior = previous
-                        .filter(|old| {
-                            old.imported_catalog.service(name).is_some_and(|prior| {
-                                if Arc::ptr_eq(&old.config, &self.config) {
-                                    prior.same_service_execution(record)
-                                } else {
-                                    prior == record.as_ref()
-                                }
-                            }) && old.managed_store.as_ref().map(ManagedStore::path)
-                                == self.managed_store.as_ref().map(ManagedStore::path)
-                                && old
-                                    .config
-                                    .identity
-                                    .sources
-                                    .iter()
-                                    .map(|source| source.header.to_ascii_lowercase())
-                                    .collect::<BTreeSet<_>>()
-                                    == self
-                                        .config
-                                        .identity
-                                        .sources
-                                        .iter()
-                                        .map(|source| source.header.to_ascii_lowercase())
-                                        .collect::<BTreeSet<_>>()
-                                && ProviderLimits::from(&old.config.limits)
-                                    == ProviderLimits::from(&self.config.limits)
-                                && old.config.network.outbound_tls.trust
-                                    == self.config.network.outbound_tls.trust
-                                && old.config.network.outbound_tls.ca_certificate
-                                    == self.config.network.outbound_tls.ca_certificate
-                                && match (
-                                    &old.config.network.egress_proxy,
-                                    &self.config.network.egress_proxy,
-                                ) {
-                                    (None, None) => true,
-                                    (Some(old), Some(new)) => {
-                                        old.url == new.url
-                                            && old.username_ref == new.username_ref
-                                            && old.password_ref == new.password_ref
-                                    }
-                                    _ => false,
-                                }
-                                && (Arc::ptr_eq(&old.config, &self.config)
-                                    || destination_allowed(&old.config, &record.definition)
-                                        == destination_allowed(&self.config, &record.definition))
-                                && adapter_context(&old.config, record).command
-                                    == adapter_context(&self.config, record).command
-                                && old.imported_executable_available(name)
-                                    == self.imported_executable_available(name)
-                                && old
-                                    .config
-                                    .imports
-                                    .gateway_bindings
-                                    .get(name)
-                                    .map(|binding| binding.fingerprint())
-                                    == self
-                                        .config
-                                        .imports
-                                        .gateway_bindings
-                                        .get(name)
-                                        .map(|binding| binding.fingerprint())
-                        })
+                    let flag = previous
+                        .filter(|old| self.same_dispatch_service(old, record))
                         .and_then(|old| old.import_dispatch.get(name))
-                        .filter(|flag| flag.load(Ordering::Acquire));
-                    (
-                        name.clone(),
-                        prior
-                            .cloned()
-                            .unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
-                    )
+                        .filter(|flag| flag.load(Ordering::Acquire))
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+                    (name.clone(), flag)
                 })
                 .collect(),
         );
@@ -1517,7 +1516,7 @@ impl BrokerRuntime {
     /// opaque credential.
     pub fn prepare_imported_service_change(
         &self,
-        record: &ImportedServiceRecord,
+        record: ImportedServiceRecord,
         transport_override: Option<Option<String>>,
     ) -> Result<PreparedImportedProviders, ManagedStoreError> {
         let compiled = self.compile_import_change(record, transport_override)?;
@@ -1526,15 +1525,14 @@ impl BrokerRuntime {
 
     fn compile_import_change(
         &self,
-        record: &ImportedServiceRecord,
+        mut record: ImportedServiceRecord,
         transport_override: Option<Option<String>>,
     ) -> Result<CompiledImport, ManagedStoreError> {
         // Gateway builders consume exact durable action revisions. Predict only
         // the store's documented change rule and verify the committed parity.
-        let mut normalized = record.clone();
         if record.gateway_routes.is_some() {
             let previous = self.imported_catalog.service(&record.definition.service);
-            for action in &mut normalized.actions {
+            for action in &mut record.actions {
                 let old = previous.and_then(|old| {
                     old.actions
                         .iter()
@@ -1558,10 +1556,9 @@ impl BrokerRuntime {
         }
         // SQLite loads the durable actions in name order, independent of
         // proposal order. Use precisely that order for the projection proof.
-        normalized
+        record
             .actions
             .sort_by(|left, right| left.definition.action.cmp(&right.definition.action));
-        let record = &normalized;
         let transport_provenance = match &transport_override {
             None => PreparedTransport::Existing(
                 record
@@ -1578,8 +1575,8 @@ impl BrokerRuntime {
             base_config: self.config.clone(),
             base_catalog: self.imported_catalog.clone(),
             provider: None,
-            contract: credential_contract(&self.config, record).ok(),
-            record: normalized,
+            contract: credential_contract(&self.config, &record).ok(),
+            record,
             transport: transport_provenance,
         };
         let record = &prepared.record;

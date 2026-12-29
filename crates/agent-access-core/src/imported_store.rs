@@ -251,21 +251,24 @@ impl ManagedStore {
         current_preview(&conn, &record, revision(&conn)?, preview)
     }
 
-    /// The service, catalog revision and preview shown on one management page
-    /// must come from the same read, even when the preview has expired.
-    pub fn imported_service_preview(
+    /// Use the same catalog as the service view or the just-committed
+    /// discovery. Check its currency even if there is no preview.
+    pub fn imported_preview_for(
         &self,
+        catalog: &ImportedCatalog,
         service: &str,
-    ) -> Result<(u64, ImportedServiceRecord, Option<ImportedPreview>), ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let record = service_record(&conn, service)?
+    ) -> Result<Option<ImportedPreview>, ManagedStoreError> {
+        let record = catalog
+            .service(service)
             .ok_or_else(|| input_invalid("imported service was not found"))?;
-        let revision = revision(&conn)?;
-        let preview = match preview(&conn, service)? {
-            Some(p) => current_preview(&conn, &record, revision, p)?,
-            None => None,
+        let conn = self.connection.lock().unwrap();
+        if revision(&conn)? != catalog.revision {
+            return Err(ManagedStoreError::VersionConflict);
+        }
+        let Some(preview) = preview(&conn, service)? else {
+            return Ok(None);
         };
-        Ok((revision, record, preview))
+        current_preview(&conn, record, catalog.revision, preview)
     }
 
     pub fn create_imported_service<T>(
@@ -515,6 +518,11 @@ impl ManagedStore {
             let definition_json =
                 bounded_json(&action.definition, crate::imports::IMPORT_MAX_TOOL_BYTES)?;
             let hash = sha256_hex(definition_json.as_bytes());
+            // Structural equality alone misses a change from -0.0 to +0.0.
+            // Keep rewriting if the durable definition hash needs repairing.
+            if !changed && old_action.is_some_and(|old| old.definition_hash == hash) {
+                continue;
+            }
             let source =
                 serde_json::to_string(&action.definition.source).map_err(|_| invalid_data())?;
             tx.execute("INSERT INTO imported_actions(service,action,source_json,definition_json,definition_hash,status,version) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(service,action) DO UPDATE SET definition_json=excluded.definition_json,definition_hash=excluded.definition_hash,status=excluded.status,version=excluded.version", params![request.definition.service,action.definition.action,source,definition_json,hash,action.status.as_str(),db_version(version)?]).map_err(sql_unavailable)?;
@@ -573,6 +581,9 @@ impl ManagedStore {
             [&request.definition.service],
         )
         .map_err(sql_unavailable)?;
+        // Release both input action lists before decoding the committed service.
+        drop(old);
+        drop(request.actions);
         let result = self.finish_import(tx, &request.definition.service, |catalog| {
             validate(catalog, transaction, prepared)
         })?;
@@ -1241,27 +1252,21 @@ fn service_record_at(
     }
     let status = serde_json::from_value(Value::String(status)).map_err(|_| invalid_data())?;
     let mut statement = conn.prepare("SELECT definition_json,status,version,definition_hash FROM imported_actions WHERE service=?1 ORDER BY action").map_err(sql_unavailable)?;
-    let rows: Vec<(String, String, u64, String)> = collect_rows(
-        statement
-            .query_map([service], |r| {
-                Ok((r.get(0)?, r.get(1)?, row_version(r, 2)?, r.get(3)?))
-            })
-            .map_err(sql_unavailable)?,
-    )?;
-    let actions = rows
-        .into_iter()
-        .map(|(definition, status, version, definition_hash)| {
-            Ok(ImportedActionRecord {
-                definition: serde_json::from_str(&definition)
-                    .map(|crate::ObjectOnly(definition)| definition)
-                    .map_err(|_| invalid_data())?,
-                status: serde_json::from_value(Value::String(status))
-                    .map_err(|_| invalid_data())?,
-                version,
-                definition_hash,
-            })
-        })
-        .collect::<Result<Vec<_>, ManagedStoreError>>()?;
+    let mut rows = statement.query([service]).map_err(sql_unavailable)?;
+    let mut actions = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_unavailable)? {
+        let definition: String = row.get(0).map_err(sql_unavailable)?;
+        let status: String = row.get(1).map_err(sql_unavailable)?;
+
+        actions.push(ImportedActionRecord {
+            definition: serde_json::from_str(&definition)
+                .map(|crate::ObjectOnly(definition)| definition)
+                .map_err(|_| invalid_data())?,
+            status: serde_json::from_value(Value::String(status)).map_err(|_| invalid_data())?,
+            version: row_version(row, 2).map_err(sql_unavailable)?,
+            definition_hash: row.get(3).map_err(sql_unavailable)?,
+        });
+    }
     let mut statement = conn.prepare("SELECT purpose,material_version FROM imported_secret_material WHERE service=?1 ORDER BY purpose").map_err(sql_unavailable)?;
     let versions: Vec<(String, String)> = collect_rows(
         statement

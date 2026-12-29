@@ -31,7 +31,7 @@ fn gateway_route_candidate(path: &str) -> crate::imports::ImportedGatewayRouteCa
 fn gateway_routes_are_durable_beyond_previews_and_private_to_runtime() {
     let (_temp, config, store, _) = fixture();
     let initial = gateway_route_candidate("/reserved-initial");
-    let created = store
+    let created = prepared_store(&store, &Arc::default())
         .create_imported_service_with_routes(
             gateway_definition(),
             Some(initial.clone()),
@@ -51,7 +51,7 @@ fn gateway_routes_are_durable_beyond_previews_and_private_to_runtime() {
     assert!(!format!("{created:?}").contains("reserved-initial"));
     let mut refresh = gateway_pending(&created);
     refresh.gateway_routes = Some(gateway_route_candidate("/reserved-refresh"));
-    let saved = store
+    let saved = prepared_store(&store, &created)
         .write_imported_preview(refresh, accept)
         .unwrap()
         .catalog;

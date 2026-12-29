@@ -180,6 +180,10 @@ fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
         ImportedActionStatus::Quarantined
     );
     let preview = store.imported_preview("observability").unwrap().unwrap();
+    assert_eq!(
+        store.imported_preview_for(&base, "observability").unwrap(),
+        Some(preview.clone())
+    );
     let mut request = update(&base);
     request.accepted_preview = Some(ImportedPreviewAcceptance {
         manifest_hash: preview.manifest_hash,
@@ -318,4 +322,72 @@ fn shared_catalog_size_includes_unedited_records_and_revision_digits() {
     let untouched = store.imported_catalog().unwrap();
     assert_eq!(untouched.revision, 1);
     assert_eq!(untouched.services.len(), 1);
+}
+
+#[test]
+fn prepared_edit_skips_identical_action_writes_and_preserves_exact_numbers() {
+    let (_temp, _config, store, _ring) = fixture();
+    let draft = store
+        .create_imported_service(definition(), "admin", accept)
+        .unwrap()
+        .catalog;
+    let writer = prepared_store(&store, &draft);
+    let mut first = update(&draft);
+    first.actions.push(action());
+    first.actions[0].definition.input_schema["example"] = json!(-0.0);
+    let accepted = writer
+        .update_imported_service(first, accept)
+        .unwrap()
+        .catalog;
+    // A current request cannot make a writer bound to an older base reusable.
+    assert!(matches!(
+        writer.update_imported_service(update(&accepted), reject),
+        Err(ManagedStoreError::VersionConflict)
+    ));
+    assert!(matches!(
+        store.imported_preview_for(&draft, "observability"),
+        Err(ManagedStoreError::VersionConflict)
+    ));
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_rewrite BEFORE UPDATE ON imported_actions
+         BEGIN SELECT RAISE(ABORT, 'unchanged action rewritten'); END;",
+        )
+        .unwrap();
+    let mut edit = update(&accepted);
+    edit.definition.display_name = "New label".into();
+    let renamed = prepared_store(&store, &accepted)
+        .update_imported_service(edit, accept)
+        .unwrap()
+        .catalog;
+    assert_eq!(renamed.services[0].actions, accepted.services[0].actions);
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_rewrite")
+        .unwrap();
+
+    let mut change = update(&renamed);
+    change.actions[0].definition.input_schema["example"] = json!(0.0);
+    let changed = prepared_store(&store, &renamed)
+        .update_imported_service(change, accept)
+        .unwrap()
+        .catalog;
+    let saved = store.imported_catalog().unwrap();
+    let updated = &saved.services[0].actions[0];
+    assert_eq!(updated, &changed.services[0].actions[0]);
+    assert_ne!(
+        updated.definition_hash,
+        renamed.services[0].actions[0].definition_hash
+    );
+    assert!(
+        updated.definition.input_schema["example"]
+            .as_f64()
+            .unwrap()
+            .is_sign_positive()
+    );
 }

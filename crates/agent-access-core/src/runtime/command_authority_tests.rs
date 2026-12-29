@@ -528,8 +528,9 @@ fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_
     );
     let mut base = BrokerRuntime::new(config()).unwrap();
     base.config = Arc::new(import_config());
-    let Some(ManagedStoreError::InputInvalid(message)) =
-        base.prepare_imported_service_change(&unstated, None).err()
+    let Some(ManagedStoreError::InputInvalid(message)) = base
+        .prepare_imported_service_change(unstated.clone(), None)
+        .err()
     else {
         panic!("an import with unstated result schemas must not be prepared");
     };
@@ -791,7 +792,9 @@ fn publish_actions(
     } else {
         record(&[], actions)
     };
-    let prepared = base.prepare_imported_service_change(&record, None).unwrap();
+    let prepared = base
+        .prepare_imported_service_change(record.clone(), None)
+        .unwrap();
     let mut runtime = base
         .with_imported_catalog(
             Arc::new(ImportedCatalog {
@@ -2493,7 +2496,7 @@ fn publish_retained(
         crate::imports::ImportedCredentialPurpose::Execution,
         "fixture".into(),
     );
-    let prepared = base.prepare_imported_service_change(&record, None)?;
+    let prepared = base.prepare_imported_service_change(record.clone(), None)?;
     base.with_imported_catalog(
         Arc::new(ImportedCatalog {
             revision: 1,
@@ -2558,7 +2561,7 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
             crate::imports::ImportedCredentialPurpose::Execution,
             "fixture".into(),
         );
-        let prepared = base.prepare_imported_service_change(&record, None)?;
+        let prepared = base.prepare_imported_service_change(record.clone(), None)?;
         base.with_imported_catalog(
             Arc::new(ImportedCatalog {
                 revision: 1,
@@ -2944,7 +2947,9 @@ async fn crafted_imported_schemas_are_never_evaluated() {
 fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
     let original = runtime(vec![], false);
     let publish = |base: &BrokerRuntime, record: ImportedServiceRecord| {
-        let prepared = base.prepare_imported_service_change(&record, None).unwrap();
+        let prepared = base
+            .prepare_imported_service_change(record.clone(), None)
+            .unwrap();
         base.with_imported_catalog(
             Arc::new(ImportedCatalog {
                 revision: base.import_catalog_revision() + 1,
@@ -3015,7 +3020,7 @@ fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
         }
     }
     let prepared = refreshed
-        .prepare_imported_service_change(&edit, None)
+        .prepare_imported_service_change(edit.clone(), None)
         .unwrap();
     let mut mismatch = stored(edit.clone());
     mismatch.actions.swap(0, 1);
@@ -3064,7 +3069,7 @@ fn a_longer_service_name_can_cross_the_aggregate_mcp_limit() {
     let mut edit = runtime.imported_catalog().service(SERVICE).unwrap().clone();
     edit.definition.display_name.push('!');
     let Err(ManagedStoreError::InputInvalid(message)) =
-        runtime.prepare_imported_service_change(&edit, None)
+        runtime.prepare_imported_service_change(edit.clone(), None)
     else {
         panic!("longer label must exceed the exact limit")
     };

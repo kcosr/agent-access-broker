@@ -462,7 +462,8 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
                         .unwrap()
                         .clone();
                     candidate.status = request.status;
-                    let prepared = runtime.prepare_imported_service_change(&candidate, None)?;
+                    let prepared =
+                        runtime.prepare_imported_service_change(candidate.clone(), None)?;
                     let result = runtime
                         .managed_store()
                         .unwrap()
@@ -635,7 +636,7 @@ async fn a_file_reload_cannot_revive_a_detached_pre_revocation_policy() {
             request.definition.display_name = "Renamed observations".into();
             let mut candidate = runtime.imported_catalog().services[0].as_ref().clone();
             candidate.definition = request.definition.clone();
-            let prepared = runtime.prepare_imported_service_change(&candidate, None)?;
+            let prepared = runtime.prepare_imported_service_change(candidate.clone(), None)?;
             let changed = runtime
                 .managed_store()
                 .unwrap()
@@ -685,7 +686,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     other.actions.clear();
     other.slot_versions.clear();
     let prepared = runtime
-        .prepare_imported_service_change(&other, None)
+        .prepare_imported_service_change(other.clone(), None)
         .unwrap();
     let draft = store
         .create_imported_service(other.definition, "admin", |catalog| {
@@ -698,7 +699,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     mismatched.definition.display_name = "Uncommitted definition".into();
     let prepared = draft
         .value
-        .prepare_imported_service_change(&mismatched, None)
+        .prepare_imported_service_change(mismatched.clone(), None)
         .unwrap();
     assert!(
         draft
@@ -710,7 +711,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     mismatched.actions[0].definition.read_only = !mismatched.actions[0].definition.read_only;
     let prepared = draft
         .value
-        .prepare_imported_service_change(&mismatched, None)
+        .prepare_imported_service_change(mismatched.clone(), None)
         .unwrap();
     assert!(
         draft
@@ -721,7 +722,11 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     );
     let prepared = runtime
         .prepare_imported_service_change(
-            runtime.imported_catalog().service("observability").unwrap(),
+            runtime
+                .imported_catalog()
+                .service("observability")
+                .unwrap()
+                .clone(),
             None,
         )
         .unwrap();
@@ -809,7 +814,7 @@ fn unavailable_import_semantics_do_not_block_restart_or_cleanup() {
         .clone();
     candidate.status = ImportedServiceStatus::Disabled;
     let prepared = runtime
-        .prepare_imported_service_change(&candidate, None)
+        .prepare_imported_service_change(candidate.clone(), None)
         .unwrap();
     runtime
         .managed_store()
@@ -994,7 +999,7 @@ fn publish_draft(
         updated_at: String::new(),
         updated_by: "admin".into(),
     };
-    let prepared = runtime.prepare_imported_service_change(&record, None)?;
+    let prepared = runtime.prepare_imported_service_change(record.clone(), None)?;
     runtime
         .managed_store()
         .unwrap()
@@ -1143,7 +1148,7 @@ fn configured_connection_ids_collide_with_imports_on_startup_reload_and_write() 
         updated_by: "admin".into(),
     };
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     let Err(error) =
         runtime
@@ -1226,7 +1231,7 @@ fn import_identity_collisions_name_both_owners_on_startup_reload_and_write() {
         updated_by: "admin".into(),
     };
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     let Err(error) =
         runtime

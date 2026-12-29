@@ -42,7 +42,7 @@ fn change_draft_delivery(runtime: BrokerRuntime) -> Result<(BrokerRuntime, ()), 
     let record = runtime.imported_catalog().service("pending").unwrap();
     let mut candidate = record.clone();
     candidate.definition = pending_definition(true);
-    let providers = runtime.prepare_imported_service_change(&candidate, None)?;
+    let providers = runtime.prepare_imported_service_change(candidate.clone(), None)?;
     let mutation = runtime.managed_store().unwrap().update_imported_service(
         ImportedServiceUpdateRequest {
             discovery_source: agent_access_core::imports::ImportedDiscoverySource::Remote,

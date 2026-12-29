@@ -113,7 +113,7 @@ pub(super) fn prepare_change(
                 updated_at: String::new(),
                 updated_by: actor.clone(),
             };
-            let providers = runtime.prepare_imported_service_change(&record, None)?;
+            let providers = runtime.prepare_imported_service_change(record, None)?;
             Ok(Box::new(move |runtime, writer| {
                 let store = runtime.import_writer(writer)?;
                 let mutation = store.create_imported_service_with_routes(
@@ -139,7 +139,7 @@ pub(super) fn prepare_change(
             record.slot_versions.insert(purpose, "pending".into());
             let override_token =
                 (purpose == ImportedCredentialPurpose::Transport).then(|| Some(body.token.clone()));
-            let providers = runtime.prepare_imported_service_change(&record, override_token)?;
+            let providers = runtime.prepare_imported_service_change(record, override_token)?;
             let request = ImportedSecretWriteRequest {
                 service: service.clone(),
                 purpose,
@@ -174,7 +174,7 @@ pub(super) fn prepare_change(
             let mut record = checked_record(&runtime, &service, &versions)?.clone();
             record.slot_versions.remove(&purpose);
             let providers = runtime.prepare_imported_service_change(
-                &record,
+                record,
                 (purpose == ImportedCredentialPurpose::Transport).then_some(None),
             )?;
             let request = ImportedSecretDeleteRequest {
@@ -205,9 +205,7 @@ pub(super) fn prepare_change(
                 unconfirmed,
             } = prepare_update(&runtime, store, record, actor, &config_revision, body, kind)?;
             let previous_metadata = record.accepted_metadata.clone();
-            let mut candidate = record.clone();
-            candidate.definition = request.definition.clone();
-            candidate.status = request.status;
+            let mut document = record.document.clone();
             if record.status == ImportedServiceStatus::Draft
                 && record.actions.is_empty()
                 && request.actions.is_empty()
@@ -215,9 +213,9 @@ pub(super) fn prepare_change(
                 && !record.definition.same_destination(&request.definition)
                 && request.discovery_source == ImportedDiscoverySource::Remote
             {
-                candidate.document = None;
+                document = None;
             }
-            candidate.actions = request
+            let actions = request
                 .actions
                 .iter()
                 .map(|a| ImportedActionRecord {
@@ -229,10 +227,24 @@ pub(super) fn prepare_change(
                 .collect();
             // An acceptance stores the preview's metadata; build the
             // provider from what will be committed, never the old one.
-            if let Some(acceptance) = &request.accepted_preview {
-                candidate.accepted_metadata = acceptance.accepted_metadata.clone();
-            }
-            let providers = runtime.prepare_imported_service_change(&candidate, None);
+            let candidate = ImportedServiceRecord {
+                definition: request.definition.clone(),
+                status: request.status,
+                actions,
+                accepted_metadata: match &request.accepted_preview {
+                    Some(acceptance) => acceptance.accepted_metadata.clone(),
+                    None => record.accepted_metadata.clone(),
+                },
+                document,
+                version: record.version,
+                slot_versions: record.slot_versions.clone(),
+                gateway_routes: record.gateway_routes.clone(),
+                created_at: record.created_at.clone(),
+                created_by: record.created_by.clone(),
+                updated_at: record.updated_at.clone(),
+                updated_by: record.updated_by.clone(),
+            };
+            let providers = runtime.prepare_imported_service_change(candidate, None);
             let accepted_metadata = request
                 .accepted_preview
                 .as_ref()
