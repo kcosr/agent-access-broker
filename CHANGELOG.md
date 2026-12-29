@@ -60,7 +60,7 @@ All notable changes to this project are documented in this file.
   the Broker stops serving until a fresh activation. Reconcile uncertain
   writes before retrying. See
   [availability and recovery](docs/availability.md).
-  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178))
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178), [#180](https://github.com/kcosr/agent-access-broker/pull/180))
 
 ### Changed
 
