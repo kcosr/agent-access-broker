@@ -39,7 +39,7 @@ impl CatalogBuildError {
         )
     }
 
-    pub(super) fn for_service(mut self, service: &str) -> Self {
+    pub(crate) fn for_service(mut self, service: &str) -> Self {
         if let Self::Invalid(info) = &mut self
             && agent_access_provider::is_service_name(service)
         {
