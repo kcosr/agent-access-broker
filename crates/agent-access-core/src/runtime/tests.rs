@@ -2673,6 +2673,45 @@ impl AsRef<BrokerRuntime> for BrokerRuntime {
 }
 
 #[tokio::test]
+async fn a_defeated_personal_grant_cannot_authorize_the_upcoming_lookup() {
+    let provider = Arc::new(LookupTraceProvider::default());
+    let mut config = base_fake_config();
+    configure_lookup_trace_jira(&mut config);
+    configure_lookup_trace_service(&mut config, "service");
+    configure_lookup_trace_lookup(&mut config, "lookup-token");
+    configure_lookup_trace_per_user(&mut config, "per-user-token");
+    config.policy.grants = vec![lookup_trace_grant("per_user", Some(20), &["project-PROJ"])];
+    let runtime = BrokerRuntime::with_providers(config.clone(), vec![provider])
+        .await
+        .unwrap();
+    let identity = agent_one_identity();
+    let context = ExecutionContext::new(DEFAULT_EXECUTION_CONTEXT).unwrap();
+    let plan = || {
+        runtime.plan_pre_scope_lookup(
+            &runtime.policy_snapshot(),
+            &identity,
+            &context,
+            "jira",
+            "issue.view",
+        )
+    };
+    let personal =
+        PreScopeLookup::PerUser(LookupAccess::Static(bearer_credential("per-user-token")));
+    assert!(personal.check_plan(plan()).is_ok());
+
+    // The original grant survives but is now defeated by service mode.
+    config
+        .policy
+        .grants
+        .push(lookup_trace_grant("service", Some(30), &["project-PROJ"]));
+    runtime
+        .policy_snapshot
+        .store(Arc::new(PolicySnapshot::from_config(&config, 27)));
+    let error = personal.check_plan(plan()).unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::VersionConflict);
+}
+
+#[tokio::test]
 async fn held_scope_lookup_uses_current_grants_without_repeating_lookup_or_switching_accounts() {
     for swap_catalog in [false, true] {
         let user = lookup_trace_grant("per_user", Some(20), &["project-PROJ"]);

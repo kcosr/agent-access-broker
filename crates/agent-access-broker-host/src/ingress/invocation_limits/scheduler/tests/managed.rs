@@ -176,6 +176,15 @@ async fn action_retirement_removes_only_that_ticket_without_a_charge() {
 
 #[tokio::test(start_paused = true)]
 async fn a_queued_override_read_recovers_without_retrying_admission() {
+    exercise_override_recovery(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_override_write_wakes_a_backing_off_read() {
+    exercise_override_recovery(true).await;
+}
+
+async fn exercise_override_recovery(wake: bool) {
     let limiter = configured(limit(1, 10));
     limiter.admit(default_request(&limiter, 0)).await.unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
@@ -209,10 +218,14 @@ async fn a_queued_override_read_recovers_without_retrying_admission() {
     failed.notified().await;
     queued(&limiter, 1).await;
     assert!(!ticket.is_finished());
-    tokio::time::advance(Duration::from_secs(1)).await;
+    if wake {
+        limiter.begin_update("alice", "jira").finish(true);
+    } else {
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
     let grant = ticket.await.unwrap().unwrap();
     assert!(grant.waited);
-    assert_eq!(grant.waited_milliseconds, 1_000);
+    assert_eq!(grant.waited_milliseconds, if wake { 0 } else { 1_000 });
     assert_eq!(reads.load(Ordering::SeqCst), 3);
     assert_eq!(
         limiter.state_for_test(),
@@ -308,4 +321,21 @@ async fn removing_a_service_limit_restores_the_global_default_and_config_replace
         .invocations;
     assert_eq!(observed.requests, 2);
     assert_eq!(observed.window_seconds, 30);
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_write_still_pending_at_the_rate_deadline_reports_a_rate_refusal() {
+    let limiter = configured(limit(1, 10));
+    limiter.admit(default_request(&limiter, 0)).await.unwrap();
+    let pending = spawn(&limiter, default_request(&limiter, 10));
+    queued(&limiter, 1).await;
+    let write = limiter.begin_update("alice", "jira");
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let Err(InvocationAdmissionError::RateLimited(rejection)) = pending.await.unwrap() else {
+        panic!("a healthy write fence does not establish a store failure")
+    };
+    assert_eq!(rejection.waited_milliseconds, 10_000);
+    assert_eq!(rejection.deadline_kind, InvocationDeadlineKind::RateWait);
+    assert_eq!(limiter.state_for_test()[0].2, 1);
+    write.finish(true);
 }

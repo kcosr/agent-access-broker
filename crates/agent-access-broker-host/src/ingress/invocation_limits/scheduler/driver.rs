@@ -201,6 +201,12 @@ impl InvocationLimiter {
                     } else if check_selections && !(ticket.selection_current)() {
                         selection_retired(Some(ticket.enqueued))
                     } else if unresolved && now >= ticket.rate_deadline {
+                        // A healthy write fence can make a turn infeasible
+                        // without any store outage. Preserve its normal 429.
+                        let settings = &state.scheduler.settings[&key];
+                        if settings.changing != 0 || !settings.refresh_failed {
+                            return Some((index, None));
+                        }
                         InvocationAdmissionError::Resolution {
                             error: ProviderError::error(
                                 ReasonCode::ManagedStoreUnavailable,

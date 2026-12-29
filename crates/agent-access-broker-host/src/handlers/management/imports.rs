@@ -530,6 +530,7 @@ async fn preview_response(
     }
 }
 
+#[derive(Clone)]
 enum Change {
     Create,
     Update,
@@ -771,9 +772,8 @@ async fn change(
         let context = owner_context;
         let operation = owner_operation.as_str();
         let target = owner_target;
-        let result = owner_state
-            .reloadable
-            .imported_service_mutation(context.snapshot.clone(), move |runtime| async move {
+        let result = context
+            .publish_import(&owner_state.reloadable, move |runtime| async move {
                 let store = runtime
                     .managed_store()
                     .ok_or_else(|| invalid("imported services require managed storage"))?;
@@ -1621,9 +1621,8 @@ async fn publish_discovery(
     let owner = crate::state::spawn_with_permit(async move {
         let context = owner_context;
         let target = owner_target;
-        let result = state
-            .reloadable
-            .imported_service_mutation(context.snapshot.clone(), move |runtime| async move {
+        let result = context
+            .publish_import(&state.reloadable, move |runtime| async move {
                 let store = runtime
                     .managed_store()
                     .ok_or_else(|| invalid("import storage unavailable"))?;

@@ -72,6 +72,9 @@ pub(crate) struct ReloadableState {
     /// Shared so that a reload can hand its guard to the owner that finishes
     /// a published generation after the reload's waiter is gone.
     pub(crate) policy_mutation_lock: Arc<TokioMutex<()>>,
+    /// Keep the local writer's place while the observer catches up. Only
+    /// portal publishers take this turn, never the observer or other writers.
+    pub(crate) portal_publishers: TokioMutex<()>,
     pub(crate) reload_lock: TokioMutex<()>,
     pub(crate) reload_in_progress: AtomicBool,
     pub(crate) shared_ingress: Arc<IngressGuards>,
@@ -117,6 +120,8 @@ pub(crate) struct ReloadableState {
     pub(crate) sign_in_completion_barrier: Mutex<Option<Arc<McpBlockingBarrier>>>,
     #[cfg(test)]
     pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
+    #[cfg(test)]
+    pub(crate) before_writer_catch_up: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     /// Pauses an access key resolution's store lookup and reports when
     /// the task has released the route's capacity.
     #[cfg(test)]
@@ -696,8 +701,16 @@ impl RuntimeSnapshot {
 
     fn bind_decisions(&self, active: &Arc<ArcSwap<Self>>) {
         let active = Arc::downgrade(active);
-        self.runtime
-            .bind_managed_decisions(move || active.upgrade().map(|current| current.load_full()));
+        let resolver = Arc::downgrade(&self.source_resolver);
+        let epoch = self.caller_security_epoch;
+        let generation = self.generation;
+        self.runtime.bind_managed_decisions(move || {
+            let current = active.upgrade()?.load_full();
+            (generation == current.generation
+                && epoch == current.caller_security_epoch
+                && resolver.ptr_eq(&Arc::downgrade(&current.source_resolver)))
+            .then_some(current)
+        });
     }
 
     pub(crate) fn resolve_execution_context(
@@ -978,6 +991,7 @@ impl ReloadableState {
             active_lock_set: ArcSwap::from(Arc::clone(&snapshot.state_locks)),
             state_lock_history: Mutex::new(vec![Arc::downgrade(&snapshot.state_locks)]),
             policy_mutation_lock: Arc::new(TokioMutex::new(())),
+            portal_publishers: TokioMutex::new(()),
             reload_lock: TokioMutex::new(()),
             reload_in_progress: AtomicBool::new(false),
             shared_ingress: Arc::new(IngressGuards::new()),
@@ -1011,6 +1025,8 @@ impl ReloadableState {
             sign_in_completion_barrier: Mutex::new(None),
             #[cfg(test)]
             before_token_store_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_writer_catch_up: Mutex::new(None),
             #[cfg(test)]
             access_key_resolution_store_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1176,8 +1192,8 @@ impl ReloadableState {
         next.bind_decisions(&self.active);
         self.shared_invocations
             .publish_configured(next.runtime.shared_invocation_limits(), |_| {
-                next.runtime.publish_policy_versions();
-                self.active.store(next.clone());
+                next.runtime
+                    .with_policy_publication(|| self.active.store(next.clone()));
             });
         next
     }
@@ -1326,6 +1342,10 @@ impl ReloadableState {
         runtime: BrokerRuntime,
         observed: Option<agent_access_core::CatalogEvidence<'_>>,
     ) -> Option<Arc<RuntimeSnapshot>> {
+        assert!(
+            runtime.caller_security_binding() == snapshot.runtime.caller_security_binding(),
+            "managed changes cannot replace the caller security binding"
+        );
         let next = Arc::new(RuntimeSnapshot {
             runtime,
             ..(**snapshot).clone()
