@@ -47,7 +47,7 @@ struct State {
     // overlapping that observation cannot establish a history regression.
     high: Option<(PolicyVersions, Elapsed)>,
     recheck: Option<Elapsed>,
-    requested: bool,
+    requested: Option<Elapsed>,
     invalid: Option<PolicyVersions>,
 }
 
@@ -67,9 +67,8 @@ impl State {
                 }
                 // Crossed samples that overlap a publication are only a
                 // reason to read again. Never synthesize a hybrid target.
-                if !covers(prior, versions) && !self.requested {
-                    self.requested = true;
-                    return true;
+                if !covers(prior, versions) {
+                    return self.requested.replace(Elapsed::now()).is_none();
                 }
                 return false;
             }
@@ -80,7 +79,7 @@ impl State {
 
     fn pending(&self) -> bool {
         self.published.is_some_and(|(installed, _)| {
-            self.requested
+            self.requested.is_some()
                 || self.recheck.is_some()
                 || self.invalid.is_some()
                 || self.high.is_some_and(|(v, _)| v != installed)

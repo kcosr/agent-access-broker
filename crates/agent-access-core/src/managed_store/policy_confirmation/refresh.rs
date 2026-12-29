@@ -70,8 +70,7 @@ impl ManagedStore {
                 }
                 // The writer row may be from a local commit-to-publication
                 // gap. It is only a wake, never confirmation or a floor.
-                if !state.requested {
-                    state.requested = true;
+                if state.requested.replace(Elapsed::now()).is_none() {
                     policy.refresh.notify_one();
                 }
             }
@@ -252,8 +251,12 @@ impl ManagedStore {
         if ticket.recheck == state.recheck {
             state.recheck = None;
         }
+        // A writer or crossed sample may have requested another pass
+        // while the checked read was in flight.
+        if state.requested.is_some_and(|at| at <= read.at) {
+            state.requested = None;
+        }
         state.note(versions, read.at);
-        state.requested = false;
         let prior = match candidate.payload {
             Payload::Regression => unreachable!(),
             Payload::CatalogChanged => {
