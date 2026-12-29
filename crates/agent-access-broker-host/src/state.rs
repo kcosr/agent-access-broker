@@ -697,14 +697,14 @@ impl RuntimeSnapshot {
 
     fn bind_decisions(&self, active: &Arc<ArcSwap<Self>>) {
         let active = Arc::downgrade(active);
-        let resolver = Arc::downgrade(&self.source_resolver);
+        let lifecycle = Arc::downgrade(&self.lifecycle);
         let epoch = self.caller_security_epoch;
         let generation = self.generation;
         self.runtime.bind_managed_decisions(move || {
             let current = active.upgrade()?.load_full();
             (generation == current.generation
                 && epoch == current.caller_security_epoch
-                && resolver.ptr_eq(&Arc::downgrade(&current.source_resolver)))
+                && lifecycle.ptr_eq(&Arc::downgrade(&current.lifecycle)))
             .then_some(current)
         });
     }
@@ -1184,6 +1184,9 @@ impl ReloadableState {
         } else {
             previous.caller_security_epoch
         };
+        Arc::make_mut(&mut next)
+            .runtime
+            .replace_configured_decisions(&previous.runtime);
         next.bind_decisions(&self.active);
         self.shared_invocations
             .publish_configured(next.runtime.shared_invocation_limits(), |_| {
