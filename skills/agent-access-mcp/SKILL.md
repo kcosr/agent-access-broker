@@ -51,6 +51,11 @@ Discovery is optional, not a required sequence. Call only tools exposed by the
 client, using its exact names; a client may rename tools or expose only some
 helpers. Tool search is a client capability, not a Broker `search_tools` tool.
 
+If the client exposes `tools/list` pages, follow `nextCursor` until it is absent.
+A short page can still have more tools. Keep the same connection and settings.
+Restart listing without a cursor if it expires. Never pass a tool-list cursor
+as a discovery helper argument.
+
 Ordinary service/action discovery omits gateways, including Git. Native clients
 use their preconfigured gateway address and authentication. The resource-access
 helper can inspect authorized access to an already known gateway service ID.

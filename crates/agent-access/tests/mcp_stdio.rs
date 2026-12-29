@@ -21,8 +21,12 @@ mod nonconforming;
 mod output_content;
 #[path = "mcp_stdio/rate_wait.rs"]
 mod rate_wait;
+#[path = "common/stdio_broker.rs"]
+mod stdio_broker;
 #[path = "mcp_stdio/text_copy.rs"]
 mod text_copy;
+#[path = "mcp_stdio/wire.rs"]
+mod wire;
 
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker, RunningBroker};
 use agent_access_core::mcp::OutputSchemas;
@@ -1073,20 +1077,13 @@ async fn mutation_output_failure_is_structured_and_does_not_repeat_the_operation
     };
     let server = MockServer::start().await;
     // A deterministic broker response isolates a completed mutation from local output failure.
-    let catalog = json!({
-        "version":"agent-access.catalog.v3","identity":{},"routes":[],
-        "send":{"version":"agent-access.send.v2","catalogRequired":true},
-        "services":[{"service":"jira","displayName":"Jira","surface":"invoke", "scopedMcpReady":true,"availability":{"state":"available","requirements":[],"message":"Locally available"},"scopeTypes":[],"actions":[{
-            "action":"issue.update", "scopedMcpName":"issue.update","readOnly":false,"description":"Update an issue","requiredScopeTypes":[],"credentialModes":[],
-            "inputSchema":{"type":"object"},"io":{"type":"json"},"responseKind":"response_envelope","exitPolicy":"invoke_decision",
-            "sensitiveOutputPointers":["/result/secret"]
-        }]}]
-    });
-    Mock::given(method("GET"))
-        .and(path("/v1/spec/catalog"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(catalog))
-        .mount(&server)
-        .await;
+    let mut catalog = serde_json::to_value(agent_access_core::empty_catalog(json!({}))).unwrap();
+    catalog["services"] = json!([{"service":"jira","displayName":"Jira","surface":"invoke", "scopedMcpReady":true,"availability":{"state":"available","requirements":[],"message":"Locally available"},"scopeTypes":[],"actions":[{
+        "action":"issue.update", "scopedMcpName":"issue.update","readOnly":false,"description":"Update an issue","requiredScopeTypes":[],"credentialModes":[],
+        "inputSchema":{"type":"object"},"io":{"type":"json"},"responseKind":"response_envelope","exitPolicy":"invoke_decision",
+        "sensitiveOutputPointers":["/result/secret"]
+    }]}]);
+    stdio_broker::mount(&server, catalog).await;
     let directory = tempfile::tempdir().unwrap();
     let destination = directory.path().join("output.json");
     let race_destination = destination.clone();

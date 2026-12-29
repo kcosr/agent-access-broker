@@ -1,4 +1,5 @@
 //! Caller discovery uses a single policy snapshot, never the administrative picker.
+mod tools;
 use super::resource_access::boundaries_cover;
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -16,9 +17,9 @@ impl DiscoveryCursorKey {
         Self(key)
     }
 
-    fn authenticate(&self, binding: &[u8], position: usize) -> Hmac<Sha256> {
+    fn authenticate(&self, purpose: &[u8], binding: &[u8], position: usize) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("fixed HMAC key length");
-        mac.update(b"agent-access-resource-discovery-v1\0");
+        mac.update(purpose);
         mac.update(binding);
         mac.update(&(position as u64).to_be_bytes());
         mac
@@ -875,7 +876,11 @@ impl ServiceDiscovery<'_> {
                     || self
                         .runtime
                         .resource_cursor_key
-                        .authenticate(&binding, cursor.position)
+                        .authenticate(
+                            b"agent-access-resource-discovery-v1\0",
+                            &binding,
+                            cursor.position,
+                        )
                         .verify_slice(&signature)
                         .is_err()
                 {
@@ -892,7 +897,7 @@ impl ServiceDiscovery<'_> {
                     mac: URL_SAFE_NO_PAD.encode(
                         self.runtime
                             .resource_cursor_key
-                            .authenticate(&binding, end)
+                            .authenticate(b"agent-access-resource-discovery-v1\0", &binding, end)
                             .finalize()
                             .into_bytes(),
                     ),

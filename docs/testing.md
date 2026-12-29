@@ -481,10 +481,10 @@ Confluence's separate shape and content-preparation stages, GitLab's
 configuration-dependent search routes, and CloudBees' categorized input errors.
 `native_documentation_preserves_every_spec_and_tool_projection` reuses the same
 configuration enumerator to compare provider documentation with capabilities,
-catalog, OpenAPI and JSON-send projections. It checks the fixed 16 MiB
-service/catalog read bound separately from the 64 MiB tool-projection budget,
-and both MCP modes/views, including that documentation growth leaves
-initial tool definitions unchanged. For every action/configuration it serializes
+catalog, OpenAPI and JSON-send projections. It checks the fixture's service
+and catalog sizes against 16 MiB separately from the 64 MiB tool-projection
+budget. It covers both MCP modes and views, including that documentation
+growth leaves initial tool definitions unchanged. For every action/configuration it serializes
 the actual SDK action-detail result, including `mcpTool`, structured content and
 the escaped text copy, and requires it plus HTTP's framing reserve to fit the
 minimum 64 KiB response setting. These are descriptor and projection tests;
@@ -2229,7 +2229,7 @@ invalid/null values, body-free actions and configuration reload. Capability
 checks occur after identity/token admission and action resolution, before policy
 and provider lookup; tests assert no provider call for rejected exact formats.
 
-Every CLI invocation performs one fresh catalog/version check. Tests distinguish
+Typed commands and `invoke` perform a fresh catalog/version check. Tests distinguish
 ordinary JSON stdout's permitted missing-catalog-action path from I/O-dependent
 and exact-selector refusals. Old/new version mismatch, rejected retired
 controls/settings/environment, and unchanged spec JSON export are required.
@@ -3066,6 +3066,19 @@ CLI, Broker authorization/catalog, and HTTP GitLab backend against a local
 stub server. Coverage includes both provisioning paths, private file delivery,
 metadata filtering, issuance caps, ownership denials, pagination, and uncertain
 mutation results. It creates no live GitLab accounts or credentials.
+
+## Prepared stdio discovery
+
+- `cargo test --locked -p agent-access --bin agent-access mcp::` checks bounded
+  pages, opaque cursors, token changes, old Broker replies and invalid targets.
+- `cargo test --locked -p agent-access --test mcp_stdio wire::` drives the CLI
+  subprocess against a recording mock Broker. It checks a scoped call without
+  prior listing, one invocation, refusal before local file access and no
+  full-catalog retry against an incompatible Broker.
+- `cargo test --locked -p agent-access-broker-host --lib tests::discovery::`
+  exercises the Broker router. Service summaries retain the full list's
+  visibility and credential checks. Action detail tests cover HTTP MCP
+  disabled, hidden actions, naming conflicts and catalog visibility.
 
 ## Optional live Codex discovery smoke
 

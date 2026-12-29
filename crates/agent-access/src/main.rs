@@ -16705,9 +16705,23 @@ fn resolve_response_options(
     action_spec: Option<&ApiActionSpec>,
     service_action: &str,
 ) -> Result<ResponseOptions> {
+    resolve_output_formats(
+        settings,
+        exact,
+        action_spec.map(|action| action.output_content_formats.as_slice()),
+        service_action,
+    )
+}
+
+fn resolve_output_formats(
+    settings: &ResolvedCliSettings,
+    exact: Option<OutputContentFormat>,
+    formats: Option<&[OutputContentFormat]>,
+    service_action: &str,
+) -> Result<ResponseOptions> {
     if let Some(exact) = exact {
-        let spec = action_spec.context(format!("runtime catalog does not expose action {service_action}; run agent-access services list to check availability and setup requirements"))?;
-        if !spec.output_content_formats.contains(&exact) {
+        let formats = formats.context(format!("runtime catalog does not expose action {service_action}; run agent-access services list to check availability and setup requirements"))?;
+        if !formats.contains(&exact) {
             anyhow::bail!(
                 "action {service_action} does not support --output-content-format {}",
                 exact.as_str()

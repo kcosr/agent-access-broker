@@ -5,6 +5,9 @@ use serde::Serializer;
 use serde_json::value::{RawValue, to_raw_value};
 use sha2::{Digest, Sha256};
 
+mod local;
+use local::LocalInput;
+
 pub(super) const OUTPUT_FIELD: &str = ",\"outputSchema\":";
 const NULL: usize = "null".len();
 
@@ -93,23 +96,45 @@ impl Payload {
 }
 
 #[derive(Debug)]
-enum Input {
+enum Base {
     Helper(Payload),
-    Action {
-        inputs: Payload,
-        plain: Length,
-        formats: Vec<(OutputContentFormat, Payload, Length)>,
-    },
+    Http(Payload),
+    Stdio(Box<LocalInput>),
+}
+
+#[derive(Debug)]
+struct Input {
+    base: Base,
+    plain: Length,
+    formats: Vec<(OutputContentFormat, Payload, Length)>,
 }
 
 impl Input {
-    fn action(mut schema: Value, spec: &ApiActionSpec) -> Self {
-        let inputs = Payload::new(&schema["properties"]["inputs"].take());
-        let plain = Length::new(&serde_json::to_string(&http_input(&(), None)).unwrap())
-            .replace_null(inputs.len);
-        let presentation =
-            Length::new(&serde_json::to_string(&http_input(&(), Some(&()))).unwrap())
-                .replace_null(inputs.len);
+    fn action(
+        mut schema: Value,
+        spec: &ApiActionSpec,
+        mode: ProjectionMode,
+        shared: &Arc<RawValue>,
+    ) -> Self {
+        let (base, plain, presentation) = match mode {
+            ProjectionMode::Http => {
+                let mut inputs = Payload::new(&schema["properties"]["inputs"].take());
+                if inputs.raw.get() == shared.get() {
+                    inputs.raw = shared.clone();
+                }
+                let plain = Length::new(&serde_json::to_string(&http_input(&(), None)).unwrap())
+                    .replace_null(inputs.len);
+                let presentation =
+                    Length::new(&serde_json::to_string(&http_input(&(), Some(&()))).unwrap())
+                        .replace_null(inputs.len);
+                (Base::Http(inputs), plain, presentation)
+            }
+            ProjectionMode::Stdio => {
+                let input = Box::new(LocalInput::new(schema, shared));
+                let len = input.length;
+                (Base::Stdio(input), len, len)
+            }
+        };
         let formats = spec
             .output_content_formats
             .iter()
@@ -121,56 +146,68 @@ impl Input {
                 (format, property, length)
             })
             .collect();
-        Self::Action {
-            inputs,
+        Self {
+            base,
             plain,
             formats,
         }
     }
 
+    fn helper(schema: &Value) -> Self {
+        let payload = Payload::new(schema);
+        Self {
+            plain: payload.len,
+            base: Base::Helper(payload),
+            formats: vec![],
+        }
+    }
+
     fn choose(&self, format: Option<OutputContentFormat>) -> InputRef<'_> {
-        match self {
-            Self::Helper(payload) => InputRef {
-                base: payload,
-                property: None,
-                len: payload.len,
-                helper: true,
-            },
-            Self::Action {
-                inputs,
-                plain,
-                formats,
-            } => {
-                let selected = formats
-                    .iter()
-                    .find(|(candidate, _, _)| Some(*candidate) == format);
-                InputRef {
-                    base: inputs,
-                    property: selected.map(|(_, value, _)| value),
-                    len: selected.map_or(*plain, |(_, _, len)| *len),
-                    helper: false,
-                }
-            }
+        let selected = self
+            .formats
+            .iter()
+            .find(|(candidate, _, _)| Some(*candidate) == format);
+        InputRef {
+            base: &self.base,
+            property: selected.map(|(_, value, _)| value),
+            len: selected.map_or(self.plain, |(_, _, len)| *len),
         }
     }
 }
 
 struct InputRef<'a> {
-    base: &'a Payload,
+    base: &'a Base,
     property: Option<&'a Payload>,
     len: Length,
-    helper: bool,
 }
+
+impl InputRef<'_> {
+    fn digest(&self) -> [u8; 32] {
+        match self.base {
+            Base::Helper(payload) | Base::Http(payload) => payload.digest,
+            Base::Stdio(local) => local.digest,
+        }
+    }
+}
+
 impl Serialize for InputRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.helper {
-            self.base.raw.serialize(serializer)
-        } else {
-            http_input(
-                self.base.raw.as_ref(),
+        match self.base {
+            Base::Helper(payload) => payload.raw.serialize(serializer),
+            Base::Http(payload) => http_input(
+                payload.raw.as_ref(),
                 self.property.map(|part| part.raw.as_ref()),
             )
-            .serialize(serializer)
+            .serialize(serializer),
+            Base::Stdio(local) => {
+                // Only the admitted action detail needs one contiguous input.
+                // A listing writes the slices directly into the selected page.
+                let mut bytes = Vec::with_capacity(self.len.bytes);
+                local.write(&mut bytes, self.property);
+                let raw: &RawValue =
+                    serde_json::from_slice(&bytes).map_err(serde::ser::Error::custom)?;
+                raw.serialize(serializer)
+            }
         }
     }
 }
@@ -190,6 +227,36 @@ struct Tool<'a, I> {
     meta: Option<&'a RawValue>,
 }
 
+impl Tool<'_, InputRef<'_>> {
+    // The broker's stdio contract uses compact JSON in catalog key order.
+    // The local input is a sequence of prepared slices, never a schema tree.
+    fn write_stdio(&self, out: &mut Vec<u8>) {
+        out.push(b'{');
+        if let Some(meta) = self.meta {
+            out.extend_from_slice(br#""_meta":"#);
+            out.extend_from_slice(meta.get().as_bytes());
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""annotations":"#);
+        out.extend_from_slice(self.annotations.get().as_bytes());
+        out.extend_from_slice(br#","description":"#);
+        serde_json::to_writer(&mut *out, self.description).expect("tool description");
+        out.extend_from_slice(br#","inputSchema":"#);
+        if let Base::Stdio(input) = self.input_schema.base {
+            input.write(out, self.input_schema.property);
+        } else {
+            serde_json::to_writer(&mut *out, &self.input_schema).expect("helper input");
+        }
+        out.extend_from_slice(br#","name":"#);
+        serde_json::to_writer(&mut *out, self.name).expect("tool name");
+        if let Some(output) = self.output_schema {
+            out.extend_from_slice(OUTPUT_FIELD.as_bytes());
+            out.extend_from_slice(output.get().as_bytes());
+        }
+        out.push(b'}');
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Detail<'a, I> {
@@ -201,6 +268,8 @@ struct Detail<'a, I> {
 
 #[derive(Debug)]
 pub(super) struct Body {
+    mode: ProjectionMode,
+    pub stdio: Option<Box<StdioAction>>,
     pub target: ToolTarget,
     pub arguments: Vec<String>,
     pub required: Vec<String>,
@@ -219,13 +288,19 @@ pub(super) struct Body {
 
 impl Body {
     pub(super) fn encoded_inputs(&self) -> Option<&Arc<RawValue>> {
-        match &self.input {
-            Input::Action { inputs, .. } => Some(&inputs.raw),
-            Input::Helper(_) => None,
+        match &self.input.base {
+            Base::Http(inputs) => Some(&inputs.raw),
+            _ => None,
         }
     }
 
-    pub fn action(mut definition: Value, service: &str, spec: &ApiActionSpec) -> Self {
+    pub fn action(
+        mut definition: Value,
+        service: &str,
+        spec: &ApiActionSpec,
+        mode: ProjectionMode,
+        shared: &Arc<RawValue>,
+    ) -> Self {
         let target = ToolTarget::Action {
             service: service.to_owned(),
             action: spec.action.clone(),
@@ -235,10 +310,20 @@ impl Body {
             .unwrap()
             .remove("outputSchema")
             .map(|schema| Arc::new(Payload::new(&schema)));
-        Self::new(definition, target, Some(spec), output)
+        Self::new(
+            definition,
+            target,
+            mode,
+            Some((service, spec, shared)),
+            output,
+        )
     }
 
-    pub fn helper(mut definition: Value, output: Arc<Payload>) -> (Arc<Self>, Arc<str>, Arc<Text>) {
+    pub fn helper(
+        mut definition: Value,
+        output: Arc<Payload>,
+        mode: ProjectionMode,
+    ) -> (Arc<Self>, Arc<str>, Arc<Text>) {
         let name: Arc<str> = definition["name"].as_str().expect("helper name").into();
         let description = Arc::new(Text::new(
             definition["description"]
@@ -250,7 +335,7 @@ impl Body {
         definition["description"] = json!("");
         let target = ToolTarget::Helper(HelperKind::from_name(&name).expect("helper name"));
         (
-            Arc::new(Self::new(definition, target, None, Some(output))),
+            Arc::new(Self::new(definition, target, mode, None, Some(output))),
             name,
             description,
         )
@@ -259,7 +344,8 @@ impl Body {
     fn new(
         mut definition: Value,
         target: ToolTarget,
-        spec: Option<&ApiActionSpec>,
+        mode: ProjectionMode,
+        action: Option<(&str, &ApiActionSpec, &Arc<RawValue>)>,
         output: Option<Arc<Payload>>,
     ) -> Self {
         let schema = definition["inputSchema"].take();
@@ -275,10 +361,14 @@ impl Body {
             .iter()
             .map(|field| field.as_str().unwrap().to_owned())
             .collect();
-        let input = match spec {
-            Some(spec) => Input::action(schema, spec),
-            None => Input::Helper(Payload::new(&schema)),
+        let input = match action {
+            Some((_, spec, shared)) => Input::action(schema, spec, mode, shared),
+            None => Input::helper(&schema),
         };
+        let spec = action.map(|(_, spec, _)| spec);
+        let stdio = action
+            .filter(|_| mode == ProjectionMode::Stdio)
+            .map(|(service, spec, _)| Box::new(StdioAction::new(service, spec)));
         let raw_base = encoded_size(&definition) - NULL;
         let annotations = to_raw_value(&definition["annotations"]).unwrap();
         let meta = definition
@@ -294,6 +384,8 @@ impl Body {
         })
         .expect("SDK scaffold serializes");
         Self {
+            mode,
+            stdio,
             target,
             arguments,
             required,
@@ -369,6 +461,15 @@ impl SelectedTool {
 
     /// Only call after the page's metadata has passed the response budget.
     pub fn encode(&self) -> Vec<u8> {
+        let mut encoded = Vec::with_capacity(self.encoded_len());
+        self.write_encoded(&mut encoded);
+        encoded
+    }
+
+    /// Append directly into the admitted page, keeping the pinned SDK's
+    /// field order for HTTP and the compact, sorted catalog order for stdio.
+    pub fn write_encoded(&self, out: &mut Vec<u8>) {
+        let start = out.len();
         let tool = Tool {
             name: &self.name,
             description: &self.description.value,
@@ -377,9 +478,13 @@ impl SelectedTool {
             annotations: &self.body.annotations,
             meta: self.body.meta.as_deref(),
         };
-        let mut encoded = Vec::with_capacity(self.encoded_len());
-        serde_json::to_writer(&mut encoded, &tool).expect("validated tool serializes");
-        encoded
+        match self.body.mode {
+            ProjectionMode::Http => {
+                serde_json::to_writer(&mut *out, &tool).expect("validated tool serializes")
+            }
+            ProjectionMode::Stdio => tool.write_stdio(out),
+        }
+        debug_assert_eq!(out.len() - start, self.encoded_len());
     }
 
     /// Length of the mcpTool object and the *additional* bytes needed when
@@ -400,7 +505,7 @@ impl SelectedTool {
     }
 
     /// Fingerprint all emitted leaves without revisiting their schema bytes.
-    /// Cursors are bound to the visible sequence by the HTTP endpoint.
+    /// Each endpoint binds cursors to the visible sequence.
     pub fn fingerprint(&self) -> [u8; 32] {
         let input = self.body.input(self.preference);
         let mut hash = Sha256::new();
@@ -408,7 +513,7 @@ impl SelectedTool {
         hash.update(self.name.as_bytes());
         hash.update(self.description.digest);
         hash.update(self.body.digest);
-        hash.update(input.base.digest);
+        hash.update(input.digest());
         for leaf in [input.property, self.body.output(self.schemas)] {
             hash.update([u8::from(leaf.is_some())]);
             if let Some(leaf) = leaf {

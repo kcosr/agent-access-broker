@@ -39,6 +39,24 @@ fn select(
     preference: Option<OutputContentFormat>,
     budget: usize,
 ) -> Result<PreparedRegistry, ProjectionError> {
+    select_mode(
+        helpers,
+        actions,
+        ProjectionMode::Http,
+        schemas,
+        preference,
+        budget,
+    )
+}
+
+fn select_mode(
+    helpers: &PreparedHelpers,
+    actions: &[PreparedAction],
+    mode: ProjectionMode,
+    schemas: OutputSchemas,
+    preference: Option<OutputContentFormat>,
+    budget: usize,
+) -> Result<PreparedRegistry, ProjectionError> {
     PreparedRegistry::select(
         helpers,
         &helpers.0.view,
@@ -48,15 +66,27 @@ fn select(
             availability: None,
             actions: actions.iter().collect(),
         }),
-        ProjectionMode::Http,
+        mode,
         schemas,
         preference,
         budget,
     )
 }
 
-fn check_tool(expected: &ToolRegistry, tool: &SelectedTool, definition: Value, view: &McpView) {
+fn check_tool(
+    expected: &ToolRegistry,
+    tool: &SelectedTool,
+    definition: Value,
+    view: &McpView,
+    mode: ProjectionMode,
+) {
     let wire = tool.encode();
+    let mut page = vec![b'['];
+    tool.write_encoded(&mut page);
+    assert_eq!(&page[1..], wire);
+    if mode == ProjectionMode::Stdio {
+        assert_eq!(wire, serde_json::to_vec(&definition).unwrap());
+    }
     assert_eq!(
         tool.raw_bytes(),
         serde_json::to_vec(&definition).unwrap().len()
@@ -84,12 +114,7 @@ fn check_tool(expected: &ToolRegistry, tool: &SelectedTool, definition: Value, v
             reference.err().map(|e| e.to_string())
         );
         if matches!(tool.target(), ToolTarget::Helper(_)) {
-            let legacy = validate_helper_arguments_for_view(
-                tool.name(),
-                arguments,
-                ProjectionMode::Http,
-                view,
-            );
+            let legacy = validate_helper_arguments_for_view(tool.name(), arguments, mode, view);
             assert_eq!(
                 tool.validate_helper_arguments(arguments, view)
                     .err()
@@ -110,45 +135,64 @@ fn check_tool(expected: &ToolRegistry, tool: &SelectedTool, definition: Value, v
 #[test]
 fn selected_definitions_match_raw_sdk_and_escaped_detail_bytes() {
     use OutputContentFormat::{Adf, Markdown, Storage, Text};
-    let catalog = fixture();
-    let actions = prepare(&catalog, true);
-    for view in [McpView::Aggregate, McpView::Service("gitlab".into())] {
-        let helpers = PreparedHelpers::new(&view, true);
-        for schemas in [OutputSchemas::On, OutputSchemas::Off] {
-            for preference in [None, Some(Markdown), Some(Text), Some(Adf), Some(Storage)] {
-                let mut projected = catalog.clone();
-                apply_output_content_preference(&mut projected, preference);
-                let expected = ToolRegistry::build(
-                    &projected,
-                    &view,
-                    ProjectionMode::Http,
-                    schemas,
-                    usize::MAX,
-                )
-                .unwrap();
-                let definitions = expected.definitions();
-                let exact = serde_json::to_vec(&definitions).unwrap().len();
-                assert!(select(&helpers, &actions, schemas, preference, exact - 1).is_err());
-                let selected = select(&helpers, &actions, schemas, preference, exact).unwrap();
-                assert_eq!(selected.tools().len(), definitions.len());
-                assert!(
-                    selected
-                        .tools()
-                        .windows(2)
-                        .all(|p| p[0].name() < p[1].name())
-                );
-                for definition in definitions {
-                    let tool = selected
-                        .resolve(definition["name"].as_str().unwrap())
-                        .unwrap();
-                    check_tool(&expected, tool, definition, &view);
-                }
-                for spec in &projected.services[0].actions {
-                    let detail = json!({"scopedMcpName":"one","resultSchemas":{"success":{}}});
-                    assert_eq!(
-                        selected.describe_action("gitlab", &spec.action, detail.clone()),
-                        expected.describe_action("gitlab", spec, detail)
+    let mut catalog = fixture();
+    let upload = &mut catalog.services[0].actions[2];
+    upload.input_schema["properties"]["attachments"] = json!({"type":"array"});
+    upload.input_schema["required"] = json!(["project", "attachments", "secret"]);
+    for (mode, enabled) in [
+        (ProjectionMode::Http, true),
+        (ProjectionMode::Stdio, true),
+        (ProjectionMode::Stdio, false),
+    ] {
+        let actions = prepare(&catalog, enabled);
+        for view in [McpView::Aggregate, McpView::Service("gitlab".into())] {
+            let helpers = PreparedHelpers::new(&view, enabled);
+            for schemas in [OutputSchemas::On, OutputSchemas::Off] {
+                for preference in [None, Some(Markdown), Some(Text), Some(Adf), Some(Storage)] {
+                    let mut projected = catalog.clone();
+                    apply_output_content_preference(&mut projected, preference);
+                    let expected =
+                        ToolRegistry::build(&projected, &view, mode, schemas, usize::MAX).unwrap();
+                    let definitions = expected.definitions();
+                    let exact = serde_json::to_vec(&definitions).unwrap().len();
+                    assert!(
+                        select_mode(&helpers, &actions, mode, schemas, preference, exact - 1)
+                            .is_err()
                     );
+                    let selected =
+                        select_mode(&helpers, &actions, mode, schemas, preference, exact).unwrap();
+                    assert_eq!(selected.tools().len(), definitions.len());
+                    assert!(
+                        selected
+                            .tools()
+                            .windows(2)
+                            .all(|p| p[0].name() < p[1].name())
+                    );
+                    for definition in definitions {
+                        let tool = selected
+                            .resolve(definition["name"].as_str().unwrap())
+                            .unwrap();
+                        let resolved = match (mode, tool.target()) {
+                            (ProjectionMode::Stdio, ToolTarget::Action { service, action }) => {
+                                let original = catalog.services[0]
+                                    .actions
+                                    .iter()
+                                    .find(|spec| &spec.action == action)
+                                    .unwrap();
+                                Some(StdioAction::new(service, original))
+                            }
+                            _ => None,
+                        };
+                        assert_eq!(tool.stdio_action(), resolved.as_ref());
+                        check_tool(&expected, tool, definition, &view, mode);
+                    }
+                    for spec in &projected.services[0].actions {
+                        let detail = json!({"scopedMcpName":"one","resultSchemas":{"success":{}}});
+                        assert_eq!(
+                            selected.describe_action("gitlab", &spec.action, detail.clone()),
+                            expected.describe_action("gitlab", spec, detail)
+                        );
+                    }
                 }
             }
         }
@@ -172,9 +216,10 @@ fn complete_budget_charges_both_transports_even_with_http_disabled() {
                 n >= budget
             );
         }
-        assert_eq!(helpers.0.published.is_some(), enabled);
-        assert_eq!(actions[0].data.body.is_some(), enabled);
-        assert!(actions[1].data.body.is_none());
+        assert_eq!(helpers.0.http.is_some(), enabled);
+        assert_eq!(actions[0].data.http.is_some(), enabled);
+        assert!(actions[1].data.http.is_none());
+        assert!(actions.iter().all(|action| action.data.stdio.is_some()));
         assert_eq!(
             select(&helpers, &actions, OutputSchemas::On, None, exact[0]).is_ok(),
             enabled
@@ -303,4 +348,135 @@ fn relabel_reuses_schema_and_changes_only_affected_fingerprints() {
             tool.name() == "gitlab_file_write"
         );
     }
+}
+
+#[test]
+fn stdio_shares_large_inputs_with_or_without_http_and_fingerprints_what_is_sent() {
+    use OutputContentFormat::{Adf, Markdown, Storage, Text};
+    let mut spec = content_action();
+    spec.sensitive_input_pointers.clear();
+    spec.input_schema = json!({
+        "type":"object",
+        "description":"Résumé\n\"🧭".repeat(8192) + "...   ",
+        "properties":{"inputs":{"type":"string","description":"🌐".repeat(1024)}},
+        "examples":[{"outputContentFormat":null,"inputs":null}]
+    });
+    let mut fingerprints = Vec::new();
+    for enabled in [false, true] {
+        let view = McpView::Aggregate;
+        let helpers = PreparedHelpers::new(&view, enabled);
+        let original = serde_json::value::to_raw_value(&spec.input_schema)
+            .unwrap()
+            .into();
+        let action = PreparedAction::prepare("gitlab", "GitLab", &spec, enabled, &original);
+        // The catalog's original leaf backs both sides of the stdio
+        // description insertion. An enabled HTTP listener shares it too.
+        assert_eq!(Arc::strong_count(&original), 2 + usize::from(enabled));
+        let fingerprint = |action: &PreparedAction, spec: &ApiActionSpec, preference| {
+            let selected = select_mode(
+                &helpers,
+                std::slice::from_ref(action),
+                ProjectionMode::Stdio,
+                OutputSchemas::Off,
+                preference,
+                usize::MAX,
+            )
+            .unwrap();
+            let tool = selected.resolve("gitlab_issue_view").unwrap();
+            let mut expected = spec.clone();
+            apply_action_output_content_preference(&mut expected, preference);
+            assert_eq!(
+                tool.detail()["inputSchema"],
+                input_schema(&expected, ProjectionMode::Stdio)
+            );
+            tool.fingerprint()
+        };
+        let default = fingerprint(&action, &spec, None);
+        assert_eq!(default, fingerprint(&action, &spec, Some(Text)));
+        assert_ne!(default, fingerprint(&action, &spec, Some(Markdown)));
+        assert_eq!(
+            fingerprint(&action, &spec, Some(Adf)),
+            fingerprint(&action, &spec, Some(Storage))
+        );
+        assert_ne!(
+            default,
+            fingerprint(&action.relabel("Renamed"), &spec, None)
+        );
+        let mut changed = spec.clone();
+        changed.input_schema["properties"]["inputs"]["description"] =
+            json!("🌐".repeat(1023) + "🧭");
+        let other = PreparedAction::new("gitlab", "GitLab", &changed, enabled);
+        assert_ne!(default, fingerprint(&other, &changed, None));
+        fingerprints.push(default);
+    }
+    assert_eq!(fingerprints[0], fingerprints[1]);
+}
+
+#[test]
+fn stdio_collision_charges_both_tools_until_one_is_hidden() {
+    let mut catalog = fixture();
+    let view = McpView::Aggregate;
+    let helpers = PreparedHelpers::new(&view, false);
+    // Changing the scoped name is unnecessary. Both aggregate wire names
+    // now become gitlab_file_write while the canonical actions differ.
+    catalog.services[0].actions[1].action = "file_write".into();
+    let actions = prepare(&catalog, false);
+    let select = |actions: &[PreparedAction], budget| {
+        select_mode(
+            &helpers,
+            actions,
+            ProjectionMode::Stdio,
+            OutputSchemas::On,
+            None,
+            budget,
+        )
+    };
+    let reference = |budget| {
+        ToolRegistry::build(
+            &catalog,
+            &view,
+            ProjectionMode::Stdio,
+            OutputSchemas::On,
+            budget,
+        )
+    };
+    let definitions = reference(usize::MAX).unwrap().definitions();
+    let visible = serde_json::to_vec(&definitions).unwrap().len();
+    assert!(select(&actions, visible).is_err());
+    let exact = catalog.services[0].actions[..2]
+        .iter()
+        .fold(visible, |bytes, action| {
+            let shown = format!(
+                "{}{}",
+                catalog.services[0].display_name,
+                description_suffix("gitlab", action)
+            );
+            bytes
+                + 1
+                + serde_json::to_vec(&action_definition(
+                    "gitlab",
+                    action,
+                    "gitlab_file_write",
+                    &shown,
+                    ProjectionMode::Stdio,
+                    OutputSchemas::On,
+                ))
+                .unwrap()
+                .len()
+        });
+    for budget in [exact - 1, exact, exact + 1] {
+        assert_eq!(reference(budget).is_ok(), budget >= exact);
+        assert_eq!(select(&actions, budget).is_ok(), budget >= exact);
+    }
+    let all = select(&actions, exact).unwrap();
+    assert!(all.resolve("gitlab_file_write").is_none());
+    for name in ["file.write", "file_write"] {
+        assert!(all.action_unavailable("gitlab", name).is_some());
+    }
+    let narrow = select(&actions[1..], exact).unwrap();
+    let file = narrow.resolve("gitlab_file_write").unwrap();
+    assert!(matches!(
+        file.stdio_action().unwrap().io,
+        ActionIo::RawDownload { .. }
+    ));
 }

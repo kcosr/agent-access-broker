@@ -39,6 +39,53 @@ async fn fixture() -> BrokerRuntime {
     runtime
 }
 
+// Exercise the same caller selection as the catalog endpoint. In particular,
+// a successful resolve before publication must never survive a removed grant.
+async fn stdio_resolves_echo(
+    runtime: &BrokerRuntime,
+) -> Result<bool, agent_access_provider::ProviderReason> {
+    use crate::mcp::{
+        McpView, OutputSchemas, StdioOperation, StdioReply, StdioRequest, StdioResult, StdioTarget,
+    };
+    let selection = runtime
+        .discovery_selection()
+        .map_err(|error| error.reason_code())?;
+    let document = selection
+        .stdio_document(
+            &IdentityContext::anonymous(),
+            Some(&ExecutionContext::new("default").unwrap()),
+            &StdioRequest {
+                view: McpView::Aggregate,
+                schemas: OutputSchemas::Off,
+                preference: None,
+                operation: StdioOperation::Resolve {
+                    name: "fake_echo".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bytes: Vec<_> = document.into_chunks().flatten().collect();
+    let result = serde_json::from_slice::<StdioReply<Value>>(&bytes)
+        .unwrap()
+        .result;
+    match result {
+        StdioResult::Resolve {
+            target: StdioTarget::Unavailable,
+            ..
+        } => Ok(false),
+        StdioResult::Resolve {
+            target: StdioTarget::Action(action),
+            ..
+        } => {
+            assert_eq!(action.service, "fake");
+            assert_eq!(action.action, "echo");
+            Ok(true)
+        }
+        _ => panic!("unexpected response to stdio resolve"),
+    }
+}
+
 async fn invoke(runtime: &BrokerRuntime) -> u16 {
     runtime
         .invoke(
@@ -120,6 +167,10 @@ async fn policy_refresh_rejects_a_confirmed_invalid_graph_until_a_local_repair()
         assert_eq!(runtime.policy_generation(), 7);
         assert!(!runtime.policy_available());
         assert_eq!(invoke(&runtime).await, 503);
+        assert_eq!(
+            stdio_resolves_echo(&runtime).await,
+            Err(ReasonCode::ManagedStoreUnavailable.into())
+        );
         let _guard = publication.lock().await;
         runtime
             .disable_managed_policy_grant(ManagedPolicyGrantStatusRequest {
@@ -171,6 +222,7 @@ async fn policy_refresh_retires_on_confirmed_history_regression() {
 async fn policy_refresh_publishes_joint_catalog_and_policy_in_one_owner() {
     let runtime = fixture().await;
     let store = runtime.managed_store().unwrap();
+    assert_eq!(stdio_resolves_echo(&runtime).await, Ok(true));
     store
         .pg_client()
         .await
@@ -202,6 +254,7 @@ async fn policy_refresh_publishes_joint_catalog_and_policy_in_one_owner() {
         assert_eq!(current.policy_generation(), 8);
         assert_eq!(current.import_catalog_revision(), 1);
         assert_eq!(invoke(&current).await, 403);
+        assert_eq!(stdio_resolves_echo(&current).await, Ok(false));
     };
     tokio::select! {
         _ = monitor => panic!("valid catalog change retired the owner"),

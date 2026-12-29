@@ -42,8 +42,8 @@ through the ordinary provider invocation map. See the
 
 ## MCP connection views
 
-Aggregate MCP and service-specific connections share one bounded registry for
-listing, canonical dispatch targets and action details. `/mcp/<service>` and
+Aggregate and service-specific MCP connections use the same selection rules
+for listing, canonical dispatch targets and action details. `/mcp/<service>` and
 `mcp serve --service <service>` select an immutable view and preserve raw provider
 names; transport mode independently determines local-file capabilities. Pure
 adapter naming hooks derive imported names from accepted metadata. Readiness is
@@ -60,11 +60,18 @@ built-in defaults are off. Presentation-default reloads preserve HTTP sessions
 and admitted selections; stdio retains its selection until restart. When selected, a tool
 whose action declares result schemas advertises an `outputSchema` that core
 composes from the catalog entry for its transport and helpers carry core-owned
-schemas. The Broker prepares HTTP tool definitions before serving and retains
-stdio size measurements for admission. The stdio adapter builds its own tools
-from the caller's catalog. Readiness and publication budgets measure
-the schema-bearing projection. Current authorization, credential
-selection, revision fences, limits and audit remain in their existing owners.
+schemas. The Broker prepares stdio tools even when HTTP MCP is disabled.
+It retains HTTP tool definitions when that listener is enabled. Readiness
+and publication budgets measure both transports with output schemas enabled.
+
+For [prepared stdio discovery](http-api.md#prepared-stdio-discovery), the
+Broker selects visible tools and resolves naming conflicts on each request.
+It returns one page, a single tool's invocation metadata or one action detail.
+A continuation binds the next position to the caller, execution context,
+connection view, presentation options and ordered tool fingerprints. The
+runtime keeps the signing key across managed edits. A file reload or restart
+replaces it. The CLI validates the selected target before handling local
+files or secrets. The normal invoke route checks current authority again.
 See the [MCP contract](mcp.md) for connection setup, naming, readiness and transport
 boundaries.
 
@@ -1129,9 +1136,10 @@ Client preferences use `defaults.preferred_output_content_format` and its
 environment equivalent. Service content sections use `preferred_output_format`.
 HTTP MCP takes the per-request preference from its literal endpoint query;
 stdio may set a process preference. Action details report the effective preference
-without altering the canonical service-default catalog. CLI invocation uses one
-fresh catalog/version check; final authority and preference resolution stay in
-the Broker. Catalog v3 and send v2 describe this contract.
+without altering the canonical service-default catalog. Typed CLI commands
+and `invoke` check the current catalog version. Stdio fetches the selected
+tool's metadata. The Broker makes the final authorization and preference
+decisions. Catalog v3 and send v2 describe this contract.
 
 Body-bearing native mutations attach a nonserialized completed-operation receipt.
 If presentation or final-size validation fails after verified completion, the

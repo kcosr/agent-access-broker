@@ -1869,8 +1869,9 @@ callers receive this shape too; they have no catalog/send version field that can
 shield an old response parser. Refresh MCP discovery and update callers to parse
 the tagged body. There is no compatibility output or automatic migration.
 
-Every CLI provider invocation now fetches the authenticated runtime catalog
-before dispatch, including ordinary stdout output and body-free actions. Configure
+Typed commands and `invoke` fetch the authenticated runtime catalog before
+dispatch, including ordinary stdout output and body-free actions. Stdio
+provider calls resolve one exact tool name on the same catalog route. Configure
 a Broker identity token or authenticated ingress for CLI and local stdio provider
 calls. An anonymous catalog request fails with HTTP 401 (CLI exit 6) before any
 invocation, even if `identity.mode = "optional"` or `"anonymous"` permits anonymous
@@ -1920,6 +1921,16 @@ configuration accepts the [snapshot timings](configuration.md#request-snapshot-c
 before adding settings or extending the poll interval beyond one minute.
 Keep a matching configuration for rollback. The timing settings alone
 require a restart without a schema migration or shared approval change.
+
+**Upgrade Broker discovery endpoints before the CLI.** Update every Broker
+serving a client to support [prepared stdio discovery](http-api.md#prepared-stdio-discovery)
+and [service summaries](http-api.md#compact-service-summaries). Preserve query
+parameters at ingress and route continuation pages to the issuing Broker.
+Then update the CLI and restart local MCP processes. Check `services list`,
+`actions describe` for an authorized action and `tools/list` through a client.
+Local initialization alone makes no Broker request. The CLI does not retry
+with a full catalog. For rollback, restore the compatible CLI and restart
+local MCP processes before reverting the Broker.
 
 **Review audit delivery before upgrading.** Ordinary operations now continue
 even when audit storage fails. Deployments based on the production sample

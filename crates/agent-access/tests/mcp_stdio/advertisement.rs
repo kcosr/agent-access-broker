@@ -1,10 +1,7 @@
 //! The stdio `--output-schemas` selection: off by default, fixed for each
 //! process, and changing only MCP output-schema metadata.
 use super::*;
-use wiremock::{
-    Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
-};
+use wiremock::MockServer;
 
 const SELECTIONS: [Option<OutputSchemas>; 3] =
     [Some(OutputSchemas::On), Some(OutputSchemas::Off), None];
@@ -263,11 +260,7 @@ async fn stdio_pagination_completes_per_selection_and_cursors_never_cross_modes(
         "scopeTypes":[],
         "actions":(0..150).map(|index| typed_action(&format!("item{index:03}.read"))).collect::<Vec<_>>()
     }]);
-    Mock::given(method("GET"))
-        .and(path("/v1/spec/catalog"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(catalog))
-        .mount(&server)
-        .await;
+    stdio_broker::mount(&server, catalog).await;
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("client.toml");
     std::fs::write(
@@ -317,7 +310,9 @@ async fn stdio_pagination_completes_per_selection_and_cursors_never_cross_modes(
             let accepted = processes[used]
                 .request("tools/list", json!({"cursor": cursors[issued]}))
                 .await;
-            assert_eq!(accepted["result"]["tools"].as_array().unwrap().len(), 55);
+            let tail = accepted["result"]["tools"].as_array().unwrap();
+            assert_eq!(tail.len(), 58);
+            assert_eq!(tail.as_slice(), &listings[used][97..]);
         }
         for process in processes {
             process.finish().await;

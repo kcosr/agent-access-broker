@@ -378,22 +378,50 @@ pub(crate) async fn capabilities(
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    services_response(state, remote_addr, headers, true).await
+    services_response(state, remote_addr, headers, Ok(ServicesView::Capabilities)).await
 }
 
 pub(crate) async fn services(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    services_response(state, remote_addr, headers, false).await
+    services_response(state, remote_addr, headers, services_view(query.as_deref())).await
+}
+
+enum ServicesView {
+    Capabilities,
+    Full,
+    Summary {
+        service: Option<String>,
+        prefix: Option<String>,
+    },
+}
+
+fn services_view(query: Option<&str>) -> Result<ServicesView, &'static str> {
+    let mut fields = strict_query_fields(query, &["summary", "service", "prefix"])?;
+    if fields.is_empty() {
+        return Ok(ServicesView::Full);
+    }
+    if fields.get("summary").map(String::as_str) != Some("true") {
+        return Err("service list filters require summary=true");
+    }
+    let service = fields.remove("service");
+    if service.as_deref().is_some_and(|id| !is_service_name(id)) {
+        return Err("service name is invalid");
+    }
+    Ok(ServicesView::Summary {
+        service,
+        prefix: fields.remove("prefix"),
+    })
 }
 
 async fn services_response(
     state: AppState,
     remote_addr: SocketAddr,
     headers: HeaderMap,
-    include_identity: bool,
+    view: Result<ServicesView, &'static str>,
 ) -> axum::response::Response {
     let request_id = match request_id_from_headers(&headers, String::new(), String::new()) {
         Ok(request_id) => request_id,
@@ -413,6 +441,19 @@ async fn services_response(
     .await
     {
         Ok(context) => {
+            // The summary belongs to the ordinary service list. Keep its identity,
+            // admission and execution context checks even on an invalid query.
+            let view = match view {
+                Ok(view) => view,
+                Err(message) => {
+                    return envelope_response(input_error_envelope(
+                        request_id,
+                        new_broker_request_id(),
+                        message,
+                    ))
+                    .into_response();
+                }
+            };
             discovery_response(
                 &state,
                 context,
@@ -429,7 +470,7 @@ async fn services_response(
                             );
                         }
                     };
-                    services_document(&context, &selection, include_identity)
+                    services_document(&context, &selection, view)
                         .await
                         .and_then(super::spec::json_body)
                         .map(|response| retain_discovery_permits(response, context._permits))
@@ -470,12 +511,32 @@ pub(super) fn discovery_selection_error(
 async fn services_document(
     context: &DiscoveryContext,
     selection: &agent_access_core::DiscoverySelection<'_>,
-    include_identity: bool,
+    view: ServicesView,
 ) -> Option<JsonDocument> {
-    let services = selection
-        .services(&context.identity, context.execution_context.as_ref()?, None)
-        .await;
+    let execution = context.execution_context.as_ref()?;
     let mut document = JsonDocument::new();
+    if let ServicesView::Summary { service, prefix } = view {
+        // As in HTTP MCP's services_list, project names directly from the
+        // caller's selection, without materializing capabilities or schemas.
+        let mut services = selection
+            .services(&context.identity, execution, service.as_deref())
+            .await;
+        if let Some(prefix) = prefix {
+            services.retain(|entry| entry.descriptor.service.starts_with(&prefix));
+        }
+        services.sort_unstable_by_key(|entry| entry.descriptor.service.as_str());
+        document.literal("{\"services\":[");
+        for (index, entry) in services.into_iter().enumerate() {
+            if index > 0 {
+                document.literal(",");
+            }
+            document.json(&entry.summary());
+        }
+        document.literal("]}");
+        return Some(document);
+    }
+    let services = selection.services(&context.identity, execution, None).await;
+    let include_identity = matches!(view, ServicesView::Capabilities);
     if include_identity {
         document.literal("{\"identity\":");
         document.json(&context.identity.summary());
@@ -982,8 +1043,39 @@ fn discovery_query_fields(
     } else {
         &["resource", "resourceType", "prefix"]
     };
+    query_fields(query, allowed)
+}
+
+/// Validate opt-in query formats before the form decoder can discard empty
+/// fields or substitute replacement characters for invalid UTF-8.
+pub(super) fn strict_query_fields(
+    query: Option<&str>,
+    allowed: &[&str],
+) -> Result<BTreeMap<String, String>, &'static str> {
+    if let Some(raw) = query.filter(|raw| !raw.is_empty()) {
+        let malformed = raw.split('%').skip(1).any(|suffix| {
+            !suffix
+                .as_bytes()
+                .get(..2)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+        });
+        if malformed
+            || raw.split('&').any(str::is_empty)
+            || percent_encoding::percent_decode_str(raw)
+                .decode_utf8()
+                .is_err()
+        {
+            return Err("discovery query is malformed");
+        }
+    }
+    query_fields(query, allowed)
+}
+
+fn query_fields(
+    query: Option<&str>,
+    allowed: &[&str],
+) -> Result<BTreeMap<String, String>, &'static str> {
     let mut fields = BTreeMap::new();
-    // URL decoding is safe here: both existence and caller visibility are known.
     for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
         if !allowed.contains(&name.as_ref()) || value.is_empty() {
             return Err("discovery query contains an unknown or empty field");
@@ -2493,6 +2585,25 @@ mod tests {
             let body = response_json(response).await;
             assert_eq!(body["decision"], decision);
             assert_eq!(body["reasonCode"], code.as_str());
+        }
+    }
+
+    #[test]
+    fn strict_discovery_query_decodes_each_key_and_value_once() {
+        let fields =
+            super::strict_query_fields(Some("p%72efix=a+b%2B%26%3D%2520%C3%A9"), &["prefix"])
+                .unwrap();
+        assert_eq!(fields["prefix"], "a b+&=%20é");
+        for invalid in [
+            "prefix=a&p%72efix=b",
+            "prefix=unescaped%",
+            "prefix=%C0%AE",
+            "prefix=a&",
+        ] {
+            assert!(
+                super::strict_query_fields(Some(invalid), &["prefix"]).is_err(),
+                "{invalid}"
+            );
         }
     }
 

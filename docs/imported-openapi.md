@@ -402,7 +402,7 @@ hide tools; call a tool using the name your client exposes.
 Refresh client discovery after accepted definition changes. Raw names can resolve
 to a replacement canonical action only under current grants; retiring the old
 action never transfers its grant. See [connection setup](mcp.md#service-specific-connections)
-for naming limits, shared HTTP quotas and stdio whole-catalog limits.
+for naming limits, shared HTTP quotas and stdio registry and page limits.
 
 ## Service-specific MCP readiness
 
