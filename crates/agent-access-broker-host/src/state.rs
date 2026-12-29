@@ -72,6 +72,9 @@ pub(crate) struct ReloadableState {
     /// Shared so that a reload can hand its guard to the owner that finishes
     /// a published generation after the reload's waiter is gone.
     pub(crate) policy_mutation_lock: Arc<TokioMutex<()>>,
+    /// Keep the local writer's place while the observer catches up. Only
+    /// portal publishers take this turn, never the observer or other writers.
+    pub(crate) portal_publishers: TokioMutex<()>,
     pub(crate) reload_lock: TokioMutex<()>,
     pub(crate) reload_in_progress: AtomicBool,
     pub(crate) shared_ingress: Arc<IngressGuards>,
@@ -117,6 +120,8 @@ pub(crate) struct ReloadableState {
     pub(crate) sign_in_completion_barrier: Mutex<Option<Arc<McpBlockingBarrier>>>,
     #[cfg(test)]
     pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
+    #[cfg(test)]
+    pub(crate) before_writer_catch_up: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     /// Pauses an access key resolution's store lookup and reports when
     /// the task has released the route's capacity.
     #[cfg(test)]
@@ -978,6 +983,7 @@ impl ReloadableState {
             active_lock_set: ArcSwap::from(Arc::clone(&snapshot.state_locks)),
             state_lock_history: Mutex::new(vec![Arc::downgrade(&snapshot.state_locks)]),
             policy_mutation_lock: Arc::new(TokioMutex::new(())),
+            portal_publishers: TokioMutex::new(()),
             reload_lock: TokioMutex::new(()),
             reload_in_progress: AtomicBool::new(false),
             shared_ingress: Arc::new(IngressGuards::new()),
@@ -1011,6 +1017,8 @@ impl ReloadableState {
             sign_in_completion_barrier: Mutex::new(None),
             #[cfg(test)]
             before_token_store_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_writer_catch_up: Mutex::new(None),
             #[cfg(test)]
             access_key_resolution_store_barrier: Mutex::new(None),
             #[cfg(test)]

@@ -233,7 +233,87 @@ pub(super) async fn management_authority_conn(
     })
 }
 
+/// An already admitted portal write that had to yield before effects. Carry
+/// this only inside the mutation owner's future, never on a runtime that
+/// might be published to later callers.
+pub struct DeferredPolicyWriter {
+    pub deadline: tokio::time::Instant,
+    pub actor: Option<(crate::IdentityContext, PolicyWriteScope)>,
+}
+
+tokio::task_local! {
+    static DEFERRED_WRITER: Arc<DeferredPolicyWriter>;
+}
+
+impl DeferredPolicyWriter {
+    pub async fn run<T>(check: Option<Self>, write: impl Future<Output = T>) -> T {
+        match check {
+            Some(check) => DEFERRED_WRITER.scope(Arc::new(check), write).await,
+            None => write.await,
+        }
+    }
+}
+
 impl ManagedStore {
+    /// Only a deferred publisher rechecks the original authority. Run inside
+    /// the exclusive transaction so a token or role change cannot intervene.
+    pub(super) async fn recheck_policy_writer(
+        &self,
+        tx: &Session,
+    ) -> Result<(), ManagedStoreError> {
+        let Ok(check) = DEFERRED_WRITER.try_with(Arc::clone) else {
+            return Ok(());
+        };
+        if let Some((identity, original)) = &check.actor {
+            let source = identity
+                .source
+                .as_ref()
+                .ok_or(ManagedStoreError::BrokerTokenNotFound)?;
+            let token = broker_token_by_id_principal_class(
+                tx,
+                source
+                    .token_id
+                    .as_deref()
+                    .ok_or(ManagedStoreError::BrokerTokenNotFound)?,
+                &identity.principal,
+                source
+                    .token_class
+                    .clone()
+                    .ok_or(ManagedStoreError::BrokerTokenClassDenied)?,
+            )
+            .await?;
+            if token.revoked_at.is_some() {
+                return Err(ManagedStoreError::BrokerTokenRevoked);
+            }
+            if timestamp_is_past(token.expires_at.as_deref()) {
+                return Err(ManagedStoreError::BrokerTokenExpired);
+            }
+            if token.paused_at.is_some() {
+                return Err(ManagedStoreError::BrokerTokenPaused);
+            }
+            let current =
+                management_authority_conn(self.microsoft_directory, tx, &identity.principal)
+                    .await?;
+            if current.principal.kind != "user" {
+                return Err(ManagedStoreError::BrokerTokenClassDenied);
+            }
+            match (&current.policy_write_scope, original) {
+                (PolicyWriteScope::Global, _) => (),
+                (
+                    PolicyWriteScope::Services { services },
+                    PolicyWriteScope::Services { services: admitted },
+                ) if !admitted.is_empty() && admitted.is_subset(services) => (),
+                _ => return Err(ManagedStoreError::RightMissing),
+            }
+        }
+        if tokio::time::Instant::now() >= check.deadline {
+            return Err(ManagedStoreError::Unavailable(
+                "managed publication wait expired".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn management_authority(
         &self,
         principal_id: &str,

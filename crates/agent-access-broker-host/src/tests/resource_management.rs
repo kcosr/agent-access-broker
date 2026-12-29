@@ -1550,6 +1550,7 @@ async fn resource_catalog_mutation_owner_completes_audit_after_waiter_cancellati
     management_write_audit_preflight(&context, operation, None).await;
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let signals = std::sync::Arc::new(std::sync::Mutex::new(Some((committed_tx, release_rx))));
     let waiter = tokio::spawn(committed_catalog_mutation(
         fixture.state.clone(),
         context,
@@ -1571,6 +1572,8 @@ async fn resource_catalog_mutation_owner_completes_audit_after_waiter_cancellati
                     created_by: "admin".into(),
                 })
                 .await?;
+            let (committed_tx, release_rx) =
+                signals.lock().unwrap().take().expect("committed once");
             committed_tx.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(10), release_rx)
                 .await
