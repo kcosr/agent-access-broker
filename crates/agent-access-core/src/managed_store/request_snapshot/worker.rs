@@ -1212,7 +1212,10 @@ impl ManagedStore {
                 state.latest.filter(|_| state.pending.is_none()),
             )
         };
-        if pending {
+        // A write that leaves the revision unchanged creates no cache
+        // invalidation. Recover its receipt too if its caller has stopped.
+        // Observe the receipt only after releasing the cache lock.
+        if pending || self.binding.pending.needs_recovery() {
             // Resolve a canceled or uncertain commit even in the absence of
             // a subsequent business write. Acquiring the guard orders us
             // after the last possible commit of the previous transaction.

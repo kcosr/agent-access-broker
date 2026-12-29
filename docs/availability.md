@@ -429,6 +429,17 @@ resumption and keep saved process images out of the deployment.
   idempotency mechanism or establish the outcome before trying again.
   A proxy error or a lost response alone cannot prove that nothing ran.
 
+If a PostgreSQL commit reply is lost, the owner checks the
+[mutation receipt](database.md) under the exclusive writer guard. Its own
+receipt confirms the write. The exact previous receipt confirms rollback.
+An empty table counts as a match only if it was empty before the write.
+If the check fails, the Broker keeps affected cache entries invalid and can
+retry the check without a new request. A conflicting receipt or an
+unexpectedly missing row logs `broker_mutation_receipt_mismatch` and
+requires a fresh activation through the normal election. The Broker never
+replays the mutation. A successor cannot use this single receipt to settle
+the previous owner's outstanding requests.
+
 ## Process supervision
 
 **systemd.** Use one unit per process and preserve local state across

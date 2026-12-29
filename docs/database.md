@@ -129,7 +129,7 @@ erDiagram
 | `deployment_approval` | One approved deployment and its exact eligible builds. | `deployment_id`, `configuration_revision`, `key_set_revision`, `settings_digest`, `admission_revision`, `allowed_builds`, `pending` |
 | `broker_ownership` | Single serving owner and database lease. | `holder_id`, `generation`, `lease_until`, `holder_node_id`, `preferred_holder_id`, `prefer_until` |
 | `broker_route_offer` | Optional, short-lived indication of another eligible route. | Deployment and approval revisions, holder and candidate IDs, observed time |
-| `broker_mutation` | Latest exclusive business mutation receipt. | `holder_id`, `generation`, `operation_id` |
+| `broker_mutation` | Latest exclusive business mutation receipt for [commit recovery](availability.md). | `holder_id`, `generation`, `operation_id` |
 | `request_snapshot_revision` | Change indicator for the in-memory request data. | `singleton = true`, `revision`, `tag`, per-domain counters (`identities_revision`, `attested_revision`, `oauth_revision`, `imports_revision`, `resources_revision`, `credentials_revision`, `limits_revision`) |
 | `oauth_refresh_permits` | Scoped permission for a refresh result, including late results. | `attempt_id`, `family_id`, `capability_hash`, `attempt_until`, `accept_until` |
 | `oauth_refresh_results` | One encrypted result for an authorized attempt. | `attempt_id`, `key_id`, `nonce`, `ciphertext`, `received_at` |

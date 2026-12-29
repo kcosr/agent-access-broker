@@ -9,7 +9,7 @@ use super::{
 };
 use crate::postgresql::{
     driver::{Class, Driver, DriverError, Outcome, Transaction, UsageLookup},
-    ownership::{OwnershipError, Permit},
+    ownership::{OwnershipError, Permit, TermId},
 };
 use std::sync::{
     Arc, Mutex,
@@ -236,55 +236,104 @@ impl From<DriverError> for ManagedStoreError {
     }
 }
 
-// One slot per term is sufficient because every authority writer has taken
-// the exclusive guard before inspecting the slot or sending any mutation.
-// The receiver of a lost reply can outlive subsequent writers. Preserve a
-// per-caller reference to its outcome even after advancing the slot.
+// The sole owner serializes all receipt writes and recovery with the same
+// transaction guard. Reloads of this term share the slot. A new claim must
+// observe its own predecessor, even if this process held the previous term.
 #[derive(Default)]
 pub(super) struct PendingMutation(Mutex<Option<Arc<Receipt>>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Marker {
+    term: TermId,
+    id: Uuid,
+}
+
+impl Marker {
+    fn decode(row: &Row) -> Result<Self, DriverError> {
+        let invalid = |_| DriverError::failed();
+        Ok(Self {
+            term: TermId {
+                holder_id: row.try_get("holder_id").map_err(invalid)?,
+                generation: row.try_get("generation").map_err(invalid)?,
+            },
+            id: row.try_get("operation_id").map_err(invalid)?,
+        })
+    }
+}
+
+// The original waiter can outlive settlement and the next writer.
 const PENDING: u8 = 0;
 const APPLIED: u8 = 1;
 const NOT_APPLIED: u8 = 2;
+// Still pending, but the caller can no longer finish recovery.
+const INTERRUPTED: u8 = 3;
 struct Receipt {
-    id: Uuid,
+    written: Marker,
+    // None here means we observed an empty table, never "not yet read".
+    predecessor: Option<Marker>,
     requests: Arc<Cache>,
     result: AtomicU8,
 }
 
 impl PendingMutation {
+    pub(super) fn needs_recovery(&self) -> bool {
+        self.0
+            .lock()
+            .expect("pending mutation")
+            .as_ref()
+            .is_some_and(|r| r.result.load(Ordering::Acquire) == INTERRUPTED)
+    }
+
     fn settle(&self, receipt: &Arc<Receipt>, applied: bool) {
         let mut pending = self.0.lock().expect("pending mutation");
         if pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, receipt)) {
+            receipt.requests.settle(receipt.written.id, applied);
+            *pending = None;
             receipt.result.store(
                 if applied { APPLIED } else { NOT_APPLIED },
                 Ordering::Release,
             );
-            receipt.requests.settle(receipt.id, applied);
-            *pending = None;
         }
     }
 
-    /// Called only under the exclusive guard, after the term check. A
-    /// preceding COMMIT has finished before the lock acknowledgement. No
-    /// other writer can clear the singleton between this check and our write.
+    /// Called only after the exclusive guard and the current authority
+    /// check. The guard orders this statement after even a late COMMIT.
     async fn resolve(&self, tx: &Transaction, permit: &Permit) -> Result<(), DriverError> {
         let Some(previous) = self.0.lock().expect("pending mutation").clone() else {
             return Ok(());
         };
-        let term = permit.term().id();
-        let present = tx
+        if tx.class() != Class::Exclusive || previous.written.term != permit.term().id() {
+            return Err(DriverError::replaced());
+        }
+        let observed = tx
             .query_typed_opt(
-                "SELECT 1 FROM main.broker_mutation WHERE singleton AND holder_id=$1
-             AND generation=$2 AND operation_id=$3",
-                &[
-                    (&term.holder_id, Type::UUID),
-                    (&term.generation, Type::INT8),
-                    (&previous.id, Type::UUID),
-                ],
+                "SELECT holder_id, generation, operation_id FROM main.broker_mutation WHERE singleton",
+                &[],
             )
             .await?
-            .is_some();
-        self.settle(&previous, present);
+            .as_ref()
+            .map(Marker::decode)
+            .transpose()?;
+        if !permit.can_commit() {
+            return Err(DriverError::replaced());
+        }
+        if observed == Some(previous.written) {
+            self.settle(&previous, true);
+        } else if observed == previous.predecessor {
+            // Nothing deletes receipts on a live deployment. Empty is
+            // evidence only when it was also empty before this write.
+            self.settle(&previous, false);
+        } else {
+            // A missing or displaced proof is not a rollback. Keep affected
+            // data invalid and require a fresh activation before more writes.
+            tracing::error!(
+                event = "broker_mutation_receipt_mismatch",
+                generation = previous.written.term.generation,
+                missing = observed.is_none(),
+            );
+            permit.term().poison();
+            return Err(DriverError::replaced());
+        }
         Ok(())
     }
 
@@ -295,18 +344,25 @@ impl PendingMutation {
         requests: Arc<Cache>,
         change: Change,
     ) -> Result<Arc<Receipt>, DriverError> {
+        // The guard excludes concurrent writers. The outer SELECT sees
+        // the snapshot before this statement's UPSERT, including all prior
+        // business statements and their immediate revision triggers.
+        const WRITE: &str = "WITH written AS (
+                 INSERT INTO main.broker_mutation (singleton, holder_id, generation, operation_id)
+                 VALUES (true,$1,$2,$3) ON CONFLICT (singleton) DO UPDATE
+                 SET holder_id=EXCLUDED.holder_id, generation=EXCLUDED.generation,
+                     operation_id=EXCLUDED.operation_id
+                 RETURNING singleton
+             )
+             SELECT r.revision, r.tag, prior.singleton IS TRUE AS had_prior,
+                    prior.holder_id, prior.generation, prior.operation_id
+             FROM written JOIN main.request_snapshot_revision r USING (singleton)
+             LEFT JOIN main.broker_mutation prior USING (singleton)";
         let term = permit.term().id();
         let id = Uuid::new_v4();
-        // The business statements and their immediate triggers have run.
-        // Observe the new revision while still holding the writer guard.
-        let revision = tx
+        let row = tx
             .query_typed_one(
-                "INSERT INTO main.broker_mutation (singleton, holder_id, generation, operation_id)
-             VALUES (true,$1,$2,$3) ON CONFLICT (singleton) DO UPDATE
-             SET holder_id=EXCLUDED.holder_id, generation=EXCLUDED.generation,
-                 operation_id=EXCLUDED.operation_id
-             RETURNING (SELECT revision FROM main.request_snapshot_revision WHERE singleton),
-                       (SELECT tag FROM main.request_snapshot_revision WHERE singleton)",
+                WRITE,
                 &[
                     (&term.holder_id, Type::UUID),
                     (&term.generation, Type::INT8),
@@ -314,9 +370,15 @@ impl PendingMutation {
                 ],
             )
             .await?;
-        let revision = Revision::decode(&revision)?;
+        let revision = Revision::decode(&row)?;
+        let predecessor = row
+            .try_get::<_, bool>("had_prior")
+            .map_err(|_| DriverError::failed())?
+            .then(|| Marker::decode(&row))
+            .transpose()?;
         let receipt = Arc::new(Receipt {
-            id,
+            written: Marker { term, id },
+            predecessor,
             requests,
             result: AtomicU8::new(PENDING),
         });
@@ -329,6 +391,9 @@ impl PendingMutation {
         Ok(receipt)
     }
 }
+
+#[cfg(test)]
+mod receipt_tests;
 
 /// The owned transaction never leaves this module except by immutable borrow.
 /// Only the caller that acquired it may commit. Domain helpers take &Session.
@@ -667,7 +732,14 @@ impl Session {
         struct WakeIfPending<'a>(&'a Receipt);
         impl Drop for WakeIfPending<'_> {
             fn drop(&mut self) {
-                if self.0.result.load(Ordering::Acquire) == PENDING {
+                // Do not overwrite a result concurrently settled by another writer.
+                if self.0.result.load(Ordering::Acquire) == PENDING
+                    && self
+                        .0
+                        .result
+                        .compare_exchange(PENDING, INTERRUPTED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
                     self.0.requests.wake_for_pending();
                 }
             }
@@ -680,9 +752,12 @@ impl Session {
                 // Resolve only the exact ID. Never reissue the business
                 // operation, even if the readback itself is interrupted.
                 if receipt.result.load(Ordering::Acquire) == PENDING
+                    && permit.can_commit()
                     && let Ok(next) = Box::pin(store.driver().begin(Class::Exclusive)).await
                 {
-                    if permit.check(&next).await.is_ok() {
+                    if receipt.result.load(Ordering::Acquire) == PENDING
+                        && permit.check(&next).await.is_ok()
+                    {
                         let _ = Box::pin(store.binding.pending.resolve(&next, &permit)).await;
                     }
                     let _ = next.rollback().await;

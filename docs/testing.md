@@ -23,7 +23,9 @@ cargo test --locked -p agent-access-core --lib postgresql::schema::tests::fresh_
 For [request snapshots](availability.md#request-snapshots), exercise both
 the live and preloaded paths against private databases. The worker tests
 hold a commit in PostgreSQL, cancel the calling future and verify that
-only an ordered receipt check permits a new publication. Dispatch tests
+only an ordered receipt check permits a new publication. Receipt tests
+drop the encrypted commit reply, exercise rollback and replacement of the
+receipt, and check recovery across reload and takeover. Dispatch tests
 hold the live lookup tables while making requests. Other tests disconnect
 the private PostgreSQL server after publishing a snapshot. They exercise
 Microsoft group evidence, native lookups and invocation, delegated access,
@@ -32,6 +34,7 @@ controls still require PostgreSQL.
 
 ```bash
 cargo test --locked -p agent-access-core --lib request_snapshot
+cargo test --locked -p agent-access-core --lib managed_store::query::receipt_tests
 cargo test --locked -p agent-access-core --lib dispatch_tests
 cargo test --locked -p agent-access-core --lib native_snapshot_tests
 cargo test --locked -p agent-access-broker-host --lib snapshot
