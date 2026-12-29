@@ -722,8 +722,23 @@ mod tests {
                 .prepare_catalog_refresh(inputs, state, subjects, || false)
                 .unwrap();
             let cold = BrokerRuntime::new(config.clone()).await.unwrap();
+            assert!(Arc::ptr_eq(&candidate.config, &runtime.config));
             assert_eq!(candidate.imported_catalog, cold.imported_catalog);
             assert_eq!(candidate.services, cold.services);
+            assert_eq!(candidate.invocation_limits, cold.invocation_limits);
+            assert_eq!(
+                candidate.imported_credential_contracts,
+                cold.imported_credential_contracts
+            );
+            assert_eq!(
+                candidate.effective_credentials.connections,
+                cold.effective_credentials.connections
+            );
+            let observed = &candidate.gateway_configs["inventory"];
+            let initial = &cold.gateway_configs["inventory"];
+            assert_eq!(observed.broker_hosts, initial.broker_hosts);
+            assert_eq!(observed.auth_modes, initial.auth_modes);
+            assert_eq!(observed.upstream_base_url, initial.upstream_base_url);
             for active in [&candidate, &cold] {
                 assert!(active.imported_gateway_diagnostics.is_empty());
                 assert!(active.gateways.contains_key("inventory"));

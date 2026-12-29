@@ -76,6 +76,14 @@ fn assert_same_graph(candidate: &BrokerRuntime, cold: &BrokerRuntime) {
     assert_eq!(candidate.scoped_mcp, cold.scoped_mcp);
     assert_eq!(candidate.invocation_limits, cold.invocation_limits);
     assert_eq!(
+        candidate.imported_credential_contracts,
+        cold.imported_credential_contracts
+    );
+    assert_eq!(
+        candidate.effective_credentials.connections,
+        cold.effective_credentials.connections,
+    );
+    assert_eq!(
         candidate.effective_credentials.imported_modes,
         cold.effective_credentials.imported_modes
     );
@@ -91,6 +99,17 @@ fn assert_same_graph(candidate: &BrokerRuntime, cold: &BrokerRuntime) {
             .keys()
             .eq(cold.command_providers.keys())
     );
+    for record in &candidate.imported_catalog.services {
+        let service = &record.definition.service;
+        for action in &record.actions {
+            let name = &action.definition.action;
+            assert_eq!(
+                candidate.imported_action_available(service, name),
+                cold.imported_action_available(service, name),
+                "{service}.{name}",
+            );
+        }
+    }
     for service in candidate.services.keys() {
         assert_eq!(
             candidate.imported_service_dispatchable(service),
@@ -145,13 +164,14 @@ async fn catalog_refresh_matches_cold_activation_after_skipped_and_mixed_edits()
         .unwrap();
     accept(&store, &ticketing.definition, &ticketing.actions, original).await;
 
-    let mut other = ticketing.definition.clone();
+    let reports_record = record(&[ImportedCredentialMode::PerUser], Vec::new());
+    let mut other = reports_record.definition;
     other.service = "reports".into();
     other.endpoint = "command:reports".into();
     config
         .command_imports
         .insert("reports".into(), config.command_imports[SERVICE].clone());
-    let mut other_metadata = metadata.clone();
+    let mut other_metadata = reports_record.accepted_metadata.unwrap();
     other_metadata.resource_types.clear();
     let mut reports = vec![action("daily", json!({})), action("weekly", json!({}))];
     store
@@ -219,6 +239,14 @@ async fn catalog_refresh_matches_cold_activation_after_skipped_and_mixed_edits()
         3
     );
     assert!(candidate.scoped_mcp_ready("reports"));
+    assert!(candidate.imported_mode_available("reports", "per_user"));
+    assert!(!candidate.imported_mode_available("reports", "service"));
+    assert!(
+        candidate
+            .effective_credentials
+            .connections
+            .contains_key("reports")
+    );
     assert!(candidate.imported_action_available("reports", "daily"));
     assert!(!candidate.imported_action_available("reports", "weekly"));
     assert!(base.imported_action_available("reports", "weekly"));
@@ -237,6 +265,12 @@ async fn catalog_refresh_matches_cold_activation_after_skipped_and_mixed_edits()
         &next.command_providers[SERVICE]
     ));
     assert_same_graph(&next, &BrokerRuntime::new(config).await.unwrap());
+    assert_eq!(
+        next.effective_credentials.connections["reports"]
+            .display_name
+            .as_deref(),
+        Some("Updated reports"),
+    );
 
     let (inputs, policy) = store.load_for_activation(true).await.unwrap();
     let (state, subjects) = policy.unwrap();
