@@ -255,11 +255,7 @@ impl<'a> SelectedService<'a> {
                 descriptor.credential_verification_inputs()
             },
             credential_verification_supported: descriptor.credentials.verification_supported,
-            scope_types: self
-                .resource_scopes
-                .keys()
-                .map(|name| String::clone(name))
-                .collect(),
+            scope_types: self.resource_scopes.keys().copied().cloned().collect(),
             resource_scopes: self.scopes(),
         }
     }
