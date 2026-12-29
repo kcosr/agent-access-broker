@@ -4,6 +4,50 @@
 use super::*;
 use crate::managed_store::CatalogInputs;
 
+/// Only deterministic validation of the checked graph may count toward
+/// rejecting it. Preserve operational errors until the observer can retry.
+#[derive(Debug)]
+pub(crate) enum CatalogBuildError {
+    Invalid(RuntimeError),
+    Failed(ManagedStoreError),
+}
+
+impl CatalogBuildError {
+    pub(super) fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid(RuntimeError::ManagedStore {
+            message: message.into(),
+        })
+    }
+
+    /// This classification is specific to offline resolution of a slot
+    /// against the same catalog and the deployment's frozen key ring.
+    pub(crate) fn transport(error: ManagedStoreError) -> Self {
+        match error {
+            ManagedStoreError::CredentialDecryptFailed
+            | ManagedStoreError::CredentialInvalid(_)
+            | ManagedStoreError::CredentialNotFound
+            | ManagedStoreError::EncryptionKeyMissing(_)
+            | ManagedStoreError::EncryptionKeyInvalid(_)
+            | ManagedStoreError::VersionConflict
+            | ManagedStoreError::InputInvalid(_)
+            | ManagedStoreError::SchemaInvalid(_) => {
+                Self::Invalid(runtime_managed_store_error(error))
+            }
+            error => Self::Failed(error),
+        }
+    }
+}
+
+// Activation reports the original diagnostic and never retries here.
+impl From<CatalogBuildError> for RuntimeError {
+    fn from(error: CatalogBuildError) -> Self {
+        match error {
+            CatalogBuildError::Invalid(error) => error,
+            CatalogBuildError::Failed(error) => runtime_managed_store_error(error),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Activation(Option<&'a BrokerRuntime>),
@@ -18,11 +62,11 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub(super) fn check(self) -> Result<(), RuntimeError> {
+    pub(super) fn check(self) -> Result<(), CatalogBuildError> {
         if let Self::Refresh(_, cancelled) = self
             && cancelled()
         {
-            return Err(runtime_managed_store_error(ManagedStoreError::StaleOwner));
+            return Err(CatalogBuildError::Failed(ManagedStoreError::StaleOwner));
         }
         Ok(())
     }
@@ -48,7 +92,7 @@ pub(super) fn assemble(
     ring: Option<&CredentialKeyRing>,
     network: &HostNetwork,
     source: Source<'_>,
-) -> Result<Assembly, RuntimeError> {
+) -> Result<Assembly, CatalogBuildError> {
     source.check()?;
     let imported_catalog = &inputs.catalog;
     let previous = source.previous();
@@ -59,17 +103,18 @@ pub(super) fn assemble(
             imported_catalog,
             previous.map(|previous| &*previous.resource_types),
         )
-        .map_err(|message| RuntimeError::ManagedStore { message })?;
+        .map_err(CatalogBuildError::invalid)?;
     let imported_credential_contracts =
         imports::resolve_credential_contracts(config, imported_catalog);
-    let mut services = build_service_descriptors(config, &provider_map, &resource_types)?;
+    let mut services = build_service_descriptors(config, &provider_map, &resource_types)
+        .map_err(CatalogBuildError::Invalid)?;
     for record in &imported_catalog.services {
         source.check()?;
         let name = &record.definition.service;
         if let Some(owner) = imported_service_collision(config, &services, name) {
-            return Err(RuntimeError::ManagedStore {
-                message: format!("retained imported service {name} collides with {owner}"),
-            });
+            return Err(CatalogBuildError::invalid(format!(
+                "retained imported service {name} collides with {owner}"
+            )));
         }
         let descriptor = imports::descriptor_with_contract(
             record,
@@ -87,7 +132,8 @@ pub(super) fn assemble(
         &services,
         &mut invocation_limit_errors,
     );
-    crate::finish_validation(invocation_limit_errors)?;
+    crate::finish_validation(invocation_limit_errors)
+        .map_err(|error| CatalogBuildError::Invalid(error.into()))?;
 
     let imports::BuiltImportedProviders {
         providers: imported_providers,
@@ -133,9 +179,11 @@ pub(super) fn assemble(
         config.providers.registry(),
     );
     if !connection_errors.is_empty() {
-        return Err(RuntimeError::Config(ConfigError::Invalid {
-            errors: connection_errors,
-        }));
+        return Err(CatalogBuildError::Invalid(RuntimeError::Config(
+            ConfigError::Invalid {
+                errors: connection_errors,
+            },
+        )));
     }
 
     source.check()?;
@@ -147,8 +195,8 @@ pub(super) fn assemble(
     let policy_snapshot = if config.policy.authority == "toml" {
         PolicySnapshot::from_config(&retention, 0)
     } else {
-        let (state, subjects) = policy.ok_or_else(|| RuntimeError::ManagedStore {
-            message: "managed policy authority requires managed store".into(),
+        let (state, subjects) = policy.ok_or_else(|| {
+            CatalogBuildError::invalid("managed policy authority requires managed store")
         })?;
         validated_policy_snapshot(
             &retention,
@@ -157,7 +205,8 @@ pub(super) fn assemble(
             resource_types.registry(),
             state,
             &subjects,
-        )?
+        )
+        .map_err(CatalogBuildError::Invalid)?
     };
     Ok(Assembly {
         resource_types,
@@ -182,7 +231,7 @@ impl BrokerRuntime {
         state: crate::ManagedPolicyState,
         subjects: ManagedPolicySubjectCatalog,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Self, RuntimeError> {
+    ) -> Result<Self, CatalogBuildError> {
         let source = Source::Refresh(self, &cancelled);
         source.check()?;
         let mut config = (*self.config).clone();
@@ -233,7 +282,8 @@ impl BrokerRuntime {
         next.imported_credential_contracts = Arc::new(assembly.imported_credential_contracts);
         next.imported_gateway_diagnostics = Arc::new(assembly.imported_gateway_diagnostics);
         next.policy_snapshot = assembly.policy_snapshot;
-        next.finish_catalog(Some(self))?;
+        next.finish_catalog(Some(self))
+            .map_err(CatalogBuildError::Invalid)?;
         source.check()?;
         Ok(next)
     }

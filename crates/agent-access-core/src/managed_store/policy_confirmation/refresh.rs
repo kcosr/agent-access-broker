@@ -2,7 +2,7 @@
 //! publication lock. Finish the transaction before validation and never
 //! pass a lease permit into a CPU worker.
 use super::*;
-use crate::runtime::PolicySnapshot;
+use crate::runtime::{CatalogBuildError, PolicySnapshot};
 use tokio::task::JoinSet;
 
 #[derive(Clone, Copy)]
@@ -217,11 +217,11 @@ impl ManagedStore {
         let store = self.clone();
         let payload = tokio::task::spawn_blocking(move || {
             if graph.revision.generation != versions.generation {
-                return Payload::Invalid;
+                return Ok(Payload::Invalid);
             }
             if let Some(inputs) = inputs {
                 if inputs.catalog.revision != versions.catalog {
-                    return Payload::Invalid;
+                    return Ok(Payload::Invalid);
                 }
                 let cancelled = || {
                     stop.is_cancelled()
@@ -229,17 +229,19 @@ impl ManagedStore {
                         || !ticket.sample.current(&store)
                 };
                 return match base.prepare_catalog_refresh(inputs, graph, subjects, cancelled) {
-                    Ok(runtime) => Payload::Catalog(Box::new(runtime)),
-                    Err(_) => Payload::Invalid,
+                    Ok(runtime) => Ok(Payload::Catalog(Box::new(runtime))),
+                    Err(CatalogBuildError::Invalid(_)) => Ok(Payload::Invalid),
+                    Err(CatalogBuildError::Failed(error)) => Err(error),
                 };
             }
-            match base.prepare_policy_refresh(graph, &subjects) {
+            // This validator only checks the graph against immutable inputs.
+            Ok(match base.prepare_policy_refresh(graph, &subjects) {
                 Ok(policy) => Payload::Policy(policy),
                 Err(_) => Payload::Invalid,
-            }
+            })
         })
         .await
-        .map_err(|_| ManagedStoreError::StorageFailure)?;
+        .map_err(|_| ManagedStoreError::StorageFailure)??;
         Ok(Candidate { versions, payload })
     }
 

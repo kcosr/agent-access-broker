@@ -501,6 +501,7 @@ async fn catalog_refresh_loads_transport_versions_and_ciphertext_together() {
         ImportedCredentialPurpose::Transport, ImportedCredentialRequirement,
         ImportedDiscoveryCredential, ImportedServiceDefinition,
     };
+    use crate::runtime::CatalogBuildError;
 
     let (_temp, store) = identity_test_store().await;
     let mut admin = identity_user_request("admin");
@@ -584,14 +585,45 @@ async fn catalog_refresh_loads_transport_versions_and_ciphertext_together() {
         pinned.transport("first", after, &ring, &requirement),
         Err(ManagedStoreError::VersionConflict),
     ));
+    let missing_key = key_ring_with_keys("other", &[("other", 6)]);
+    let missing = later.transport("first", after, &missing_key, &requirement);
+    assert!(matches!(
+        missing,
+        Err(ManagedStoreError::EncryptionKeyMissing(_))
+    ));
+    assert!(matches!(
+        missing.map_err(CatalogBuildError::transport),
+        Err(CatalogBuildError::Invalid(_))
+    ));
     let client = store.pg_client().await;
     client.execute(
         "UPDATE imported_secret_material SET ciphertext=set_byte(ciphertext, 0, get_byte(ciphertext,0) # 1)
          WHERE service='first' AND purpose='transport'", &[],
     ).await.unwrap();
     let (corrupt, _) = store.load_for_activation(true).await.unwrap();
+    let failure = corrupt.transport("first", after, &ring, &requirement);
     assert!(matches!(
-        corrupt.transport("first", after, &ring, &requirement),
-        Err(ManagedStoreError::CredentialDecryptFailed),
+        failure,
+        Err(ManagedStoreError::CredentialDecryptFailed)
     ));
+    assert!(matches!(
+        failure.map_err(CatalogBuildError::transport),
+        Err(CatalogBuildError::Invalid(_))
+    ));
+}
+
+#[test]
+fn catalog_refresh_never_confirms_invalidity_from_unavailable_inputs() {
+    use crate::runtime::CatalogBuildError;
+    for error in [
+        ManagedStoreError::StorageFailure,
+        ManagedStoreError::StaleOwner,
+        ManagedStoreError::Unavailable("timeout".into()),
+        ManagedStoreError::CredentialEncryptFailed,
+    ] {
+        assert!(matches!(
+            CatalogBuildError::transport(error),
+            CatalogBuildError::Failed(_)
+        ));
+    }
 }

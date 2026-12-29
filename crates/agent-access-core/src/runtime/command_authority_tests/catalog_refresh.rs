@@ -241,13 +241,20 @@ async fn catalog_refresh_matches_cold_activation_after_skipped_and_mixed_edits()
     let (inputs, policy) = store.load_for_activation(true).await.unwrap();
     let (state, subjects) = policy.unwrap();
     let checks = std::cell::Cell::new(0);
-    assert!(
-        candidate
-            .prepare_catalog_refresh(inputs, state, subjects, || {
-                checks.set(checks.get() + 1);
-                checks.get() == 4
-            })
-            .is_err()
-    );
+    assert!(matches!(
+        candidate.prepare_catalog_refresh(inputs, state, subjects, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 4
+        }),
+        Err(CatalogBuildError::Failed(ManagedStoreError::StaleOwner))
+    ));
+
+    let (mut inputs, policy) = store.load_for_activation(true).await.unwrap();
+    let (state, subjects) = policy.unwrap();
+    inputs.catalog.services[0].definition.service = "fake".into();
+    assert!(matches!(
+        candidate.prepare_catalog_refresh(inputs, state, subjects, || false),
+        Err(CatalogBuildError::Invalid(_))
+    ));
     assert!(candidate.imported_service_dispatchable("reports"));
 }

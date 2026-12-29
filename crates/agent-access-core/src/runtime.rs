@@ -31,6 +31,7 @@ pub use command_authority::{
     ResourcesCheckedBy,
 };
 mod catalog;
+pub(crate) use catalog::CatalogBuildError;
 mod command_dispatch;
 mod containment;
 use containment::{candidate_is_universe, containment_contract_error};

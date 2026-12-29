@@ -42,6 +42,9 @@ impl CatalogInputs {
         })
     }
 
+    /// Resolve only from the closed snapshot and frozen configuration. A
+    /// missing row, crossed material version or failed authentication here
+    /// is evidence about that snapshot. A live lookup has different semantics.
     pub(crate) fn transport(
         &self,
         service: &str,
