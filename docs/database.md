@@ -1770,9 +1770,8 @@ discovery data. They then take the policy publication lock and open the
 PostgreSQL transaction. Grant writers use a separate queue. Neither a grant
 writer nor a file reload needs the import turn. Catch-up waits release the
 publication lock and transaction. Before applying a prepared change the
-Broker rechecks the configuration,
-catalog, active administrator, applicable token or browser session and current
-grant confirmation requirements. A grant change completed during preparation
+Broker rechecks the configuration, catalog, active administrator, applicable
+token or browser session and current grant confirmation requirements. A grant change completed during preparation
 remains in effect. Once a commit is possible, the writer finishes publication
 even if the HTTP client disconnects.
 

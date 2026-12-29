@@ -169,9 +169,13 @@ When the policy generation or import revision advances, the owner reads
 grants, groups, resources and subjects from one checked database snapshot.
 For an import change that same read includes the full catalog and encrypted
 transport slots. The owner closes the transaction before building the
-replacement. It validates the combined graph with the activation checks
-and publishes it in one operation. This keeps the same owner, listener,
-queues and configuration. No configuration file is reread.
+replacement. It validates the combined graph with the activation checks.
+For an unchanged import in the same configuration, the owner can reuse its
+descriptor and executable after comparing the full stored record and
+credential contract. It still checks the transport material from the new
+snapshot. The owner prepares discovery data before publishing the graph in
+one operation. This keeps the same owner, listener, queues and configuration.
+No configuration file is reread.
 
 The last confirmed policy stays eligible within its original freshness
 limit while a replacement is prepared. A grant removal observed through

@@ -79,12 +79,13 @@ All notable changes to this project are documented in this file.
   access. The Broker groups streamed JSON fragments and requests prompt TCP
   delivery on HTTP/2 connections. Stalled discovery responses release their
   request slots after the configured streaming idle timeout. Large import
-  edits use less temporary memory. Grant changes can proceed during
+  edits use less temporary memory. Automatic PostgreSQL refresh prepares the
+  same discovery data and reuses unchanged imports. Grant changes can proceed during
   [import preparation](docs/imported-services.md#limits-and-admission).
   Restart paged discovery without a cursor after upgrading. JSON decimal
   parsing now preserves round trips. Rediscovery may show a change for a
   number that was previously rounded differently.
-  ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186))
+  ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186), [#187](https://github.com/kcosr/agent-access-broker/pull/187))
 
 ### Fixed
 
