@@ -5,7 +5,7 @@ use super::common::{
     management_provider_error_response, management_store_call, management_store_error_response,
     management_success_response, management_write_audit_preflight,
 };
-use crate::state::AppState;
+use crate::state::{AppState, CatalogBasis};
 use agent_access_core::imports::{
     ImportedActionDefinition, ImportedCredentialMode, ImportedCredentialPurpose, ImportedDiscovery,
     ImportedDiscoveryCredential, ImportedDiscoverySource, ImportedServiceDefinition,
@@ -772,8 +772,15 @@ async fn change(
         let context = owner_context;
         let operation = owner_operation.as_str();
         let target = owner_target;
+        // A create is only a request body at intake. Resolve destinations,
+        // contracts and routes inside the serialized current catalog.
+        let basis = if matches!(change, Change::Create) {
+            CatalogBasis::Current
+        } else {
+            CatalogBasis::Prepared
+        };
         let result = context
-            .publish_import(&owner_state.reloadable, move |runtime| async move {
+            .publish_import(&owner_state.reloadable, basis, move |runtime| async move {
                 let store = runtime
                     .managed_store()
                     .ok_or_else(|| invalid("imported services require managed storage"))?;
@@ -1620,8 +1627,9 @@ async fn publish_discovery(
     let owner = crate::state::spawn_with_permit(async move {
         let context = owner_context;
         let target = owner_target;
+        let basis = CatalogBasis::Prepared;
         let result = context
-            .publish_import(&state.reloadable, move |runtime| async move {
+            .publish_import(&state.reloadable, basis, move |runtime| async move {
                 let store = runtime
                     .managed_store()
                     .ok_or_else(|| invalid("import storage unavailable"))?;
