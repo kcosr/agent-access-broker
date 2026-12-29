@@ -70,7 +70,12 @@ impl ManagedStore {
                 }
                 // The writer row may be from a local commit-to-publication
                 // gap. It is only a wake, never confirmation or a floor.
-                if state.requested.replace(Elapsed::now()).is_none() {
+                // If a check already observed this change the observer
+                // will cover it. Waiting for that same target must not set
+                // another wake during an otherwise successful build.
+                if !state.high.is_some_and(|(seen, _)| covers(seen, required))
+                    && state.requested.replace(Elapsed::now()).is_none()
+                {
                     policy.refresh.notify_one();
                 }
             }
