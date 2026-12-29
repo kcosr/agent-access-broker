@@ -351,6 +351,7 @@ async fn an_earlier_poll_cannot_mask_drift_or_discard_a_newer_publication() {
     let different = Revision {
         number: expected.number + 1,
         tag: Uuid::new_v4(),
+        ..expected
     };
     let id = Uuid::new_v4();
     cache.committing(id, different, Change::Token("other".to_owned()));
@@ -442,6 +443,19 @@ async fn only_unexplained_revisions_fence_unrelated_delegated_sends() {
 
     let before = access.revision_for_test();
     change_limit(&store, "jira").await;
+    store.check_snapshot().await.unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    assert_eq!(access.revision_for_test(), before);
+
+    // A catalog or resource change evicts the request view without
+    // withdrawing unaffected delegated access. Every global step counts.
+    db.batch_execute(
+        "UPDATE main.request_snapshot_revision SET
+        revision=revision+2, tag=gen_random_uuid(), imports_revision=imports_revision+1,
+        resources_revision=resources_revision+1",
+    )
+    .await
+    .unwrap();
     store.check_snapshot().await.unwrap();
     store.refresh_request_snapshot().await.unwrap();
     assert_eq!(access.revision_for_test(), before);
@@ -698,6 +712,7 @@ async fn application_retention_advances_latest_without_reloading_or_evicting_vie
     let next = Revision {
         number: before.revision.number + 1,
         tag: Uuid::new_v4(),
+        ..before.revision
     };
     let id = Uuid::new_v4();
     store
@@ -1040,6 +1055,7 @@ async fn pending_local_commit_revision_does_not_spuriously_evict_view_on_discard
     let pending_rev = Revision {
         number: v0.revision.number + 1,
         tag: Uuid::new_v4(),
+        ..v0.revision
     };
     db.execute(
         "UPDATE main.request_snapshot_revision SET revision = $1, tag = $2 WHERE singleton",
@@ -1077,6 +1093,7 @@ async fn pending_local_commit_revision_does_not_spuriously_evict_view_on_discard
     let external_rev = Revision {
         number: pending_rev.number + 1,
         tag: Uuid::new_v4(),
+        ..pending_rev
     };
     db.execute(
         "UPDATE main.request_snapshot_revision SET revision = $1, tag = $2 WHERE singleton",
@@ -1182,6 +1199,7 @@ async fn observe_header_does_not_advance_token_across_concurrent_narrow_invalida
     let unexplained_rev = Revision {
         number: start_rev.number + 1,
         tag: Uuid::new_v4(),
+        ..start_rev
     };
     db.execute(
         "UPDATE main.request_snapshot_revision SET revision = $1, tag = $2 WHERE singleton",
@@ -1200,6 +1218,7 @@ async fn observe_header_does_not_advance_token_across_concurrent_narrow_invalida
     let local_pause_rev = Revision {
         number: start_rev.number + 2,
         tag: Uuid::new_v4(),
+        ..start_rev
     };
     let pause_id = Uuid::new_v4();
     store.binding.requests.committing(
@@ -1295,8 +1314,10 @@ async fn lower_database_revision_evicts_and_recovers_on_both_failed_and_successf
         .unwrap();
     let oauth_before = access.revision_for_test();
     let lower_failed_rev = Revision {
+        oauth: initial_rev.oauth + 1, // principal disable below
         number: initial_rev.number - 1,
         tag: Uuid::new_v4(),
+        ..initial_rev
     };
     let db = store.pg_client().await;
     db.execute(
@@ -1366,8 +1387,10 @@ async fn lower_database_revision_evicts_and_recovers_on_both_failed_and_successf
     change_limit(&store, "gitlab").await;
     let before_success_rev = store.binding.requests.state.read().unwrap().latest.unwrap();
     let lower_ok_rev = Revision {
+        oauth: before_success_rev.oauth + 1, // principal disable below
         number: before_success_rev.number - 2,
         tag: Uuid::new_v4(),
+        ..before_success_rev
     };
     let oauth_before_ok = access.revision_for_test();
     db.execute(
@@ -1994,6 +2017,7 @@ async fn rolled_back_narrow_write_republishes_with_zero_reloaded_domains() {
     let rolled_back_rev = Revision {
         number: v0.revision.number + 1,
         tag: Uuid::new_v4(),
+        ..v0.revision
     };
     store.binding.requests.committing(
         tx_id,
