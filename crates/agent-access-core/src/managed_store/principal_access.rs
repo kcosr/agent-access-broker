@@ -290,10 +290,7 @@ impl ManagedStore {
                     PolicyWriteScope::Services { services: admitted },
                 ) if token.token_class == BrokerTokenClass::UserManage
                     && !admitted.is_empty()
-                    && admitted.is_subset(services) =>
-                {
-                    ()
-                }
+                    && admitted.is_subset(services) => {}
                 _ => return Err(ManagedStoreError::RightMissing),
             }
         }
