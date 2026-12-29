@@ -2,6 +2,8 @@
 //! subprocess. The delayed HTTP response makes cancellation observable at EOF.
 #[path = "common/mcp_output.rs"]
 mod mcp_output;
+#[path = "common/stdio_broker.rs"]
+mod stdio_broker;
 use agent_access_core::mcp::OutputSchemas;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -145,24 +147,18 @@ impl Drop for Client {
 
 async fn broker_fixture() -> MockServer {
     let broker = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/v1/spec/catalog"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "version":"agent-access.catalog.v3", "identity":{}, "routes":[],
-            "send":{"version":"agent-access.send.v2","catalogRequired":true},
-            "services":[{
-                "service":"fake", "displayName":"Cancellation fixture", "surface":"invoke", "scopedMcpReady":true,
-                "scopeTypes":[], "actions":[{
-                    "action":"echo", "scopedMcpName":"echo", "readOnly":true, "description":"Echo an input", "requiredScopeTypes":[],
-                    "credentialModes":[], "inputSchema":{"type":"object"},
-                    "io":{"type":"json"}, "responseKind":"response_envelope",
-                    "exitPolicy":"invoke_decision",
-                    "resultSchemas":{"success":{"type":"object","properties":{"message":{"type":"string"}}}}
-                }]
-            }]
-        })))
-        .mount(&broker)
-        .await;
+    let mut catalog = serde_json::to_value(agent_access_core::empty_catalog(json!({}))).unwrap();
+    catalog["services"] = json!([{
+        "service":"fake", "displayName":"Cancellation fixture", "surface":"invoke", "scopedMcpReady":true,
+        "scopeTypes":[], "actions":[{
+            "action":"echo", "scopedMcpName":"echo", "readOnly":true, "description":"Echo an input", "requiredScopeTypes":[],
+            "credentialModes":[], "inputSchema":{"type":"object"},
+            "io":{"type":"json"}, "responseKind":"response_envelope",
+            "exitPolicy":"invoke_decision",
+            "resultSchemas":{"success":{"type":"object","properties":{"message":{"type":"string"}}}}
+        }]
+    }]);
+    stdio_broker::mount(&broker, catalog).await;
     broker
 }
 
@@ -303,7 +299,8 @@ async fn current_protocol_discovers_lists_and_calls_tools_without_initialize() {
     let broker = broker_fixture().await;
     Mock::given(method("GET"))
         .and(path("/v1/services"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .and(wiremock::matchers::query_param("summary", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"services":[]})))
         .expect(1)
         .mount(&broker)
         .await;

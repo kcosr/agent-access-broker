@@ -1059,12 +1059,23 @@ fn discovery_route_specs() -> Vec<HttpRouteSpec> {
             RouteAccess::Authenticated,
             ResponseKind::RawJson,
         ),
-        get_route(
-            "/v1/services",
-            "services.list",
-            RouteAccess::Authenticated,
-            ResponseKind::RawJson,
-        ),
+        HttpRouteSpec {
+            query_params: vec![
+                RouteParamSpec {
+                    name: "summary".into(),
+                    required: false,
+                    schema: json!({"type":"boolean","const":true,"description":"Return visible service summaries without action schemas. The service and prefix filters require this option."}),
+                },
+                route_param("service", false),
+                route_param("prefix", false),
+            ],
+            ..get_route(
+                "/v1/services",
+                "services.list",
+                RouteAccess::Authenticated,
+                ResponseKind::RawJson,
+            )
+        },
         get_route(
             "/v1/services/{service}",
             "services.describe",
@@ -1564,6 +1575,21 @@ fn spec_route_specs() -> Vec<HttpRouteSpec> {
             route_param("visibility", false),
             route_param("format", false),
         ];
+        if route == "/v1/spec/catalog" {
+            spec.query_params.extend(
+                [
+                    "op",
+                    "service",
+                    "outputSchemas",
+                    "preferredOutputContentFormat",
+                    "name",
+                    "cursor",
+                    "targetService",
+                    "action",
+                ]
+                .map(|name| route_param(name, false)),
+            );
+        }
         spec
     })
     .collect()

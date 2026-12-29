@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- Upgrade the Broker before the CLI. For rollback, revert the CLI first.
+  Stdio MCP and `actions describe` use the Broker's new
+  [`stdio-v1` catalog format](docs/http-api.md). Tool lists are paged so
+  clients can use catalogs larger than 16 MiB. Each response must still
+  fit in 16 MiB. Nonverbose `services list` uses `/v1/services?summary=true`.
+  Restart listings without a cursor after upgrading.
+
 - In Broker host tests, `ImportedCatalog.services` now holds
   `Arc<StoredImport>` entries. To replace a test record, wrap the edited value
   with `Arc::new(StoredImport::new(record)?)`. The serialized format is unchanged.

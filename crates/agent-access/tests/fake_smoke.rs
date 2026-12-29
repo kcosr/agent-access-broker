@@ -5031,7 +5031,7 @@ fn cli_uses_additional_ca_cert_for_https_normal_and_streaming_clients() {
     let second = server.recv_request();
     let third = server.recv_request();
     assert_eq!(first.method, "GET");
-    assert_eq!(first.path, "/v1/services");
+    assert_eq!(first.path, "/v1/services?summary=true");
     assert_eq!(second.method, "GET");
     assert_eq!(second.path, "/v1/spec/catalog");
     assert_eq!(third.method, "POST");
@@ -5144,7 +5144,7 @@ fn cli_verify_off_allows_wrong_san_and_skips_invalid_ca_files() {
     let first = server.recv_request();
     let second = server.recv_request();
     let third = server.recv_request();
-    assert_eq!(first.path, "/v1/services");
+    assert_eq!(first.path, "/v1/services?summary=true");
     assert_eq!(second.path, "/v1/spec/catalog");
     assert_eq!(third.path, "/v1/invoke/jira/attachment.download");
 }
@@ -5523,11 +5523,15 @@ fn spawn_https_stub(cert_pem: &str, key_pem: &str, expected_requests: usize) -> 
 fn write_https_stub_response(stream: &mut impl Write, request: &StubHttpRequest) {
     match request.path.as_str() {
         "/v1/spec/catalog" => write_json_response(stream, 200, download_catalog_json()),
-        "/v1/services" => {
+        "/v1/services?summary=true" => {
             write_json_response(
                 stream,
                 200,
-                serde_json::json!([fake_service_capabilities_json()]),
+                serde_json::json!({"services":[{
+                    "service":"fake", "displayName":"Fake Provider", "surface":"invoke",
+                    "availability":{"state":"available","requirements":[],"message":"Locally available"},
+                    "actions":["echo"]
+                }]}),
             );
         }
         "/v1/invoke/jira/attachment.download" => {
