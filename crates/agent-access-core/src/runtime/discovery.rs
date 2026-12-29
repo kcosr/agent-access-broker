@@ -336,6 +336,48 @@ pub struct ServiceDiscovery<'a> {
 }
 
 impl DiscoverySelection<'_> {
+    /// Retain the requested service's clauses while projecting MCP names.
+    /// A second availability pass could combine a tool list from before a
+    /// credential change with resource coverage from after it. Gateway
+    /// access is explicit and never adds a gateway to the invoke listing.
+    pub fn services_with_discovery<'a>(
+        &'a self,
+        identity: &'a IdentityContext,
+        context: &'a ExecutionContext,
+        selected: Option<&str>,
+        inspect: &str,
+    ) -> (Vec<SelectedService<'a>>, Option<ServiceDiscovery<'a>>) {
+        let Some(snapshot) = self.policy() else {
+            return (Vec::new(), None);
+        };
+        let runtime = self.runtime();
+        let mut requested = None;
+        let services = runtime
+            .available_service_descriptors(identity, context, snapshot, selected)
+            .into_iter()
+            .filter_map(|service| {
+                let mut visible = service.descriptor;
+                if visible.descriptor.service == inspect {
+                    requested = Some(ServiceDiscovery {
+                        runtime,
+                        identity,
+                        context,
+                        snapshot: snapshot.clone(),
+                        capabilities: visible.clone(),
+                        availability: service.availability.clone(),
+                        clauses: service.clauses,
+                        complex_actions: service.complex_actions,
+                        compound_budgets: service.compound_budgets,
+                        location_modes: service.location_modes,
+                    });
+                }
+                visible.availability = Some(service.availability);
+                visible.is_invoke().then_some(visible)
+            })
+            .collect();
+        (services, requested)
+    }
+
     pub fn service_discovery<'a>(
         &'a self,
         identity: &'a IdentityContext,

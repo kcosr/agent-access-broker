@@ -20,7 +20,16 @@ pub(super) fn prepare(request: &Admitted, message: &Value) -> Result<PreparedDis
     let params = serde_json::from_value::<CallToolRequestParams>(message["params"].clone())
         .map_err(|_| ErrorData::invalid_params("Invalid discovery parameters", None))?;
     let selection = Handler::selection(request)?;
-    let projection = Handler::project(request, &selection)?;
+    let args = params.arguments.unwrap_or_default();
+    // This hint retains clauses for a single target. The registry and the
+    // helper's validated scope still determine whether it can be used.
+    let inspect = match HelperKind::from_name(&params.name) {
+        Some(HelperKind::ResourceAccessDescribe | HelperKind::ActionsList) => {
+            args.get("service").and_then(Value::as_str)
+        }
+        _ => None,
+    };
+    let projection = Handler::project(request, &selection, inspect)?;
     let invalid = || ErrorData::invalid_params("Unknown or unavailable HTTP MCP tool", None);
     let tool = projection
         .registry
@@ -29,7 +38,6 @@ pub(super) fn prepare(request: &Admitted, message: &Value) -> Result<PreparedDis
     let ToolTarget::Helper(helper) = tool.target() else {
         return Err(invalid());
     };
-    let args = params.arguments.unwrap_or_default();
     let text = request.include_text_copy;
     if let Err(error) = tool.validate_helper_arguments(&args, &request.view) {
         return Ok(PreparedDiscovery::helper(Ok(output::message(
@@ -97,7 +105,11 @@ fn run(
             }
             let commas = service.actions.len().saturating_sub(1);
             extra.add(commas, commas)?;
-            return Ok(PreparedDiscovery::ServiceDetail(Box::new(service), extra));
+            return Ok(PreparedDiscovery::ServiceDetail(Box::new(PendingDetail {
+                service,
+                extra,
+                runtime: selection.runtime().clone(),
+            })));
         }
         HelperKind::ActionsDescribe => {
             let selected = selected()?;
@@ -117,10 +129,8 @@ fn run(
             )?)));
         }
         HelperKind::ResourceAccessDescribe => {
-            let service = service()?;
-            let discovery = selection
-                .service_discovery(&request.identity, &request.context, service)
-                .ok_or(MISSING_SERVICE)?;
+            service()?;
+            let discovery = projection.discovery.as_ref().ok_or(MISSING_SERVICE)?;
             let page = discovery.resource_access(&ResourceAccessQuery {
                 action: args
                     .get("action")
@@ -150,10 +160,8 @@ fn run(
             serde_json::from_slice(&bytes).map_err(|_| "Cannot encode resource access discovery")?
         }
         HelperKind::ActionsList => {
-            let service = service()?;
-            let discovery = selection
-                .agent_service_discovery(&request.identity, &request.context, service)
-                .ok_or(MISSING_SERVICE)?;
+            selected()?; // Ordinary action listings exclude gateways.
+            let discovery = projection.discovery.as_ref().ok_or(MISSING_SERVICE)?;
             serde_json::to_value(discovery.actions(
                 args.get("resource").and_then(Value::as_str),
                 mcp_resource_type(&args)?.as_ref(),

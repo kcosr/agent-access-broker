@@ -8,7 +8,7 @@ use crate::{
 };
 use agent_access_core::{
     BrokerRuntime, DiscoverySelection, InvocationControl, InvokeRequest, PreparedDiscoveredService,
-    SelectedService,
+    SelectedService, ServiceDiscovery,
     mcp::{self, McpView, PreparedRegistry, PreparedService, ProjectionMode, ToolTarget},
 };
 use axum::response::IntoResponse;
@@ -45,7 +45,13 @@ pub(super) enum PreparedDiscovery {
     Helper(Mutex<Option<Result<CallToolResult, ErrorData>>>),
     /// Visibility was resolved in the bounded blocking identity worker. The
     /// HTTP edge adds live state asynchronously before the SDK can dispatch it.
-    ServiceDetail(Box<PreparedDiscoveredService>, output::ExtraBytes),
+    ServiceDetail(Box<PendingDetail>),
+}
+
+pub(super) struct PendingDetail {
+    pub service: PreparedDiscoveredService,
+    pub extra: output::ExtraBytes,
+    pub runtime: BrokerRuntime,
 }
 
 impl PreparedDiscovery {
@@ -59,6 +65,7 @@ impl PreparedDiscovery {
 struct Projection<'a> {
     registry: PreparedRegistry,
     services: Vec<SelectedService<'a>>,
+    discovery: Option<ServiceDiscovery<'a>>,
 }
 impl Handler {
     pub fn new(endpoint: Endpoint, view: McpView) -> Self {
@@ -102,13 +109,25 @@ impl Handler {
     /// Preserve helper visibility independently from the token-class restriction
     /// on tools. Both use the same policy, registry and local credential checks.
     fn project<'a>(
-        request: &Admitted,
+        request: &'a Admitted,
         selection: &'a DiscoverySelection<'_>,
+        inspect: Option<&str>,
     ) -> Result<Projection<'a>, ErrorData> {
         let runtime = selection.runtime();
         let failed = || Self::projection_error(request);
         let scoped = request.view.service();
-        let services = selection.services(&request.identity, &request.context, scoped);
+        let (services, discovery) = match inspect {
+            Some(service) => selection.services_with_discovery(
+                &request.identity,
+                &request.context,
+                scoped,
+                service,
+            ),
+            None => (
+                selection.services(&request.identity, &request.context, scoped),
+                None,
+            ),
+        };
         let visible = DiscoverySelection::allows_api_services(&request.identity);
         let prepared = services
             .iter()
@@ -138,7 +157,11 @@ impl Handler {
             runtime.config().mcp.max_catalog_bytes,
         )
         .map_err(|_| failed())?;
-        Ok(Projection { registry, services })
+        Ok(Projection {
+            registry,
+            services,
+            discovery,
+        })
     }
 
     fn native_tool(
@@ -147,7 +170,7 @@ impl Handler {
         name: &str,
     ) -> Result<mcp::SelectedTool, ErrorData> {
         let selection = Self::selection(request)?;
-        let projection = Self::project(request, &selection)?;
+        let projection = Self::project(request, &selection, None)?;
         let tool = projection.registry.resolve(name)
             .filter(|tool| match tool.target() {
                 ToolTarget::Action { service, action } =>
@@ -171,7 +194,7 @@ impl Handler {
 
     pub(super) fn validate_view(request: &Admitted) -> Result<(), ErrorData> {
         let selection = Self::selection(request)?;
-        Self::project(request, &selection).map(|_| ())
+        Self::project(request, &selection, None).map(|_| ())
     }
     pub(super) fn prepare_discovery(
         &self,

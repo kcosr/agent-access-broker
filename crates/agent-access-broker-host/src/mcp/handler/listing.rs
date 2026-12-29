@@ -10,7 +10,7 @@ impl Handler {
         cursor: Option<&str>,
     ) -> Result<ListToolsResult, ErrorData> {
         let selection = Self::selection(request)?;
-        let projection = Self::project(request, &selection)?;
+        let projection = Self::project(request, &selection, None)?;
         let tools = projection.registry.tools();
         let config = &selection.runtime().config().mcp;
         let fingerprint = catalog_fingerprint(

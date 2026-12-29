@@ -1176,15 +1176,14 @@ pub(crate) async fn handle(
         // queue its callback, but no identity-sensitive discovery is deferred
         // past this boundary and every proof failure keeps its HTTP status.
         worker_phase.store(PreProtocolPhase::Discovery as u8, Ordering::Release);
-        #[cfg(test)]
-        owner.wait_mcp_preprotocol_barrier(PreProtocolPhase::Discovery);
         if !native && !initialize {
             owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
         }
-        owned.prepared_discovery = handler::Handler::new(discovery_endpoint, owned.view.clone())
-            .prepare_discovery(&owned, &discovery_message)
-            .map(Arc::new);
-        Ok::<_, PreProtocolFailure>(owned)
+        #[cfg(test)]
+        owner.wait_mcp_preprotocol_barrier(PreProtocolPhase::Discovery);
+        let prepared = handler::Handler::new(discovery_endpoint, owned.view.clone())
+            .prepare_discovery(&owned, &discovery_message);
+        Ok::<_, PreProtocolFailure>((owned, prepared))
     });
     #[cfg(test)]
     let discovery_deadline = {
@@ -1208,8 +1207,11 @@ pub(crate) async fn handle(
         }
     };
     let final_check = tokio::time::timeout_at(discovery_deadline, final_check).await;
-    match final_check {
-        Ok(Ok(Ok(checked))) => admitted = checked,
+    let prepared = match final_check {
+        Ok(Ok(Ok((checked, prepared)))) => {
+            admitted = checked;
+            prepared
+        }
         Ok(Ok(Err(PreProtocolFailure::Identity(error)))) => {
             return identity_failure_response(
                 &state,
@@ -1261,15 +1263,12 @@ pub(crate) async fn handle(
             )
             .await;
         }
-    }
-    if let Some(handler::PreparedDiscovery::ServiceDetail(service, extra)) =
-        admitted.prepared_discovery.as_deref()
-    {
+    };
+    let prepared = if let Some(handler::PreparedDiscovery::ServiceDetail(pending)) = prepared {
         let owned = admitted.clone();
         let detail_state = state.clone();
-        let service_name = service.service.clone();
-        let service = (**service).clone();
-        let extra = *extra;
+        let service_name = pending.service.service.clone();
+        let extra = pending.extra;
         let limit = config.max_response_bytes;
         // Own the control lease through both the non-cancelable store lookup
         // and SDK conversion, even if the outer HTTP deadline expires.
@@ -1278,7 +1277,8 @@ pub(crate) async fn handle(
                 &detail_state,
                 &owned.snapshot,
                 &owned.identity,
-                service,
+                pending.service,
+                &pending.runtime,
             )
             .await;
             (owned, detail)
@@ -1348,9 +1348,11 @@ pub(crate) async fn handle(
                 );
             }
         };
-        admitted.prepared_discovery =
-            Some(Arc::new(handler::PreparedDiscovery::helper(Ok(result))));
-    }
+        Some(handler::PreparedDiscovery::helper(Ok(result)))
+    } else {
+        prepared
+    };
+    admitted.prepared_discovery = prepared.map(Arc::new);
     if let Some(session) = parts
         .headers
         .get("mcp-session-id")
