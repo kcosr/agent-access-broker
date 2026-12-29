@@ -6583,7 +6583,7 @@ impl BrokerRuntime {
             .collect::<Vec<_>>();
 
         if candidates.is_empty() {
-            return Err(decision::denied_action());
+            return Err(decision::denied_action(false));
         }
         let top_band = top_policy_band(candidates);
         let credential_mode = single_policy_credential_mode(&top_band)?;

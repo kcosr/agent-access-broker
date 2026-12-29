@@ -1186,14 +1186,16 @@ pub(crate) async fn handle(
             .revalidate(owner.clone(), owned.snapshot.clone(), owned.headers.clone())
             .await
             .map_err(PreProtocolFailure::Identity)?;
-        owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
-        // Leave session control available. Tool calls also pass through
-        // ordinary invocation admission after any service rate wait.
+        // Check current freshness without replacing the native tool's original
+        // execution fence. Leave session control available. Tool calls also
+        // pass through ordinary admission after any service rate wait.
         if (matches!(
             discovery_message["method"].as_str(),
             Some("tools/list" | "tools/call")
         ) || (initialize && owned.view.service().is_some()))
-            && !owned.snapshot.runtime.policy_available()
+            && !crate::admission::after_wait(&owner, owned.snapshot.clone(), None)
+                .runtime
+                .policy_available()
         {
             return Err(PreProtocolFailure::Policy);
         }
