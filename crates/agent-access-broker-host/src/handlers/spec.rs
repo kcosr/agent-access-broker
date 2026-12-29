@@ -688,17 +688,14 @@ pub(crate) fn json_body(document: JsonDocument) -> Option<axum::response::Respon
     let length = document.len()?;
     // Each body item can become a separate HTTP/2 DATA frame. Group adjacent
     // schema pieces, punctuation and reference indices only as the socket
-    // asks for them. A single large piece passes through without copying.
+    // asks for them. Detach even a single slice so HTTP buffering cannot
+    // pin a large shared schema when the unread document expires.
     let limit = length.min(16 * 1024);
     let mut pieces = document.into_chunks().peekable();
     let frames = std::iter::from_fn(move || {
         let first = pieces.next()?;
-        let Some(second) = pieces.next_if(|p| first.len() + p.len() <= limit) else {
-            return Some(first);
-        };
         let mut frame = bytes::BytesMut::with_capacity(limit);
         frame.extend_from_slice(&first);
-        frame.extend_from_slice(&second);
         while let Some(piece) = pieces.next_if(|p| frame.len() + p.len() <= limit) {
             frame.extend_from_slice(&piece);
         }
@@ -709,6 +706,7 @@ pub(crate) fn json_body(document: JsonDocument) -> Option<axum::response::Respon
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json")
         .header(CONTENT_LENGTH, length)
+        .extension(crate::ingress::body::DiscoveryLength(length))
         .body(Body::from_stream(stream))
         .ok()
 }

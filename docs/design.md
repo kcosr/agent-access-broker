@@ -705,11 +705,18 @@ After identity and management checks, discovery selects the current catalog
 and policy together. Subsequent local credential checks use that selection
 throughout the response. The Broker assembles only the permitted operations,
 routes and actions. It assigns JSON-send variant indices in visible order.
-The HTTP transport groups adjacent JSON pieces into chunks of up to 16 KiB
-as it sends them. Slow readers retain selected bytes and admission permits
-until the response finishes or is dropped. The Broker keeps no caller-specific
-catalog between requests. Invocations independently check current authority
-and the original dispatch fences.
+The HTTP transport groups adjacent JSON pieces into independent chunks of up to
+16 KiB as it sends them. A buffered chunk cannot retain a larger shared schema.
+The Broker keeps no caller-specific catalog between requests. Invocations
+independently check current authority and the original dispatch fences.
+
+A streamed spec, service list, service detail or capability response owns one
+idle timer through delivery. A nonempty chunk handed to HTTP extends its
+deadline by `limits.streaming_idle_timeout_ms`. On expiry the timer releases
+the unread document and both admission permits even when HTTP flow control
+has stopped polling the body. Only that response expires. If HTTP requests more
+data, the body reports an error unless all declared bytes were already handed
+off. Completion and body drop cancel the timer.
 
 Validation rejects a descriptor before activation (and in offline `config
 validate`) when an action's input schema is not an object schema that compiles
