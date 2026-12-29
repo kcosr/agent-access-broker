@@ -4149,9 +4149,10 @@ impl BrokerRuntime {
         identity: &IdentityContext,
         service: &str,
     ) -> bool {
-        let live = self.current_managed_runtime();
+        let Ok((live, policy_snapshot)) = self.decision_context() else {
+            return false;
+        };
         let active = live.as_deref().unwrap_or(self);
-        let policy_snapshot = active.policy_snapshot();
         let Some(capabilities) = active.services.get(service) else {
             return false;
         };
@@ -5184,6 +5185,7 @@ impl BrokerRuntime {
 
         let personal_lookup_connection =
             self.personal_lookup_connection(&service, &pre_scope_lookup);
+        initial_context.personal_lookup_connection = personal_lookup_connection.clone();
         if lookup_scopes_before_policy {
             let latest = current_policy(&initial_context)?;
             if !Arc::ptr_eq(&latest, &policy_snapshot) {
@@ -5197,30 +5199,7 @@ impl BrokerRuntime {
                     &service,
                     &action,
                 );
-                // The credential itself may have taken time to acquire. Recheck
-                // the lookup before lending that account to the provider.
-                let conflict = match (&pre_scope_lookup, plan) {
-                    (_, PreScopeLookupPlan::NoCandidateGrant) => Some(lookup_scope_denial()),
-                    (PreScopeLookup::Shared(_), PreScopeLookupPlan::UsePerUserCredential) => {
-                        Some(decision::lookup_conflict())
-                    }
-                    (PreScopeLookup::PerUser(_), PreScopeLookupPlan::UseSharedLookupCredential)
-                        if !self
-                            .policy_candidates_for_action(
-                                &policy_snapshot,
-                                &identity,
-                                &execution_context,
-                                &service,
-                                &action,
-                            )
-                            .iter()
-                            .any(|candidate| candidate.credential_mode == "per_user") =>
-                    {
-                        Some(decision::lookup_conflict())
-                    }
-                    _ => None,
-                };
-                if let Some(error) = conflict {
+                if let Err(error) = pre_scope_lookup.check_plan(plan) {
                     return Err(Box::new(owned::PreparationFailure::new(
                         initial_context.clone(),
                         Err(error),
@@ -6321,10 +6300,7 @@ impl BrokerRuntime {
             .collect::<Vec<_>>();
 
         if candidates.is_empty() {
-            return Err(ProviderError::deny(
-                ReasonCode::ServiceActionDenied,
-                "policy denied service action for resolved scopes",
-            ));
+            return Err(decision::denied_action());
         }
         let top_band = top_policy_band(candidates);
         let credential_mode = single_policy_credential_mode(&top_band)?;

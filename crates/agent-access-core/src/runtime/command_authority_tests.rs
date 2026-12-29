@@ -1140,6 +1140,17 @@ async fn unreadable_command_authority_retains_mixed_mode_grants_without_admittin
 }
 
 #[tokio::test]
+async fn a_changed_imported_resource_contract_cannot_reuse_the_old_action() {
+    let old = runtime(vec![], true);
+    let mut next = old.clone();
+    let record = &mut Arc::make_mut(&mut next.imported_catalog).services[0];
+    record.accepted_metadata.as_mut().unwrap().resource_types[0].max_length += 1;
+    next.initialize_import_dispatch(Some(&old));
+    assert!(old.selection_current(&old, SERVICE, "issue.search"));
+    assert!(!old.selection_current(&next, SERVICE, "issue.search"));
+}
+
+#[tokio::test]
 async fn held_command_scope_uses_the_current_band_and_reports_its_generation() {
     let action = "issue.search";
     let mut prepared_on = runtime(

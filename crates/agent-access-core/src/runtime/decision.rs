@@ -8,7 +8,7 @@ pub(super) type ManagedDecisions = Arc<OnceLock<Box<dyn Fn() -> Option<Active> +
 
 /// Pin the host snapshot without cloning its runtime or introducing a host
 /// dependency. The host pointer and the runtime in it have one lifetime.
-pub(super) struct Active(Arc<dyn AsRef<BrokerRuntime> + Send + Sync>);
+pub(crate) struct Active(Arc<dyn AsRef<BrokerRuntime> + Send + Sync>);
 
 impl std::ops::Deref for Active {
     type Target = BrokerRuntime;
@@ -30,27 +30,58 @@ impl BrokerRuntime {
             .get_or_init(|| Box::new(move || current().map(|active| Active(active))));
     }
 
-    pub(crate) fn current_managed_runtime(&self) -> Option<impl std::ops::Deref<Target = Self>> {
+    pub(crate) fn current_managed_runtime(&self) -> Option<Active> {
         self.managed_decisions.get()?()
             .filter(|active| active.config_generation == self.config_generation)
+    }
+
+    pub(super) fn decision_context(
+        &self,
+    ) -> Result<(Option<Active>, Arc<PolicySnapshot>), ProviderError> {
+        let live = self.current_managed_runtime();
+        // Standalone runtimes have no host. A previously bound runtime,
+        // however, can retain a detached policy after a catalog edit.
+        // Never fall back to it after a file reload or host retirement.
+        if self.managed_decisions.get().is_some() && live.is_none() {
+            return Err(ProviderError::deny(
+                ReasonCode::VersionConflict,
+                "configuration changed before authorization",
+            ));
+        }
+        let snapshot = live.as_deref().unwrap_or(self).policy_snapshot();
+        Ok((live, snapshot))
     }
 
     pub(super) fn decision_policy(
         &self,
         selection: Option<(&str, &str)>,
     ) -> Result<Arc<PolicySnapshot>, ProviderError> {
-        let live = self.current_managed_runtime();
+        let (live, snapshot) = self.decision_context()?;
         let active = live.as_deref().unwrap_or(self);
+        // The pinned descriptor and its types remain valid only for the
+        // same action. Native types are fixed by config. Each imported
+        // type has one owner and its declarations are part of that
+        // service's execution fence. Grant and resource data come from
+        // the active policy, including after an unrelated catalog swap.
         if let Some((service, action)) = selection
+            && self
+                .import_actions
+                .get(service)
+                .is_some_and(|actions| actions.contains_key(action))
             && !self.selection_current(active, service, action)
         {
-            return Err(ProviderError::deny(
-                ReasonCode::ServiceActionDenied,
-                "selected imported action is no longer available",
-            ));
+            return Err(denied_action());
         }
-        Ok(active.policy_snapshot())
+        Ok(snapshot)
     }
+}
+
+/// A retired selection must not reveal more than an ordinary denial.
+pub(super) fn denied_action() -> ProviderError {
+    ProviderError::deny(
+        ReasonCode::ServiceActionDenied,
+        "policy denied service action for resolved scopes",
+    )
 }
 
 /// A completed metadata lookup cannot be reused under different authority.
