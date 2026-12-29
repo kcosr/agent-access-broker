@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file.
   clients can use catalogs larger than 16 MiB. Each response must still
   fit in 16 MiB. Nonverbose `services list` uses `/v1/services?summary=true`.
   Restart listings without a cursor after upgrading.
+  ([#191](https://github.com/kcosr/agent-access-broker/pull/191))
 
 - In Broker host tests, `ImportedCatalog.services` now holds
   `Arc<StoredImport>` entries. To replace a test record, wrap the edited value

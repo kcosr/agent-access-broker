@@ -19,9 +19,15 @@ transport; it can use `--no-token` behind ingress forwarding the fingerprint of
 an identity token or a Broker-tools application key. It does not implement the
 username-header MCP transport.
 
-Upgrade the Broker and CLI together. The current resource-access discovery
-contract has no older helper-name, route, or response-shape aliases; refresh MCP
-tool discovery after upgrading.
+**Upgrade all Brokers first, then the CLI.** Restart local stdio processes
+and refresh tool discovery. Stdio requires the Broker's
+[`stdio-v1` catalog format](http-api.md#prepared-stdio-discovery) and
+[service summaries](http-api.md#compact-service-summaries). Local MCP
+initialization can succeed against an older Broker because the adapter makes
+no request at that stage. The first incompatible discovery request fails
+without retrying with the full catalog. For rollback, restore the previous CLI
+and restart its processes before rolling back the Broker. Older CLIs keep
+using the ordinary JSON endpoints.
 
 `agent-access mcp serve` is an MCP server for a local agent application and an
 HTTP client of the existing broker. The application launches it as a subprocess
@@ -189,11 +195,12 @@ sessions per principal. Allow headroom for restarts: abandoned sessions expire
 after the default 15-minute idle timeout. Size global sessions for all principals
 and control concurrency for simultaneous initialization/listing requests.
 
-Stdio still fetches the whole caller catalog with a 16 MiB decode limit, then
-selects the service. An unrelated large service can therefore prevent a small
-service from loading. Its complete tool projection also has a fixed 64 MiB local
-limit. Broker readiness uses `mcp.max_catalog_bytes`; a larger broker budget does
-not raise these local client limits.
+For `--service`, the Broker selects that service before preparing the reply.
+A caller with a large aggregate catalog can list and call a small service
+without transferring other services' tools. The selected stdio registry has
+a fixed 64 MiB limit. Broker readiness and import publication separately
+use `mcp.max_catalog_bytes`. Increasing that setting leaves the stdio
+registry and per-response limits unchanged.
 
 ## HTTP endpoint
 
@@ -627,8 +634,8 @@ still validates its selected credential. The server does not push
 setup, disconnect, or credential replacement, refresh the tool list or reconnect.
 See [credential availability](http-api.md#credential-availability).
 
-The adapter retrieves `GET /v1/spec/catalog` using the current identity and
-projects each caller-visible `invoke` action into an MCP tool. Each tool carries
+The Broker selects prepared tools for caller-visible `invoke` actions using
+the current identity and connection settings. Each tool carries
 its service/action description and action input schema. Aggregate names join the
 canonical service and action with an underscore, replacing punctuation with
 underscores: `cloudbees_ci` action `build.log.read` becomes
@@ -662,11 +669,16 @@ context. A listed action may be usable only on some resources. The broker
 resolves the actual requested resource and authorizes every invocation. The
 adapter never treats a tool listing as authorization to execute.
 
-Listings paginate at 100 tools, including the fixed helpers. Cursors bind the
-selected view, the [output-schema selection](#output-schemas), caller
-identity/context, and complete tool definitions; relevant changes require
-restarting without a cursor. Restart any listing in progress after a Broker
-upgrade.
+A `tools/list` page contains **up to 100 tools**, including helpers.
+Follow `nextCursor` until it is absent, even if a page is short. For stdio,
+the complete Broker reply including the cursor must fit 16 MiB. A larger
+view can span multiple pages. A single tool that cannot fit causes an error.
+
+Pass the cursor unchanged on the same connection. It binds the caller and
+execution context, selected service or aggregate view, output-schema selection,
+content preference and visible tool definitions. If the cursor is rejected,
+restart listing without one. A restart, file reload or switch to another Broker
+can invalidate a stdio cursor. Route continuation requests to the same Broker.
 
 HTTP MCP uses prepared definitions and checks current visibility on every
 request. It counts the complete selected registry before decoding just the
@@ -674,12 +686,14 @@ requested page. A tool call resolves its name from visible metadata and does
 not require listing the tools first. The Broker checks the size of service
 and action details, including a requested text copy, before decoding them.
 
-Stdio tool lists and calls fetch a fresh catalog. Discovery helpers fetch their
-own current broker capability sources. Service-specific helpers first validate
-the current selected catalog and readiness, then restrict results before saving
-any local output file. The adapter does not advertise push
-`listChanged` notifications: refresh the client's tool list or reconnect to see
-newly granted tools. Previously discovered tools cannot bypass revoked access.
+Stdio requests only the current page or resolves one exact tool name.
+Provider calls work without a prior listing. Before reading a local request
+file or secret, the adapter validates the response version, operation,
+view, target and invocation metadata. Discovery carries no local paths,
+secret values or file contents. The adapter derives the invoke route from
+the canonical IDs and sends the action once. The Broker independently
+authorizes the invocation. Refresh discovery or reconnect to see newly
+granted tools.
 
 ## Discovery helpers
 
@@ -818,25 +832,21 @@ broker resource IDs. A broad grant can permit an unregistered locator. This is
 a single-target policy check, not proof of upstream existence or permission for
 every target in a compound request. Invocation still reauthorizes the request.
 
-Aggregate stdio helpers use ordinary `/v1/services` visibility, including
-anonymous access where the broker permits it and supported
-non-agent token classes. Their fixed names resolve through a bounded helper
-registry without fetching the authenticated provider catalog. Native provider
-tools require authenticated access to the complete caller runtime catalog and
-its bounded registry. An anonymous catalog request fails before provider dispatch,
-even when the Broker permits anonymous direct HTTP invocation. Descriptions and raw schemas come from broker
-capability definitions. Invoke `actions_describe` additionally checks the fresh
-caller catalog and returns its IO, sensitive-field, presentation metadata and
-exact native MCP wrapper schema. Gateways are omitted from ordinary service/action
-lists and details. Actions with an unavailable aggregate name omit `mcpTool`,
-with `mcpToolUnavailable` explaining why.
-Invoke-action
-detail requires authentication: an anonymous caller receives the catalog's HTTP
-401 as a broker tool error (CLI exit 6). Use `services_describe` for raw
-definitions where service discovery allows anonymous access. A catalog
-entry unavailable after service discovery produces an explicit detail error;
-use `services_describe` for raw capabilities or retry. Conflicting snapshots or
-failed fetches never produce stale or partial success.
+Aggregate stdio recognizes the five fixed helper names locally. Helpers
+using ordinary service discovery keep its access rules, including anonymous
+access where permitted. `services_list` requests a compact summary, filtered
+by the optional service prefix and connection scope. Scoped helpers check
+readiness before returning data or saving a local file.
+
+Provider listing, provider calls and `actions_describe` require authenticated
+catalog access. An anonymous catalog request fails with HTTP 401 before
+provider dispatch, even if direct HTTP invocation allows anonymous callers.
+Use `services_describe` for raw definitions where service discovery permits it.
+For `actions_describe`, the Broker checks both capability and catalog visibility
+and returns the selected action's I/O, sensitive-field and presentation
+metadata, plus the exact MCP wrapper schema. Actions with an unavailable
+aggregate name omit `mcpTool` and explain why in `mcpToolUnavailable`. Ordinary
+service and action discovery omits gateways.
 
 Known helper calls with invalid arguments return tool errors. Broker failures
 preserve the structured broker envelope. Unknown tool names and invalid
@@ -1202,8 +1212,8 @@ selections apart. Tool-list cursors bind both,
 so changing either effective selection requires restarting listing without a
 cursor. This includes a changed Broker default when the request omits the
 schema override; an explicit unchanged override retains its cursor.
-Text-copy selection does not affect cursors. HTTP pages are byte-bounded, so
-their boundaries can differ between selections. The stdio option requires an
+Text-copy selection does not affect cursors. Both transports limit page bytes,
+so their page boundaries can differ between selections. The stdio option requires an
 explicit value and is fixed for the process lifetime,
 including across configuration and token rotation.
 
@@ -1392,11 +1402,13 @@ before retrying. Closing stdin ends the server; diagnostics use stderr.
 
 ## Validation
 
-`cargo test -p agent-access --bin agent-access mcp::` covers catalog projection,
-transport framing, pagination, local file/secret handling, multipart adaptation,
-verified downloads, and safe errors. `cargo test -p agent-access --test mcp_stdio`
-drives the real stdio binary against HTTP services, including the real broker's
-policy enforcement. `cargo test -p agent-access --test mcp_cancellation` checks
+`cargo test -p agent-access --bin agent-access mcp::` covers prepared replies,
+transport framing, opaque cursors, local file and secret handling, multipart
+uploads, verified downloads and safe errors. See also the
+[prepared discovery checks](testing.md#prepared-stdio-discovery).
+`cargo test -p agent-access --test mcp_stdio` drives the real stdio binary
+against HTTP services, including the real Broker's policy enforcement.
+`cargo test -p agent-access --test mcp_cancellation` checks
 in-flight cancellation, no retries, and completed tool replies after
 `2026-07-28` discovery.
 Use the repository's build-service wrapper when available.

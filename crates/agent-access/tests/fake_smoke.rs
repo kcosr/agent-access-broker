@@ -4318,7 +4318,7 @@ fn cli_gateway_action_describe_rejects_raw_metadata_without_catalog_fallback() {
     let mut capabilities = fake_service_capabilities_json();
     capabilities["surface"] = serde_json::json!("gateway");
     let (base_url, server) = spawn_one_shot_json_stub(
-        "/v1/services/fake",
+        "/v1/spec/catalog?format=stdio-v1&op=describe&outputSchemas=on&targetService=fake&action=echo",
         200,
         capabilities,
         Some("identity-token"),
@@ -4342,10 +4342,7 @@ fn cli_gateway_action_describe_rejects_raw_metadata_without_catalog_fallback() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("service is not visible or does not exist")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Broker does not support stdio-v1"));
     assert!(output.stdout.is_empty());
     server.join().unwrap();
 }
@@ -4415,9 +4412,14 @@ fn cli_discovery_preserves_non_success_envelopes_and_rejects_malformed_success()
 fn cli_action_describe_keeps_hidden_and_nonexistent_errors_indistinguishable() {
     let run = |action: &str| {
         let (base_url, server) = spawn_one_shot_json_stub(
-            "/v1/services/fake",
-            200,
-            fake_service_capabilities_json(),
+            &format!(
+                "/v1/spec/catalog?format=stdio-v1&op=describe&outputSchemas=on&targetService=fake&action={action}"
+            ),
+            400,
+            serde_json::json!({
+                "agentRequestId":"a","brokerRequestId":"b","decision":"deny",
+                "reasonCode":"input_invalid","error":{"message":"action is not visible or does not exist"}
+            }),
             None,
         );
         let output = Command::new(env!("CARGO_BIN_EXE_agent-access"))
@@ -5330,11 +5332,12 @@ fn fake_service_capabilities_json() -> serde_json::Value {
 }
 
 fn spawn_one_shot_json_stub(
-    expected_path: &'static str,
+    expected_path: &str,
     status: u16,
     body: serde_json::Value,
     expected_identity: Option<&'static str>,
 ) -> (String, std::thread::JoinHandle<()>) {
+    let expected_path = expected_path.to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
