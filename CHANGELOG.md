@@ -22,6 +22,12 @@ All notable changes to this project are documented in this file.
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#170](https://github.com/kcosr/agent-access-broker/pull/170), [#184](https://github.com/kcosr/agent-access-broker/pull/184))
 
+- **Update Rust host test fixtures.** With `test-support`, an
+  `ImportedServiceRecord` literal needs `execution_version`. Set it to
+  the service version for a new fixture. The field is internal dispatch
+  evidence and stays out of the HTTP and CLI JSON.
+  ([#184](https://github.com/kcosr/agent-access-broker/pull/184))
+
 - **Update provider SDK implementations.** Implement `deployment_settings`
   on backend and gateway configurations and make `DelegatedLease::mark_rejected`
   asynchronous. Record the rejected version before recovery. Keep the
