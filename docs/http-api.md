@@ -601,10 +601,12 @@ fresh view.
 
 These specs, `GET /v1/services`, `GET /v1/services/{service}` and
 `GET /v1/capabilities` stream their JSON. A reader holds global and
-per-principal slots until the response ends, the reader disconnects or
-delivery stalls for `limits.streaming_idle_timeout_ms`. On a stall the Broker
-releases both slots and the unread document, even if HTTP stops requesting
-data. A client may receive already buffered bytes before the stream fails.
+per-principal slots until HTTP takes the last byte, the reader disconnects
+or the transport goes `limits.streaming_idle_timeout_ms` without taking a
+new chunk. Even a reader making slow network progress can hit this timeout
+if the transport cannot request the next chunk in time. On a timeout the
+Broker releases both slots and the unread document. A client may receive
+already buffered bytes before the stream fails.
 Discard any incomplete document and request a fresh view. A `HEAD` response
 includes the length and has no body to drain.
 

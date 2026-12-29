@@ -25,6 +25,7 @@ impl Drop for ReleaseContextWorker {
 
 #[tokio::test]
 async fn streamed_discovery_holds_the_principal_lease_through_delivery_or_drop() {
+    use http_body_util::BodyExt;
     let fixture = limit_fixture(|config| {
         config.limits.max_concurrent_requests = 3;
         config.limits.max_concurrent_requests_per_principal = 1;
@@ -51,14 +52,7 @@ async fn streamed_discovery_holds_the_principal_lease_through_delivery_or_drop()
         let response = request(ALICE).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(in_flight(), 1);
-        let mut body = response.into_body();
-        assert!(
-            http_body_util::BodyExt::frame(&mut body)
-                .await
-                .unwrap()
-                .is_ok()
-        );
-        assert_eq!(in_flight(), 1);
+        let body = response.into_body();
         assert_eq!(request(ALICE).await.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(request(BOB).await.status(), StatusCode::OK);
         drop(body);
@@ -66,9 +60,28 @@ async fn streamed_discovery_holds_the_principal_lease_through_delivery_or_drop()
 
         let next = request(ALICE).await;
         assert_eq!(next.status(), StatusCode::OK);
-        assert_eq!(in_flight(), 1);
-        let _ = response_json(next).await;
+        let length = next.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut stream = next.into_body();
+        let mut received = 0;
+        while received < length {
+            assert_eq!(in_flight(), 1);
+            received += stream
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .len();
+        }
+        assert_eq!(received, length);
         assert_eq!(in_flight(), 0);
+        assert_eq!(fixture.state.shared_ingress.global_in_flight_requests(), 0);
+        assert!(stream.frame().await.is_none());
     }
 }
 
