@@ -1454,7 +1454,7 @@ async fn publish_discovery(
                         .ok_or_else(|| invalid("import storage unavailable"))?
                         .for_import_writer(writer);
                     let store = &handle;
-                    let validate = |catalog: &ImportedCatalog| {
+                    let validate = |catalog: &Arc<ImportedCatalog>| {
                         runtime.with_imported_catalog(catalog.clone(), providers)
                     };
                     let mutation = match document {

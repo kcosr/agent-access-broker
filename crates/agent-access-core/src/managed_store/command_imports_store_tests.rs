@@ -98,7 +98,7 @@ fn accept_command(
             },
             accept,
         )
-        .map(|mutation| mutation.catalog)
+        .map(|mutation| Arc::unwrap_or_clone(mutation.catalog))
 }
 
 fn command_slot(
@@ -123,7 +123,7 @@ fn command_slot(
             ring,
             |_, _| Ok(()),
         )
-        .map(|mutation| mutation.catalog)
+        .map(|mutation| Arc::unwrap_or_clone(mutation.catalog))
 }
 
 /// Every stored column of every slot row, BLOBs as hex with their storage

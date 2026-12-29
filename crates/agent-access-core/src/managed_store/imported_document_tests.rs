@@ -70,7 +70,7 @@ fn uploaded_document_atomic_preview_and_exact_bytes_survive_restart() {
     assert_eq!(preview.catalog_revision, saved.revision);
     drop(store);
     let reopened = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap();
-    assert_eq!(reopened.imported_catalog().unwrap(), saved);
+    assert_eq!(reopened.imported_catalog().unwrap(), *saved);
     assert_eq!(
         reopened.imported_document(&saved.services[0]).unwrap(),
         bytes
@@ -104,7 +104,7 @@ fn uploaded_document_failed_candidate_and_stale_proof_preserve_source_preview_an
         store.write_imported_document_preview(document_preview(&saved), &first, accept),
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert_eq!(store.imported_catalog().unwrap(), saved);
+    assert_eq!(store.imported_catalog().unwrap(), *saved);
     assert_eq!(store.imported_preview("observability").unwrap(), preview);
     assert_eq!(
         store.imported_document(&saved.services[0]).unwrap(),
@@ -163,7 +163,7 @@ fn uploaded_document_draft_settings_retain_source_and_remote_switch_deletes_atom
             .update_imported_service(remote.clone(), reject)
             .is_err()
     );
-    assert_eq!(store.imported_catalog().unwrap(), saved);
+    assert_eq!(store.imported_catalog().unwrap(), *saved);
     assert_eq!(store.imported_document(&saved.services[0]).unwrap(), b"{}");
     let changed = store
         .update_imported_service(remote, accept)
