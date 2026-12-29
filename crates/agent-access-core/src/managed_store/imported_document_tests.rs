@@ -134,7 +134,7 @@ async fn uploaded_document_failed_candidate_and_stale_proof_preserve_source_prev
         store.imported_document(&draft.services[0]).await,
         Err(ManagedStoreError::VersionConflict)
     ));
-    let mut mismatched = saved.services[0].as_ref().clone();
+    let mut mismatched = (**saved.services[0]).clone();
     mismatched.document = None;
     assert!(matches!(
         store.imported_document(&mismatched).await,

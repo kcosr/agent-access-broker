@@ -408,7 +408,7 @@ mod tests {
             .with_imported_catalog(
                 Arc::new(ImportedCatalog {
                     revision: 1,
-                    services: vec![record.clone().into()],
+                    services: vec![record.clone().stored()],
                 }),
                 prepared,
             )

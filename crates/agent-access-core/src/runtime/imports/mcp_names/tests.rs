@@ -65,7 +65,10 @@ async fn runtime(catalog: ImportedCatalog) -> BrokerRuntime {
 fn catalog(services: Vec<ImportedServiceRecord>) -> ImportedCatalog {
     ImportedCatalog {
         revision: 1,
-        services: services.into_iter().map(Arc::new).collect(),
+        services: services
+            .into_iter()
+            .map(ImportedServiceRecord::stored)
+            .collect(),
     }
 }
 
@@ -79,7 +82,7 @@ async fn admission_includes_disabled_and_quarantined_but_releases_retired_names(
     proposed
         .actions
         .extend(record("search", &["find_record"]).actions);
-    let mut candidate = catalog(vec![proposed]);
+    let mut candidate = catalog(vec![proposed.clone()]);
     let error = runtime
         .validate_import_mcp_names(&candidate)
         .unwrap_err()
@@ -87,7 +90,8 @@ async fn admission_includes_disabled_and_quarantined_but_releases_retired_names(
     assert!(error.contains("search/find-record"), "{error}");
     assert!(error.contains("search/find_record"), "{error}");
     assert!(error.contains("name_conflict"), "{error}");
-    Arc::make_mut(&mut candidate.services[0]).actions[0].status = ImportedActionStatus::Retired;
+    proposed.actions[0].status = ImportedActionStatus::Retired;
+    candidate.services[0] = proposed.stored();
     runtime.validate_import_mcp_names(&candidate).unwrap();
 }
 
@@ -133,26 +137,31 @@ async fn admission_checks_helpers_builtin_boundaries_and_exact_length() {
 async fn retained_issues_allow_maintenance_and_recovery_but_not_new_colliders() {
     let previous = record("search", &["find-record", "find_record"]);
     let runtime = runtime(catalog(vec![previous.clone()])).await;
-    let mut candidate = catalog(vec![previous]);
-    Arc::make_mut(&mut candidate.services[0])
-        .definition
-        .display_name = "New label".into();
-    Arc::make_mut(&mut candidate.services[0])
+    let mut changed = previous;
+    changed.definition.display_name = "New label".into();
+    changed
         .slot_versions
         .insert(ImportedCredentialPurpose::Execution, "replacement".into());
-    runtime.validate_import_mcp_names(&candidate).unwrap();
-    Arc::make_mut(&mut candidate.services[0])
+    runtime
+        .validate_import_mcp_names(&catalog(vec![changed.clone()]))
+        .unwrap();
+    changed
         .actions
         .extend(record("search", &["find.record"]).actions);
-    assert!(runtime.validate_import_mcp_names(&candidate).is_err());
-    Arc::make_mut(&mut candidate.services[0]).actions.pop();
-    Arc::make_mut(&mut candidate.services[0]).status = ImportedServiceStatus::Disabled;
-    runtime.validate_import_mcp_names(&candidate).unwrap();
-    Arc::make_mut(&mut candidate.services[0]).status = ImportedServiceStatus::Retired;
-    candidate
-        .services
-        .push(record("search_find", &["record"]).into());
-    runtime.validate_import_mcp_names(&candidate).unwrap();
+    assert!(
+        runtime
+            .validate_import_mcp_names(&catalog(vec![changed.clone()]))
+            .is_err()
+    );
+    changed.actions.pop();
+    changed.status = ImportedServiceStatus::Disabled;
+    runtime
+        .validate_import_mcp_names(&catalog(vec![changed.clone()]))
+        .unwrap();
+    changed.status = ImportedServiceStatus::Retired;
+    runtime
+        .validate_import_mcp_names(&catalog(vec![changed, record("search_find", &["record"])]))
+        .unwrap();
 }
 
 #[tokio::test]

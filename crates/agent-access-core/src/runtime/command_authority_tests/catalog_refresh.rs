@@ -312,9 +312,9 @@ async fn catalog_refresh_matches_cold_activation_after_skipped_and_mixed_edits()
 
     let (mut inputs, policy) = store.load_for_activation(true).await.unwrap();
     let (state, subjects) = policy.unwrap();
-    Arc::make_mut(&mut inputs.catalog.services[0])
-        .definition
-        .service = "fake".into();
+    let mut record = (**inputs.catalog.services[0]).clone();
+    record.definition.service = "fake".into();
+    inputs.catalog.services[0] = record.stored();
     assert!(matches!(
         candidate.prepare_catalog_refresh(inputs, state, subjects, || false),
         Err(CatalogBuildError::Invalid(_))

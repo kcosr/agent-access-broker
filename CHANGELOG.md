@@ -37,9 +37,9 @@ All notable changes to this project are documented in this file.
   managed-store APIs. See the [provider SDK](docs/provider-sdk.md).
   ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
 - In Broker host tests, `ImportedCatalog.services` now holds
-  `Arc<ImportedServiceRecord>` entries. Wrap new records in `Arc::new` and
-  use `Arc::make_mut` to edit a test fixture. The serialized format is unchanged.
-  ([#188](https://github.com/kcosr/agent-access-broker/pull/188))
+  `Arc<StoredImport>` entries. To replace a test record, wrap the edited value
+  with `Arc::new(StoredImport::new(record)?)`. The serialized format is unchanged.
+  ([#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
 
 ### Added
 
@@ -83,14 +83,15 @@ All notable changes to this project are documented in this file.
   access. The Broker groups streamed JSON fragments and requests prompt TCP
   delivery on HTTP/2 connections. Stalled discovery responses release their
   request slots after the configured streaming idle timeout. Editing one import
-  reuses the other [service records](docs/database.md) to reduce temporary
-  memory use. Automatic PostgreSQL refresh prepares the
-  same discovery data and reuses unchanged imports. Grant changes can proceed during
+  reuses the other [service records](docs/database.md) and their exact JSON
+  lengths to reduce temporary memory and time spent checking the size limit.
+  Automatic PostgreSQL refresh prepares the same discovery data and reuses
+  unchanged imports. Grant changes can proceed during
   [import preparation](docs/imported-services.md#limits-and-admission).
   Restart paged discovery without a cursor after upgrading. JSON decimal
   parsing now preserves round trips. Rediscovery may show a change for a
   number that was previously rounded differently.
-  ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186), [#187](https://github.com/kcosr/agent-access-broker/pull/187), [#188](https://github.com/kcosr/agent-access-broker/pull/188))
+  ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186), [#187](https://github.com/kcosr/agent-access-broker/pull/187), [#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
 
 ### Fixed
 

@@ -1778,9 +1778,14 @@ even if the HTTP client disconnects.
 Each portal import write advances the catalog revision and the edited
 service's version in one exclusive transaction. Before commit the Broker
 reads that service back in full and checks the name, version and execution
-version of every service against the expected catalog. It reuses unchanged records from the
-active runtime. The complete catalog must still satisfy the storage,
-discovery and policy checks.
+version of every service against the expected catalog. It reuses unchanged
+records from the active runtime.
+
+Each immutable record carries the byte length of its compact JSON encoding.
+To enforce the same 64 MiB limit, the Broker adds these lengths, the separators
+and the catalog envelope with the current revision. It measures a new record
+after reading back the stored values. The lengths are kept in memory only.
+Discovery and policy checks still apply to the complete catalog.
 
 Use the Broker to modify imports. Direct database writes are unsupported.
 An edit to one service can miss a change to another service's data if both
