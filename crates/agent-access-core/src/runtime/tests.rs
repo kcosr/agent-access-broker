@@ -427,7 +427,7 @@ fn runtime_with_replaced_config(runtime: &BrokerRuntime, config: BrokerConfig) -
         import_dispatch: runtime.import_dispatch.clone(),
         import_actions: runtime.import_actions.clone(),
         command_registry: runtime.command_registry.clone(),
-        scoped_mcp: runtime.scoped_mcp.clone(),
+        serving: runtime.serving.clone(),
         oauth: runtime.oauth.clone(),
         invocation_limits: Arc::new(crate::ConfiguredInvocationLimits::from_config(&config)),
         execution_context_registry: crate::ConfiguredExecutionContexts::from_config(
@@ -8670,7 +8670,7 @@ async fn per_user_credential_mode_is_selected_and_unconfigured_mode_fails_closed
         import_dispatch: runtime.import_dispatch.clone(),
         import_actions: runtime.import_actions.clone(),
         command_registry: runtime.command_registry.clone(),
-        scoped_mcp: runtime.scoped_mcp.clone(),
+        serving: runtime.serving.clone(),
         oauth: runtime.oauth.clone(),
         invocation_limits: runtime.invocation_limits.clone(),
         execution_context_registry: runtime.execution_context_registry.clone(),

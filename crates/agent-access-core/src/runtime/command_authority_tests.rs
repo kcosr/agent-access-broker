@@ -427,6 +427,15 @@ fn record(
     }
 }
 
+// The fixture supplies the transaction result directly. Match SQLite's
+// ORDER BY action, even for proposals supplied in a different order.
+fn stored(mut record: ImportedServiceRecord) -> ImportedServiceRecord {
+    record
+        .actions
+        .sort_by(|a, b| a.definition.action.cmp(&b.definition.action));
+    record
+}
+
 /// The registry a generation publishing `record` holds.
 fn published_types(record: &ImportedServiceRecord) -> ResourceTypeRegistry {
     EffectiveResourceTypes::composition(&registry())
@@ -536,7 +545,14 @@ fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_
             &config,
             &catalog,
             &contracts,
-            &published_types(&catalog.services[0]),
+            &BTreeMap::from([(
+                SERVICE.to_owned(),
+                Arc::new(imports::descriptor(
+                    &catalog.services[0],
+                    &config,
+                    &published_types(&catalog.services[0]),
+                )),
+            )]),
             None,
             None,
             &base.network,
@@ -780,7 +796,7 @@ fn publish_actions(
         .with_imported_catalog(
             ImportedCatalog {
                 revision: 1,
-                services: vec![record],
+                services: vec![stored(record)],
             },
             prepared,
         )
@@ -1154,7 +1170,13 @@ async fn catalog_projections_use_compiled_actions_without_revalidating_each_dest
     assert!(checked > before, "dispatch still checks the destination");
     assert!(runtime.compiled_action_current(SERVICE, action));
     assert!(!runtime.compiled_action_current(SERVICE, "unknown"));
-    runtime.initialize_scoped_mcp_readiness(None);
+    runtime.serving = Arc::new(serving::ServingCatalog::new(
+        &runtime.config,
+        &runtime.resource_types,
+        &runtime.services,
+        &runtime.imported_catalog,
+        |name| runtime.providers.contains_key(name),
+    ));
     runtime.check_import_catalog_budgets().unwrap();
     runtime.warn_aggregate_mcp_names();
     assert_eq!(DEFINITION_CHECKS.get(), checked);
@@ -2425,7 +2447,7 @@ fn publish_retained(
     base.with_imported_catalog(
         ImportedCatalog {
             revision: 1,
-            services: vec![record],
+            services: vec![stored(record)],
         },
         prepared,
     )
@@ -2490,7 +2512,7 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
         base.with_imported_catalog(
             ImportedCatalog {
                 revision: 1,
-                services: vec![record],
+                services: vec![stored(record)],
             },
             prepared,
         )
@@ -2866,4 +2888,141 @@ async fn crafted_imported_schemas_are_never_evaluated() {
             "{action}: {elapsed:?}"
         );
     }
+}
+
+#[test]
+fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
+    let original = runtime(vec![], false);
+    let publish = |base: &BrokerRuntime, record: ImportedServiceRecord| {
+        let prepared = base.prepare_imported_service_change(&record, None).unwrap();
+        base.with_imported_catalog(
+            ImportedCatalog {
+                revision: base.import_catalog_revision() + 1,
+                services: vec![stored(record)],
+            },
+            prepared,
+        )
+        .unwrap()
+    };
+    let mut edit = original
+        .imported_catalog()
+        .service(SERVICE)
+        .unwrap()
+        .clone();
+    edit.actions.reverse();
+    edit.definition.display_name = "Ops \"📋\"".into();
+    let renamed = publish(&original, edit.clone());
+    edit.definition.invocation_limit = Some(crate::imports::ImportedInvocationLimit {
+        requests: 13,
+        window_seconds: 60,
+    });
+    let limited = publish(&renamed, edit.clone());
+    edit.version += 1;
+    let refreshed = publish(&limited, edit.clone());
+    for next in [&renamed, &limited, &refreshed] {
+        assert!(std::ptr::eq(
+            next.prepared_api_routes(),
+            original.prepared_api_routes()
+        ));
+        for action in &edit.actions {
+            let name = &action.definition.action;
+            assert!(std::ptr::eq(
+                original.prepared_api_action(SERVICE, name).unwrap(),
+                next.prepared_api_action(SERVICE, name).unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                original.prepared_capability(SERVICE, name).unwrap(),
+                next.prepared_capability(SERVICE, name).unwrap()
+            ));
+        }
+        let cold = serving::ServingCatalog::new(
+            &next.config,
+            &next.resource_types,
+            &next.services,
+            &next.imported_catalog,
+            |s| next.providers.contains_key(s),
+        );
+        let mut rebuilt = next.clone();
+        rebuilt.serving = Arc::new(cold);
+        assert_eq!(
+            next.scoped_mcp_diagnostics(SERVICE),
+            rebuilt.scoped_mcp_diagnostics(SERVICE)
+        );
+        for action in &edit.actions {
+            let name = &action.definition.action;
+            assert_eq!(
+                next.prepared_api_action(SERVICE, name)
+                    .unwrap()
+                    .catalog_json(),
+                rebuilt
+                    .prepared_api_action(SERVICE, name)
+                    .unwrap()
+                    .catalog_json()
+            );
+        }
+    }
+    let prepared = refreshed
+        .prepare_imported_service_change(&edit, None)
+        .unwrap();
+    let mut mismatch = stored(edit.clone());
+    mismatch.actions.swap(0, 1);
+    assert!(
+        refreshed
+            .with_imported_catalog(
+                ImportedCatalog {
+                    revision: 5,
+                    services: vec![mismatch]
+                },
+                prepared
+            )
+            .is_err()
+    );
+    let changed = &mut edit.actions[0].definition;
+    changed.description.push_str(" updated");
+    let updated = publish(&refreshed, edit.clone());
+    for (index, action) in edit.actions.iter().enumerate() {
+        let name = &action.definition.action;
+        assert_eq!(
+            std::ptr::eq(
+                original.prepared_api_action(SERVICE, name).unwrap(),
+                updated.prepared_api_action(SERVICE, name).unwrap()
+            ),
+            index != 0
+        );
+    }
+}
+
+#[test]
+fn a_longer_service_name_can_cross_the_aggregate_mcp_limit() {
+    use crate::mcp::{OutputSchemas, ProjectionMode, project_catalog};
+    let mut runtime = runtime(vec![], false);
+    let mut catalog = crate::empty_catalog(json!({}));
+    catalog.services = runtime.api_services_all();
+    let maximum = [ProjectionMode::Http, ProjectionMode::Stdio]
+        .into_iter()
+        .map(|mode| {
+            let tools = project_catalog(&catalog, mode, OutputSchemas::On).unwrap();
+            serde_json::to_vec(&tools).unwrap().len()
+        })
+        .max()
+        .unwrap();
+    Arc::make_mut(&mut runtime.config).mcp.max_catalog_bytes = maximum;
+    runtime.check_import_catalog_budgets().unwrap();
+    let mut edit = runtime.imported_catalog().service(SERVICE).unwrap().clone();
+    edit.definition.display_name.push('!');
+    let Err(ManagedStoreError::InputInvalid(message)) =
+        runtime.prepare_imported_service_change(&edit, None)
+    else {
+        panic!("longer label must exceed the exact limit")
+    };
+    assert!(message.contains("complete MCP catalog budget"), "{message}");
+    assert_eq!(
+        runtime
+            .imported_catalog()
+            .service(SERVICE)
+            .unwrap()
+            .definition
+            .display_name,
+        "Ticketing"
+    );
 }
