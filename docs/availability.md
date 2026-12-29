@@ -176,12 +176,22 @@ change is discarded. A new term starts without evidence. Broker checks
 elapsed time locally. With a limit set, Broker
 refuses new work requiring managed policy before initial confirmation
 and after expiry until a check succeeds. This includes imported services
-and gateways. With this limit, a request waiting on a lookup can also
-receive a retryable 503 if the installed policy or catalog changes before
-its grant decision. A catalog edit can require a retry for a waiting
-request to any service, including a native one. Without a limit, ordinary
-edits preserve the request's captured policy. Already authorized transfers
-retain their normal safeguards.
+and gateways.
+
+A request that waited for admission, membership or scope resolution uses
+the current managed policy at its final decision. A grant removal before
+that decision takes effect. A compatible label or rate edit keeps the
+original request, queue deadline and rate history. If a change invalidates
+the selected account, action, route or material, the Broker refuses that
+selection before dispatch. It never substitutes another credential or
+automatically replays a write. Authorized transfers keep their independent
+ownership and credential safeguards.
+
+The request view can lag a portal update, or be unavailable during a
+reload. An imported HTTP or gateway send then proves its selected contract
+and material alongside the live ownership check. Command launch and
+credential verification also check the selected service at launch.
+These checks never give an older secret extra time to run.
 
 A ready Broker can return HTTP 503 for affected requests. Expiry alone does
 not change readiness, release ownership or trigger takeover. Inspect

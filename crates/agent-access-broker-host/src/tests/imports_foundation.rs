@@ -529,6 +529,16 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
         !old.runtime
             .imported_action_available("observability", "inspect")
     );
+    // An ordinary management operation admitted before this publication
+    // uses the installed runtime. It must not mutate the detached handle.
+    let revision = state
+        .managed_policy_mutation_from_snapshot(old.clone(), |runtime| {
+            Ok(runtime.imported_catalog().revision)
+        })
+        .await
+        .unwrap();
+    assert_eq!(revision, current.runtime.imported_catalog().revision);
+    assert_ne!(revision, old.runtime.imported_catalog().revision);
     let stale = state
         .imported_service_mutation::<(), _, _>(old, |_| async move {
             panic!("stale snapshot must fail before invoking the mutation")
@@ -612,6 +622,94 @@ async fn ordinary_policy_edits_preserve_token_store_snapshot_identity() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_file_reload_cannot_revive_a_detached_pre_revocation_policy() {
+    use agent_access_core::{
+        ExecutionContext, GovernedOperationContext, InvokeRequest, ManagedPolicyGrantStatusRequest,
+        OperationContext,
+    };
+
+    let fixture = fixture().await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let first = state.current();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", fixture.tokens["alice"])
+            .parse()
+            .unwrap(),
+    );
+    let identity = first.runtime.resolve_identity(&headers).await.unwrap();
+    let held = || {
+        first.runtime.invoke(
+            GovernedOperationContext {
+                admission: None,
+                operation: OperationContext {
+                    agent_request_id: "held".into(),
+                    broker_request_id: "held".into(),
+                    identity: identity.clone(),
+                    service: "observability".into(),
+                    action: "inspect".into(),
+                    source: SourceContext::unknown(),
+                },
+                execution_context: ExecutionContext::new("default").unwrap(),
+            },
+            InvokeRequest::new(json!({"message":"synthetic input"})),
+        )
+    };
+    state
+        .imported_service_mutation(first.clone(), |runtime| async move {
+            let mut request = update(runtime.imported_catalog(), ImportedServiceStatus::Enabled);
+            request.definition.display_name = "Renamed observations".into();
+            let mut candidate = runtime.imported_catalog().services[0].clone();
+            candidate.definition = request.definition.clone();
+            let prepared = runtime
+                .prepare_imported_service_change(&candidate, None)
+                .await?;
+            let changed = runtime
+                .managed_store()
+                .unwrap()
+                .update_imported_service(request, |catalog| {
+                    runtime.with_imported_catalog(catalog.clone(), prepared)
+                })
+                .await?;
+            Ok((changed.value, ()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(held().await.status, 200);
+    let second = state.current();
+    state
+        .managed_policy_mutation_from_snapshot(second.clone(), |runtime| async move {
+            runtime
+                .disable_managed_policy_grant(ManagedPolicyGrantStatusRequest {
+                    grant_id: "import-alice".into(),
+                    expected_version: 1,
+                    updated_by: "admin".into(),
+                })
+                .await
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+    assert!(second.runtime.policy_generation() > first.runtime.policy_generation());
+    assert_eq!(held().await.status, 403);
+
+    let mut config = fixture.config.clone();
+    config.limits.max_concurrent_requests += 1;
+    broker.reload_config(&config).await;
+    assert!(state.current().generation > second.generation);
+    let stale = held().await;
+    assert_eq!(stale.status, 409);
+    assert_eq!(
+        stale.envelope.reason_code,
+        Some(ReasonCode::VersionConflict.into())
+    );
+    drop((first, second, state));
+    broker.stop().await;
 }
 
 #[tokio::test]

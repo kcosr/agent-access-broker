@@ -151,12 +151,76 @@ async fn cancelled_first_personal_save_keeps_fence_and_blocks_draft_repurposing(
     broker.stop().await;
 }
 
+async fn admitted_save(
+    fixture: &Fixture,
+    state: &crate::state::AppState,
+) -> crate::handlers::management::common::ManagementContext {
+    use crate::handlers::management::common::{ManagementAccess, management_context};
+    use axum::http::{HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", admin_token(fixture).await)).unwrap(),
+    );
+    headers.insert(
+        REQUEST_ID_HEADER,
+        HeaderValue::from_static("admitted-imported-save"),
+    );
+    management_context(
+        state,
+        "127.0.0.1:43210".parse().unwrap(),
+        &headers,
+        crate::handlers::management::audit_actions::ADMIN_CREDENTIALS_PUT,
+        ManagementAccess::AdminWrite,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_personal_save_survives_an_unrelated_catalog_change() {
+    use crate::handlers::management::credentials::tests::put_admitted_connection;
+    let fixture = empty_draft_fixture().await;
+    let broker = import_broker(&fixture.config).await;
+    let app_state = crate::state::AppState {
+        reloadable: broker.state(),
+    };
+    let context = admitted_save(&fixture, &app_state).await;
+    app_state
+        .reloadable
+        .imported_service_mutation(context.snapshot.clone(), change_draft_delivery)
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(
+        &context.snapshot,
+        &app_state.reloadable.current()
+    ));
+    let response = put_admitted_connection(
+        &app_state,
+        context,
+        "charlie",
+        "observability",
+        json!({"secret":{"token":"synthetic-personal-token"}}),
+    )
+    .await;
+    let status = response.status();
+    assert_eq!(status, StatusCode::OK, "{}", response_json(response).await);
+    app_state
+        .reloadable
+        .current()
+        .runtime
+        .managed_store()
+        .unwrap()
+        .credential_by_tuple("charlie", "observability", "default")
+        .await
+        .unwrap();
+    drop(app_state);
+    broker.stop().await;
+}
+
 #[tokio::test]
 async fn draft_publication_wins_before_first_personal_save_and_rejects_stale_proof() {
-    use crate::handlers::management::common::{ManagementAccess, management_context};
     use crate::handlers::management::credentials::tests::put_admitted_connection;
-    use axum::http::{HeaderMap, HeaderValue};
-
     let fixture = empty_draft_fixture().await;
     let broker = import_broker(&fixture.config).await;
     let state = broker.state();
@@ -164,24 +228,7 @@ async fn draft_publication_wins_before_first_personal_save_and_rejects_stale_pro
     let app_state = crate::state::AppState {
         reloadable: state.clone(),
     };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "Authorization",
-        HeaderValue::from_str(&format!("Bearer {}", admin_token(&fixture).await)).unwrap(),
-    );
-    headers.insert(
-        REQUEST_ID_HEADER,
-        HeaderValue::from_static("stale-imported-save"),
-    );
-    let context = management_context(
-        &app_state,
-        "127.0.0.1:43210".parse().unwrap(),
-        &headers,
-        crate::handlers::management::audit_actions::ADMIN_CREDENTIALS_PUT,
-        ManagementAccess::AdminWrite,
-    )
-    .await
-    .unwrap();
+    let context = admitted_save(&fixture, &app_state).await;
     assert!(Arc::ptr_eq(&admitted, &context.snapshot));
     let old_contract = admitted
         .runtime
@@ -207,23 +254,24 @@ async fn draft_publication_wins_before_first_personal_save_and_rejects_stale_pro
         })
     };
     entry.await.unwrap();
-    let write = {
-        let state = state.clone();
-        let snapshot = admitted.clone();
-        tokio::spawn(async move {
-            state
-                .token_store_call_from_snapshot::<(), _, _>(snapshot, |_| async move {
-                    panic!("a stale admitted connection save must never reach storage")
-                })
-                .await
-        })
-    };
+    // Submit the actual personal save through the original admission.
+    // Only its selected service, not an unrelated catalog edit, fences it.
+    let write = tokio::spawn(async move {
+        put_admitted_connection(
+            &app_state,
+            context,
+            "alice",
+            "pending",
+            json!({"secret":{"token":"stale-personal-token"}}),
+        )
+        .await
+    });
     release.send(()).unwrap();
     mutation.await.unwrap().unwrap();
-    assert!(matches!(
-        write.await.unwrap(),
-        Err(ManagedStoreError::VersionConflict)
-    ));
+    let response = write.await.unwrap();
+    let status = response.status();
+    let denied = response_json(response).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
     let current = state.current();
     let store = current.runtime.managed_store().unwrap();
     // The independent DB proof check also refuses the old contract if a caller
@@ -245,23 +293,6 @@ async fn draft_publication_wins_before_first_personal_save_and_rejects_stale_pro
             .await,
         Err(ManagedStoreError::CredentialNotFound)
     ));
-    let response = put_admitted_connection(
-        &app_state,
-        context,
-        "alice",
-        "pending",
-        json!({"secret":{"token":"stale-personal-token"}}),
-    )
-    .await;
-    let status = response.status();
-    let denied = response_json(response).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
-    assert!(matches!(
-        store
-            .credential_by_tuple("alice", "pending", "default")
-            .await,
-        Err(ManagedStoreError::CredentialNotFound)
-    ));
     assert_eq!(
         current
             .runtime
@@ -273,7 +304,6 @@ async fn draft_publication_wins_before_first_personal_save_and_rejects_stale_pro
     );
     drop(current);
     drop(admitted);
-    drop(app_state);
     drop(state);
     broker.stop().await;
 }

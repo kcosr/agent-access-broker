@@ -1186,6 +1186,7 @@ pub(crate) async fn handle(
             .revalidate(owner.clone(), owned.snapshot.clone(), owned.headers.clone())
             .await
             .map_err(PreProtocolFailure::Identity)?;
+        owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
         // Leave session control available. Tool calls also pass through
         // ordinary invocation admission after any service rate wait.
         if (matches!(
@@ -1202,6 +1203,7 @@ pub(crate) async fn handle(
             owner
                 .wait_mcp_preprotocol_barrier(PreProtocolPhase::View)
                 .await;
+            owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
             handler::Handler::validate_view(&owned)
                 .await
                 .map_err(|_| PreProtocolFailure::View)?;
@@ -1214,11 +1216,14 @@ pub(crate) async fn handle(
         owner
             .wait_mcp_preprotocol_barrier(PreProtocolPhase::Discovery)
             .await;
+        if !native && !initialize {
+            owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
+        }
         owned.prepared_discovery = handler::Handler::new(discovery_endpoint, owned.view.clone())
             .prepare_discovery(&owned, &discovery_message)
             .await
             .map(Arc::new);
-        Ok::<_, PreProtocolFailure>((owned.identity, owned.prepared_discovery))
+        Ok::<_, PreProtocolFailure>(owned)
     });
     #[cfg(test)]
     let discovery_deadline = {
@@ -1243,10 +1248,7 @@ pub(crate) async fn handle(
     };
     let final_check = tokio::time::timeout_at(discovery_deadline, final_check).await;
     match final_check {
-        Ok(Ok(Ok((identity, discovery)))) => {
-            admitted.identity = identity;
-            admitted.prepared_discovery = discovery;
-        }
+        Ok(Ok(Ok(checked))) => admitted = checked,
         Ok(Ok(Err(PreProtocolFailure::Identity(error)))) => {
             return identity_failure_response(
                 &state,

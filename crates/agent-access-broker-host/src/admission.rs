@@ -1,6 +1,6 @@
 //! Pending rate-admission ownership. No owner in this module runs provider work.
 use crate::ingress::invocation_limits::{AdmissionCancellation, AdmissionCancellationReason};
-use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
+use crate::state::{AppState, ReloadableState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{BrokerResponse, GovernedOperationContext};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -9,6 +9,30 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+
+/// Rebind after a wait without crossing a configuration or caller change.
+/// For a resolved operation compare the two immutable action maps directly.
+/// The current pointer can already be visible before old flags are retired.
+/// An incompatible operation stays pinned for its ordinary denial path.
+pub(crate) fn after_wait(
+    state: &ReloadableState,
+    admitted: Arc<RuntimeSnapshot>,
+    selection: Option<(&str, &str)>,
+) -> Arc<RuntimeSnapshot> {
+    let current = state.current();
+    if !Arc::ptr_eq(&current, &admitted)
+        && current.same_lifecycle(&admitted)
+        && selection.is_none_or(|(service, action)| {
+            admitted
+                .runtime
+                .selection_current(&current.runtime, service, action)
+        })
+    {
+        current
+    } else {
+        admitted
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum AdmissionSurface {
@@ -223,15 +247,12 @@ pub(crate) async fn admit(
     // Queue drivers are shared. Each settings read borrows the permit
     // captured by its own admitted request.
     let resolver_permit = agent_access_core::postgresql::ownership::Permit::current();
-    let selected = snapshot.clone();
-    let selected_service = service.clone();
-    let selected_action = context.operation.action.clone();
     let request = InvocationAdmissionRequest {
-        selection_current: Arc::new(move || {
-            selected
+        selection_current: Arc::new(
+            snapshot
                 .runtime
-                .queued_action_current(&selected_service, &selected_action)
-        }),
+                .queued_action_check(&service, &context.operation.action),
+        ),
         epoch,
         principal,
         max_wait: snapshot

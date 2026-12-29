@@ -30,6 +30,17 @@ impl PreScopeLookup {
         }
     }
 
+    /// Acquiring the credential can wait on storage or an OAuth lease.
+    /// An old grant still being present does not prove it still wins.
+    pub(super) fn check_plan(&self, plan: PreScopeLookupPlan) -> Result<(), ProviderError> {
+        match (self, plan) {
+            (Self::PerUser(_), PreScopeLookupPlan::UsePerUserCredential)
+            | (Self::Shared(_), PreScopeLookupPlan::UseSharedLookupCredential) => Ok(()),
+            (_, PreScopeLookupPlan::NoCandidateGrant) => Err(lookup_scope_denial()),
+            _ => Err(decision::lookup_conflict()),
+        }
+    }
+
     /// The execution material a personal pre-scope lookup fixes for a
     /// `per_user` operation: the same token, or the same delegated lease.
     /// `None` when scope resolution used no personal lookup.
