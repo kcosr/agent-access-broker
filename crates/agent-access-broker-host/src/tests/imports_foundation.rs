@@ -528,6 +528,16 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
         !old.runtime
             .imported_action_available("observability", "inspect")
     );
+    // An ordinary management operation admitted before this publication
+    // uses the installed runtime. It must not mutate the detached handle.
+    let revision = state
+        .managed_policy_mutation_from_snapshot(old.clone(), |runtime| {
+            Ok(runtime.imported_catalog().revision)
+        })
+        .await
+        .unwrap();
+    assert_eq!(revision, current.runtime.imported_catalog().revision);
+    assert_ne!(revision, old.runtime.imported_catalog().revision);
     let stale = state
         .imported_service_mutation::<(), _, _>(old, |_| async move {
             panic!("stale snapshot must fail before invoking the mutation")

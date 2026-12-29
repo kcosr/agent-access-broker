@@ -106,10 +106,10 @@ impl ManagedStore {
     pub(crate) fn with_current_policy<T>(
         &self,
         capture: impl FnOnce() -> (PolicyVersions, T),
-    ) -> Option<T> {
+    ) -> (bool, T) {
         let state = self.binding.policy.state.lock().unwrap();
         let (versions, context) = capture();
-        state.allows(self, versions).then_some(context)
+        (state.allows(self, versions), context)
     }
 }
 
