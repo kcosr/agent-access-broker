@@ -689,7 +689,11 @@ pub(crate) async fn effective_management_authority(
     identity: &agent_access_core::IdentityContext,
 ) -> Result<ManagedManagementAuthority, agent_access_core::ManagedStoreError> {
     let mut authority = read_management_authority(snapshot, identity).await?;
-    restrict_management_authority(&snapshot.runtime, &mut authority);
+    let selected = snapshot
+        .runtime
+        .ungoverned_discovery_selection()
+        .map_err(|_| agent_access_core::ManagedStoreError::VersionConflict)?;
+    restrict_management_authority(selected.runtime(), &mut authority);
     Ok(authority)
 }
 
