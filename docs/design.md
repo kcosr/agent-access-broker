@@ -711,12 +711,13 @@ The Broker keeps no caller-specific catalog between requests. Invocations
 independently check current authority and the original dispatch fences.
 
 A streamed spec, service list, service detail or capability response owns one
-idle timer through delivery. A nonempty chunk handed to HTTP extends its
-deadline by `limits.streaming_idle_timeout_ms`. On expiry the timer releases
-the unread document and both admission permits even when HTTP flow control
-has stopped polling the body. Only that response expires. If HTTP requests more
-data, the body reports an error unless all declared bytes were already handed
-off. Completion and body drop cancel the timer.
+idle timer through delivery. Each nonempty chunk handed to HTTP restarts the
+`limits.streaming_idle_timeout_ms` interval until the last declared byte.
+The final chunk releases the permits and cancels the timer immediately, as does
+dropping the body. These documents have no trailers. On expiry the timer
+releases the unread document and both admission permits even when HTTP flow
+control has stopped polling the body. Only that response expires. If HTTP
+requests more data, the body reports an error.
 
 Validation rejects a descriptor before activation (and in offline `config
 validate`) when an action's input schema is not an object schema that compiles

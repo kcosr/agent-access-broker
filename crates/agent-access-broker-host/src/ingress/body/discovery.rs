@@ -41,6 +41,10 @@ pub(super) fn watch(body: Body, transport: IngressPermit, length: usize, idle: D
     if length == 0 || body.is_end_stream() {
         return Body::empty();
     }
+    Body::new(start(body, transport, length, idle))
+}
+
+fn start(body: Body, transport: IngressPermit, length: usize, idle: Duration) -> DiscoveryBody {
     let deadline = Instant::now() + idle;
     let active = Arc::new(Mutex::new(Some(Delivery {
         body,
@@ -49,12 +53,12 @@ pub(super) fn watch(body: Body, transport: IngressPermit, length: usize, idle: D
         waiting: None,
     })));
     let timer = tokio::spawn(expire(Arc::downgrade(&active), deadline));
-    Body::new(DiscoveryBody {
+    DiscoveryBody {
         active,
         timer: Some(AbortOnDropHandle::new(timer)),
         idle,
         remaining: length,
-    })
+    }
 }
 
 async fn expire(active: Weak<Mutex<Option<Delivery>>>, mut deadline: Instant) {
@@ -93,8 +97,7 @@ impl HttpBody for DiscoveryBody {
             return Poll::Ready(None);
         }
         let mut active = this.active.lock().unwrap();
-        // A late reader cannot beat the watchdog by polling first. If HTTP
-        // already took the last byte and only EOF is pending, preserve EOF.
+        // A late reader cannot beat the watchdog by polling first.
         let next = match active.as_mut() {
             Some(delivery) if Instant::now() < delivery.deadline => {
                 match Pin::new(&mut delivery.body).poll_frame(cx) {
@@ -108,14 +111,20 @@ impl HttpBody for DiscoveryBody {
                             && !bytes.is_empty()
                         {
                             this.remaining = this.remaining.saturating_sub(bytes.len());
-                            delivery.deadline = Instant::now() + this.idle;
+                            if this.remaining > 0 {
+                                delivery.deadline = Instant::now() + this.idle;
+                            }
                         }
-                        return Poll::Ready(Some(Ok(frame)));
+                        if this.remaining > 0 {
+                            return Poll::Ready(Some(Ok(frame)));
+                        }
+                        // Only verified, trailer-free documents use this body.
+                        // HTTP may never poll again after Content-Length.
+                        Some(Ok(frame))
                     }
                     Poll::Ready(end) => end,
                 }
             }
-            _ if this.remaining == 0 => None,
             _ => Some(Err(axum::Error::new(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "discovery response stalled",

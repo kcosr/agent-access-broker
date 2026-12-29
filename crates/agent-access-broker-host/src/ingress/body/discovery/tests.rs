@@ -65,9 +65,26 @@ async fn progress_survives_multiple_deadlines_and_late_eof_is_clean() {
         received,
         format!("\"{}\"", "a".repeat(FRAME * 4)).as_bytes()
     );
-    // The peer may stop polling after exactly Content-Length bytes.
-    sleep(IDLE * 2).await;
+    assert!(body.is_end_stream());
     assert_eq!(guards.global_in_flight_requests(), 0);
+    sleep(IDLE * 2).await;
+    assert!(body.frame().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_frame_releases_the_slot_and_cancels_the_timer_before_eof() {
+    let guards = Arc::new(IngressGuards::new());
+    let permit = guards.try_global_concurrency(1).unwrap();
+    let mut body = start(Body::from("[]"), permit, 2, IDLE);
+    let timer = body.timer.as_ref().unwrap().abort_handle();
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(body.is_end_stream());
+    assert!(body.active.lock().unwrap().is_none());
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    // Let cancellation run, well before the timer would expire on its own.
+    sleep(Duration::from_millis(1)).await;
+    assert!(timer.is_finished());
+    assert_eq!(frame.as_ref(), b"[]");
     assert!(body.frame().await.is_none());
 }
 
