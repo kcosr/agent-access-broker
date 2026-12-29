@@ -613,7 +613,8 @@ includes the length and has no body to drain.
 The ordinary spec routes accept `auth=include|omit`, `visibility=caller|all`
 and `format=json` (default). Only `/v1/spec/catalog` also accepts
 [`format=stdio-v1`](#prepared-stdio-discovery). Each option may appear once.
-Ordinary JSON ignores unrelated query parameters. The stdio format rejects
+Ordinary JSON ignores unrelated query parameters. Supplying stdio options
+without `format=stdio-v1` returns HTTP 400. The stdio format rejects
 malformed encoding, unknown fields, empty values and options for the wrong
 operation with HTTP 400 `input_invalid`.
 
@@ -3072,6 +3073,7 @@ With `summary=true`, optional `service` selects an exact canonical service ID
 and `prefix` matches the beginning of the service ID, case sensitively.
 The Broker applies both filters when supplied together. A lookup with no visible match
 returns `{"services":[]}`. Omit all query fields for the full list.
+Supplying `service` or `prefix` without `summary=true` returns HTTP 400.
 In summary requests, unknown, repeated, empty or malformed options return
 HTTP 400 `input_invalid`.
 

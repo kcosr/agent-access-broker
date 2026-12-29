@@ -61,6 +61,7 @@ async fn request(
                 {
                     return Err(InputError(message.into()).into());
                 }
+                mcp::STDIO_SELECTION_ERROR => bail!("{message}"),
                 _ => {}
             }
         }
@@ -332,10 +333,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn size_refusals_are_distinct_without_echoing_arbitrary_broker_text() {
+    async fn public_refusals_are_distinct_without_echoing_arbitrary_broker_text() {
         for (message, expected) in [
             (mcp::STDIO_RESPONSE_LIMIT, mcp::STDIO_RESPONSE_LIMIT),
             (mcp::CATALOG_WORK_LIMIT, mcp::CATALOG_WORK_LIMIT),
+            (mcp::STDIO_SELECTION_ERROR, mcp::STDIO_SELECTION_ERROR),
             (
                 "internal details",
                 "broker catalog request rejected (HTTP 400)",

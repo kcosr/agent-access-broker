@@ -333,7 +333,7 @@ impl ServingCatalog {
         }
         mcp::check_prepared_catalog(&self.aggregate, tools.into_iter(), limit).map_err(
             |error| {
-                ManagedStoreError::InputInvalid(if error.0 == "catalog exceeds work limit" {
+                ManagedStoreError::InputInvalid(if error.0 == mcp::CATALOG_WORK_LIMIT {
                     "import would exceed the complete MCP catalog budget".into()
                 } else {
                     format!("import catalog cannot be projected: {error}")

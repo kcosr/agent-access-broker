@@ -40,10 +40,12 @@ fn suffix(a: &[u8], b: &[u8]) -> usize {
 
 impl Encoded {
     fn new(schema: &[u8], inputs: &RawValue, source: &Arc<RawValue>) -> Self {
-        const MIN: usize = 1024;
+        // The catalog already owns inputs of at least 1 KiB. Within these
+        // schemas even short runs can pay for their three offsets.
+        const MIN_RUN: usize = 128;
         let bytes = inputs.get().as_bytes();
         let old = source.get().as_bytes();
-        if bytes.len().min(old.len()) < MIN {
+        if bytes.len().min(old.len()) < 1024 {
             return Self::Whole(schema.into());
         }
         // The input is borrowed from this exact encoded schema.
@@ -64,17 +66,17 @@ impl Encoded {
                 next = offset + dest + len;
             }
         };
-        if prefix + tail >= MIN {
+        if prefix + tail >= MIN_RUN {
             share(0, 0, prefix);
         }
         // Relocation inserts a path after each local reference's '#'.
         // Split only the unmatched middle at those hints. A literal or
         // removed reference can misalign the hints, but only byte-equal
         // stretches are shared. Each byte is examined a bounded number of
-        // times, with at most one extra run per KiB.
+        // times, with at most eight interior runs per KiB.
         let end = bytes.len() - tail;
         let old_end = old.len() - tail;
-        if end.min(old_end) - prefix >= MIN {
+        if end.min(old_end) - prefix >= MIN_RUN {
             fn boundaries(
                 s: &str,
                 prefix: usize,
@@ -90,16 +92,16 @@ impl Encoded {
             for (i, j) in
                 boundaries(inputs.get(), prefix, end).zip(boundaries(source.get(), prefix, old_end))
             {
-                if (i - a).min(j - b) >= MIN {
+                if (i - a).min(j - b) >= MIN_RUN {
                     let len = suffix(&bytes[a..i], &old[b..j]);
-                    if len >= MIN {
+                    if len >= MIN_RUN {
                         share(i - len, j - len, len);
                     }
                 }
                 (a, b) = (i, j);
             }
         }
-        if prefix + tail >= MIN {
+        if prefix + tail >= MIN_RUN {
             share(end, old_end, tail);
         }
         if runs.is_empty() {
@@ -171,5 +173,35 @@ impl LocalInput {
             out.extend_from_slice(property.raw.get().as_bytes());
         }
         out.extend_from_slice(&self.after_format);
+    }
+}
+
+#[test]
+fn dense_references_share_most_bytes_and_tolerate_a_removed_reference() {
+    let fields = (0..64)
+        .map(|i| serde_json::json!({"$ref":"#/$defs/text","description":format!("{i} {}", "🪴".repeat(96))}))
+        .collect::<Vec<_>>();
+    let schema = serde_json::json!({"$defs":{"text":{"type":"string"}},"allOf":fields});
+    let source: Arc<RawValue> = to_raw_value(&schema).unwrap().into();
+    for remove in [false, true] {
+        let mut value = schema.clone();
+        if remove {
+            value["allOf"].as_array_mut().unwrap().remove(5);
+        }
+        let count = crate::api::relocate_local_schema_refs(&mut value, "#/properties/inputs");
+        assert_eq!(count, if remove { 63 } else { 64 });
+        let inputs = to_raw_value(&value).unwrap();
+        let expected = inputs.get().as_bytes();
+        let encoded = Encoded::new(expected, &inputs, &source);
+        let mut output = Vec::new();
+        encoded.write(&mut output);
+        assert_eq!(output, expected);
+        if !remove {
+            let Encoded::Shared { runs, literals, .. } = encoded else {
+                panic!("dense input was copied");
+            };
+            let stored = literals.len() + std::mem::size_of_val(runs.as_ref());
+            assert!(stored < expected.len() / 4);
+        }
     }
 }
