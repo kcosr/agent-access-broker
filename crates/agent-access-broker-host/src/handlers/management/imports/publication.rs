@@ -209,15 +209,7 @@ pub(super) fn prepare_change(
                 request,
                 classification_changes,
                 unconfirmed,
-            } = prepare_update(
-                &runtime,
-                store,
-                record,
-                actor,
-                &config_revision,
-                body,
-                kind,
-            )?;
+            } = prepare_update(&runtime, store, record, actor, &config_revision, body, kind)?;
             let previous_metadata = record.accepted_metadata.clone();
             let mut candidate = record.clone();
             candidate.definition = request.definition.clone();
