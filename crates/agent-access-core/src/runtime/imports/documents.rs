@@ -215,33 +215,36 @@ mod tests {
         runtime.config = Arc::new(config);
         runtime.imported_catalog = Arc::new(ImportedCatalog {
             revision: 7,
-            services: vec![Arc::new(ImportedServiceRecord {
-                gateway_routes: None,
-                definition: ImportedServiceDefinition {
-                    service: "inventory".into(),
-                    display_name: "Inventory".into(),
-                    adapter_kind: "document_fixture".into(),
-                    endpoint: "https://inventory.example.test/api".into(),
-                    connection_settings: BTreeMap::from([("stored".into(), "yes".into())]),
-                    execution_bindings: vec![ImportedCredentialBinding::token(
-                        ImportedCredentialMode::Service,
-                        ImportedCredentialDelivery::Bearer,
-                    )],
-                    discovery: crate::imports::ImportedDiscoveryCredential::Anonymous,
-                    transport_auth: false,
-                    invocation_limit: None,
-                },
-                status: ImportedServiceStatus::Draft,
-                version: 3,
-                actions: vec![],
-                slot_versions: BTreeMap::new(),
-                accepted_metadata: None,
-                document: None,
-                created_at: String::new(),
-                created_by: String::new(),
-                updated_at: String::new(),
-                updated_by: String::new(),
-            })],
+            services: vec![
+                ImportedServiceRecord {
+                    gateway_routes: None,
+                    definition: ImportedServiceDefinition {
+                        service: "inventory".into(),
+                        display_name: "Inventory".into(),
+                        adapter_kind: "document_fixture".into(),
+                        endpoint: "https://inventory.example.test/api".into(),
+                        connection_settings: BTreeMap::from([("stored".into(), "yes".into())]),
+                        execution_bindings: vec![ImportedCredentialBinding::token(
+                            ImportedCredentialMode::Service,
+                            ImportedCredentialDelivery::Bearer,
+                        )],
+                        discovery: crate::imports::ImportedDiscoveryCredential::Anonymous,
+                        transport_auth: false,
+                        invocation_limit: None,
+                    },
+                    status: ImportedServiceStatus::Draft,
+                    version: 3,
+                    actions: vec![],
+                    slot_versions: BTreeMap::new(),
+                    accepted_metadata: None,
+                    document: None,
+                    created_at: String::new(),
+                    created_by: String::new(),
+                    updated_at: String::new(),
+                    updated_by: String::new(),
+                }
+                .stored(),
+            ],
         });
         runtime
     }
@@ -268,10 +271,9 @@ mod tests {
         assert!(!format!("{context:?}").contains("private-document-content"));
         assert!(!format!("{prepared:?}").contains("private-document-content"));
         let mut catalog = (*runtime.imported_catalog).clone();
-        Arc::make_mut(&mut catalog.services[0])
-            .definition
-            .connection_settings
-            .clear();
+        let mut record = (**catalog.services[0]).clone();
+        record.definition.connection_settings.clear();
+        catalog.services[0] = record.stored();
         runtime.imported_catalog = Arc::new(catalog);
         assert!(
             runtime
@@ -296,32 +298,32 @@ mod tests {
         let source = runtime
             .prepare_imported_document_upload("inventory", Some("api.json".into()), b"{}".to_vec())
             .unwrap();
-        let mut candidate = runtime.imported_catalog.services[0].clone();
-        Arc::make_mut(&mut candidate).document = Some(source.metadata().clone());
+        let mut candidate = (**runtime.imported_catalog.services[0]).clone();
+        candidate.document = Some(source.metadata().clone());
         let providers = runtime
-            .prepare_imported_service_change(candidate.as_ref().clone(), None)
+            .prepare_imported_service_change(candidate.clone(), None)
             .unwrap();
         let mut mismatched = candidate.clone();
-        Arc::make_mut(&mut mismatched).document = None;
+        mismatched.document = None;
         assert!(
             runtime
                 .with_imported_catalog(
                     Arc::new(ImportedCatalog {
                         revision: 8,
-                        services: vec![mismatched]
+                        services: vec![mismatched.stored()]
                     }),
                     providers
                 )
                 .is_err()
         );
         let providers = runtime
-            .prepare_imported_service_change(candidate.as_ref().clone(), None)
+            .prepare_imported_service_change(candidate.clone(), None)
             .unwrap();
         let published = runtime
             .with_imported_catalog(
                 Arc::new(ImportedCatalog {
                     revision: 8,
-                    services: vec![candidate],
+                    services: vec![candidate.stored()],
                 }),
                 providers,
             )

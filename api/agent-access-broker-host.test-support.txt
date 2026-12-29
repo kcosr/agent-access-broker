@@ -1409,7 +1409,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_stor
 impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::imported_store::ImportedActionRecord
 pub struct agent_access_core::managed_store::imported_store::ImportedCatalog
 pub agent_access_core::managed_store::imported_store::ImportedCatalog::revision: u64
-pub agent_access_core::managed_store::imported_store::ImportedCatalog::services: alloc::vec::Vec<alloc::sync::Arc<agent_access_core::managed_store::imported_store::ImportedServiceRecord>>
+pub agent_access_core::managed_store::imported_store::ImportedCatalog::services: alloc::vec::Vec<alloc::sync::Arc<agent_access_core::managed_store::imported_store::StoredImport>>
 impl agent_access_core::managed_store::imported_store::ImportedCatalog
 pub fn agent_access_core::managed_store::imported_store::ImportedCatalog::service(&self, &str) -> core::option::Option<&agent_access_core::managed_store::imported_store::ImportedServiceRecord>
 impl core::clone::Clone for agent_access_core::managed_store::imported_store::ImportedCatalog
@@ -1463,6 +1463,27 @@ impl core::marker::Unpin for agent_access_core::managed_store::imported_store::I
 impl core::marker::UnsafeUnpin for agent_access_core::managed_store::imported_store::ImportedServiceRecord
 impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::imported_store::ImportedServiceRecord
 impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::imported_store::ImportedServiceRecord
+pub struct agent_access_core::managed_store::imported_store::StoredImport
+impl agent_access_core::managed_store::imported_store::StoredImport
+pub fn agent_access_core::managed_store::imported_store::StoredImport::new(agent_access_core::managed_store::imported_store::ImportedServiceRecord) -> core::result::Result<Self, agent_access_core::managed_store::ManagedStoreError>
+impl core::cmp::PartialEq for agent_access_core::managed_store::imported_store::StoredImport
+pub fn agent_access_core::managed_store::imported_store::StoredImport::eq(&self, &Self) -> bool
+impl core::fmt::Debug for agent_access_core::managed_store::imported_store::StoredImport
+pub fn agent_access_core::managed_store::imported_store::StoredImport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::deref::Deref for agent_access_core::managed_store::imported_store::StoredImport
+pub type agent_access_core::managed_store::imported_store::StoredImport::Target = agent_access_core::managed_store::imported_store::ImportedServiceRecord
+pub fn agent_access_core::managed_store::imported_store::StoredImport::deref(&self) -> &Self::Target
+impl serde_core::ser::Serialize for agent_access_core::managed_store::imported_store::StoredImport
+pub fn agent_access_core::managed_store::imported_store::StoredImport::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for agent_access_core::managed_store::imported_store::StoredImport
+pub fn agent_access_core::managed_store::imported_store::StoredImport::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+impl core::marker::Freeze for agent_access_core::managed_store::imported_store::StoredImport
+impl core::marker::Send for agent_access_core::managed_store::imported_store::StoredImport
+impl core::marker::Sync for agent_access_core::managed_store::imported_store::StoredImport
+impl core::marker::Unpin for agent_access_core::managed_store::imported_store::StoredImport
+impl core::marker::UnsafeUnpin for agent_access_core::managed_store::imported_store::StoredImport
+impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::imported_store::StoredImport
+impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::imported_store::StoredImport
 pub mod agent_access_core::managed_store::resources
 pub mod agent_access_core::managed_store::resources::audit
 pub enum agent_access_core::managed_store::resources::audit::CatalogAuditEntityKind
@@ -2084,6 +2105,7 @@ struct agent_access_core::managed_store::imported_documents::ImportedDocumentMet
 struct agent_access_core::managed_store::imported_store::ImportedActionRecord: named fields
 struct agent_access_core::managed_store::imported_store::ImportedCatalog: named fields
 struct agent_access_core::managed_store::imported_store::ImportedServiceRecord: named fields
+struct agent_access_core::managed_store::imported_store::StoredImport: named fields, private fields
 struct agent_access_core::managed_store::resources::audit::CatalogAuditEntity: named fields
 struct agent_access_core::resource_policy::ResourceSelection: named fields
 struct agent_access_core::runtime::import_control::ImportPreparationError: named fields, private fields

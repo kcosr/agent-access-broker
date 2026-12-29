@@ -909,7 +909,7 @@ mod tests {
             for kind in ["remote_import", "unlinked_import"] {
                 let catalog = crate::ImportedCatalog {
                     revision: 4,
-                    services: vec![retained_import(kind, status, false).into()],
+                    services: vec![retained_import(kind, status, false).stored()],
                 };
                 assert_eq!(
                     validate_imported_gateway_bindings(&config, &catalog).unwrap_err(),
@@ -923,7 +923,7 @@ mod tests {
             revision: 4,
             services: vec![
                 retained_import("remote_import", crate::ImportedServiceStatus::Retired, true)
-                    .into(),
+                    .stored(),
             ],
         };
         assert!(validate_imported_gateway_bindings(&config, &catalog).is_err());
@@ -944,7 +944,7 @@ mod tests {
                     crate::ImportedServiceStatus::Retired,
                     true,
                 )
-                .into(),
+                .stored(),
             ],
         };
         validate_imported_gateway_bindings(&config, &catalog).unwrap();

@@ -26,7 +26,7 @@ impl BrokerRuntime {
         {
             return Ok(self.resource_types.clone());
         }
-        let candidate = self.imported_catalog.with_record(record.clone());
+        let candidate = self.imported_catalog.with_record(record.clone())?;
         self.imported_resource_types(&candidate).map(Arc::new)
     }
 

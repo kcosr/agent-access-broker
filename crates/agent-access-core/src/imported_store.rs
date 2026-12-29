@@ -96,37 +96,105 @@ impl ImportedServiceRecord {
     }
 }
 
+/// An immutable catalog entry. The byte count belongs to this exact encoding
+/// and is never accepted from storage or a caller.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct StoredImport {
+    record: ImportedServiceRecord,
+    #[serde(skip)]
+    encoded_len: usize,
+}
+
+impl StoredImport {
+    pub fn new(record: ImportedServiceRecord) -> Result<Self, ManagedStoreError> {
+        let encoded_len = compact_json_len(&record)?;
+        Ok(Self {
+            record,
+            encoded_len,
+        })
+    }
+}
+
+impl std::ops::Deref for StoredImport {
+    type Target = ImportedServiceRecord;
+
+    fn deref(&self) -> &Self::Target {
+        &self.record
+    }
+}
+
+impl PartialEq for StoredImport {
+    fn eq(&self, other: &Self) -> bool {
+        self.record == other.record
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredImport {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(ImportedServiceRecord::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+impl ImportedServiceRecord {
+    pub(crate) fn stored(self) -> Arc<StoredImport> {
+        Arc::new(StoredImport::new(self).unwrap())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedCatalog {
     pub revision: u64,
     /// Records are immutable and shared across successive runtime snapshots.
-    pub services: Vec<Arc<ImportedServiceRecord>>,
+    pub services: Vec<Arc<StoredImport>>,
 }
 impl ImportedCatalog {
     pub fn service(&self, service: &str) -> Option<&ImportedServiceRecord> {
         self.services
             .iter()
             .find(|r| r.definition.service == service)
-            .map(Arc::as_ref)
+            .map(|entry| &entry.record)
     }
 
     /// Both the transaction and offline type planning use store order.
-    pub(crate) fn with_record(&self, record: ImportedServiceRecord) -> Self {
+    pub(crate) fn with_record(
+        &self,
+        record: ImportedServiceRecord,
+    ) -> Result<Self, ManagedStoreError> {
+        let record = Arc::new(StoredImport::new(record)?);
         let mut next = self.clone();
         match next
             .services
             .binary_search_by(|r| r.definition.service.cmp(&record.definition.service))
         {
-            Ok(i) => next.services[i] = Arc::new(record),
-            Err(i) => next.services.insert(i, Arc::new(record)),
+            Ok(i) => next.services[i] = record,
+            Err(i) => next.services.insert(i, record),
         }
-        next
+        Ok(next)
+    }
+
+    fn encoded_len(&self) -> Result<usize, ManagedStoreError> {
+        // The empty array already includes both brackets. Count one comma
+        // between records and serialize the actual revision, including rollovers.
+        let framing = compact_json_len(&Self {
+            revision: self.revision,
+            services: Vec::new(),
+        })?;
+        let mut bytes = framing.saturating_add(self.services.len().saturating_sub(1));
+        for entry in &self.services {
+            bytes = bytes.saturating_add(entry.encoded_len);
+        }
+        Ok(bytes)
     }
 
     fn checked(self) -> Result<Self, ManagedStoreError> {
         // Includes retained tombstones, but never pending manifests or plaintext.
-        check_json_size(&self, 64 * 1024 * 1024)?;
+        let bytes = self.encoded_len()?;
+        debug_assert_eq!(bytes, compact_json_len(&self)?);
+        check_encoded_len(bytes, 64 * 1024 * 1024)?;
         Ok(self)
     }
 }
@@ -979,10 +1047,14 @@ impl std::io::Write for JsonLength {
 }
 
 fn check_json_size<T: Serialize + ?Sized>(value: &T, max: usize) -> Result<(), ManagedStoreError> {
+    check_encoded_len(compact_json_len(value)?, max)
+}
+
+fn compact_json_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, ManagedStoreError> {
     let mut count = JsonLength::default();
     serde_json::to_writer(&mut count, value)
         .map_err(|_| input_invalid("import data cannot be encoded"))?;
-    check_encoded_len(count.0, max)
+    Ok(count.0)
 }
 
 fn check_encoded_len(len: usize, max: usize) -> Result<(), ManagedStoreError> {
@@ -1079,7 +1151,7 @@ fn changed_catalog(
     if previous.checked_add(1) != Some(record.version) {
         return Err(ManagedStoreError::VersionConflict);
     }
-    let mut next = base.with_record(record);
+    let mut next = base.with_record(record)?;
     next.revision = revision;
     let mut statement = tx
         .prepare("SELECT service, version FROM imported_services ORDER BY service")
@@ -1205,9 +1277,8 @@ fn catalog_at(
     let services = names
         .iter()
         .map(|name| {
-            service_record_at(conn, name, schema)?
-                .map(Arc::new)
-                .ok_or_else(invalid_data)
+            let record = service_record_at(conn, name, schema)?.ok_or_else(invalid_data)?;
+            StoredImport::new(record).map(Arc::new)
         })
         .collect::<Result<Vec<_>, _>>()?;
     ImportedCatalog {

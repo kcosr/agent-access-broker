@@ -138,6 +138,10 @@ fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
         let fresh = store.imported_catalog().unwrap();
         assert_eq!(fresh, *after);
         assert_eq!(
+            after.encoded_len().unwrap(),
+            serde_json::to_vec(&fresh).unwrap().len()
+        );
+        assert_eq!(
             serde_json::to_vec(&fresh).unwrap(),
             serde_json::to_vec(&*after).unwrap()
         );
@@ -294,6 +298,51 @@ fn prepared_mutations_refuse_stale_catalogs_and_unexpected_service_versions() {
 }
 
 #[test]
+fn catalog_lengths_match_serialization_and_round_trip_immutable_records() {
+    let (_temp, _config, store, _ring) = fixture();
+    let base = store
+        .create_imported_service(definition(), "admin", accept)
+        .unwrap()
+        .catalog;
+    let mut record = (**base.services[0]).clone();
+    record.status = ImportedServiceStatus::Retired;
+    record.definition.display_name = "quoted \"🚀\"\n\\\t".into();
+    record.actions.push(ImportedActionRecord {
+        definition: action().definition,
+        status: ImportedActionStatus::Retired,
+        version: 2,
+        definition_hash: "test".into(),
+    });
+    record.actions[0].definition.input_schema["example"] = json!(-0.0);
+    let negative = record.clone().stored();
+    record.actions[0].definition.input_schema["example"] = json!(0.0);
+    let positive = record.stored();
+    assert_eq!(negative, positive);
+    assert_eq!(negative.encoded_len, positive.encoded_len + 1);
+
+    let mut catalog = ImportedCatalog::default();
+    for next in [
+        None,
+        Some(negative),
+        Some(Arc::clone(&base.services[0])),
+        Some(positive),
+    ] {
+        catalog.services.extend(next);
+        for revision in [0, 9, 10, 99, 100, u64::MAX] {
+            catalog.revision = revision;
+            let json = serde_json::to_vec(&catalog).unwrap();
+            assert_eq!(catalog.encoded_len().unwrap(), json.len());
+            let decoded: ImportedCatalog = serde_json::from_slice(&json).unwrap();
+            assert_eq!(decoded.encoded_len().unwrap(), json.len());
+            assert_eq!(serde_json::to_vec(&decoded).unwrap(), json);
+        }
+    }
+    let mut forged = serde_json::to_value(&catalog).unwrap();
+    forged["services"][0]["encodedLen"] = json!(0);
+    assert!(serde_json::from_value::<ImportedCatalog>(forged).is_err());
+}
+
+#[test]
 fn shared_catalog_size_includes_unedited_records_and_revision_digits() {
     let (_temp, _config, store, _ring) = fixture();
     let mut neighbour = definition();
@@ -306,14 +355,18 @@ fn shared_catalog_size_includes_unedited_records_and_revision_digits() {
     // separate per-field limits. The shared record stays immutable on writes.
     let bytes = serde_json::to_vec(&*base).unwrap().len();
     let catalog = Arc::make_mut(&mut base);
-    Arc::make_mut(&mut catalog.services[0])
+    let mut record = (**catalog.services[0]).clone();
+    record
         .definition
         .display_name
         .push_str(&"x".repeat(64 * 1024 * 1024 - bytes - 1));
-    for (revision, fits) in [(9, true), (10, true), (100, false)] {
+    catalog.services[0] = record.stored();
+    let limit = 64 * 1024 * 1024;
+    for (revision, expected) in [(9, limit - 1), (10, limit), (100, limit + 1)] {
         let mut candidate = (*base).clone();
         candidate.revision = revision;
-        assert_eq!(candidate.checked().is_ok(), fits);
+        assert_eq!(candidate.encoded_len().unwrap(), expected);
+        assert_eq!(candidate.checked().is_ok(), expected <= limit);
     }
     assert!(matches!(
         prepared_store(&store, &base).create_imported_service(definition(), "admin", accept),
