@@ -1184,8 +1184,8 @@ impl ReloadableState {
         next.bind_decisions(&self.active);
         self.shared_invocations
             .publish_configured(next.runtime.shared_invocation_limits(), |_| {
-                next.runtime.publish_policy_versions();
-                self.active.store(next.clone());
+                next.runtime
+                    .with_policy_publication(|| self.active.store(next.clone()));
             });
         next
     }

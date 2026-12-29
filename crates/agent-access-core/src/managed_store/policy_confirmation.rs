@@ -472,7 +472,7 @@ mod tests {
         sample(&store, changed, Elapsed::now());
         let state = policy.state.lock().unwrap();
         assert!(state.allows(&store, changed));
-        assert!(state.allows(&store, VERSIONS));
+        assert!(!state.allows(&store, VERSIONS));
     }
 
     #[tokio::test]
