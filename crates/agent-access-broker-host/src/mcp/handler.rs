@@ -1,27 +1,30 @@
+mod helpers;
+mod listing;
+
 use super::{Admitted, Endpoint, output};
 use crate::{
     handlers::data::{admit_mcp_invoke, invoke_admitted_json},
     state::AppState,
 };
 use agent_access_core::{
-    ApiCatalog, DiscoveredService, InvocationControl, InvokeRequest, ResourceAccessQuery,
-    mcp::{self, McpView, ProjectionMode, ToolRegistry, ToolTarget},
+    BrokerRuntime, DiscoverySelection, InvocationControl, InvokeRequest, PreparedDiscoveredService,
+    SelectedService,
+    mcp::{self, McpView, PreparedRegistry, PreparedService, ProjectionMode, ToolTarget},
 };
 use axum::response::IntoResponse;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, DiscoverResult, Implementation,
         InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
-        ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+        ProtocolVersion, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
 };
-use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::{Value, json};
 use std::{
     borrow::Cow,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use tracing::Instrument;
@@ -37,13 +40,25 @@ pub(super) struct Handler {
 }
 /// Discovery is prepared at the HTTP edge after queued proof verification, so
 /// identity failures retain their canonical outer HTTP status before the SDK.
-#[derive(Clone)]
 pub(super) enum PreparedDiscovery {
     List(Result<ListToolsResult, ErrorData>),
-    Helper(Result<CallToolResult, ErrorData>),
+    Helper(Mutex<Option<Result<CallToolResult, ErrorData>>>),
     /// Visibility was resolved in the bounded blocking identity worker. The
     /// HTTP edge adds live state asynchronously before the SDK can dispatch it.
-    ServiceDetail(DiscoveredService),
+    ServiceDetail(Box<PreparedDiscoveredService>, output::ExtraBytes),
+}
+
+impl PreparedDiscovery {
+    pub(super) fn helper(result: Result<CallToolResult, ErrorData>) -> Self {
+        // Admitted is cloned for the SDK. Transfer a potentially large helper
+        // result once instead of deep-copying its structured content and text.
+        Self::Helper(Mutex::new(Some(result)))
+    }
+}
+
+struct Projection<'a> {
+    registry: PreparedRegistry,
+    services: Vec<SelectedService<'a>>,
 }
 impl Handler {
     pub fn new(endpoint: Endpoint, view: McpView) -> Self {
@@ -65,38 +80,98 @@ impl Handler {
             .identity
             .has_read_only_agent_access())
     }
-    fn catalog(request: &Admitted) -> ApiCatalog {
-        let mut catalog = agent_access_core::empty_catalog(json!({}));
-        catalog.services = request.snapshot.runtime.api_services_for_mcp_view(
-            &request.identity,
-            &request.context,
-            &request.view,
-        );
-        mcp::apply_output_content_preference(&mut catalog, request.preferred_output_content_format);
-        catalog
+    fn projection_error(request: &Admitted) -> ErrorData {
+        ErrorData::internal_error(
+            if request.view.service().is_some() {
+                "Service MCP view is unavailable"
+            } else {
+                "Broker catalog projection failed"
+            },
+            None,
+        )
     }
-    fn registry(request: &Admitted, catalog: &ApiCatalog) -> Result<ToolRegistry, ErrorData> {
-        ToolRegistry::build(
-            catalog,
+
+    fn selection(request: &Admitted) -> Result<DiscoverySelection<'_>, ErrorData> {
+        request
+            .snapshot
+            .runtime
+            .discovery_selection()
+            .map_err(|_| Self::projection_error(request))
+    }
+
+    /// Preserve helper visibility independently from the token-class restriction
+    /// on tools. Both use the same policy, registry and local credential checks.
+    fn project<'a>(
+        request: &Admitted,
+        selection: &'a DiscoverySelection<'_>,
+    ) -> Result<Projection<'a>, ErrorData> {
+        let runtime = selection.runtime();
+        let failed = || Self::projection_error(request);
+        let scoped = request.view.service();
+        let services = selection.services(&request.identity, &request.context, scoped);
+        let visible = DiscoverySelection::allows_api_services(&request.identity);
+        let prepared = services
+            .iter()
+            .filter(|_| visible)
+            .map(|selected| {
+                let service = selected.descriptor.service.as_str();
+                Some(PreparedService {
+                    service,
+                    scoped_mcp_ready: runtime.scoped_mcp_ready(service),
+                    availability: selected.availability.as_ref().map(|status| status.state),
+                    actions: selected
+                        .actions
+                        .iter()
+                        .map(|action| runtime.prepared_mcp_action(service, &action.action))
+                        .collect::<Option<Vec<_>>>()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(failed)?;
+        let registry = PreparedRegistry::select(
+            runtime.prepared_mcp_helpers(scoped).ok_or_else(failed)?,
             &request.view,
+            prepared.into_iter(),
             ProjectionMode::Http,
             request.output_schemas,
-            request.snapshot.runtime.config().mcp.max_catalog_bytes,
+            request.preferred_output_content_format,
+            runtime.config().mcp.max_catalog_bytes,
         )
-        .map_err(|_| {
-            ErrorData::internal_error(
-                if request.view.service().is_some() {
-                    "Service MCP view is unavailable"
-                } else {
-                    "Broker catalog projection failed"
-                },
-                None,
-            )
-        })
+        .map_err(|_| failed())?;
+        Ok(Projection { registry, services })
     }
+
+    fn native_tool(
+        request: &Admitted,
+        original: &BrokerRuntime,
+        name: &str,
+    ) -> Result<mcp::SelectedTool, ErrorData> {
+        let selection = Self::selection(request)?;
+        let projection = Self::project(request, &selection)?;
+        let tool = projection.registry.resolve(name)
+            .filter(|tool| match tool.target() {
+                ToolTarget::Action { service, action } =>
+                    original.selection_current(selection.runtime(), service, action),
+                ToolTarget::Helper(_) => true,
+            })
+            .ok_or_else(|| ErrorData::invalid_params(
+                "Unknown or unavailable HTTP MCP tool; refresh your client's tool list and inspect service availability and setup requirements through its available discovery tools",
+                None,
+            ))?;
+        // The HTTP edge selects a permit pool by reserved name. The registry
+        // owns dispatch, so disagreement fails closed.
+        if mcp::is_helper(name) != matches!(tool.target(), ToolTarget::Helper(_)) {
+            return Err(ErrorData::invalid_params(
+                "Unknown or unavailable HTTP MCP tool",
+                None,
+            ));
+        }
+        Ok(tool.clone())
+    }
+
     pub(super) fn validate_view(request: &Admitted) -> Result<(), ErrorData> {
-        let catalog = Self::catalog(request);
-        Self::registry(request, &catalog).map(|_| ())
+        let selection = Self::selection(request)?;
+        Self::project(request, &selection).map(|_| ())
     }
     pub(super) fn prepare_discovery(
         &self,
@@ -123,280 +198,12 @@ impl Handler {
                     .as_str()
                     .is_some_and(mcp::is_helper) =>
             {
-                let prepare = || -> Result<PreparedDiscovery, ErrorData> {
-                    let params =
-                        serde_json::from_value::<CallToolRequestParams>(message["params"].clone())
-                            .map_err(|_| {
-                                ErrorData::invalid_params("Invalid discovery parameters", None)
-                            })?;
-                    let catalog = Self::catalog(request);
-                    let registry = Self::registry(request, &catalog)?;
-                    let Some(ToolTarget::Helper(helper)) = registry.resolve(&params.name) else {
-                        return Err(ErrorData::invalid_params(
-                            "Unknown or unavailable HTTP MCP tool",
-                            None,
-                        ));
-                    };
-                    let limit = request.snapshot.runtime.config().mcp.max_response_bytes;
-                    let arguments = params.arguments.unwrap_or_default();
-                    if let Err(error) = mcp::validate_helper_arguments_for_view(
-                        helper.as_str(),
-                        &arguments,
-                        ProjectionMode::Http,
-                        &request.view,
-                    ) {
-                        return Ok(PreparedDiscovery::Helper(Ok(output::message(
-                            &error.to_string(),
-                            request.include_text_copy,
-                        ))));
-                    }
-                    if *helper == mcp::HelperKind::ServicesDescribe {
-                        let detail = || {
-                            let service = arguments
-                                .get("service")
-                                .and_then(Value::as_str)
-                                .ok_or("Service is required")?;
-                            request
-                                .snapshot
-                                .runtime
-                                .service_capabilities(&request.identity, &request.context, service)
-                                .ok_or("Service is not visible or does not exist")
-                        };
-                        return Ok(match detail() {
-                            Ok(service) => PreparedDiscovery::ServiceDetail(service),
-                            Err(message) => PreparedDiscovery::Helper(Ok(output::message(
-                                message,
-                                request.include_text_copy,
-                            ))),
-                        });
-                    }
-                    Ok(PreparedDiscovery::Helper(Ok(match self.helper(request, &catalog, &registry, helper.as_str(), arguments) {
-                        Ok(value) if *helper == mcp::HelperKind::ResourceAccessDescribe => output::resource_access_result(value, limit, request.include_text_copy),
-                        Ok(value) => output::result(value, false, limit, request.include_text_copy).unwrap_or_else(|_| output::message(
-                            "Discovery result exceeds MCP response limit; use narrower discovery", request.include_text_copy,
-                        )),
-                        Err("resource_access_too_complex") if *helper == mcp::HelperKind::ResourceAccessDescribe => output::resource_access_too_complex(request.include_text_copy),
-                        Err(message) => output::message(message, request.include_text_copy),
-                    })))
-                };
-                Some(prepare().unwrap_or_else(|error| PreparedDiscovery::Helper(Err(error))))
+                Some(
+                    helpers::prepare(request, message)
+                        .unwrap_or_else(|error| PreparedDiscovery::helper(Err(error))),
+                )
             }
             _ => None,
-        }
-    }
-    fn tools(
-        &self,
-        request: &Admitted,
-        cursor: Option<&str>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        let catalog = Self::catalog(request);
-        let registry = Self::registry(request, &catalog)?;
-        let mut definitions = registry.definitions();
-        definitions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        let config = &request.snapshot.runtime.config().mcp;
-        // One bounded serialization per definition supplies both the catalog
-        // fingerprint and page accounting. Never serialize each growing prefix.
-        let mut hash = Sha256::new();
-        let mut remaining = config.max_catalog_bytes;
-        let mut tools = Vec::with_capacity(definitions.len());
-        for definition in definitions {
-            let tool: Tool = serde_json::from_value(definition)
-                .map_err(|_| ErrorData::internal_error("Invalid Broker tool schema", None))?;
-            let bytes = output::serialize(&tool, remaining).map_err(|_| {
-                ErrorData::internal_error("Broker catalog exceeds MCP work limit", None)
-            })?;
-            remaining = remaining
-                .checked_sub(bytes.len().saturating_add(1))
-                .ok_or_else(|| {
-                    ErrorData::internal_error("Broker catalog exceeds MCP work limit", None)
-                })?;
-            hash.update((bytes.len() as u64).to_be_bytes());
-            hash.update(&bytes);
-            tools.push((tool, bytes.len()));
-        }
-        let fingerprint = format!("{:x}", hash.finalize());
-        let invalid = || {
-            ErrorData::invalid_params("Invalid or stale catalog cursor; restart tools/list", None)
-        };
-        // Bind cursors to authority without exporting the credential
-        // fingerprint, and to this request's projection: its view and its
-        // output-schema selection, so a cursor never crosses modes.
-        let signature_input = |bytes: &[u8]| {
-            serde_json::to_vec(&(
-                &request.owner,
-                request.context.as_str(),
-                &request.view,
-                request.output_schemas,
-                request.preferred_output_content_format,
-                bytes,
-            ))
-            .unwrap()
-        };
-        let offset = if let Some(cursor) = cursor {
-            if cursor.len() > 1024 {
-                return Err(invalid());
-            }
-            let (encoded, signature) = cursor.split_once('.').ok_or_else(invalid)?;
-            let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
-            if !self
-                .endpoint
-                .valid_signature(&signature_input(&bytes), signature)
-            {
-                return Err(invalid());
-            }
-            let (expected, offset): (String, usize) =
-                serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-            if expected != fingerprint || offset == 0 || offset >= tools.len() {
-                return Err(invalid());
-            }
-            offset
-        } else {
-            0
-        };
-        let total = tools.len();
-        let mut result = ListToolsResult::with_all_items(Vec::new());
-        // Reserve the tools/cursor wrapper in addition to JSON-RPC/SSE framing.
-        // The cursor is capped at 1024 bytes and does not contain arbitrary text.
-        let page_budget = config
-            .max_response_bytes
-            .saturating_sub(output::WIRE_RESERVE + 1024);
-        let mut page_bytes = 0usize;
-        for (tool, bytes) in tools.into_iter().skip(offset).take(100) {
-            let next = page_bytes.saturating_add(bytes).saturating_add(1);
-            if next > page_budget {
-                if result.tools.is_empty() {
-                    return Err(ErrorData::internal_error(
-                        "A Broker tool definition exceeds MCP response limit",
-                        None,
-                    ));
-                }
-                break;
-            }
-            page_bytes = next;
-            result.tools.push(tool);
-        }
-        let end = offset + result.tools.len();
-        if end < total {
-            let bytes = serde_json::to_vec(&(&fingerprint, end)).unwrap();
-            result.next_cursor = Some(format!(
-                "{}.{}",
-                URL_SAFE_NO_PAD.encode(&bytes),
-                self.endpoint.signature(&signature_input(&bytes))
-            ));
-        }
-        // Final defense against future SDK envelope changes; checked only once.
-        output::serialize(
-            &result,
-            config
-                .max_response_bytes
-                .saturating_sub(output::WIRE_RESERVE),
-        )
-        .map_err(|_| {
-            ErrorData::internal_error("Broker tool page exceeds MCP response limit", None)
-        })?;
-        Ok(result)
-    }
-    /// Runs a helper whose arguments the caller has already validated.
-    fn helper(
-        &self,
-        request: &Admitted,
-        catalog: &ApiCatalog,
-        registry: &ToolRegistry,
-        name: &str,
-        args: Map<String, Value>,
-    ) -> Result<Value, &'static str> {
-        let runtime = &request.snapshot.runtime;
-        let service = args.get("service").and_then(Value::as_str);
-        let prefix = args.get("prefix").and_then(Value::as_str);
-        if name == "services_list" {
-            let mut services = runtime.visible_services(&request.identity, &request.context);
-            if let Some(selected) = request.view.service() {
-                services.retain(|service| service.service == selected);
-            }
-            return mcp::project_service_list(
-                serde_json::to_value(services).map_err(|_| "Cannot encode service discovery")?,
-                prefix,
-                false,
-            )
-            .map_err(|_| "Cannot project service discovery");
-        }
-        let service = service.ok_or("Service is required")?;
-        match name {
-            "resource_access_describe" => {
-                let discovery = runtime
-                    .service_discovery(&request.identity, &request.context, service)
-                    .ok_or("Service is not visible or does not exist")?;
-                let page = discovery.resource_access(&ResourceAccessQuery {
-                    action: args
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    resource_type: mcp_resource_type(&args)?,
-                    prefix: prefix.map(str::to_owned),
-                    limit: args
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as usize),
-                    cursor: args
-                        .get("cursor")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                })?;
-                let bytes = crate::bounded_json::serialize(
-                    &page,
-                    agent_access_core::RESOURCE_ACCESS_MAX_RESPONSE_BYTES,
-                )
-                .map_err(|error| match error {
-                    crate::bounded_json::Error::TooLarge => "resource_access_too_complex",
-                    crate::bounded_json::Error::Serialization => {
-                        "Cannot encode resource access discovery"
-                    }
-                })?;
-                serde_json::from_slice(&bytes)
-                    .map_err(|_| "Cannot encode resource access discovery")
-            }
-            "actions_list" => {
-                let discovery = runtime
-                    .agent_service_discovery(&request.identity, &request.context, service)
-                    .ok_or("Service is not visible or does not exist")?;
-                serde_json::to_value(discovery.actions(
-                    args.get("resource").and_then(Value::as_str),
-                    mcp_resource_type(&args)?.as_ref(),
-                    prefix,
-                )?)
-                .map_err(|_| "Cannot encode action discovery")
-            }
-            "actions_describe" => {
-                let capabilities = runtime
-                    .service_capabilities(&request.identity, &request.context, service)
-                    .ok_or("Service is not visible or does not exist")?;
-                let name = args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .ok_or("Action is required")?;
-                let action = capabilities
-                    .actions
-                    .iter()
-                    .find(|a| a.action == name)
-                    .ok_or("Action is not visible or does not exist")?;
-                let spec = catalog
-                    .services
-                    .iter()
-                    .find(|s| s.service == service)
-                    .and_then(|s| s.actions.iter().find(|a| a.action == name))
-                    .ok_or("Action detail is unavailable in caller catalog; retry discovery")?;
-                let common: agent_access_provider::ActionCapabilities = serde_json::from_value(
-                    serde_json::to_value(spec).map_err(|_| "Cannot encode action schema")?,
-                )
-                .map_err(|_| "Invalid action schema")?;
-                if &common != action {
-                    return Err("Discovery changed; retry discovery");
-                }
-                let detail =
-                    serde_json::to_value(spec).map_err(|_| "Cannot encode action schema")?;
-                Ok(registry.describe_action(service, spec, detail))
-            }
-            _ => Err("Unknown discovery helper"),
         }
     }
 }
@@ -475,14 +282,21 @@ impl ServerHandler for Handler {
         let request = self.admitted(&context)?;
         if let Some(PreparedDiscovery::Helper(result)) = request.prepared_discovery.as_deref() {
             *request.delivery_started.lock().unwrap() = Some(Instant::now());
-            return result.clone().map(Into::into);
+            return result
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| {
+                    ErrorData::internal_error("Missing Broker discovery admission", None)
+                })?
+                .map(Into::into);
         }
         let args = params.arguments.unwrap_or_default();
         let limit = request.snapshot.runtime.config().mcp.max_response_bytes;
         let mut owned = request.clone();
         let owner = self.endpoint.0.state.clone();
         let name = params.name.clone();
-        let (catalog, target, selected) = tokio::time::timeout(
+        let (tool, selected) = tokio::time::timeout(
             Duration::from_millis(request.snapshot.runtime.config().mcp.protocol_timeout_ms),
             tokio::task::spawn_blocking(move || {
                 // Resolve on current grants, but a tool that was a write
@@ -490,62 +304,20 @@ impl ServerHandler for Handler {
                 // Keep the original execution contract through the rate wait.
                 let original = owned.snapshot.clone();
                 owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
-                let catalog = Self::catalog(&owned);
-                let registry = Self::registry(&owned, &catalog)?;
-                let target = registry.resolve(&name).filter(|target| match target {
-                    ToolTarget::Action {service, action} => original.runtime.selection_current(
-                        &owned.snapshot.runtime, service, action,
-                    ),
-                    ToolTarget::Helper(_) => true,
-                }).cloned().ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        "Unknown or unavailable HTTP MCP tool; refresh your client's tool list and inspect service availability and setup requirements through its available discovery tools",
-                        None,
-                    )
-                })?;
-                // The HTTP edge uses reserved names only to select a permit pool.
-                // The validated registry owns actual dispatch; disagreement fails closed.
-                if mcp::is_helper(&name) != matches!(target, ToolTarget::Helper(_)) {
-                    return Err(ErrorData::invalid_params(
-                        "Unknown or unavailable HTTP MCP tool",
-                        None,
-                    ));
-                }
-                Ok::<_, ErrorData>((catalog, target, owned.snapshot))
+                let tool = Self::native_tool(&owned, &original.runtime, &name)?;
+                Ok::<_, ErrorData>((tool, owned.snapshot))
             }),
         )
         .await
         .map_err(|_| ErrorData::internal_error("MCP discovery deadline exceeded", None))?
         .map_err(|_| ErrorData::internal_error("MCP discovery failed", None))??;
-        if matches!(target, ToolTarget::Helper(_)) {
+        let ToolTarget::Action { service, action } = tool.target() else {
             return Err(ErrorData::internal_error(
                 "Missing Broker discovery admission",
                 None,
             ));
-        }
-        let ToolTarget::Action {
-            service,
-            action: action_id,
-        } = target
-        else {
-            unreachable!("helper dispatch returned above")
         };
-        let action = catalog
-            .services
-            .iter()
-            .find(|item| item.service == service)
-            .and_then(|item| {
-                item.actions
-                    .iter()
-                    .find(|action| action.action == action_id)
-            })
-            .cloned()
-            .ok_or_else(|| {
-                ErrorData::internal_error("Broker tool registry is inconsistent", None)
-            })?;
-        if let Err(error) =
-            mcp::check_declared_arguments(&args, &mcp::input_schema(&action, ProjectionMode::Http))
-        {
+        if let Err(error) = tool.check_declared_arguments(&args) {
             let local = ["requestFile", "files", "outputPath", "secretSources"]
                 .iter()
                 .any(|key| args.contains_key(*key));
@@ -565,8 +337,7 @@ impl ServerHandler for Handler {
         }
         if let Some(value) = args.get("outputContentFormat")
             && !value.as_str().is_some_and(|format| {
-                action
-                    .output_content_formats
+                tool.output_content_formats()
                     .iter()
                     .any(|allowed| allowed.as_str() == format)
             })
@@ -619,7 +390,7 @@ impl ServerHandler for Handler {
         let mut admission_request = request.clone();
         admission_request.snapshot = selected;
         let admission_service = service.clone();
-        let admission_action = action.action.clone();
+        let admission_action = action.clone();
         let Some(registration) = state.reloadable.admission_owners.register() else {
             *request.delivery_started.lock().unwrap() = Some(Instant::now());
             return Ok(output::message(
@@ -782,7 +553,7 @@ impl ServerHandler for Handler {
             response,
             &control,
             limit,
-            &action.sensitive_output_pointers,
+            tool.sensitive_output_pointers(),
             request.include_text_copy,
         );
         *request.delivery_started.lock().unwrap() = Some(Instant::now());
@@ -795,15 +566,4 @@ fn with_read_only_notice(instructions: &mut Option<String>, read_only: bool) {
         instructions.push(' ');
         instructions.push_str(READ_ONLY_INSTRUCTION);
     }
-}
-
-fn mcp_resource_type(
-    args: &Map<String, Value>,
-) -> Result<Option<agent_access_provider::ResourceType>, &'static str> {
-    args.get("resourceType")
-        .and_then(Value::as_str)
-        .map(|value| {
-            agent_access_provider::ResourceType::new(value).map_err(|_| "resourceType is invalid")
-        })
-        .transpose()
 }
