@@ -442,7 +442,7 @@ fn published_types(record: &ImportedServiceRecord) -> ResourceTypeRegistry {
         .with_imported(
             &ImportedCatalog {
                 revision: 1,
-                services: vec![record.clone()],
+                services: vec![record.clone().into()],
             },
             None,
         )
@@ -538,7 +538,7 @@ fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_
     for (record, available) in [(stated, true), (unstated, false)] {
         let catalog = ImportedCatalog {
             revision: 1,
-            services: vec![record],
+            services: vec![record.into()],
         };
         let contracts = imports::resolve_credential_contracts(&config, &catalog);
         let built = imports::build_providers(
@@ -796,7 +796,7 @@ fn publish_actions(
         .with_imported_catalog(
             Arc::new(ImportedCatalog {
                 revision: 1,
-                services: vec![stored(record)],
+                services: vec![stored(record).into()],
             }),
             prepared,
         )
@@ -1058,7 +1058,7 @@ fn descriptors_map_declarations_to_scopes_who_checks_them_and_action_modes() {
     );
     let imported = ImportedCatalog {
         revision: 1,
-        services: vec![declaring],
+        services: vec![declaring.into()],
     };
     let services = BTreeMap::from([(SERVICE.into(), Arc::new(descriptor))]);
     for (name, command_enforced) in [
@@ -1084,7 +1084,7 @@ fn descriptors_map_declarations_to_scopes_who_checks_them_and_action_modes() {
     );
     let unlinked_imported = ImportedCatalog {
         revision: 1,
-        services: vec![unlinked_record],
+        services: vec![unlinked_record.into()],
     };
     let unlinked_services = BTreeMap::from([(SERVICE.into(), Arc::new(unlinked))]);
     let unlinked = &unlinked_services[SERVICE];
@@ -1237,7 +1237,8 @@ async fn selected_discovery_is_stable_when_the_action_retires_but_dispatch_is_no
 async fn a_changed_imported_resource_contract_cannot_reuse_the_old_action() {
     let old = runtime(vec![], true);
     let mut next = old.clone();
-    let record = &mut Arc::make_mut(&mut next.imported_catalog).services[0];
+    let catalog = Arc::make_mut(&mut next.imported_catalog);
+    let record = Arc::make_mut(&mut catalog.services[0]);
     record.accepted_metadata.as_mut().unwrap().resource_types[0].max_length += 1;
     next.initialize_import_dispatch(Some(&old));
     assert!(old.selection_current(&old, SERVICE, "issue.search"));
@@ -2496,7 +2497,7 @@ fn publish_retained(
     base.with_imported_catalog(
         Arc::new(ImportedCatalog {
             revision: 1,
-            services: vec![stored(record)],
+            services: vec![stored(record).into()],
         }),
         prepared,
     )
@@ -2561,7 +2562,7 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
         base.with_imported_catalog(
             Arc::new(ImportedCatalog {
                 revision: 1,
-                services: vec![stored(record)],
+                services: vec![stored(record).into()],
             }),
             prepared,
         )
@@ -2947,7 +2948,7 @@ fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
         base.with_imported_catalog(
             Arc::new(ImportedCatalog {
                 revision: base.import_catalog_revision() + 1,
-                services: vec![stored(record)],
+                services: vec![stored(record).into()],
             }),
             prepared,
         )
@@ -3023,7 +3024,7 @@ fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
             .with_imported_catalog(
                 Arc::new(ImportedCatalog {
                     revision: 5,
-                    services: vec![mismatch]
+                    services: vec![mismatch.into()]
                 }),
                 prepared
             )

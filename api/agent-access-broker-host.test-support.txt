@@ -1409,7 +1409,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_stor
 impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::imported_store::ImportedActionRecord
 pub struct agent_access_core::managed_store::imported_store::ImportedCatalog
 pub agent_access_core::managed_store::imported_store::ImportedCatalog::revision: u64
-pub agent_access_core::managed_store::imported_store::ImportedCatalog::services: alloc::vec::Vec<agent_access_core::managed_store::imported_store::ImportedServiceRecord>
+pub agent_access_core::managed_store::imported_store::ImportedCatalog::services: alloc::vec::Vec<alloc::sync::Arc<agent_access_core::managed_store::imported_store::ImportedServiceRecord>>
 impl agent_access_core::managed_store::imported_store::ImportedCatalog
 pub fn agent_access_core::managed_store::imported_store::ImportedCatalog::service(&self, &str) -> core::option::Option<&agent_access_core::managed_store::imported_store::ImportedServiceRecord>
 impl core::clone::Clone for agent_access_core::managed_store::imported_store::ImportedCatalog

@@ -41,10 +41,10 @@ pub struct PreparedImportedProviders {
 struct CompiledImport {
     base_config: Arc<BrokerConfig>,
     base_catalog: Arc<ImportedCatalog>,
-    providers: BTreeMap<String, ImportedExecutable>,
+    provider: Option<ImportedExecutable>,
     record: ImportedServiceRecord,
     transport: PreparedTransport,
-    credential_contracts: ImportedCredentialContracts,
+    contract: Option<ImportedCredentialContract>,
 }
 
 enum PreparedTransport {
@@ -77,11 +77,11 @@ impl PreparedImportedProviders {
 }
 
 impl CompiledImport {
-    fn validate(
-        self,
+    fn validate<'a>(
+        &self,
         runtime: &BrokerRuntime,
-        catalog: &ImportedCatalog,
-    ) -> Result<BTreeMap<String, ImportedExecutable>, ManagedStoreError> {
+        catalog: &'a ImportedCatalog,
+    ) -> Result<&'a ImportedServiceRecord, ManagedStoreError> {
         if !Arc::ptr_eq(&self.base_catalog, &runtime.imported_catalog)
             || !Arc::ptr_eq(&self.base_config, &runtime.config)
         {
@@ -113,66 +113,58 @@ impl CompiledImport {
             PreparedTransport::ReplacementPending(_) => false,
         };
         if !transport_matches
-            || (record.definition.transport_auth
-                && committed.is_none()
-                && self.providers.contains_key(service))
+            || (record.definition.transport_auth && committed.is_none() && self.provider.is_some())
         {
             return Err(preparation_mismatch());
         }
-        // An imported mutation owns exactly one service. Other records and provider
-        // Arcs remain those of its admitted runtime, including unavailable records.
-        for old in &runtime.imported_catalog.services {
-            let name = &old.definition.service;
-            if name != service && catalog.service(name) != Some(old) {
-                return Err(preparation_mismatch());
-            }
-        }
-        for candidate in &catalog.services {
-            let name = &candidate.definition.service;
-            if name == service {
+        // Both catalogs are in storage order. Only the edited record may
+        // differ. Direct store callers can supply a freshly decoded catalog.
+        let mut old = self
+            .base_catalog
+            .services
+            .iter()
+            .filter(|r| r.definition.service != *service);
+        let mut seen = false;
+        for other in &catalog.services {
+            if other.definition.service == *service && !seen {
+                seen = true;
                 continue;
             }
-            if runtime.imported_catalog.service(name) != Some(candidate) {
+            let prior = old.next().ok_or_else(preparation_mismatch)?;
+            if !Arc::ptr_eq(prior, other)
+                && (prior != other || !same_action_number_signs(prior, other))
+            {
                 return Err(preparation_mismatch());
             }
-            match self.providers.get(name) {
-                None if !runtime.imported_executable_available(name) => {}
-                Some(prepared)
-                    if prepared.gateway().is_some_and(|candidate| {
-                        runtime
-                            .gateways
-                            .get(name)
-                            .is_some_and(|old| Arc::ptr_eq(old, candidate))
-                    }) => {}
-                Some(prepared)
-                    if prepared.provider().is_some_and(|candidate| {
-                        runtime
-                            .providers
-                            .get(name)
-                            .is_some_and(|old| Arc::ptr_eq(old, &candidate))
-                    }) && runtime.command_providers.get(name).is_some()
-                        == prepared.command().is_some() => {}
-                _ => return Err(preparation_mismatch()),
-            }
         }
-        Ok(self.providers)
+        if old.next().is_some() {
+            return Err(preparation_mismatch());
+        }
+        Ok(record)
     }
 }
 
 fn same_actions(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
     a.actions.len() == b.actions.len()
-        && a.actions.iter().zip(&b.actions).all(|(l, r)| {
-            let (a, b) = (&l.definition, &r.definition);
-            l.status == r.status
-                && a == b
-                && serving::same_zero_signs(&a.input_schema, &b.input_schema)
-                && serving::same_zero_signs(&a.annotations, &b.annotations)
-                && serving::same_zero_signs(&a.source, &b.source)
-                && a.output_schema
-                    .iter()
-                    .zip(&b.output_schema)
-                    .all(|(a, b)| serving::same_zero_signs(a, b))
-        })
+        && a.actions
+            .iter()
+            .zip(&b.actions)
+            .all(|(l, r)| l.status == r.status && l.definition == r.definition)
+        && same_action_number_signs(a, b)
+}
+
+// Only after structural equality, which treats -0.0 and +0.0 as equal.
+fn same_action_number_signs(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
+    a.actions.iter().zip(&b.actions).all(|(l, r)| {
+        let (a, b) = (&l.definition, &r.definition);
+        serving::same_zero_signs(&a.input_schema, &b.input_schema)
+            && serving::same_zero_signs(&a.annotations, &b.annotations)
+            && serving::same_zero_signs(&a.source, &b.source)
+            && a.output_schema
+                .iter()
+                .zip(&b.output_schema)
+                .all(|(a, b)| serving::same_zero_signs(a, b))
+    })
 }
 
 pub(super) fn validate_gateway_request_headers(
@@ -693,6 +685,19 @@ pub(super) fn retention_config(config: &BrokerConfig, catalog: &ImportedCatalog)
 }
 
 impl BrokerRuntime {
+    /// Bind this transaction to the current store, catalog and policy together.
+    pub fn import_writer(
+        &self,
+        checks: crate::PreparedImportWriter,
+    ) -> Result<ManagedStore, ManagedStoreError> {
+        let store = self.managed_store().ok_or_else(|| {
+            ManagedStoreError::InputInvalid("imported services require managed storage".into())
+        })?;
+        let generation =
+            (self.config.policy.authority == "managed").then(|| self.policy_generation());
+        Ok(store.for_import_writer(checks, self.imported_catalog.clone(), generation))
+    }
+
     pub fn imported_catalog(&self) -> &ImportedCatalog {
         &self.imported_catalog
     }
@@ -919,7 +924,7 @@ impl BrokerRuntime {
                                 if Arc::ptr_eq(&old.config, &self.config) {
                                     prior.same_service_execution(record)
                                 } else {
-                                    prior == record
+                                    prior == record.as_ref()
                                 }
                             }) && old.managed_store.as_ref().map(ManagedStore::path)
                                 == self.managed_store.as_ref().map(ManagedStore::path)
@@ -1062,77 +1067,65 @@ impl BrokerRuntime {
             types,
             serving,
         } = prepared;
-        let changed_service = compiled.record.definition.service.clone();
-        let contracts = compiled.credential_contracts.clone();
-        let imported_providers = compiled.validate(self, &catalog)?;
-        // Every type declaration, descriptor input and executable above has
-        // now been matched to the actual transaction, including other imports.
-        let mut next = self.clone();
-        let mut config = (*self.config).clone();
+        let record = compiled.validate(self, &catalog)?;
+        let name = &record.definition.service;
+        let old = self.imported_catalog.service(name);
+        // Only this service can supply a new descriptor or executable. Keep
+        // every other entry from the admitted runtime, even if unavailable.
         let mut services = (*self.services).clone();
-        let mut providers = (*self.providers).clone();
-        let mut command_providers = (*self.command_providers).clone();
-        let mut gateways = (*self.gateways).clone();
-        for old in &self.imported_catalog.services {
-            let name = &old.definition.service;
+        let mut config = (*self.config).clone();
+        if old.is_some() {
             services.remove(name);
-            providers.remove(name);
-            command_providers.remove(name);
-            gateways.remove(name);
-            config.credentials.per_user.remove(name);
         }
-        for record in &catalog.services {
-            let name = &record.definition.service;
-            if let Some(owner) = imported_service_collision(&config, &services, name) {
-                return Err(ManagedStoreError::InputInvalid(format!(
-                    "imported service {name} collides with {owner}"
-                )));
-            }
-            if *name != changed_service {
-                // Preparation proved the record and executable
-                // unchanged under this configuration. An imported descriptor
-                // can only bind types declared by its own service. Reuse it
-                // instead of compiling every other action schema in the writer.
-                let descriptor = self.services.get(name).ok_or_else(preparation_mismatch)?;
-                services.insert(name.clone(), descriptor.clone());
-                continue;
-            }
-            let old = self.imported_catalog.service(name);
-            let newly_enabled = record.status == ImportedServiceStatus::Enabled
-                && old.is_none_or(|old| old.status != ImportedServiceStatus::Enabled)
-                || record.actions.iter().any(|action| {
-                    action.status == ImportedActionStatus::Enabled
-                        && old.is_none_or(|old| {
-                            !old.actions.iter().any(|prior| {
-                                prior.definition.action == action.definition.action
-                                    && prior.status == ImportedActionStatus::Enabled
-                            })
+        if let Some(owner) = imported_service_collision(&config, &services, name) {
+            return Err(ManagedStoreError::InputInvalid(format!(
+                "imported service {name} collides with {owner}"
+            )));
+        }
+        let allowed = destination_allowed(&config, &record.definition);
+        let newly_enabled = record.status == ImportedServiceStatus::Enabled
+            && old.is_none_or(|old| old.status != ImportedServiceStatus::Enabled)
+            || record.actions.iter().any(|action| {
+                action.status == ImportedActionStatus::Enabled
+                    && old.is_none_or(|old| {
+                        !old.actions.iter().any(|prior| {
+                            prior.definition.action == action.definition.action
+                                && prior.status == ImportedActionStatus::Enabled
                         })
-                });
-            if (old.is_none() || newly_enabled) && !destination_allowed(&config, &record.definition)
-            {
-                return Err(ManagedStoreError::InputInvalid("import creation or enabling requires an allowed destination and linked adapter".into()));
-            }
-            if old.is_none_or(|old| old.definition != record.definition) || newly_enabled {
-                record
-                    .definition
-                    .validate()
-                    .map_err(ManagedStoreError::InputInvalid)?;
-            }
-            let required = record.status == ImportedServiceStatus::Enabled
-                && destination_allowed(&config, &record.definition)
-                && (!record.definition.transport_auth
-                    || record
-                        .slot_versions
-                        .contains_key(&ImportedCredentialPurpose::Transport))
-                && (self.imported_executable_available(name) || newly_enabled);
-            if required && !imported_providers.contains_key(name) {
-                return Err(ManagedStoreError::InputInvalid(
-                    "prepared provider missing for available imported service".into(),
-                ));
-            }
-            services.insert(name.clone(), descriptor.clone());
+                    })
+            });
+        if (old.is_none() || newly_enabled) && !allowed {
+            return Err(ManagedStoreError::InputInvalid(
+                "import creation or enabling requires an allowed destination and linked adapter"
+                    .into(),
+            ));
         }
+        if old.is_none_or(|old| old.definition != record.definition) || newly_enabled {
+            record
+                .definition
+                .validate()
+                .map_err(ManagedStoreError::InputInvalid)?;
+        }
+        let required = record.status == ImportedServiceStatus::Enabled
+            && allowed
+            && (!record.definition.transport_auth
+                || record
+                    .slot_versions
+                    .contains_key(&ImportedCredentialPurpose::Transport))
+            && (self.imported_executable_available(name) || newly_enabled);
+        if required && compiled.provider.is_none() {
+            return Err(ManagedStoreError::InputInvalid(
+                "prepared provider missing for available imported service".into(),
+            ));
+        }
+        if compiled.provider.is_some()
+            && (record.status != ImportedServiceStatus::Enabled || !allowed)
+        {
+            return Err(ManagedStoreError::InputInvalid(
+                "prepared provider is not an enabled permitted import".into(),
+            ));
+        }
+        services.insert(name.clone(), descriptor);
         let mut invocation_limit_errors = Vec::new();
         crate::invocation_limits::validate_invocation_limit_service_references(
             &config,
@@ -1144,30 +1137,11 @@ impl BrokerRuntime {
                 invocation_limit_errors.join("; "),
             ));
         }
-        for name in imported_providers.keys() {
-            let record = catalog.service(name).ok_or_else(|| {
-                ManagedStoreError::InputInvalid(
-                    "prepared provider is not an imported service".into(),
-                )
-            })?;
-            if record.status != ImportedServiceStatus::Enabled
-                || (*name == changed_service && !destination_allowed(&config, &record.definition))
-            {
-                return Err(ManagedStoreError::InputInvalid(
-                    "prepared provider is not an enabled permitted import".into(),
-                ));
-            }
-        }
-        for (name, provider) in imported_providers {
-            if let Some(command) = provider.command() {
-                command_providers.insert(name.clone(), command.clone());
-            }
-            if let Some(gateway) = provider.gateway() {
-                gateways.insert(name.clone(), gateway.clone());
-            }
-            if let Some(provider) = provider.provider() {
-                providers.insert(name, provider);
-            }
+        let mut contracts = (*self.imported_credential_contracts).clone();
+        if let Some(contract) = compiled.contract {
+            contracts.insert(name.clone(), contract);
+        } else {
+            contracts.remove(name);
         }
         // `config` began as source TOML, so its per-import wait policy and rate
         // fallback survive every publication. Stored import rates override only
@@ -1188,26 +1162,38 @@ impl BrokerRuntime {
                 connection_errors.join("; "),
             ));
         }
-        next.effective_credentials = Arc::new(config.credentials.clone());
+        let mut next = self.clone();
         next.invocation_limits = Arc::new(crate::ConfiguredInvocationLimits::from_config(&config));
         next.resource_types = types;
         next.serving = serving;
         next.services = Arc::new(services);
-        next.providers = Arc::new(providers);
-        next.command_providers = Arc::new(command_providers);
-        next.gateways = Arc::new(gateways);
         let mut gateway_configs = config.gateways.clone();
         gateway_configs.extend(managed_gateway_configs(&config, &catalog));
         next.gateway_configs = Arc::new(gateway_configs);
-        next.imported_catalog = catalog;
+        next.effective_credentials = Arc::new(config.credentials);
         next.imported_credential_contracts = Arc::new(contracts);
-        let mut diagnostics = (*self.imported_gateway_diagnostics).clone();
-        diagnostics.remove(&changed_service);
-        diagnostics.retain(|service, _| next.imported_catalog.service(service).is_some());
-        next.imported_gateway_diagnostics = Arc::new(diagnostics);
+        Arc::make_mut(&mut next.imported_gateway_diagnostics).remove(name);
+        let providers = Arc::make_mut(&mut next.providers);
+        let commands = Arc::make_mut(&mut next.command_providers);
+        let gateways = Arc::make_mut(&mut next.gateways);
+        providers.remove(name);
+        commands.remove(name);
+        gateways.remove(name);
+        if let Some(provider) = compiled.provider {
+            if let Some(command) = provider.command() {
+                commands.insert(name.clone(), command.clone());
+            }
+            if let Some(gateway) = provider.gateway() {
+                gateways.insert(name.clone(), gateway.clone());
+            }
+            if let Some(provider) = provider.provider() {
+                providers.insert(name.clone(), provider);
+            }
+        }
+        next.imported_catalog = catalog.clone();
         next.initialize_import_dispatch(Some(self));
         next.policy_snapshot = Arc::new(ArcSwap::from(self.policy_snapshot()));
-        next.check_retained_import_grants(&changed_service)?;
+        next.check_retained_import_grants(name)?;
         Ok(next)
     }
 
@@ -1576,25 +1562,6 @@ impl BrokerRuntime {
             .actions
             .sort_by(|left, right| left.definition.action.cmp(&right.definition.action));
         let record = &normalized;
-        let mut providers = self
-            .imported_catalog
-            .services
-            .iter()
-            .filter_map(|old| {
-                let name = &old.definition.service;
-                let provider = if let Some(gateway) = self.gateways.get(name) {
-                    ImportedExecutable::Gateway(gateway.clone())
-                } else {
-                    ImportedExecutable::Invoke(match self.command_providers.get(name) {
-                        Some(command) => ImportedProvider::Command(command.clone()),
-                        None => ImportedProvider::Upstream(self.providers.get(name)?.clone()),
-                    })
-                };
-                Some((name.clone(), provider))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let definition = &record.definition;
-        providers.remove(&definition.service);
         let transport_provenance = match &transport_override {
             None => PreparedTransport::Existing(
                 record
@@ -1607,22 +1574,13 @@ impl BrokerRuntime {
                 PreparedTransport::ReplacementPending(Sha256::digest(token.as_bytes()).into())
             }
         };
-        let mut contracts = (*self.imported_credential_contracts).clone();
-        match credential_contract(&self.config, record) {
-            Ok(contract) => {
-                contracts.insert(definition.service.clone(), contract);
-            }
-            Err(_) => {
-                contracts.remove(&definition.service);
-            }
-        }
         let mut prepared = CompiledImport {
             base_config: self.config.clone(),
             base_catalog: self.imported_catalog.clone(),
-            providers,
+            provider: None,
+            contract: credential_contract(&self.config, record).ok(),
             record: normalized,
             transport: transport_provenance,
-            credential_contracts: contracts,
         };
         let record = &prepared.record;
         let definition = &record.definition;
@@ -1633,8 +1591,8 @@ impl BrokerRuntime {
         }
         self.require_import_destination(definition)?;
         let contract = prepared
-            .credential_contracts
-            .get(&definition.service)
+            .contract
+            .as_ref()
             .ok_or(ManagedStoreError::CredentialNotFound)?;
         let transport = if definition.transport_auth {
             match transport_override {
@@ -1758,9 +1716,7 @@ impl BrokerRuntime {
                     )
                 }
             })?;
-        prepared
-            .providers
-            .insert(definition.service.clone(), provider);
+        prepared.provider = Some(provider);
         Ok(prepared)
     }
 

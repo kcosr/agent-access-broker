@@ -37,7 +37,6 @@ impl ManagementContext {
             credential,
             principal: self.identity.principal.clone(),
             deadline,
-            policy_generation: None,
             unconfirmed: None,
             discovery_usage: None,
         })
@@ -56,7 +55,7 @@ impl ManagementContext {
         // Body receipt and any remote discovery have finished. One publication
         // budget now covers the import queue, preparation and writer admission.
         let deadline = Instant::now() + state.reload_timeout;
-        let mut writer = self.import_writer(deadline)?;
+        let writer = self.import_writer(deadline)?;
         state
             .prepare_imported_service_mutation(
                 self.snapshot.clone(),
@@ -64,12 +63,7 @@ impl ManagementContext {
                 deadline,
                 move |runtime| {
                     let commit = prepare(runtime)?;
-                    Ok(move |current: BrokerRuntime| {
-                        if current.config().policy.authority == "managed" {
-                            writer.policy_generation = Some(current.policy_generation());
-                        }
-                        commit(current, writer)
-                    })
+                    Ok(move |current: BrokerRuntime| commit(current, writer))
                 },
             )
             .await
@@ -121,7 +115,7 @@ pub(super) fn prepare_change(
             };
             let providers = runtime.prepare_imported_service_change(&record, None)?;
             Ok(Box::new(move |runtime, writer| {
-                let store = import_store(&runtime)?.for_import_writer(writer);
+                let store = runtime.import_writer(writer)?;
                 let mutation = store.create_imported_service_with_routes(
                     definition,
                     gateway_routes,
@@ -156,7 +150,7 @@ pub(super) fn prepare_change(
                 actor,
             };
             Ok(Box::new(move |runtime, writer| {
-                let store = import_store(&runtime)?.for_import_writer(writer);
+                let store = runtime.import_writer(writer)?;
                 let mutation = store.write_imported_secret(
                     request,
                     runtime
@@ -191,7 +185,7 @@ pub(super) fn prepare_change(
                 actor,
             };
             Ok(Box::new(move |runtime, writer| {
-                let store = import_store(&runtime)?.for_import_writer(writer);
+                let store = runtime.import_writer(writer)?;
                 let mutation = store.delete_imported_secret(request, |catalog| {
                     runtime.with_imported_catalog(catalog.clone(), providers)
                 })?;

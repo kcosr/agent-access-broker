@@ -37,7 +37,7 @@ fn commit(
 }
 
 fn create(runtime: &BrokerRuntime, service: &str) -> BrokerRuntime {
-    let mut record = runtime.imported_catalog().services[0].clone();
+    let mut record = runtime.imported_catalog().services[0].as_ref().clone();
     record.definition.service = service.into();
     record.status = ImportedServiceStatus::Draft;
     record.actions.clear();

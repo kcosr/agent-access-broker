@@ -481,42 +481,30 @@ pub(crate) async fn preview(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    preview_response(&context, operation, &service, false).await
-}
-async fn preview_response(
-    context: &ManagementContext,
-    operation: &str,
-    service: &str,
-    preaudited: bool,
-) -> Response {
     let target = Some(json!({"service":service}));
-    let service_owned = service.to_string();
     let config_revision = format!(
         "{}:{}",
         context.snapshot.generation, context.snapshot.config_hash
     );
     let runtime = context.snapshot.runtime.clone();
-    let result = management_store_call(context, move |store| {
-        let catalog = store.imported_catalog()?;
-        let record = catalog.service(&service_owned).ok_or_else(|| invalid("imported service was not found"))?;
-        let preview = store.imported_preview(&service_owned)?.filter(|preview| preview.config_revision == config_revision);
-        let affected = affected_grants(&store, &service_owned)?;
-        let by_action = grants_by_action(&store, &service_owned)?;
-        let unavailable = runtime.imported_service_unavailable_reason(&service_owned);
+    let result = management_store_call(&context, move |store| {
+        let (revision, record, preview) = store.imported_service_preview(&service)?;
+        let record = &record;
+        let preview = preview.filter(|preview| preview.config_revision == config_revision);
+        let affected = affected_grants(&store, &service)?;
+        let by_action = grants_by_action(&store, &service)?;
+        let unavailable = runtime.imported_service_unavailable_reason(&service);
         let warnings = preview_scoped_mcp_warnings(&runtime, record, preview.as_ref())?;
         let type_changes = super::import_types::type_changes(&store, &runtime, record, preview.as_ref())?;
-        let mut result = json!({"catalogRevision":catalog.revision,"service":service_view(&runtime, record),"preview":preview,"resourceTypeChanges":type_changes,"affectedGrants":affected,"affectedGrantsByAction":by_action,"operatorAllowed":operator_allowed(&runtime,&record.definition),"available":unavailable.is_none(),"unavailableReason":unavailable,"importAuthentication":runtime.import_authentication(),"scopedMcp":import_scoped_mcp(&runtime, &service_owned),"scopedMcpWarnings":warnings});
+        let mut result = json!({"catalogRevision":revision,"service":service_view(&runtime, record),"preview":preview,"resourceTypeChanges":type_changes,"affectedGrants":affected,"affectedGrantsByAction":by_action,"operatorAllowed":operator_allowed(&runtime,&record.definition),"available":unavailable.is_none(),"unavailableReason":unavailable,"importAuthentication":runtime.import_authentication(),"scopedMcp":import_scoped_mcp(&runtime, &service),"scopedMcpWarnings":warnings});
         if let Some(version) = command_version(record) {
             result["commandVersion"] = json!(version);
         }
         Ok(result)
     }).await;
     match result {
-        Ok(result) if preaudited => {
-            management_pre_audited_success_response(context, operation, target, result)
-        }
-        Ok(result) => management_success_response(context, operation, target, result).await,
-        Err(e) => management_store_error_response(context, operation, target, e).await,
+        Ok(result) => management_success_response(&context, operation, target, result).await,
+        Err(e) => management_store_error_response(&context, operation, target, e).await,
     }
 }
 
@@ -1448,11 +1436,7 @@ async fn publish_discovery(
                 };
                 Ok(Box::new(move |runtime, mut writer| {
                     writer.discovery_usage = usage;
-                    let handle = runtime
-                        .managed_store()
-                        .ok_or_else(|| invalid("import storage unavailable"))?
-                        .for_import_writer(writer);
-                    let store = &handle;
+                    let store = &runtime.import_writer(writer)?;
                     let validate = |catalog: &Arc<ImportedCatalog>| {
                         runtime.with_imported_catalog(catalog.clone(), providers)
                     };

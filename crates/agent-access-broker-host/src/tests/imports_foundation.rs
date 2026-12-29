@@ -633,7 +633,7 @@ async fn a_file_reload_cannot_revive_a_detached_pre_revocation_policy() {
         .imported_service_mutation(first.clone(), |runtime| {
             let mut request = update(runtime.imported_catalog(), ImportedServiceStatus::Enabled);
             request.definition.display_name = "Renamed observations".into();
-            let mut candidate = runtime.imported_catalog().services[0].clone();
+            let mut candidate = runtime.imported_catalog().services[0].as_ref().clone();
             candidate.definition = request.definition.clone();
             let prepared = runtime.prepare_imported_service_change(&candidate, None)?;
             let changed = runtime
@@ -679,7 +679,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     let fixture = fixture();
     let runtime = &fixture.runtime;
     let store = runtime.managed_store().unwrap();
-    let mut other = runtime.imported_catalog().services[0].clone();
+    let mut other = runtime.imported_catalog().services[0].as_ref().clone();
     other.definition.service = "other_import".into();
     other.status = ImportedServiceStatus::Draft;
     other.actions.clear();

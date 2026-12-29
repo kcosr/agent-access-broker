@@ -900,7 +900,7 @@ pub struct ManagedStore {
     latest_migration_checksum: String,
     applied_migrations_this_open: Arc<BTreeSet<String>>,
     /// Only set on the private handle used to commit a prepared import.
-    import_writer: Option<Arc<PreparedImportWriter>>,
+    import_writer: Option<Arc<import_writer::ImportWriter>>,
     #[cfg(test)]
     oidc_completion_transaction_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
