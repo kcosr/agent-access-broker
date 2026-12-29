@@ -1046,6 +1046,15 @@ pub(super) async fn publish_draft(
     runtime: &BrokerRuntime,
     definition: ImportedServiceDefinition,
 ) -> Result<BrokerRuntime, ManagedStoreError> {
+    commit_draft(runtime, definition).await.map(install)
+}
+
+/// Commit and prepare the replacement without publishing it. Drift tests
+/// hold this gap open to let a management writer observe the committed row.
+async fn commit_draft(
+    runtime: &BrokerRuntime,
+    definition: ImportedServiceDefinition,
+) -> Result<BrokerRuntime, ManagedStoreError> {
     let record = agent_access_core::ImportedServiceRecord {
         gateway_routes: None,
         definition: definition.clone(),
@@ -1070,7 +1079,7 @@ pub(super) async fn publish_draft(
             runtime.with_imported_catalog(catalog.clone(), prepared)
         })
         .await
-        .map(|mutation| install(mutation.value))
+        .map(|mutation| mutation.value)
 }
 
 /// The validation errors a runtime that must not start reports.

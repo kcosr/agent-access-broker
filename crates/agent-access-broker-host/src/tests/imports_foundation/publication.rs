@@ -150,7 +150,7 @@ async fn unprepared_import_create_resolves_on_the_new_catalog() {
     let admin = administrator(&initial.runtime).await;
     let c = initial.runtime.import_catalog_revision();
     // The peer has committed but its publication is still outstanding.
-    let replacement = publish_draft(&initial.runtime, peer_definition())
+    let replacement = commit_draft(&initial.runtime, peer_definition())
         .await
         .unwrap();
     let barrier = pause_before_catch_up(&state);
@@ -219,7 +219,7 @@ async fn crossed_catalog_revoke(withdraw_admin: bool) {
     let admin = administrator(&initial.runtime).await;
     let p = initial.runtime.policy_generation();
     let c = initial.runtime.import_catalog_revision();
-    let replacement = publish_draft(&initial.runtime, peer_definition())
+    let replacement = commit_draft(&initial.runtime, peer_definition())
         .await
         .unwrap();
     let barrier = pause_before_catch_up(&state);
