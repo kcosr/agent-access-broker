@@ -349,7 +349,7 @@ impl BrokerRuntime {
     ) -> ManagedResourceCatalog {
         let snapshot = self.policy_snapshot();
         if matches!(scope, PolicyReadScope::Global) {
-            return snapshot.resource_catalog.clone();
+            return (*snapshot.resource_catalog).clone();
         }
         let types = self
             .services
@@ -809,7 +809,7 @@ impl BrokerRuntime {
         // This permits deliberate preparation without exposing unrelated catalog entries.
         let mut authored_resources = BTreeSet::new();
         let mut authored_groups = BTreeSet::new();
-        for grant in &snapshot.grants {
+        for grant in snapshot.grants.iter() {
             if subject_rank(&grant.subject, identity).is_none() {
                 continue;
             }

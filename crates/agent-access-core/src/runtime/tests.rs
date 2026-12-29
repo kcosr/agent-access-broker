@@ -3937,12 +3937,14 @@ fn search_token_options_preserve_authored_contexts_and_report_effective_preceden
     );
     missing_scope.resources = ResourceSelection::default();
     let mut policy_snapshot = runtime.policy_snapshot.load_full().as_ref().clone();
-    policy_snapshot.grants.push(RuntimePolicyGrant::from_toml(
+    let mut grants = policy_snapshot.grants.to_vec();
+    grants.push(RuntimePolicyGrant::from_toml(
         policy_snapshot.grants.len(),
         0,
         "group:agents",
         &missing_scope,
     ));
+    policy_snapshot.grants = grants.into();
     runtime.policy_snapshot.store(Arc::new(policy_snapshot));
 
     let options = runtime.agent_token_options_for_identity(&agent_one_identity());

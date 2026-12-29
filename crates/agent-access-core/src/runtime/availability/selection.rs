@@ -18,7 +18,7 @@ impl BrokerRuntime {
         Ok(DiscoverySelection {
             original: self,
             live,
-            policy: Some(snapshot),
+            policy: Some(snapshot.for_discovery()),
         })
     }
 
@@ -105,12 +105,15 @@ impl DiscoverySelection<'_> {
     /// Administrative specs keep the complete scope map and omit availability.
     /// The host verifies administrative access before requesting this view.
     pub fn all_services(&self) -> Vec<SelectedService<'_>> {
-        self.runtime().all_invoke_services()
+        self.runtime().all_invoke_services(ActionSource::Discovery)
     }
 }
 
 impl BrokerRuntime {
-    pub(in crate::runtime) fn all_invoke_services(&self) -> Vec<SelectedService<'_>> {
+    pub(in crate::runtime) fn all_invoke_services(
+        &self,
+        source: ActionSource,
+    ) -> Vec<SelectedService<'_>> {
         self.services
             .values()
             .filter(|descriptor| matches!(descriptor.surface, ServiceSurface::Invoke))
@@ -118,9 +121,7 @@ impl BrokerRuntime {
                 let actions = descriptor
                     .actions
                     .iter()
-                    .filter(|action| {
-                        self.imported_action_available(&descriptor.service, &action.action)
-                    })
+                    .filter(|action| source.available(self, &descriptor.service, &action.action))
                     .collect::<Vec<_>>();
                 (!actions.is_empty()).then(|| SelectedService::new(self, descriptor, actions))
             })
@@ -130,6 +131,7 @@ impl BrokerRuntime {
 
 /// The descriptor supplies static service metadata. Its unfiltered action and
 /// scope lists must not be used in place of the selected fields below.
+#[derive(Clone)]
 pub struct SelectedService<'a> {
     runtime: &'a BrokerRuntime,
     pub descriptor: &'a ServiceDescriptor,

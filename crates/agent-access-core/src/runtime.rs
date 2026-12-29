@@ -1729,27 +1729,56 @@ static UNRESOLVED_RESOURCE_TYPE: ResourceTypeDescriptor = ResourceTypeDescriptor
 struct PolicySnapshot {
     authority: PolicyAuthority,
     generation: u64,
-    grants: Vec<RuntimePolicyGrant>,
-    resource_catalog: ManagedResourceCatalog,
-    resources: ResourceCatalog,
+    grants: Arc<[RuntimePolicyGrant]>,
+    resource_catalog: Arc<ManagedResourceCatalog>,
+    resources: Arc<ResourceCatalog>,
+    actions: ActionSource,
+}
+
+/// Only a discovery selection uses the immutable action set. An invocation
+/// always uses the live fences, even if it follows a successful listing.
+#[derive(Debug, Clone, Copy)]
+enum ActionSource {
+    Live,
+    Discovery,
+}
+
+impl ActionSource {
+    fn available(self, runtime: &BrokerRuntime, service: &str, action: &str) -> bool {
+        match self {
+            Self::Live => runtime.imported_action_available(service, action),
+            Self::Discovery => runtime.prepared_capability(service, action).is_some(),
+        }
+    }
 }
 
 impl PolicySnapshot {
+    /// Finish selecting the whole response at the same policy and catalog
+    /// even if an import retires during a later local credential read.
+    fn for_discovery(&self) -> Arc<Self> {
+        Arc::new(Self {
+            actions: ActionSource::Discovery,
+            ..self.clone()
+        })
+    }
+
     fn from_config(config: &BrokerConfig, generation: u64) -> Self {
         Self {
+            actions: ActionSource::Live,
             authority: PolicyAuthority::Toml,
             generation,
-            resource_catalog: ManagedResourceCatalog {
+            resource_catalog: Arc::new(ManagedResourceCatalog {
                 attribute_bindings: Vec::new(),
                 resource_fences: Default::default(),
                 resources: config.policy.resources.clone(),
                 resource_groups: config.policy.resource_groups.clone(),
-            },
+            }),
             resources: ResourceCatalog::new(
                 &config.policy.resources,
                 &config.policy.resource_groups,
             )
-            .expect("validated resource catalog"),
+            .expect("validated resource catalog")
+            .into(),
             grants: config
                 .policy
                 .grants
@@ -1774,11 +1803,13 @@ impl PolicySnapshot {
         catalog: ManagedResourceCatalog,
     ) -> Self {
         Self {
+            actions: ActionSource::Live,
             authority: PolicyAuthority::Managed,
             generation,
             resources: ResourceCatalog::new(&catalog.resources, &catalog.resource_groups)
-                .expect("validated managed resource catalog"),
-            resource_catalog: catalog,
+                .expect("validated managed resource catalog")
+                .into(),
+            resource_catalog: Arc::new(catalog),
             grants: grants
                 .into_iter()
                 .flat_map(RuntimePolicyGrant::from_managed)
@@ -1792,6 +1823,7 @@ impl PolicySnapshot {
 
     fn with_config_generation(&self, generation: u64) -> Self {
         Self {
+            actions: ActionSource::Live,
             authority: self.authority,
             generation: match self.authority {
                 PolicyAuthority::Toml => generation,
@@ -3708,7 +3740,7 @@ impl BrokerRuntime {
     }
 
     pub fn api_services_all(&self) -> Vec<ApiServiceSpec> {
-        self.all_invoke_services()
+        self.all_invoke_services(ActionSource::Live)
             .iter()
             .filter_map(SelectedService::owned_api_spec)
             .collect()
@@ -6422,7 +6454,7 @@ impl BrokerRuntime {
         service: &str,
         action: &str,
     ) -> Vec<PolicyCandidate> {
-        if !self.imported_action_available(service, action) {
+        if !policy_snapshot.actions.available(self, service, action) {
             return Vec::new();
         }
         let resource_scope = self.action_resource_scope(service, action);
@@ -6431,7 +6463,6 @@ impl BrokerRuntime {
             .grants
             .iter()
             .filter_map(|grant| {
-                let rank = subject_rank(&grant.subject, identity)?;
                 if grant.service != service
                     || !grant.actions.iter().any(|item| item == action)
                     || !grant.execution_contexts.contains(execution_context)
@@ -6441,6 +6472,7 @@ impl BrokerRuntime {
                 {
                     return None;
                 }
+                let rank = subject_rank(&grant.subject, identity)?;
                 let boundary = resource_scope.as_ref().map_or_else(
                     ResourceBoundary::default,
                     |resource_scope| {
@@ -8568,7 +8600,7 @@ fn single_policy_credential_mode(candidates: &[PolicyCandidate]) -> Result<Strin
 }
 
 fn subject_rank(subject: &str, identity: &IdentityContext) -> Option<u8> {
-    if subject == format!("user:{}", identity.principal) {
+    if subject.strip_prefix("user:") == Some(identity.principal.as_str()) {
         return Some(2);
     }
     subject.strip_prefix("group:").and_then(|group| {

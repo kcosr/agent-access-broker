@@ -1185,6 +1185,54 @@ async fn catalog_projections_use_compiled_actions_without_revalidating_each_dest
 }
 
 #[tokio::test]
+async fn selected_discovery_is_stable_when_the_action_retires_but_dispatch_is_not() {
+    let action = "issue.search";
+    let runtime = runtime(
+        vec![grant(
+            "group:support",
+            action,
+            "service",
+            10,
+            &["p-ops"],
+            &[],
+        )],
+        true,
+    );
+    let caller = identity(None);
+    let context = context();
+    let selection = runtime.discovery_selection().unwrap();
+    let selected = || {
+        selection
+            .services(&caller, &context, Some(SERVICE))
+            .iter()
+            .any(|s| s.action(action).is_some())
+    };
+    let checked = DEFINITION_CHECKS.get();
+    assert!(selected());
+    runtime.retire_import_dispatch();
+    assert!(selected());
+    assert!(
+        selection
+            .all_services()
+            .iter()
+            .any(|s| s.action(action).is_some())
+    );
+    assert_eq!(DEFINITION_CHECKS.get(), checked);
+    assert!(
+        runtime
+            .policy_candidates_for_action(
+                &runtime.policy_snapshot(),
+                &caller,
+                &context,
+                SERVICE,
+                action
+            )
+            .is_empty()
+    );
+    assert!(!runtime.imported_action_available(SERVICE, action));
+}
+
+#[tokio::test]
 async fn a_changed_imported_resource_contract_cannot_reuse_the_old_action() {
     let old = runtime(vec![], true);
     let mut next = old.clone();
