@@ -248,7 +248,7 @@ pub(crate) async fn admit(
     // captured by its own admitted request.
     let resolver_permit = agent_access_core::postgresql::ownership::Permit::current();
     let request = InvocationAdmissionRequest {
-        selection_current: Arc::new(
+        check_selection: Arc::new(
             snapshot
                 .runtime
                 .queued_action_check(&service, &context.operation.action),

@@ -655,10 +655,7 @@ impl BrokerRuntime {
                 ReasonCode::BrokerProviderContractFailed,
                 "command authority is not exact-only",
             ),
-            _ => ProviderError::deny(
-                ReasonCode::ServiceActionDenied,
-                "policy denied command action",
-            ),
+            _ => decision::denied_action(true),
         })
     }
 

@@ -225,6 +225,9 @@ pub(crate) type MicrosoftOidcTestComponents =
 
 #[derive(Clone)]
 pub(crate) struct RuntimeSnapshot {
+    /// Cloned only for a managed edit. Every configuration publication,
+    /// even a same-settings refresh, supersedes directory and writer reads.
+    pub(crate) lifecycle: Arc<()>,
     pub(crate) generation: u64,
     pub(crate) caller_security_epoch: u64,
     pub(crate) loaded_at: String,
@@ -686,12 +689,10 @@ impl RuntimeSnapshot {
         })
     }
 
-    /// Managed publications inherit the listener's source resolver, configuration
-    /// generation and caller epoch. File reload and a new activation do not.
     pub(crate) fn same_lifecycle(&self, other: &Self) -> bool {
         self.generation == other.generation
             && self.caller_security_epoch == other.caller_security_epoch
-            && Arc::ptr_eq(&self.source_resolver, &other.source_resolver)
+            && Arc::ptr_eq(&self.lifecycle, &other.lifecycle)
     }
 
     fn bind_decisions(&self, active: &Arc<ArcSwap<Self>>) {
@@ -734,6 +735,7 @@ impl RuntimeSnapshot {
         runtime.retain_audit_lock(&state_locks);
         Arc::new(Self {
             generation,
+            lifecycle: Arc::new(()),
             caller_security_epoch: 1,
             loaded_at: Utc::now().to_rfc3339(),
             config_hash,
@@ -1173,6 +1175,7 @@ impl ReloadableState {
         let previous = self.current();
         let changed =
             previous.runtime.caller_security_binding() != next.runtime.caller_security_binding();
+        Arc::make_mut(&mut next).lifecycle = Arc::new(());
         Arc::make_mut(&mut next).caller_security_epoch = if changed {
             previous
                 .caller_security_epoch

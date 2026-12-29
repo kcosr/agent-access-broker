@@ -149,9 +149,19 @@ async fn action_retirement_removes_only_that_ticket_without_a_charge() {
     limiter.admit(default_request(&limiter, 0)).await.unwrap();
     let current = Arc::new(AtomicBool::new(true));
     let mut waiting = default_request(&limiter, 20);
-    waiting.selection_current = {
+    waiting.check_selection = {
         let current = current.clone();
-        Arc::new(move || current.load(Ordering::Acquire))
+        Arc::new(move || {
+            current
+                .load(Ordering::Acquire)
+                .then_some(())
+                .ok_or_else(|| {
+                    ProviderError::deny(
+                        ReasonCode::ServiceActionDenied,
+                        "policy denied command action",
+                    )
+                })
+        })
     };
     let retired = spawn(&limiter, waiting);
     queued(&limiter, 1).await;
@@ -169,6 +179,7 @@ async fn action_retirement_removes_only_that_ticket_without_a_charge() {
         panic!("retired action must be refused before charging")
     };
     assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
+    assert_eq!(error.message, "policy denied command action");
     assert!(retained.await.unwrap().unwrap().waited);
     assert_eq!(forecast(&limiter).await.counted_requests, 2);
 }
