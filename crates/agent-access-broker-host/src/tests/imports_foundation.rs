@@ -1048,7 +1048,7 @@ pub(super) async fn publish_draft(
 
 /// Commit and prepare the replacement without publishing it. Drift tests
 /// hold this gap open to let a management writer observe the committed row.
-async fn commit_draft(
+pub(super) async fn commit_draft(
     runtime: &BrokerRuntime,
     definition: ImportedServiceDefinition,
 ) -> Result<BrokerRuntime, ManagedStoreError> {

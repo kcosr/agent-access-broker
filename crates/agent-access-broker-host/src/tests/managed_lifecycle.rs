@@ -1069,7 +1069,8 @@ allowed_endpoints = ["https://synthetic.invalid/mcp"]
             state.imported_service_mutation(first.clone(), |runtime| async move {
                 let mut definition = super::imports_foundation::definition();
                 definition.adapter_kind = "mcp_http".into();
-                let draft = super::imports_foundation::publish_draft(&runtime, definition).await?;
+                let draft = super::imports_foundation::commit_draft(&runtime, definition).await?;
+                // Let the host publish both versions and the runtime together.
                 // Force a read in the commit-to-publication gap. The
                 // mutation guard protects the in-progress catalog swap.
                 let store = runtime.managed_store().unwrap();
