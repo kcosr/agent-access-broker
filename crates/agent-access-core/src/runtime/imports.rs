@@ -1086,6 +1086,15 @@ impl BrokerRuntime {
                     "imported service {name} collides with {owner}"
                 )));
             }
+            if *name != changed_service {
+                // Preparation proved the record and executable
+                // unchanged under this configuration. An imported descriptor
+                // can only bind types declared by its own service. Reuse it
+                // instead of compiling every other action schema in the writer.
+                let descriptor = self.services.get(name).ok_or_else(preparation_mismatch)?;
+                services.insert(name.clone(), descriptor.clone());
+                continue;
+            }
             let old = self.imported_catalog.service(name);
             let newly_enabled = record.status == ImportedServiceStatus::Enabled
                 && old.is_none_or(|old| old.status != ImportedServiceStatus::Enabled)
@@ -1119,11 +1128,7 @@ impl BrokerRuntime {
                     .validate()
                     .map_err(|errors| ManagedStoreError::InputInvalid(errors.join("; ")))?;
             }
-            // prepared.validate proved every other record and executable
-            // identical under this configuration. Only the edited service
-            // needs its destination checked again in the transaction.
-            let required = *name == changed_service
-                && record.status == ImportedServiceStatus::Enabled
+            let required = record.status == ImportedServiceStatus::Enabled
                 && destination_allowed(&config, &record.definition)
                 && (!record.definition.transport_auth
                     || record
