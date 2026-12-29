@@ -274,6 +274,20 @@ async fn catalog_refresh_matches_cold_activation_after_skipped_and_mixed_edits()
         .prepare_catalog_refresh(inputs, state, subjects, || false)
         .unwrap();
     assert!(Arc::ptr_eq(
+        &candidate.services[SERVICE],
+        &next.services[SERVICE]
+    ));
+    assert!(!Arc::ptr_eq(
+        &candidate.services["reports"],
+        &next.services["reports"]
+    ));
+    assert!(std::ptr::eq(
+        candidate
+            .prepared_api_action(SERVICE, "issue.search")
+            .unwrap(),
+        next.prepared_api_action(SERVICE, "issue.search").unwrap()
+    ));
+    assert!(Arc::ptr_eq(
         &candidate.command_providers[SERVICE],
         &next.command_providers[SERVICE]
     ));

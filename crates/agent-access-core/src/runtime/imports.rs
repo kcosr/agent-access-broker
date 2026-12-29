@@ -159,7 +159,7 @@ impl CompiledImport {
     }
 }
 
-fn same_actions(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
+pub(super) fn same_actions(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
     a.actions.len() == b.actions.len()
         && a.actions.iter().zip(&b.actions).all(|(l, r)| {
             let (a, b) = (&l.definition, &r.definition);
@@ -1283,17 +1283,6 @@ pub(super) fn build_providers(
             tracing::warn!(event = "command_import_config_warning", warning = %warning);
         }
     }
-    // Only immutable deployment inputs can reuse a compiled executable.
-    // Still authenticate its same-snapshot transport and repeat graph checks.
-    let reusable = match source {
-        catalog::Source::Activation(_) => BTreeMap::new(),
-        catalog::Source::Refresh(runtime, _) => runtime
-            .imported_catalog
-            .services
-            .iter()
-            .map(|record| (&record.definition.service, (record, runtime)))
-            .collect(),
-    };
     let mut providers = BTreeMap::new();
     let mut gateway_diagnostics = BTreeMap::new();
     for record in &catalog.services {
@@ -1316,10 +1305,27 @@ pub(super) fn build_providers(
                 gateway_diagnostics.insert(definition.service.clone(), diagnostic);
             }
         };
-        if definition.validate().is_err()
-            || descriptors
-                .get(&definition.service)
-                .is_none_or(|d| d.validate().is_err())
+        let name = &definition.service;
+        let Some(descriptor) = descriptors.get(name) else {
+            unavailable(ImportedGatewayDiagnostic::DefinitionInvalid);
+            continue;
+        };
+        // assemble shares a descriptor only after exact record and contract
+        // checks within one configuration. An existing executable proves
+        // that descriptor already passed validation. Always authenticate the
+        // transport from this read before reusing the executable.
+        let reusable = match source {
+            catalog::Source::Refresh(runtime, _)
+                if runtime
+                    .services
+                    .get(name)
+                    .is_some_and(|old| Arc::ptr_eq(old, descriptor)) =>
+            {
+                runtime.imported_executable(name)
+            }
+            _ => None,
+        };
+        if definition.validate().is_err() || (reusable.is_none() && descriptor.validate().is_err())
         {
             unavailable(ImportedGatewayDiagnostic::DefinitionInvalid);
             continue;
@@ -1377,10 +1383,7 @@ pub(super) fn build_providers(
         } else {
             None
         };
-        if let Some(&(old, runtime)) = reusable.get(&definition.service)
-            && old == record
-            && let Some(executable) = runtime.imported_executable(&definition.service)
-        {
+        if let Some(executable) = reusable {
             providers.insert(definition.service.clone(), executable);
             continue;
         }

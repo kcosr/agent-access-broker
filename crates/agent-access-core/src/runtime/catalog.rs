@@ -139,6 +139,19 @@ pub(super) fn assemble(
         imports::resolve_credential_contracts(config, imported_catalog);
     let mut services = build_service_descriptors(config, &provider_map, &resource_types)
         .map_err(|error| CatalogBuildError::rejected("descriptors", error))?;
+    // An observed refresh keeps the deployment inputs fixed. Each import
+    // resolves only its own declared types, including retained declarations.
+    // Check the complete registry above and collisions below before reusing
+    // a descriptor. File activation always rebuilds the descriptors.
+    let prior = match source {
+        Source::Activation(_) => BTreeMap::new(),
+        Source::Refresh(runtime, _) => runtime
+            .imported_catalog
+            .services
+            .iter()
+            .map(|record| (&record.definition.service, (record, runtime)))
+            .collect(),
+    };
     for record in &imported_catalog.services {
         source.check()?;
         let name = &record.definition.service;
@@ -148,6 +161,16 @@ pub(super) fn assemble(
                 format!("retained imported service {name} collides with {owner}"),
             )
             .for_service(name));
+        }
+        if let Some(&(old, runtime)) = prior.get(name)
+            && old == record
+            && imports::same_actions(old, record)
+            && runtime.imported_credential_contracts.get(name)
+                == imported_credential_contracts.get(name)
+            && let Some(descriptor) = runtime.services.get(name)
+        {
+            services.insert(name.clone(), descriptor.clone());
+            continue;
         }
         let descriptor = imports::descriptor_with_contract(
             record,
