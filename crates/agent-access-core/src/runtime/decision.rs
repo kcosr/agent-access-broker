@@ -4,7 +4,13 @@
 use super::*;
 use std::sync::OnceLock;
 
-pub(super) type ManagedDecisions = Arc<OnceLock<Box<dyn Fn() -> Option<Active> + Send + Sync>>>;
+pub(super) type ManagedDecisions = Arc<DecisionSource>;
+
+#[derive(Default)]
+pub(super) struct DecisionSource {
+    current: OnceLock<Box<dyn Fn() -> Option<Active> + Send + Sync>>,
+    retired: OnceLock<Arc<PolicySnapshot>>,
+}
 
 /// Pin the host snapshot without cloning its runtime or introducing a host
 /// dependency. The host pointer and the runtime in it have one lifetime.
@@ -27,11 +33,24 @@ impl BrokerRuntime {
         current: impl Fn() -> Option<Arc<S>> + Send + Sync + 'static,
     ) {
         self.managed_decisions
+            .current
             .get_or_init(|| Box::new(move || current().map(|active| Active(active))));
     }
 
+    /// Close one configuration under the publication lock. A request that
+    /// already owns that configuration must retain its final policy, including
+    /// grants withdrawn on a subsequent managed replacement. Retaining just
+    /// the policy avoids keeping providers, store locks or a host cycle alive.
+    pub fn replace_configured_decisions(&mut self, previous: &Self) {
+        previous
+            .managed_decisions
+            .retired
+            .get_or_init(|| previous.policy_snapshot());
+        self.managed_decisions = Default::default();
+    }
+
     pub(crate) fn current_managed_runtime(&self) -> Option<Active> {
-        self.managed_decisions.get()?()
+        self.managed_decisions.current.get()?()
             .filter(|active| active.config_generation == self.config_generation)
     }
 
@@ -39,16 +58,23 @@ impl BrokerRuntime {
         &self,
     ) -> Result<(Option<Active>, Arc<PolicySnapshot>), ProviderError> {
         let live = self.current_managed_runtime();
-        // Standalone runtimes have no host. A previously bound runtime,
-        // however, can retain a detached policy after a catalog edit.
-        // Never fall back to it after a file reload or host retirement.
-        if self.managed_decisions.get().is_some() && live.is_none() {
-            return Err(ProviderError::deny(
-                ReasonCode::VersionConflict,
-                "configuration changed before authorization",
-            ));
-        }
-        let snapshot = live.as_deref().unwrap_or(self).policy_snapshot();
+        let snapshot = if let Some(current) = &live {
+            current.policy_snapshot()
+        } else if self.managed_decisions.current.get().is_none() {
+            self.policy_snapshot()
+        } else {
+            self.managed_decisions
+                .retired
+                .get()
+                .cloned()
+                .ok_or_else(|| {
+                    ProviderError::deny(
+                        ReasonCode::VersionConflict,
+                        "authorization owner retired before authorization",
+                    )
+                    .with_result(json!({"executionState":"not_dispatched","retrySafe":true}))
+                })?
+        };
         Ok((live, snapshot))
     }
 
