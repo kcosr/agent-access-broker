@@ -15,6 +15,7 @@ use super::{
     Confirmation, LocalDeployment, OwnershipError, RESERVE, Result, TermId, Transaction, WATCHDOG,
 };
 use crate::postgresql::driver::{Class, Driver, UsageLookup};
+use crate::postgresql::schema::PolicyVersions;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -519,17 +520,24 @@ impl Permit {
         self.checked_approval(tx, self.0.startup).await.map(drop)
     }
 
-    /// Read the initial request revision in the same statement that
+    /// Read the initial request, policy and catalog revisions in the same statement that
     /// checks ownership under the exclusive guard, before any edits.
-    pub(crate) async fn checked_writer(&self, tx: &Transaction) -> Result<(i64, uuid::Uuid)> {
+    pub(crate) async fn checked_writer(
+        &self,
+        tx: &Transaction,
+    ) -> Result<(i64, uuid::Uuid, PolicyVersions)> {
         if !self.can_commit() || tx.class() != Class::Exclusive {
             return Err(OwnershipError::Closed);
         }
         let id = self.term().id();
         let row = tx.authority_snapshot(id.holder_id, id.generation).await?;
-        let revision = row
-            .as_ref()
-            .and_then(|r| Some((r.try_get("revision").ok()?, r.try_get("tag").ok()?)));
+        let revision = row.as_ref().and_then(|r| {
+            Some((
+                r.try_get("revision").ok()?,
+                r.try_get("tag").ok()?,
+                PolicyVersions::decode(r).ok()?,
+            ))
+        });
         self.validate_approval(tx.class(), row, self.0.startup)?;
         revision.ok_or(OwnershipError::Invalid)
     }

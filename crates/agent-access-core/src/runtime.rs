@@ -3222,13 +3222,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .create_policy_grant(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .create_policy_grant(request, self.grant_validator())
             .await?;
         self.publish_managed_policy_result(result)
     }
@@ -3238,13 +3233,8 @@ impl BrokerRuntime {
         request: ManagedPolicyGrantCreateRequest,
     ) -> Result<(), ManagedStoreError> {
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         store
-            .validate_policy_grant_create(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .validate_policy_grant_create(request, self.grant_validator())
             .await
     }
 
@@ -3263,13 +3253,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .patch_policy_grant_authorized(request, scope, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .patch_policy_grant_authorized(request, scope, self.grant_validator())
             .await?;
         self.publish_managed_policy_result(result)
     }
@@ -3289,17 +3274,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .add_policy_grant_subject_authorized(
-                request,
-                scope,
-                |grants, revision, subjects, catalog| {
-                    self.validate_managed_policy_candidate_for_store(
-                        grants, revision, subjects, catalog, &baseline,
-                    )
-                },
-            )
+            .add_policy_grant_subject_authorized(request, scope, self.grant_validator())
             .await?;
         self.publish_managed_policy_result(result)
     }
@@ -3319,17 +3295,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .remove_policy_grant_subject_authorized(
-                request,
-                scope,
-                |grants, revision, subjects, catalog| {
-                    self.validate_managed_policy_candidate_for_store(
-                        grants, revision, subjects, catalog, &baseline,
-                    )
-                },
-            )
+            .remove_policy_grant_subject_authorized(request, scope, self.grant_validator())
             .await?;
         self.publish_managed_policy_result(result)
     }
@@ -3348,17 +3315,8 @@ impl BrokerRuntime {
         scope: &PolicyReadScope,
     ) -> Result<(), ManagedStoreError> {
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         store
-            .validate_policy_grant_patch_authorized(
-                request,
-                scope,
-                |grants, revision, subjects, catalog| {
-                    self.validate_managed_policy_candidate_for_store(
-                        grants, revision, subjects, catalog, &baseline,
-                    )
-                },
-            )
+            .validate_policy_grant_patch_authorized(request, scope, self.grant_validator())
             .await
     }
 
@@ -3377,17 +3335,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .enable_policy_grant_authorized(
-                request,
-                scope,
-                |grants, revision, subjects, catalog| {
-                    self.validate_managed_policy_candidate_for_store(
-                        grants, revision, subjects, catalog, &baseline,
-                    )
-                },
-            )
+            .enable_policy_grant_authorized(request, scope, self.grant_validator())
             .await?;
         self.publish_managed_policy_result(result)
     }
@@ -3407,17 +3356,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .disable_policy_grant_authorized(
-                request,
-                scope,
-                |grants, revision, subjects, catalog| {
-                    self.validate_managed_policy_candidate_for_store(
-                        grants, revision, subjects, catalog, &baseline,
-                    )
-                },
-            )
+            .disable_policy_grant_authorized(request, scope, self.grant_validator())
             .await?;
         self.publish_managed_policy_result(result)
     }
@@ -3437,17 +3377,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .delete_policy_grant_authorized(
-                request,
-                scope,
-                |grants, revision, subjects, catalog| {
-                    self.validate_managed_policy_candidate_for_store(
-                        grants, revision, subjects, catalog, &baseline,
-                    )
-                },
-            )
+            .delete_policy_grant_authorized(request, scope, self.grant_validator())
             .await?;
         self.publish_managed_policy_result(result)
     }
@@ -3469,17 +3400,31 @@ impl BrokerRuntime {
         })
     }
 
+    fn grant_validator(
+        &self,
+    ) -> impl Fn(
+        &[ManagedPolicyGrantRecord],
+        crate::ManagedGrantValidation<'_>,
+        &ManagedPolicySubjectCatalog,
+        &ManagedResourceCatalog,
+    ) -> Result<(), ManagedStoreError> {
+        |grants, validation, subjects, catalog| {
+            self.validate_managed_policy_candidate_for_store(
+                grants,
+                validation.previous,
+                subjects,
+                catalog,
+            )
+        }
+    }
+
     fn validate_managed_policy_candidate_for_store(
         &self,
         grants: &[ManagedPolicyGrantRecord],
-        revision: &crate::ManagedPolicyRevision,
+        previous: &[ManagedPolicyGrantRecord],
         subjects: &ManagedPolicySubjectCatalog,
         catalog: &ManagedResourceCatalog,
-        baseline: &(crate::ManagedPolicyRevision, Vec<ManagedPolicyGrantRecord>),
     ) -> Result<(), ManagedStoreError> {
-        if baseline.0.generation.checked_add(1) != Some(revision.generation) {
-            return Err(ManagedStoreError::VersionConflict);
-        }
         // Type-specific selector checks mirror the store's structural catalog
         // checks, so an invalid resource is an input error, not a policy issue.
         let resource_errors = crate::validate_resource_catalog_types(
@@ -3491,7 +3436,7 @@ impl BrokerRuntime {
             return Err(ManagedStoreError::InputInvalid(resource_errors.join("; ")));
         }
         resource_management::validate_attribute_bindings(self.resource_types.registry(), catalog)?;
-        self.validate_new_imported_grants(grants, &baseline.1)?;
+        self.validate_new_imported_grants(grants, previous)?;
         let issues = managed_policy_validation_issues(
             &imports::retention_config_with_contracts(
                 &self.config,
@@ -9330,6 +9275,7 @@ fn managed_store_failure_message(error: &ManagedStoreError) -> &'static str {
         ManagedStoreError::ReloadInProgress => "managed policy mutation is already in progress",
         ManagedStoreError::PrincipalAlreadyExists => "managed principal already exists",
         ManagedStoreError::VersionConflict => "managed credential version changed",
+        ManagedStoreError::PublicationBehind { .. } => "managed configuration changed",
         ManagedStoreError::Unavailable(_) => "managed credential store is unavailable",
         ManagedStoreError::MigrationRequired | ManagedStoreError::SchemaInvalid(_) => {
             "managed store schema is incompatible; a fresh database is required"

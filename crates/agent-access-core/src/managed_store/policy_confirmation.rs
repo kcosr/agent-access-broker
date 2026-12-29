@@ -198,6 +198,29 @@ impl BrokerRuntime {
 }
 
 impl ManagedStore {
+    #[cfg(test)]
+    pub(super) fn install_test_versions(&self, generation: u64, catalog: u64) {
+        self.binding
+            .policy
+            .state
+            .lock()
+            .unwrap()
+            .publish(PolicyVersions {
+                generation,
+                catalog,
+            });
+    }
+
+    pub(super) fn installed_policy_versions(&self) -> Option<PolicyVersions> {
+        self.binding
+            .policy
+            .state
+            .lock()
+            .unwrap()
+            .published
+            .map(|(pair, _)| pair)
+    }
+
     pub(super) fn observe_policy(
         &self,
         versions: PolicyVersions,

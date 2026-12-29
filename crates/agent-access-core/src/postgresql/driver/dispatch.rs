@@ -137,8 +137,8 @@ impl Transaction {
     ) -> Result<Option<Row>, DriverError> {
         static WRITER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             format!(
-                "SELECT a.*, r.revision, r.tag FROM ({AUTHORITY}) a
-                     LEFT JOIN main.request_snapshot_revision r ON r.singleton"
+                "SELECT a.*, r.* FROM ({AUTHORITY}) a
+                     LEFT JOIN ({REVISION_SQL}) r ON true"
             )
         });
         let row = self
