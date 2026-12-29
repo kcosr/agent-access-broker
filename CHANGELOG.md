@@ -56,7 +56,9 @@ All notable changes to this project are documented in this file.
   (default `8`, range `1`–`64`). Per-domain snapshot revision counters enable
   incremental owner reloads, and a partial active-token index accelerates
   active-token scans on `main.broker_tokens`.
-  Reconcile uncertain writes before retrying. See
+  If a write receipt changes unexpectedly or disappears during recovery,
+  the Broker stops serving until a fresh activation. Reconcile uncertain
+  writes before retrying. See
   [availability and recovery](docs/availability.md).
   ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178))
 
