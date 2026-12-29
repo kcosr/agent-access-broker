@@ -1159,11 +1159,10 @@ impl ReloadableState {
         T: Send + 'static,
         F: FnOnce(BrokerRuntime) -> Result<T, ManagedStoreError> + Send + 'static,
     {
-        self.imported_service_mutation(snapshot, move |runtime| {
-            let result = operation(runtime.clone())?;
-            Ok((runtime, result))
-        })
-        .await
+        // Policy and resource writers rebuild and validate against the
+        // serialized runtime. Only prepared imports pin the exact catalog.
+        self.token_store_call_from_snapshot(snapshot, operation)
+            .await
     }
 
     pub(crate) async fn token_store_call_from_snapshot<T, F>(
