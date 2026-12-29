@@ -67,16 +67,21 @@ impl BrokerRuntime {
         &self,
         service: &str,
         action: &str,
-    ) -> impl Fn() -> bool + Send + Sync + use<> {
+    ) -> impl Fn() -> Result<(), ProviderError> + Send + Sync + use<> {
         let selected = self
             .import_actions
             .get(service)
             .and_then(|actions| actions.get(action))
             .cloned();
+        let command_enforced = selected.is_some() && self.command_enforced(service, action);
         move || {
-            selected
+            if selected
                 .as_ref()
-                .is_none_or(|flag| flag.load(Ordering::Acquire))
+                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+            {
+                return Err(crate::runtime::decision::denied_action(command_enforced));
+            }
+            Ok(())
         }
     }
 

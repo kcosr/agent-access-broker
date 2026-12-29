@@ -245,7 +245,7 @@ pub(crate) async fn admit(
     let resolver_permits = permits.clone();
     let resolver_registration = registration.clone();
     let request = InvocationAdmissionRequest {
-        selection_current: Arc::new(
+        check_selection: Arc::new(
             snapshot
                 .runtime
                 .queued_action_check(&service, &context.operation.action),

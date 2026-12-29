@@ -1148,6 +1148,14 @@ async fn a_changed_imported_resource_contract_cannot_reuse_the_old_action() {
     next.initialize_import_dispatch(Some(&old));
     assert!(old.selection_current(&old, SERVICE, "issue.search"));
     assert!(!old.selection_current(&next, SERVICE, "issue.search"));
+    let live = Arc::new(next);
+    let host = Arc::downgrade(&live);
+    old.bind_managed_decisions(move || host.upgrade());
+    let error = old
+        .decision_policy(Some((SERVICE, "issue.search")))
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
+    assert_eq!(error.message, "policy denied command action");
 }
 
 #[tokio::test]

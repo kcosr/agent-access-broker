@@ -69,11 +69,11 @@ pub(crate) struct AdmissionDeadline {
     pub kind: InvocationDeadlineKind,
 }
 
-type SelectionCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+type SelectionCheck = Arc<dyn Fn() -> Result<(), ProviderError> + Send + Sync>;
 
 pub(crate) struct InvocationAdmissionRequest {
     /// Cheap in-memory check of the originally selected service and action.
-    pub selection_current: SelectionCheck,
+    pub check_selection: SelectionCheck,
     pub epoch: u64,
     pub principal: String,
     pub service: String,
@@ -246,7 +246,7 @@ struct Queued {
 }
 
 struct Ticket {
-    selection_current: SelectionCheck,
+    check_selection: SelectionCheck,
     id: u64,
     epoch: u64,
     service: String,
@@ -453,9 +453,7 @@ impl InvocationLimiter {
                 {
                     return Err(InvocationAdmissionError::Deadline(deadline.kind));
                 }
-                if !(request.selection_current)() {
-                    return Err(selection_retired(None));
-                }
+                (request.check_selection)().map_err(|error| selection_retired(error, None))?;
                 let limit = resolved.setting.effective(&state.scheduler, &key.1);
                 // Previously accepted due work wins before a newcomer joins
                 // the ring, including a newcomer with zero waiting budget.
@@ -526,7 +524,7 @@ impl InvocationLimiter {
                     .checked_add(1)
                     .expect("ticket sequence exhausted");
                 let ticket = Arc::new(Ticket {
-                    selection_current: request.selection_current.clone(),
+                    check_selection: request.check_selection.clone(),
                     id: state.scheduler.next_ticket,
                     epoch: request.epoch,
                     service: key.1.clone(),
@@ -735,12 +733,9 @@ fn check_epoch(state: &SchedulerState, epoch: u64) -> Result<(), InvocationAdmis
         Ok(())
     }
 }
-fn selection_retired(enqueued: Option<Instant>) -> InvocationAdmissionError {
+fn selection_retired(error: ProviderError, enqueued: Option<Instant>) -> InvocationAdmissionError {
     InvocationAdmissionError::Resolution {
-        error: ProviderError::deny(
-            ReasonCode::ServiceActionDenied,
-            "policy denied service action for resolved scopes",
-        ),
+        error,
         waited: enqueued.is_some(),
         waited_milliseconds: enqueued.map_or(0, |at| milliseconds(at.elapsed())),
     }

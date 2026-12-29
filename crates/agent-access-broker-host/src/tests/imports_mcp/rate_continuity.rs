@@ -140,11 +140,16 @@ async fn disabled_actions_take_normal_admission_and_discovery_sees_an_enable_aft
     set_inspect(&fixture, &token, "disabled").await;
     let state = fixture.broker.state();
     let disabled = state.current();
-    for action in ["inspect", "unknown_action"] {
+    // The MCP adapter rejects the disabled action's unavailable accepted
+    // definition. A completely unknown action has no broker descriptor.
+    for (action, expected) in [
+        ("inspect", StatusCode::BAD_REQUEST),
+        ("unknown_action", StatusCode::FORBIDDEN),
+    ] {
         let (status, response) = fixture
             .invoke("alice", "one", action, "internal", action)
             .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+        assert_eq!(status, expected, "{response}");
     }
     let limit = queued(&fixture, 0).await;
     assert_eq!(limit["countedRequests"], 2);

@@ -70,17 +70,21 @@ impl BrokerRuntime {
                 .is_some_and(|actions| actions.contains_key(action))
             && !self.selection_current(active, service, action)
         {
-            return Err(denied_action());
+            return Err(denied_action(self.command_enforced(service, action)));
         }
         Ok(snapshot)
     }
 }
 
 /// A retired selection must not reveal more than an ordinary denial.
-pub(super) fn denied_action() -> ProviderError {
+pub(super) fn denied_action(command_enforced: bool) -> ProviderError {
     ProviderError::deny(
         ReasonCode::ServiceActionDenied,
-        "policy denied service action for resolved scopes",
+        if command_enforced {
+            "policy denied command action"
+        } else {
+            "policy denied service action for resolved scopes"
+        },
     )
 }
 

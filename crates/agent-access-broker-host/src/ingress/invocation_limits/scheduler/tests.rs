@@ -69,7 +69,7 @@ fn request(
     max_wait: u64,
 ) -> InvocationAdmissionRequest {
     InvocationAdmissionRequest {
-        selection_current: Arc::new(|| true),
+        check_selection: Arc::new(|| Ok(())),
         epoch: limiter.runtime_epoch(|| true).unwrap(),
         principal: "alice".into(),
         service: "jira".into(),
@@ -268,7 +268,7 @@ fn request_after_close(
     rate: InvocationLimit,
 ) -> InvocationAdmissionRequest {
     InvocationAdmissionRequest {
-        selection_current: Arc::new(|| true),
+        check_selection: Arc::new(|| Ok(())),
         epoch: 0,
         principal: "alice".into(),
         service: "jira".into(),

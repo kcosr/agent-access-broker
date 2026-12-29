@@ -198,8 +198,8 @@ impl InvocationLimiter {
                         InvocationAdmissionError::Cancelled(ticket.removal(reason))
                     } else if ticket.hard_deadline.is_some_and(|bound| now >= bound.at) {
                         return Some((index, None));
-                    } else if check_selections && !(ticket.selection_current)() {
-                        selection_retired(Some(ticket.enqueued))
+                    } else if check_selections && let Err(error) = (ticket.check_selection)() {
+                        selection_retired(error, Some(ticket.enqueued))
                     } else if unresolved && now >= ticket.rate_deadline {
                         // A healthy write fence can make a turn infeasible
                         // without any store outage. Preserve its normal 429.

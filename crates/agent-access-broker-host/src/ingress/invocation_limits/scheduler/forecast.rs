@@ -86,7 +86,7 @@ impl Model {
                 .iter()
                 .filter(|entry| {
                     entry.ticket.cancellation.reason().is_none()
-                        && (!check_selections || (entry.ticket.selection_current)())
+                        && (!check_selections || (entry.ticket.check_selection)().is_ok())
                         && entry
                             .ticket
                             .hard_deadline

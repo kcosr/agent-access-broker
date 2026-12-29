@@ -485,12 +485,19 @@ impl ServerHandler for Handler {
         let (catalog, target, selected) = tokio::time::timeout(
             Duration::from_millis(request.snapshot.runtime.config().mcp.protocol_timeout_ms),
             tokio::task::spawn_blocking(move || {
-                // The native name first binds to a service and action here.
-                // Keep this exact selection through the subsequent rate wait.
+                // Resolve on current grants, but a tool that was a write
+                // at ingress cannot become a read while identity is pending.
+                // Keep the original execution contract through the rate wait.
+                let original = owned.snapshot.clone();
                 owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
                 let catalog = Self::catalog(&owned);
                 let registry = Self::registry(&owned, &catalog)?;
-                let target = registry.resolve(&name).cloned().ok_or_else(|| {
+                let target = registry.resolve(&name).filter(|target| match target {
+                    ToolTarget::Action {service, action} => original.runtime.selection_current(
+                        &owned.snapshot.runtime, service, action,
+                    ),
+                    ToolTarget::Helper(_) => true,
+                }).cloned().ok_or_else(|| {
                     ErrorData::invalid_params(
                         "Unknown or unavailable HTTP MCP tool; refresh your client's tool list and inspect service availability and setup requirements through its available discovery tools",
                         None,
