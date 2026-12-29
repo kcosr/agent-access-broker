@@ -3,7 +3,9 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub(crate) fn relocate_local_schema_refs(schema: &mut Value, base: &str) {
+/// Returns the number of references rewritten, excluding literal data.
+pub(crate) fn relocate_local_schema_refs(schema: &mut Value, base: &str) -> usize {
+    let mut relocated = 0;
     let mut anchors = BTreeMap::new();
     visit_schemas(schema, "", &mut |schema, path| {
         if let Some(anchor) = schema.get("$anchor").and_then(Value::as_str) {
@@ -17,18 +19,22 @@ pub(crate) fn relocate_local_schema_refs(schema: &mut Value, base: &str) {
         if let Some(Value::String(reference)) = fields.get_mut("$ref") {
             if reference == "#" {
                 *reference = base.to_owned();
+                relocated += 1;
             } else if let Some(pointer) = reference.strip_prefix("#/") {
                 *reference = format!("{base}/{pointer}");
+                relocated += 1;
             } else if let Some(anchor) = reference.strip_prefix('#') {
                 let anchor = percent_encoding::percent_decode_str(anchor).decode_utf8_lossy();
                 if let Some(path) = anchors.get(anchor.as_ref()) {
                     *reference = format!("{base}{path}");
+                    relocated += 1;
                 }
             }
         }
         // References now use pointers; anchors must not collide across imported actions.
         fields.remove("$anchor");
     });
+    relocated
 }
 
 fn escape(value: &str) -> String {
