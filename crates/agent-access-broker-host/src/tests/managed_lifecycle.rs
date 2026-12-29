@@ -189,6 +189,34 @@ impl ManagedProcess {
 }
 
 #[tokio::test]
+async fn managed_discovery_idle_reader_allows_retirement_and_reactivation() {
+    use http_body_util::BodyExt;
+
+    let site = Site::new().await;
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("[limits]", "[limits]\nstreaming_idle_timeout_ms = 500")
+    });
+    let broker = ManagedProcess::start(&site).await;
+    wait_ready(&broker.app).await;
+    let reply = services_request(broker.app.clone(), "127.0.0.1:41010", "held-document").await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let mut held = reply.into_body();
+    assert!(broker.first.outstanding() > 0);
+    broker.first.withdraw();
+    // Do not poll the body, even for the first byte. Expiry must release the
+    // owner and transfer before the supervisor reaches its drain cutoff.
+    tokio::time::timeout(Duration::from_secs(5), broker.first.drained())
+        .await
+        .expect("the old admission should drain before transfer interruption");
+    wait_ready(&broker.app).await;
+    assert!(!broker.first.serving());
+    let error = held.frame().await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("discovery response stalled"));
+    assert!(held.frame().await.is_none());
+    broker.stop().await;
+}
+
+#[tokio::test]
 async fn standby_reload_reuses_the_parked_audit_lock_after_staging_another_path() {
     use agent_access_core::postgresql::test_support::test_client;
 
