@@ -9,6 +9,7 @@ use agent_access_core::*;
 
 mod credentials;
 mod documents;
+mod publication;
 
 fn admin_token(fixture: &Fixture) -> String {
     admin_token_for(fixture, "admin")

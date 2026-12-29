@@ -24,6 +24,8 @@ use principal_access::{require_self_service, validate_principal_access};
 #[path = "imported_store.rs"]
 mod imported_store;
 pub use imported_store::*;
+mod import_writer;
+pub use import_writer::{ImportCredential, PreparedImportWriter, UnconfirmedImportChange};
 mod imported_documents;
 mod imported_gateway_routes;
 pub use imported_documents::ImportedDocumentMetadata;
@@ -672,6 +674,10 @@ pub enum ManagedStoreError {
     InputInvalid(String),
     #[error("input is invalid: {}", .0.message)]
     ImportChangeBlocked(Box<ImportChangeBlocked>),
+    #[error(
+        "input is invalid: accepted changes affect existing grants; confirmAffectedGrants is required"
+    )]
+    ImportConfirmationRequired,
     #[error("credential is invalid: {0}")]
     CredentialInvalid(String),
     #[error("right is missing")]
@@ -748,9 +754,10 @@ impl ManagedStoreError {
             Self::OidcAdmissionDenied => ReasonCode::OidcAdmissionDenied,
             Self::CredentialNotFound => ReasonCode::CredentialNotFound,
             Self::CredentialExpired => ReasonCode::CredentialExpired,
-            Self::InputInvalid(_) | Self::ResourceConflict(_) | Self::ImportChangeBlocked(_) => {
-                ReasonCode::InputInvalid
-            }
+            Self::InputInvalid(_)
+            | Self::ResourceConflict(_)
+            | Self::ImportChangeBlocked(_)
+            | Self::ImportConfirmationRequired => ReasonCode::InputInvalid,
             Self::CredentialInvalid(_) => ReasonCode::CredentialInvalid,
             Self::RightMissing => ReasonCode::RightMissing,
         }
@@ -897,6 +904,8 @@ pub struct ManagedStore {
     schema_checksum: String,
     latest_migration_checksum: String,
     applied_migrations_this_open: Arc<BTreeSet<String>>,
+    /// Only set on the private handle used to commit a prepared import.
+    import_writer: Option<Arc<PreparedImportWriter>>,
     #[cfg(test)]
     oidc_completion_transaction_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -1020,6 +1029,7 @@ impl ManagedStore {
             schema_checksum,
             latest_migration_checksum,
             applied_migrations_this_open: Arc::new(applied_migrations_this_open),
+            import_writer: None,
             #[cfg(test)]
             oidc_completion_transaction_hook: None,
         };

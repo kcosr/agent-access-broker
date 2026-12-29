@@ -253,7 +253,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        require_import_admin(&tx, actor)?;
+        self.require_import_admin(&tx, actor)?;
         require_discovery_owner(&definition, actor)?;
         require_unused_service_identity(&tx, &definition.service)?;
         if service_record(&tx, &definition.service)?.is_some() {
@@ -307,18 +307,37 @@ impl ManagedStore {
             Option<super::ImportedTypeTransaction<'_>>,
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<(ImportedMutationResult<T>, super::ImportedTypeEffects), ManagedStoreError> {
+        self.update_prepared_import(request, Ok(()), |catalog, transaction, ()| {
+            validate(catalog, transaction)
+        })
+    }
+
+    /// Preparation happens off the writer lock. Preserve confirmation
+    /// precedence over preparation errors without doing any work twice.
+    pub(crate) fn update_prepared_import<T, P>(
+        &self,
+        request: ImportedServiceUpdateRequest,
+        prepared: Result<P, ManagedStoreError>,
+        validate: impl FnOnce(
+            &ImportedCatalog,
+            Option<super::ImportedTypeTransaction<'_>>,
+            P,
+        ) -> Result<T, ManagedStoreError>,
+    ) -> Result<(ImportedMutationResult<T>, super::ImportedTypeEffects), ManagedStoreError> {
         validate_actor(&request.actor)?;
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        require_import_admin(&tx, &request.actor)?;
+        self.require_import_admin(&tx, &request.actor)?;
         let old = require_version(
             &tx,
             &request.definition.service,
             request.expected_version,
             request.expected_catalog_revision,
         )?;
+        self.check_import_confirmation(&tx, &request.definition.service)?;
+        let prepared = prepared?;
         let newly_enabled = request.status == ImportedServiceStatus::Enabled
             && old.status != ImportedServiceStatus::Enabled;
         if request.definition != old.definition || newly_enabled {
@@ -512,7 +531,7 @@ impl ManagedStore {
             [&request.definition.service],
         )
         .map_err(sql_unavailable)?;
-        let result = finish(tx, |catalog| validate(catalog, transaction))?;
+        let result = finish(tx, |catalog| validate(catalog, transaction, prepared))?;
         Ok((result, effects))
     }
     pub fn write_imported_preview<T>(
@@ -543,13 +562,14 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        require_import_admin(&tx, &request.actor)?;
+        self.require_import_admin(&tx, &request.actor)?;
         let record = require_version(
             &tx,
             &request.service,
             request.expected_version,
             request.expected_catalog_revision,
         )?;
+        self.recheck_discovery_usage(&tx)?;
         require_discovery_owner(&record.definition, &request.actor)?;
         if record.status == ImportedServiceStatus::Retired {
             return Err(input_invalid(
@@ -690,16 +710,6 @@ pub(super) fn oauth_admission_version(
         .is_some_and(|r| r.version == version && r.status != ImportedServiceStatus::Retired))
 }
 
-fn require_import_admin(conn: &Connection, actor: &str) -> Result<(), ManagedStoreError> {
-    let principal = principal_by_id_without_groups(conn, actor)?;
-    if principal.status != "active" {
-        return Err(ManagedStoreError::PrincipalDisabled);
-    }
-    if principal.role != PrincipalRole::Admin {
-        return Err(ManagedStoreError::RightMissing);
-    }
-    Ok(())
-}
 fn discovery_versions(
     conn: &Connection,
     record: &ImportedServiceRecord,
@@ -1228,7 +1238,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        require_import_admin(&tx, &request.actor)?;
+        self.require_import_admin(&tx, &request.actor)?;
         let record = require_version(
             &tx,
             &request.service,
@@ -1281,7 +1291,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        require_import_admin(&tx, &request.actor)?;
+        self.require_import_admin(&tx, &request.actor)?;
         require_version(
             &tx,
             &request.service,
@@ -1695,6 +1705,7 @@ mod tests {
     use agent_access_provider::test_support::bearer_credential;
     use serde_json::json;
     include!("managed_store/imported_store_golden_tests.rs");
+    include!("managed_store/import_writer_tests.rs");
     include!("managed_store/command_imports_store_tests.rs");
     include!("managed_store/imported_basic_tests.rs");
     include!("managed_store/imported_document_tests.rs");

@@ -298,7 +298,8 @@ impl super::BrokerRuntime {
     pub fn commit_imported_service_update(
         &self,
         request: crate::ImportedServiceUpdateRequest,
-        prepared: super::imports::PreparedImportedProviders,
+        prepared: Result<super::imports::PreparedImportedProviders, crate::ManagedStoreError>,
+        writer: crate::PreparedImportWriter,
     ) -> Result<
         (
             crate::ImportedMutationResult<super::BrokerRuntime>,
@@ -313,23 +314,27 @@ impl super::BrokerRuntime {
             )
         })?;
         let service = request.definition.service.clone();
-        store.update_imported_service_with_policy(request, |catalog, transaction| {
-            let next = self.with_imported_catalog(catalog.clone(), prepared)?;
-            let Some(transaction) = transaction else {
-                return Ok(next);
-            };
-            next.check_stored_resources(transaction.catalog)?;
-            match transaction.policy {
-                Some(policy) => {
-                    // The retained grants are rechecked against the policy
-                    // this acceptance publishes.
-                    let next = next.with_managed_policy_state(policy)?;
-                    next.check_retained_import_grants(&service)?;
-                    Ok(next)
+        store.for_import_writer(writer).update_prepared_import(
+            request,
+            prepared,
+            |catalog, transaction, prepared| {
+                let next = self.with_imported_catalog(catalog.clone(), prepared)?;
+                let Some(transaction) = transaction else {
+                    return Ok(next);
+                };
+                next.check_stored_resources(transaction.catalog)?;
+                match transaction.policy {
+                    Some(policy) => {
+                        // The retained grants are rechecked against the policy
+                        // this acceptance publishes.
+                        let next = next.with_managed_policy_state(policy)?;
+                        next.check_retained_import_grants(&service)?;
+                        Ok(next)
+                    }
+                    None => Ok(next),
                 }
-                None => Ok(next),
-            }
-        })
+            },
+        )
     }
 
     /// Checks a managed resource catalog against this generation's registry:
