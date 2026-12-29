@@ -532,7 +532,7 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
     // An ordinary management operation admitted before this publication
     // uses the installed runtime. It must not mutate the detached handle.
     let revision = state
-        .managed_policy_mutation_from_snapshot(old.clone(), |runtime| {
+        .managed_policy_mutation_from_snapshot(old.clone(), |runtime| async move {
             Ok(runtime.imported_catalog().revision)
         })
         .await
