@@ -1267,7 +1267,7 @@ impl ReloadableState {
         F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, ManagedStoreError>> + Send + 'static,
     {
-        self.imported_service_mutation(snapshot, move |runtime| async move {
+        self.publish_mutation(snapshot, false, move |runtime| async move {
             let result = operation(runtime.clone()).await?;
             Ok((runtime, result))
         })
@@ -1333,10 +1333,12 @@ impl ReloadableState {
         self.shared_invocations.publish_managed(
             next.runtime.shared_invocation_limits(),
             &changed,
-            || next.runtime.with_policy_publication(|| {
-                self.active.store(next.clone());
-                retire();
-            }),
+            || {
+                next.runtime.with_policy_publication(|| {
+                    self.active.store(next.clone());
+                    retire();
+                })
+            },
         );
         next
     }
@@ -1353,12 +1355,30 @@ impl ReloadableState {
         F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(BrokerRuntime, T), ManagedStoreError>> + Send + 'static,
     {
+        self.publish_mutation(snapshot, true, operation).await
+    }
+
+    async fn publish_mutation<T, F, Fut>(
+        self: &Arc<Self>,
+        snapshot: Arc<RuntimeSnapshot>,
+        prepared_catalog: bool,
+        operation: F,
+    ) -> Result<T, ManagedStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(BrokerRuntime, T), ManagedStoreError>> + Send + 'static,
+    {
         let state = self.clone();
         spawn_with_permit(async move {
             let _guard = state.policy_mutation_lock.lock().await;
-            if !Arc::ptr_eq(&state.current(), &snapshot) {
+            let current = state.current();
+            if !current.same_lifecycle(&snapshot)
+                || (prepared_catalog && !Arc::ptr_eq(&current, &snapshot))
+            {
                 return Err(ManagedStoreError::VersionConflict);
             }
+            let snapshot = current;
             // Keep publication covered across the owner-task join and
             // catalog swap. A panic or cancellation here could
             // leave durable edits behind an older imported catalog.

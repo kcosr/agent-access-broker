@@ -27,6 +27,7 @@ use principal_access::{require_self_service, validate_principal_access};
 #[path = "imported_store.rs"]
 mod imported_store;
 pub use imported_store::*;
+mod import_dispatch;
 mod imported_documents;
 mod imported_gateway_routes;
 pub use imported_documents::ImportedDocumentMetadata;

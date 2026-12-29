@@ -267,6 +267,7 @@ enum Target {
 }
 
 struct Publication {
+    action: String,
     catalog: Arc<crate::ImportedCatalog>,
     current: Arc<AtomicBool>,
 }
@@ -376,19 +377,20 @@ impl BrokerRuntime {
     pub(super) fn lookup_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         lookup: &PreScopeLookup,
         material: Option<&CredentialMaterialFence>,
     ) -> Option<Arc<RequestDispatch>> {
         match lookup {
             PreScopeLookup::PerUser(LookupAccess::Static(_)) => {
-                self.selected_dispatch(service, identity, "per_user", material.cloned())
+                self.selected_dispatch(service, action, identity, "per_user", material.cloned())
             }
             PreScopeLookup::Shared(LookupAccess::Static(_)) => {
-                self.selected_dispatch(service, identity, "service", None)
+                self.selected_dispatch(service, action, identity, "service", None)
             }
             PreScopeLookup::PerUser(LookupAccess::Delegated(credential)) => {
-                self.delegated_dispatch(service, identity, credential)
+                self.delegated_dispatch(service, action, identity, credential)
             }
             _ => None,
         }
@@ -397,17 +399,20 @@ impl BrokerRuntime {
     pub(super) fn execution_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         mode: &str,
         access: &ExecutionAccess,
         material: Option<CredentialMaterialFence>,
     ) -> Option<Arc<RequestDispatch>> {
         match access {
-            ExecutionAccess::Static(_) => self.selected_dispatch(service, identity, mode, material),
-            ExecutionAccess::Delegated(credential) if mode == "per_user" => {
-                self.delegated_dispatch(service, identity, credential)
+            ExecutionAccess::Static(_) => {
+                self.selected_dispatch(service, action, identity, mode, material)
             }
-            ExecutionAccess::None => self.operation_dispatch(service, identity, None, None),
+            ExecutionAccess::Delegated(credential) if mode == "per_user" => {
+                self.delegated_dispatch(service, action, identity, credential)
+            }
+            ExecutionAccess::None => self.operation_dispatch(service, action, identity, None, None),
             _ => None,
         }
     }
@@ -415,6 +420,7 @@ impl BrokerRuntime {
     pub(super) fn selected_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         mode: &str,
         material: Option<CredentialMaterialFence>,
@@ -430,14 +436,19 @@ impl BrokerRuntime {
                         .per_user
                         .get(service)
                         .is_some_and(|entry| entry.kind != "connection") => {}
+            // Without snapshot admission, preserve the live authorization path.
+            ("per_user", None)
+                if self.request_agent(identity).is_none()
+                    && self.imported_catalog.service(service).is_some() => {}
             _ => return None,
         }
-        self.operation_dispatch(service, identity, material, None)
+        self.operation_dispatch(service, action, identity, material, None)
     }
 
     pub(super) fn delegated_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         credential: &agent_access_provider::DelegatedCredential,
     ) -> Option<Arc<RequestDispatch>> {
@@ -450,33 +461,38 @@ impl BrokerRuntime {
             binding: selected.binding(),
             credential: credential.clone(),
         };
-        self.operation_dispatch(service, identity, None, Some(access))
+        self.operation_dispatch(service, action, identity, None, Some(access))
     }
 
     pub(super) fn anonymous_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
     ) -> Option<Arc<RequestDispatch>> {
-        self.operation_dispatch(service, identity, None, None)
+        self.operation_dispatch(service, action, identity, None, None)
     }
 
     fn operation_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         material: Option<CredentialMaterialFence>,
         delegated: Option<Delegated>,
     ) -> Option<Arc<RequestDispatch>> {
-        let agent = self.request_agent(identity)?;
+        let agent = self.request_agent(identity);
         let target = self.request_target(service)?;
         let publication = if self.imported_catalog.service(service).is_some() {
             Some(Publication {
                 catalog: self.imported_catalog.clone(),
-                current: self.import_dispatch.get(service)?.clone(),
+                action: action.to_owned(),
+                current: self.import_actions.get(service)?.get(action)?.clone(),
             })
-        } else {
+        } else if agent.is_some() {
             None
+        } else {
+            return None;
         };
         Some(Arc::new(RequestDispatch {
             store: self.managed_store()?.clone(),
@@ -648,7 +664,7 @@ pub(crate) struct RequestDispatch {
     publication: Option<Publication>,
     delegated: Option<Delegated>,
     network: Arc<()>,
-    agent: Arc<RequestAgent>,
+    agent: Option<Arc<RequestAgent>>,
     material: Option<CredentialMaterialFence>,
 }
 
@@ -721,30 +737,36 @@ impl RequestDispatch {
         presented: Option<&str>,
     ) -> Result<DispatchTransfer, ProviderError> {
         let store = &self.store;
-        let permit = Permit::current().ok_or_else(unavailable)?;
-        if !store
-            .current_request_agent()
-            .is_some_and(|agent| Arc::ptr_eq(&agent, &self.agent))
-        {
-            return Err(unavailable());
-        }
-        self.check_selected()?;
-        if let Some(publication) = &self.publication {
+        let Some(agent) = &self.agent else {
+            // Non-snapshot callers used the unconditional live transfer path.
+            // Keep that check and bind it to their actual imported selection.
+            self.check_selected()?;
+            let publication = self.publication.as_ref().ok_or_else(unavailable)?;
             let record = publication
                 .catalog
                 .service(&self.service)
                 .ok_or_else(unavailable)?;
-            match store.snapshot_import_current(record) {
-                Some(true) => {}
-                Some(false) => return Err(import_changed()),
-                // A missing view retains the normal live owner check and
-                // the operation's own catalog fence, including transport.
-                None => permit
-                    .authorize_dispatch(store.driver())
+            let transfer =
+                Box::pin(store.start_selected_transfer(Some((record, Some(&publication.action)))))
                     .await
-                    .map_err(|_| unavailable())?,
-            }
+                    .map_err(import_dispatch_error)?;
+            let attempt = DispatchTransfer {
+                transfer,
+                hook: HookScope::lifetime(),
+                proof: Some(self.clone()),
+                access: None,
+            };
+            attempt.check_dispatch()?;
+            return Ok(attempt);
+        };
+        let permit = Permit::current().ok_or_else(unavailable)?;
+        if !store
+            .current_request_agent()
+            .is_some_and(|current| Arc::ptr_eq(&current, agent))
+        {
+            return Err(unavailable());
         }
+        self.check_selected()?;
         let access = if let Some(access) = &self.delegated {
             // A redirect can intentionally omit authorization. It still
             // belongs to this invocation and must validate its lease.
@@ -754,7 +776,7 @@ impl RequestDispatch {
                 access
                     .manager
                     .check_dispatch_access(
-                        &self.agent.identity.principal,
+                        &agent.identity.principal,
                         &self.service,
                         &access.binding,
                         &access.credential,
@@ -782,10 +804,8 @@ impl RequestDispatch {
                 .await
                 .map_err(|_| unavailable())?;
         }
-        // Identity is last, after any contended metadata or owner reads.
-        // A miss does the ordered live lookup, including its own
-        // transaction guard and owner check. No subsequent database waits.
-        match &self.agent.authority {
+        // Recheck identity after any contended metadata or owner reads.
+        match &agent.authority {
             RequestAuthority::Token(token) => {
                 let matched = store
                     .recheck_admitted_broker_token(
@@ -820,6 +840,17 @@ impl RequestDispatch {
                 }
             }
         }
+        if let Some(publication) = &self.publication {
+            let record = publication
+                .catalog
+                .service(&self.service)
+                .ok_or_else(unavailable)?;
+            if store.snapshot_import_current(record) != Some(true) {
+                Box::pin(store.check_import_dispatch(&permit, record, Some(&publication.action)))
+                    .await
+                    .map_err(import_dispatch_error)?;
+            }
+        }
         let attempt = DispatchTransfer {
             transfer: permit.start_transfer().map_err(|_| unavailable())?,
             hook: HookScope::lifetime(),
@@ -831,7 +862,12 @@ impl RequestDispatch {
     }
 
     fn check_access_time(&self, expires_at: i64) -> Result<(), ProviderError> {
-        let now = self.agent.authority.check_time()?;
+        let now = self
+            .agent
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .authority
+            .check_time()?;
         if now.timestamp() >= expires_at {
             return Err(ProviderError::deny(
                 ReasonCode::CredentialExpired,
@@ -849,11 +885,21 @@ impl RequestDispatch {
         {
             return Err(import_changed());
         }
-        let now = self.agent.authority.check_time()?;
+        let Some(agent) = &self.agent else {
+            return Ok(());
+        };
+        let now = agent.authority.check_time()?;
         if let Some(material) = &self.material {
             material.validate_current_at(now).map_err(dispatch_error)?;
         }
         Ok(())
+    }
+}
+
+fn import_dispatch_error(error: ManagedStoreError) -> ProviderError {
+    match error {
+        ManagedStoreError::VersionConflict => import_changed(),
+        _ => unavailable(),
     }
 }
 

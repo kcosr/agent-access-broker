@@ -555,12 +555,12 @@ async fn snapshot_registration_cannot_be_reused_for_another_identity_route_or_re
             assert!(!runtime.snapshot_registration("gitlab", &classless));
             assert!(
                 runtime
-                    .selected_dispatch("gitlab", &classless, "service", None)
+                    .selected_dispatch("gitlab", "read", &classless, "service", None)
                     .is_none()
             );
             assert!(
                 runtime
-                    .selected_dispatch("gitlab", &identity, "per_user", None)
+                    .selected_dispatch("gitlab", "read", &identity, "per_user", None)
                     .is_none()
             );
             prepare_git(&runtime, &token).await
