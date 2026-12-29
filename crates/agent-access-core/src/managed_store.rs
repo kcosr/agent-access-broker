@@ -674,10 +674,6 @@ pub enum ManagedStoreError {
     InputInvalid(String),
     #[error("input is invalid: {}", .0.message)]
     ImportChangeBlocked(Box<ImportChangeBlocked>),
-    #[error(
-        "input is invalid: accepted changes affect existing grants; confirmAffectedGrants is required"
-    )]
-    ImportConfirmationRequired,
     #[error("credential is invalid: {0}")]
     CredentialInvalid(String),
     #[error("right is missing")]
@@ -754,10 +750,9 @@ impl ManagedStoreError {
             Self::OidcAdmissionDenied => ReasonCode::OidcAdmissionDenied,
             Self::CredentialNotFound => ReasonCode::CredentialNotFound,
             Self::CredentialExpired => ReasonCode::CredentialExpired,
-            Self::InputInvalid(_)
-            | Self::ResourceConflict(_)
-            | Self::ImportChangeBlocked(_)
-            | Self::ImportConfirmationRequired => ReasonCode::InputInvalid,
+            Self::InputInvalid(_) | Self::ResourceConflict(_) | Self::ImportChangeBlocked(_) => {
+                ReasonCode::InputInvalid
+            }
             Self::CredentialInvalid(_) => ReasonCode::CredentialInvalid,
             Self::RightMissing => ReasonCode::RightMissing,
         }

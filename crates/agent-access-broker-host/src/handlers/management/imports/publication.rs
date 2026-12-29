@@ -82,7 +82,7 @@ fn import_store(runtime: &BrokerRuntime) -> Result<&ManagedStore, ManagedStoreEr
         .ok_or_else(|| invalid("imported services require managed storage"))
 }
 
-type ChangeResult = Result<(Value, Option<Value>), Vec<ClassificationChange>>;
+type ChangeResult = Result<(Value, Option<Value>), (&'static str, Vec<ClassificationChange>)>;
 
 pub(super) fn prepare_change(
     runtime: BrokerRuntime,
@@ -254,11 +254,12 @@ pub(super) fn prepare_change(
             Ok(Box::new(move |runtime, mut writer| {
                 writer.unconfirmed = unconfirmed;
                 let (mutation, effects) =
-                    match runtime.commit_imported_service_update(request, providers, writer) {
-                        Err(ManagedStoreError::ImportConfirmationRequired) => {
-                            return Ok((runtime, Err(classification_changes.unwrap_or_default())));
+                    match runtime.commit_imported_service_update(request, providers, writer)? {
+                        PreparedImportOutcome::ConfirmationRequired(message) => {
+                            let changes = classification_changes.ok_or_else(|| invalid(message))?;
+                            return Ok((runtime, Err((message, changes))));
                         }
-                        outcome => outcome?,
+                        PreparedImportOutcome::Committed(result, effects) => (result, effects),
                     };
                 let mut response = record_result(&mutation.value, &mutation.catalog, &service);
                 if !effects.is_empty() {

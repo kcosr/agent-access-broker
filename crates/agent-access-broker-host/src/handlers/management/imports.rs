@@ -784,16 +784,11 @@ async fn change(
                 }
                 management_pre_audited_success_response(&context, operation, target, result)
             }
-            Ok(Err(changes)) => {
+            Ok(Err((message, changes))) => {
                 let mut target = target.unwrap_or_else(|| json!({}));
                 target["classificationChanges"] = json!(changes);
-                management_store_error_response(
-                    &context,
-                    operation,
-                    Some(target),
-                    ManagedStoreError::ImportConfirmationRequired,
-                )
-                .await
+                management_store_error_response(&context, operation, Some(target), invalid(message))
+                    .await
             }
             Err(error) => management_store_error_response(&context, operation, target, error).await,
         }

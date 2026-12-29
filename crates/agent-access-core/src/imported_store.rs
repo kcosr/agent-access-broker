@@ -174,6 +174,13 @@ pub struct ImportedMutationResult<T> {
     pub value: T,
 }
 
+/// Only a committed edit has a replacement catalog. A confirmation refusal
+/// lets the management handler attach its classification preview.
+pub enum PreparedImportOutcome<T> {
+    Committed(ImportedMutationResult<T>, super::ImportedTypeEffects),
+    ConfirmationRequired(&'static str),
+}
+
 impl ManagedStore {
     pub fn imported_catalog(&self) -> Result<ImportedCatalog, ManagedStoreError> {
         catalog(&self.connection.lock().unwrap())
@@ -307,9 +314,12 @@ impl ManagedStore {
             Option<super::ImportedTypeTransaction<'_>>,
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<(ImportedMutationResult<T>, super::ImportedTypeEffects), ManagedStoreError> {
-        self.update_prepared_import(request, Ok(()), |catalog, transaction, ()| {
+        match self.update_prepared_import(request, Ok(()), |catalog, transaction, ()| {
             validate(catalog, transaction)
-        })
+        })? {
+            PreparedImportOutcome::Committed(result, effects) => Ok((result, effects)),
+            PreparedImportOutcome::ConfirmationRequired(message) => Err(input_invalid(message)),
+        }
     }
 
     /// Preparation happens off the writer lock. Preserve confirmation
@@ -323,7 +333,7 @@ impl ManagedStore {
             Option<super::ImportedTypeTransaction<'_>>,
             P,
         ) -> Result<T, ManagedStoreError>,
-    ) -> Result<(ImportedMutationResult<T>, super::ImportedTypeEffects), ManagedStoreError> {
+    ) -> Result<PreparedImportOutcome<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
@@ -336,7 +346,9 @@ impl ManagedStore {
             request.expected_version,
             request.expected_catalog_revision,
         )?;
-        self.check_import_confirmation(&tx, &request.definition.service)?;
+        if let Some(message) = self.missing_import_confirmation(&tx, &request.definition.service)? {
+            return Ok(PreparedImportOutcome::ConfirmationRequired(message));
+        }
         let prepared = prepared?;
         let newly_enabled = request.status == ImportedServiceStatus::Enabled
             && old.status != ImportedServiceStatus::Enabled;
@@ -532,7 +544,7 @@ impl ManagedStore {
         )
         .map_err(sql_unavailable)?;
         let result = finish(tx, |catalog| validate(catalog, transaction, prepared))?;
-        Ok((result, effects))
+        Ok(PreparedImportOutcome::Committed(result, effects))
     }
     pub fn write_imported_preview<T>(
         &self,

@@ -300,13 +300,7 @@ impl super::BrokerRuntime {
         request: crate::ImportedServiceUpdateRequest,
         prepared: Result<super::imports::PreparedImportedProviders, crate::ManagedStoreError>,
         writer: crate::PreparedImportWriter,
-    ) -> Result<
-        (
-            crate::ImportedMutationResult<super::BrokerRuntime>,
-            crate::ImportedTypeEffects,
-        ),
-        crate::ManagedStoreError,
-    > {
+    ) -> Result<crate::PreparedImportOutcome<super::BrokerRuntime>, crate::ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard()?;
         let store = self.managed_store.as_ref().ok_or_else(|| {
             crate::ManagedStoreError::InputInvalid(

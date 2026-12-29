@@ -9067,8 +9067,7 @@ fn managed_store_failure_message(error: &ManagedStoreError) -> &'static str {
             "managed store schema is incompatible; a fresh database is required"
         }
         ManagedStoreError::InputInvalid(_) => "managed credential input is invalid",
-        ManagedStoreError::ImportConfirmationRequired
-        | ManagedStoreError::ImportChangeBlocked(_) => "imported service change is blocked",
+        ManagedStoreError::ImportChangeBlocked(_) => "imported service change is blocked",
         ManagedStoreError::CredentialInvalid(_) => "managed per_user credential is invalid",
         ManagedStoreError::CredentialEncryptFailed => {
             "managed per_user credential encryption failed"

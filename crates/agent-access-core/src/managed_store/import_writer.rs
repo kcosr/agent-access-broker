@@ -98,18 +98,18 @@ impl ManagedStore {
 
     /// Read only this service's retained action lists. Disabled grants
     /// still count and a deleted grant never needs confirmation.
-    pub(super) fn check_import_confirmation(
+    pub(super) fn missing_import_confirmation(
         &self,
         tx: &Connection,
         service: &str,
-    ) -> Result<(), ManagedStoreError> {
+    ) -> Result<Option<&'static str>, ManagedStoreError> {
         use UnconfirmedImportChange::*;
         let Some(change) = self
             .import_writer
             .as_ref()
             .and_then(|writer| writer.unconfirmed.as_ref())
         else {
-            return Ok(());
+            return Ok(None);
         };
         let mut statement = tx
             .prepare(
@@ -124,29 +124,22 @@ impl ManagedStore {
                 .map_err(|_| {
                     ManagedStoreError::SchemaInvalid("policy grant actions are malformed".into())
                 })?;
-            match change {
+            let message = match change {
                 Bindings => {
-                    return Err(input_invalid(
-                        "credential binding changes affect existing grants; confirmAffectedGrants is required",
-                    ));
+                    "credential binding changes affect existing grants; confirmAffectedGrants is required"
                 }
-                Service => {
-                    return Err(input_invalid(
-                        "enabling this service restores existing grants; confirm is required",
-                    ));
-                }
+                Service => "enabling this service restores existing grants; confirm is required",
                 Action(action) if actions.contains(action) => {
-                    return Err(input_invalid(
-                        "enabling this action restores existing grants; confirm is required",
-                    ));
+                    "enabling this action restores existing grants; confirm is required"
                 }
                 Acceptance(changed) if actions.iter().any(|action| changed.contains(action)) => {
-                    return Err(ManagedStoreError::ImportConfirmationRequired);
+                    "accepted changes affect existing grants; confirmAffectedGrants is required"
                 }
-                Action(_) | Acceptance(_) => (),
-            }
+                Action(_) | Acceptance(_) => continue,
+            };
+            return Ok(Some(message));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn recheck_discovery_usage(&self, tx: &Connection) -> Result<(), ManagedStoreError> {
