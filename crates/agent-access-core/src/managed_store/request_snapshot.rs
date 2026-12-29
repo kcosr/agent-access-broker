@@ -58,18 +58,25 @@ pub(super) fn warn_timing_margins(driver: &Driver) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Revision {
-    pub(super) number: i64,
-    pub(super) tag: Uuid,
-}
+pub(super) use schema::RequestRevision as Revision;
 impl Revision {
-    pub(super) fn decode(row: &tokio_postgres::Row) -> Result<Self, DriverError> {
-        Ok(Self {
-            number: row.try_get(0).map_err(|_| DriverError::failed())?,
-            tag: row.try_get(1).map_err(|_| DriverError::failed())?,
-        })
+    /// Each import or resource trigger advances exactly one of these two
+    /// disjoint counters and the global revision by one. Account for every
+    /// step. Unknown revisions, retags, rollbacks and OAuth changes still
+    /// invalidate previously checked delegated presentations.
+    fn only_imports_or_resources(self, previous: Option<Self>) -> bool {
+        let Some(old) = previous else {
+            return false;
+        };
+        self.number > old.number
+            && self.tag != old.tag
+            && self.oauth == old.oauth
+            && self.imports >= old.imports
+            && self.resources >= old.resources
+            && (self.imports - old.imports).checked_add(self.resources - old.resources)
+                == Some(self.number - old.number)
     }
+
     pub(super) async fn read(
         tx: &Transaction,
     ) -> Result<(Self, schema::PolicyVersions), DriverError> {
@@ -278,12 +285,18 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    fn fence_unknown_oauth(&self, latest: Option<Revision>, observed: Revision) {
+        if !observed.only_imports_or_resources(latest) {
+            self.oauth_dispatch.changing(&Change::All);
+        }
+    }
+
     // A narrow edit cannot explain a change already visible to the writer.
     // A pre-commit loader that overlaps this observation must start over.
     pub(super) fn observe_writer(&self, revision: Revision) {
         let mut state = self.state.write().expect("request snapshot");
         if state.latest.is_some_and(|expected| expected != revision) {
-            self.oauth_dispatch.changing(&Change::All);
+            self.fence_unknown_oauth(state.latest, revision);
             state.epoch += 1;
             state.bump_hard_epoch();
             state.latest = Some(revision);
@@ -306,7 +319,11 @@ impl Cache {
         }
         let now = Elapsed::now();
         let affects_view = !matches!(change, Change::ApplicationRetention);
-        self.oauth_dispatch.changing(&change);
+        if matches!(change, Change::All) {
+            self.fence_unknown_oauth(state.latest, revision);
+        } else {
+            self.oauth_dispatch.changing(&change);
+        }
         state.pending = Some((id, revision, affects_view));
         if !affects_view {
             // Retention sweeps remove only expired/revoked records outside the

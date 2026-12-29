@@ -502,11 +502,11 @@ async fn unaccepted_command_describes_unavailable_material_without_guessing_toke
 async fn missing_personal_basic_material_hides_tools_until_provisioned_and_owner_keeps_cleanup() {
     let fixture = fixture().await;
     let store = fixture.runtime.managed_store().unwrap();
-    let draft = store
-        .create_imported_service(pending_definition(true), "admin", |_| Ok(()))
-        .await
-        .unwrap()
-        .catalog;
+    let draft =
+        crate::tests::imports_foundation::publish_draft(&fixture.runtime, pending_definition(true))
+            .await
+            .unwrap();
+    let draft = draft.imported_catalog();
     let record = draft.service("pending").unwrap();
     store
         .update_imported_service(

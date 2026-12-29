@@ -466,6 +466,11 @@ async fn run_service(
     #[cfg(any(test, feature = "test-support"))]
     let prebound = startup.listeners.take();
     let state = prepared.activate(startup, store).await?;
+    // A preclaimed test fixture reuses its setup store and skips the
+    // supervisor's activation step. Bind the freshly loaded pair before
+    // its first decision or guarded edit, as a serving owner does.
+    #[cfg(any(test, feature = "test-support"))]
+    state.current().runtime.publish_policy_versions();
     #[cfg(any(test, feature = "test-support"))]
     let (public_listener, gateway_listener) = match prebound {
         Some(prebound) => prebound.into_tokio()?,
