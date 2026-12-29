@@ -205,9 +205,14 @@ async fn managed_discovery_idle_reader_allows_retirement_and_reactivation() {
     broker.first.withdraw();
     // Do not poll the body, even for the first byte. Expiry must release the
     // owner and transfer before the supervisor reaches its drain cutoff.
-    tokio::time::timeout(Duration::from_secs(5), broker.first.drained())
-        .await
-        .expect("the old admission should drain before transfer interruption");
+    // The supervisor owns the single drain notification.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while broker.first.outstanding() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the old admission should drain before transfer interruption");
     wait_ready(&broker.app).await;
     assert!(!broker.first.serving());
     let error = held.frame().await.unwrap().unwrap_err();
