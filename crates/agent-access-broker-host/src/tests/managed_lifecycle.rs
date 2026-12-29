@@ -1089,7 +1089,8 @@ allowed_endpoints = ["https://synthetic.invalid/mcp"]
             .is_some()
     );
     assert_eq!(next.verified_material_at(), Some(completed));
-    assert!(!first.runtime.policy_available());
+    assert!(first.runtime.imported_catalog().service("observability").is_none());
+    assert!(first.runtime.policy_available());
     assert!(next.runtime.policy_available());
     store.activate_request_snapshot().await;
     assert!(next.runtime.policy_available());

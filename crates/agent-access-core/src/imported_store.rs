@@ -81,6 +81,21 @@ pub struct ImportedServiceRecord {
     pub updated_at: String,
     pub updated_by: String,
 }
+impl ImportedServiceRecord {
+    pub(crate) fn same_execution_contract(
+        &self,
+        definition: &ImportedServiceDefinition,
+        metadata: Option<&ImportedServiceMetadata>,
+    ) -> bool {
+        self.definition.same_execution(definition)
+            && match (self.accepted_metadata.as_ref(), metadata) {
+                (None, None) => true,
+                (Some(old), Some(new)) => old.same_execution(new),
+                _ => false,
+            }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedCatalog {

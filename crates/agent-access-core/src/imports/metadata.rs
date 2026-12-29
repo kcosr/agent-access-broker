@@ -206,6 +206,22 @@ pub fn credential_admits_bindings(
 }
 
 impl ImportedServiceMetadata {
+    /// The source's self-reported version is informational. Changes to its
+    /// accepted execution, verification or resource contract retire old work.
+    pub(crate) fn same_execution(&self, other: &Self) -> bool {
+        let Self {
+            format,
+            version: _,
+            credential,
+            verify,
+            resource_types,
+        } = self;
+        format == &other.format
+            && credential == &other.credential
+            && verify == &other.verify
+            && resource_types == &other.resource_types
+    }
+
     /// Whether `definition`'s bindings fit this accepted credential
     /// declaration; see [`credential_admits_bindings`].
     pub fn admits_bindings(&self, definition: &ImportedServiceDefinition) -> Result<(), String> {
@@ -339,6 +355,19 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    #[test]
+    fn execution_ignores_source_version_but_includes_verification_and_resource_contracts() {
+        let accepted = sample();
+        let mut next = accepted.clone();
+        next.version = "1.5.0".into();
+        assert!(accepted.same_execution(&next));
+        next.verify = false;
+        assert!(!accepted.same_execution(&next));
+        next.verify = accepted.verify;
+        next.resource_types[0].supports_exclusions = false;
+        assert!(!accepted.same_execution(&next));
     }
 
     #[test]

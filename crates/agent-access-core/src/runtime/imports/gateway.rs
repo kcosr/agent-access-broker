@@ -194,8 +194,9 @@ impl BrokerRuntime {
         }
         Ok(ImportedGatewayDispatchFence {
             current: self
-                .import_dispatch
+                .import_actions
                 .get(service)
+                .and_then(|actions| actions.get(action))
                 .ok_or_else(gateway_generation_unavailable)?
                 .clone(),
         })
