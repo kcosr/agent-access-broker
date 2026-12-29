@@ -85,9 +85,15 @@ async fn grant_disable_commits_during_preparation_and_survives_catalog_publicati
             .as_u64()
             .unwrap()
     );
+    assert_alice_revoked_and_bob_retained(&app, &fixture).await;
+    drop((first, current, app));
+    broker.stop().await;
+}
+
+async fn assert_alice_revoked_and_bob_retained(app: &Router, fixture: &Fixture) {
     for (principal, expected) in [("alice", StatusCode::FORBIDDEN), ("bob", StatusCode::OK)] {
         let (status, body) = request(
-            &app,
+            app,
             &fixture.tokens[principal],
             Method::POST,
             "/v1/invoke/observability/inspect",
@@ -96,7 +102,147 @@ async fn grant_disable_commits_during_preparation_and_survives_catalog_publicati
         .await;
         assert_eq!(status, expected, "{body}");
     }
-    drop((first, current, app));
+}
+
+// The managed fixture owns its term but starts no background monitor.
+// Drive the real observer until the peer commit is visible to the host,
+// while the prepared PATCH still holds the local import turn.
+async fn observe_peer_commit(
+    state: &crate::state::ReloadableState,
+    store: &ManagedStore,
+    generation: u64,
+    catalog: u64,
+) {
+    tokio::select! {
+        result = timeout(WAIT, store.await_policy_catch_up(generation, catalog)) => {
+            result.expect("peer publication timed out").unwrap();
+        }
+        () = store.monitor_policy(
+            &state.policy_mutation_lock,
+            || state.current().runtime.clone(),
+            |runtime, evidence| {
+                let Some(next) = state.publish_managed_catalog(&state.current(), runtime, Some(evidence))
+                else { return false; };
+                next.runtime.warn_aggregate_mcp_names();
+                true
+            },
+        ) => panic!("monitor stopped before publication"),
+    }
+    assert!(state.portal_import_publishers.try_lock().is_err());
+    let current = state.current();
+    assert_eq!(current.runtime.policy_generation(), generation);
+    assert_eq!(current.runtime.import_catalog_revision(), catalog);
+}
+
+async fn last_receipt(store: &ManagedStore) -> String {
+    store
+        .pg_client()
+        .await
+        .query_one(
+            "SELECT operation_id::text FROM main.broker_mutation WHERE singleton",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+async fn versioned_edit_rejects_an_observed_catalog_winner_without_a_commit() {
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let initial = state.current();
+    initial.runtime.publish_policy_versions();
+    let store = initial.runtime.managed_store().unwrap();
+    let generation = initial.runtime.policy_generation();
+    let catalog = initial.runtime.import_catalog_revision();
+    let held = HeldEdit::rename(&broker, &token).await;
+
+    // A different service moves only the catalog precondition. The edited
+    // service's version remains correct, so it alone cannot detect this race.
+    let mut peer = definition();
+    peer.service = "toolbox".into();
+    store
+        .create_imported_service(peer, "admin", |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&initial, &state.current()));
+    observe_peer_commit(&state, store, generation, catalog + 1).await;
+    let observed = state.current();
+    assert!(!Arc::ptr_eq(&initial, &observed));
+    assert!(observed.same_lifecycle(&initial));
+    let winner = observed.runtime.imported_catalog();
+    assert!(winner.service("toolbox").is_some());
+    assert_eq!(
+        winner.service("observability"),
+        initial.runtime.imported_catalog().service("observability")
+    );
+    let receipt = last_receipt(store).await;
+
+    let (status, body) = held.finish().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reasonCode"], "version_conflict");
+    assert!(Arc::ptr_eq(&observed, &state.current()));
+    assert!(last_receipt(store).await == receipt);
+    assert_eq!(store.imported_catalog().await.unwrap(), *winner);
+    drop((initial, observed, state));
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn versioned_edit_keeps_an_observed_policy_winner_and_commits_once() {
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let initial = state.current();
+    initial.runtime.publish_policy_versions();
+    let store = initial.runtime.managed_store().unwrap();
+    let generation = initial.runtime.policy_generation();
+    let catalog = initial.runtime.import_catalog_revision();
+    let version = initial
+        .runtime
+        .imported_catalog()
+        .service("observability")
+        .unwrap()
+        .version;
+    let held = HeldEdit::rename(&broker, &token).await;
+
+    // Commit through the store without the host's local publication.
+    store
+        .disable_policy_grant(
+            ManagedPolicyGrantStatusRequest {
+                grant_id: "import-alice".into(),
+                expected_version: 1,
+                updated_by: "admin".into(),
+            },
+            |_, _, _, _| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.runtime.policy_generation(), generation);
+    observe_peer_commit(&state, store, generation + 1, catalog).await;
+    assert!(Arc::ptr_eq(&initial, &state.current()));
+    let receipt = last_receipt(store).await;
+
+    let (status, body) = held.finish().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(last_receipt(store).await != receipt);
+    let current = state.current();
+    assert_eq!(current.runtime.policy_generation(), generation + 1);
+    assert_eq!(current.runtime.import_catalog_revision(), catalog + 1);
+    let published = current.runtime.imported_catalog();
+    let edited = published.service("observability").unwrap();
+    assert_eq!(edited.version, version + 1);
+    assert_eq!(edited.definition.display_name, "New observations");
+    assert_eq!(store.imported_catalog().await.unwrap(), *published);
+    let grant = store.policy_grant("import-alice").await.unwrap();
+    assert_eq!(grant.version, 2);
+    assert_eq!(grant.status, "disabled");
+    assert_alice_revoked_and_bob_retained(&broker.app(), &fixture).await;
+    drop((initial, current, state));
     broker.stop().await;
 }
 
