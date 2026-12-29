@@ -184,6 +184,11 @@ deadline. A conflicting client version still fails. Never assume a grant
 deletion took effect without a successful response. Account disable and
 token revocation remain available independently of the refresh queue.
 
+A deferred write rechecks the token, any browser sign-in and the manager's
+authority before it changes data. A delegated manager must retain the full
+set of services admitted with the operation. Losing a delegation during
+the wait can therefore refuse a write targeting another service.
+
 A slow or failed read logs a warning and retries with backoff. With no
 `[postgresql].policy_max_age`, stale grants can remain usable indefinitely
 during a persistent read failure. Set a limit to bound that risk. Age is
@@ -212,6 +217,8 @@ and material alongside the live ownership check. Command launch and
 credential verification also check the selected service at launch.
 These checks never give an older secret extra time to run.
 
+A cancelled or interrupted validation supplies no proof about the graph.
+The owner retries an operational failure under the original age limit.
 If two checked reads of the same authoritative graph fail validation,
 the owner refuses managed decisions even with no age limit. Inspect
 `broker_policy_refresh_invalid`, correct the underlying configuration or
