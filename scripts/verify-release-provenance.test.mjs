@@ -501,7 +501,7 @@ function originFixture(t, { brokerAlt }) {
     writeFileSync(path.join(root, file), contents);
   };
   const manifest = (name, body = "") => `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n${body}`;
-  const env = { ...process.env };
+  const env = { ...process.env, CARGO_NET_OFFLINE: "false", CARGO_HOME: path.join(root, "cargo-home") };
   delete env.CARGO_TARGET_DIR;
   const run = (command, args, cwd) => execFileSync(command, args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   write("other/agent-access-jira/Cargo.toml", manifest("agent-access-jira"));

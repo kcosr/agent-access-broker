@@ -2491,15 +2491,37 @@ test("audit and activity show real broker records by visibility tier", async ({ 
     await action.press("Enter");
     await expect(page).toHaveURL(/action=page\.view/);
     await expect(rows).toHaveCount(confluenceCalls);
+    const searchRequest = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return url.pathname === "/v1/admin/audit/events" && url.searchParams.get("q") === "confluence";
+    });
     await action.locator("xpath=..").getByRole("button", { name: "Clear selection" }).click();
     const search = page.getByRole("searchbox", { name: "Search", exact: true });
     await search.fill("confluence");
     await search.press("Enter");
+    const searchParams = new URL((await searchRequest).url()).searchParams;
+    expect(searchParams.has("action")).toBe(false);
+    expect(searchParams.get("principal")).toBe(userId);
+    expect(searchParams.get("decision")).toBe("deny");
     await expect(page).toHaveURL(/q=confluence/);
+    expect(new URL(page.url()).searchParams.has("action")).toBe(false);
     await expect(rows).toHaveCount(confluenceCalls);
     await expect(rows.filter({ hasNotText: / on confluence$/ })).toHaveCount(0);
+    const clearedSearchRequest = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return url.pathname === "/v1/admin/audit/events"
+        && url.searchParams.get("principal") === userId
+        && url.searchParams.get("decision") === "deny"
+        && !url.searchParams.has("q")
+        && !url.searchParams.has("action");
+    });
     await search.fill("");
     await search.press("Enter");
+    const clearedParams = new URL((await clearedSearchRequest).url()).searchParams;
+    expect(clearedParams.has("action")).toBe(false);
+    expect(clearedParams.has("q")).toBe(false);
+    expect(clearedParams.get("principal")).toBe(userId);
+    expect(clearedParams.get("decision")).toBe("deny");
     await expect(rows).toHaveCount(50);
 
     const nextPage = page.waitForRequest((request) => {

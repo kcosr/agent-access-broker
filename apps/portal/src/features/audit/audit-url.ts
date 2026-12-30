@@ -1,8 +1,9 @@
 // URL state for the audit views: server-side filters and the open record
 // (`?request=<brokerRequestId>&record=<auditId>`). The URL is the source of
 // truth; filter edits replace the history entry, opening a record pushes one.
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { useLocation, useNavigate } from "react-router";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate, useNavigationType } from "react-router";
+import { useLiveLocationGetter } from "../../app/live-location";
 import {
   DEFAULT_AUDIT_FILTERS,
   NO_AUDIT_OPEN,
@@ -28,6 +29,8 @@ export type AuditUrlOptions = {
   principalId?: string;
 };
 
+export type AuditFiltersPatch = Partial<AuditFilters> | ((current: AuditFilters) => Partial<AuditFilters>);
+
 function withSearch(current: string, next: string, embedded: boolean) {
   if (!embedded) return next;
   const params = new URLSearchParams(current);
@@ -37,62 +40,170 @@ function withSearch(current: string, next: string, embedded: boolean) {
   return query ? `?${query}` : "";
 }
 
+function parseFiltersForScope(search: string, scope: AuditScope, principalId: string | undefined): AuditFilters {
+  const parsed = parseAuditFilters(search, scope);
+  if (principalId === undefined) return parsed;
+  const { range, from, to, decision, q } = parsed;
+  return { ...DEFAULT_AUDIT_FILTERS, range, from, to, decision, q, principal: principalId };
+}
+
+function buildSearch(currentSearch: string, nextFilters: AuditFilters, nextOpen: AuditOpen, scope: AuditScope, embedded: boolean) {
+  return withSearch(currentSearch, auditPageSearch(embedded ? { ...nextFilters, principal: "" } : nextFilters, scope, nextOpen), embedded);
+}
+
 export function useAuditUrl({ scope, principalId }: AuditUrlOptions) {
   const location = useLocation();
+  const navigationType = useNavigationType();
   const navigate = useNavigate();
+  const getLiveLocation = useLiveLocationGetter();
   const embedded = principalId !== undefined;
-  const filters = useMemo<AuditFilters>(() => {
-    const parsed = parseAuditFilters(location.search, scope);
-    if (!embedded) return parsed;
-    const { range, from, to, decision, q } = parsed;
-    return { ...DEFAULT_AUDIT_FILTERS, range, from, to, decision, q, principal: principalId };
-  }, [location.search, scope, embedded, principalId]);
+  const filters = useMemo<AuditFilters>(() => parseFiltersForScope(location.search, scope, principalId), [location.search, scope, principalId]);
   const open = useMemo(() => parseAuditOpen(location.search), [location.search]);
   /** The applied filters as a key (the table's cursor resets when it changes). */
   const filtersKey = auditFiltersSearch(filters, scope);
   const [problem, setProblem] = useState<string | null>(null);
 
+  // Track active route/view identity and committed history key so stale
+  // callbacks cannot write across route, scope, principal or POP boundaries.
+  // State is adjusted during render (React's commit-safe pattern) and refs
+  // sync in useLayoutEffect so abandoned concurrent renders never advance
+  // draft generations early.
+  const identity = `${location.pathname}\0${scope}\0${principalId ?? ""}`;
+  const [draftReset, setDraftReset] = useState({
+    identity,
+    key: location.key,
+    generation: 0
+  });
+  let searchGeneration = draftReset.generation;
+  if (draftReset.identity !== identity) {
+    searchGeneration += 1;
+    setDraftReset({ identity, key: location.key, generation: searchGeneration });
+  } else if (draftReset.key !== location.key) {
+    if (navigationType === "POP") searchGeneration += 1;
+    setDraftReset({ identity, key: location.key, generation: searchGeneration });
+  }
+
+  const identityRef = useRef(identity);
+  const committedKeyRef = useRef(location.key);
+  const searchGenerationRef = useRef(searchGeneration);
+  useLayoutEffect(() => {
+    identityRef.current = identity;
+    committedKeyRef.current = location.key;
+    if (searchGeneration > searchGenerationRef.current) {
+      searchGenerationRef.current = searchGeneration;
+    }
+  }, [identity, location.key, searchGeneration]);
+
+  const bumpSearchGeneration = useCallback((key?: string) => {
+    searchGenerationRef.current += 1;
+    const next = searchGenerationRef.current;
+    setDraftReset((current) => ({
+      identity: current.identity,
+      key: key ?? current.key,
+      generation: Math.max(current.generation, next)
+    }));
+    return next;
+  }, []);
+
   const searchFor = useCallback(
-    (nextFilters: AuditFilters, nextOpen: AuditOpen) =>
-      withSearch(location.search, auditPageSearch(embedded ? { ...nextFilters, principal: "" } : nextFilters, scope, nextOpen), embedded),
-    [location.search, embedded, scope]
+    (nextFilters: AuditFilters, nextOpen: AuditOpen) => buildSearch(location.search, nextFilters, nextOpen, scope, embedded),
+    [location.search, scope, embedded]
   );
 
-  const go = useCallback(
-    (search: string, history: "push" | "replace") => {
-      if (search === location.search) return;
-      navigate({ pathname: location.pathname, search }, { replace: history === "replace", state: location.state, preventScrollReset: true });
+  // Read live router state once per user action and verify this hook's route,
+  // scope and principal are still active.
+  const readLive = useCallback(() => {
+    if (identityRef.current !== identity) return null;
+    const live = getLiveLocation();
+    if (live.location.pathname !== location.pathname) return null;
+    if (live.historyAction === "POP" && live.location.key !== committedKeyRef.current) {
+      committedKeyRef.current = live.location.key;
+      bumpSearchGeneration(live.location.key);
+    }
+    return live.location;
+  }, [identity, getLiveLocation, location.pathname, bumpSearchGeneration]);
+
+  // Omit `flushSync`: React Router 8.5.5 updates `router.state.location`
+  // synchronously for these loader-less routes, while flushing DOM updates
+  // synchronously inside blur events would tear down click targets before click.
+  const goLive = useCallback(
+    (live: { pathname: string; search: string; state: unknown }, search: string, history: "push" | "replace") => {
+      if (search === live.search) return;
+      navigate({ pathname: live.pathname, search }, { replace: history === "replace", state: live.state, preventScrollReset: true });
     },
-    [location.pathname, location.search, location.state, navigate]
+    [navigate]
   );
 
   // Normalize the address bar to the parsed filters (drops unknown or invalid values).
+  // Stays asynchronous and skips if the router has already moved past this location.
   const canonical = embedded ? location.search : searchFor(filters, open);
   useEffect(() => {
-    if (canonical !== location.search) go(canonical, "replace");
-  }, [canonical, location.search, go]);
+    if (canonical === location.search) return;
+    const live = getLiveLocation().location;
+    if (live.key !== location.key || live.pathname !== location.pathname || live.search !== location.search) return;
+    navigate({ pathname: live.pathname, search: canonical }, { replace: true, state: live.state, preventScrollReset: true });
+  }, [canonical, location.key, location.pathname, location.search, getLiveLocation, navigate]);
 
   /** Applies filter changes (server-side, single-valued); invalid combinations are reported instead. */
   const setFilters = useCallback(
-    (patch: Partial<AuditFilters>) => {
-      const next = { ...filters, ...patch, ...(embedded ? { principal: principalId } : {}) };
+    (patch: AuditFiltersPatch) => {
+      const live = readLive();
+      if (!live) return false;
+      const currentFilters = parseFiltersForScope(live.search, scope, principalId);
+      const currentOpen = parseAuditOpen(live.search);
+      const resolved = typeof patch === "function" ? patch(currentFilters) : patch;
+      const next = { ...currentFilters, ...resolved, ...(embedded ? { principal: principalId } : {}) };
       const issue = auditFiltersProblem(next);
       setProblem(issue);
       if (issue) return false;
-      go(searchFor(next, open), "replace");
+      goLive(live, buildSearch(live.search, next, currentOpen, scope, embedded), "replace");
       return true;
     },
-    [filters, embedded, principalId, go, searchFor, open]
+    [readLive, scope, principalId, embedded, goLive]
+  );
+
+  /** Applies a search callback only if its draft generation has not been superseded by clear, POP or identity change. */
+  const setSearch = useCallback(
+    (q: string, generation: number) => {
+      const live = readLive();
+      if (!live || generation !== searchGenerationRef.current) return false;
+      return setFilters({ q });
+    },
+    [readLive, setFilters]
   );
 
   const clearFilters = useCallback(() => {
+    const live = readLive();
+    if (!live) return;
     setProblem(null);
-    go(searchFor({ ...DEFAULT_AUDIT_FILTERS, ...(embedded ? { principal: principalId } : {}) }, open), "replace");
-  }, [embedded, principalId, go, searchFor, open]);
+    bumpSearchGeneration();
+    const currentOpen = parseAuditOpen(live.search);
+    const cleared = { ...DEFAULT_AUDIT_FILTERS, ...(embedded ? { principal: principalId } : {}) };
+    goLive(live, buildSearch(live.search, cleared, currentOpen, scope, embedded), "replace");
+  }, [readLive, bumpSearchGeneration, embedded, principalId, scope, goLive]);
 
   const setOpen = useCallback(
-    (next: AuditOpen | null, history: "push" | "replace" = "push") => go(searchFor(filters, next ?? NO_AUDIT_OPEN), history),
-    [go, searchFor, filters]
+    (next: AuditOpen | null, history: "push" | "replace" = "push") => {
+      const live = readLive();
+      if (!live) return;
+      const currentFilters = parseFiltersForScope(live.search, scope, principalId);
+      goLive(live, buildSearch(live.search, currentFilters, next ?? NO_AUDIT_OPEN, scope, embedded), history);
+    },
+    [readLive, scope, principalId, embedded, goLive]
+  );
+
+  /** Toggles a record row open or closed against the live URL open state. */
+  const toggleOpen = useCallback(
+    (record: { brokerRequestId: string; auditId: string }) => {
+      const live = readLive();
+      if (!live) return;
+      const currentFilters = parseFiltersForScope(live.search, scope, principalId);
+      const currentOpen = parseAuditOpen(live.search);
+      const nextOpen =
+        currentOpen.record === record.auditId ? NO_AUDIT_OPEN : { request: record.brokerRequestId, record: record.auditId };
+      goLive(live, buildSearch(live.search, currentFilters, nextOpen, scope, embedded), "push");
+    },
+    [readLive, scope, principalId, embedded, goLive]
   );
 
   /** Row link: opens the record, or closes it when it is already open. */
@@ -102,7 +213,25 @@ export function useAuditUrl({ scope, principalId }: AuditUrlOptions) {
     [location.pathname, searchFor, filters, open.record]
   );
 
-  return { scope, embedded, filters, filtersKey, open, problem, setProblem, setFilters, clearFilters, setOpen, recordHref };
+  const searchResetKey = `${identity}\0${searchGeneration}`;
+
+  return {
+    scope,
+    embedded,
+    filters,
+    filtersKey,
+    open,
+    problem,
+    setProblem,
+    setFilters,
+    setSearch,
+    clearFilters,
+    setOpen,
+    toggleOpen,
+    recordHref,
+    searchGeneration,
+    searchResetKey
+  };
 }
 
 export type AuditUrl = ReturnType<typeof useAuditUrl>;

@@ -76,7 +76,8 @@ function StorageStatus({ storage }: { storage: ManagedStorageStatus }) {
 export function SystemPage() {
   const config = useConfigStatus();
   const runtime = useRuntimeActions();
-  const status = config.isPlaceholderData ? undefined : config.data;
+  const loading = config.isPending || config.isPlaceholderData;
+  const status = loading ? undefined : config.data;
   const ownership = status?.ownership;
   const attempt = status?.lastReloadAttempt;
   const audit = status?.audit;
@@ -86,7 +87,7 @@ export function SystemPage() {
       <Main
         tint
         label="System"
-        refetching={config.isFetching && !config.isPending}
+        refetching={config.isFetching && !loading}
         toolbar={
           <Toolbar>
             <ToolbarRow>
@@ -103,7 +104,7 @@ export function SystemPage() {
         }
       >
         <SettingsPage>
-          {config.isPending || config.isPlaceholderData ? (
+          {loading ? (
             <SkeletonBlock lines={8} />
           ) : config.isError ? (
             <ErrorState error={config.error} onRetry={() => void config.refetch()} retrying={config.isFetching} />

@@ -18,7 +18,7 @@ const session = {
   tokenIssuancePolicy: { selfAgentInvoke: { access, defaultTtl: "1h", maxTtl: "8h", options: ["1h", "8h"] } }
 };
 const principal = (id: string, displayName: string) => ({ principalId: id, kind: "user", role: "user", selfServiceEnabled: true, displayName, groups: [], status: "active", signInMethods: { localPassword: "active", microsoft: "absent" }, agentTokenIssuance: { mode: "inherit", allowedExecutionContexts: [] }, agentTokenIssuancePolicy: { source: "default", contexts: [] }, groupMemberships: [], policyReferenceSections: [], activePolicyGroupSubjects: [], ...stamp });
-const config = { identityAuthority: "managed", policyAuthority: "managed", generation: 3, loadedAt: stamp.createdAt, configHash: "fixture" };
+const config = { identityAuthority: "managed", policyAuthority: "managed", nodeId: "n".repeat(128), generation: 3, policyGeneration: 1, loadedAt: stamp.createdAt, configHash: "fixture" };
 // Two services with an action of the same name: ungrouped Access must keep them apart.
 const resourceAction = (action: string, readOnly: boolean) => ({ scope: "resource" as const, action, readOnly, description: `${action} description`, executionContexts: ["default"], requiredScopeTypes: ["project"], resourceType: "jira_project" as const, effectiveAccessByExecutionContext: { default: [{ included: [{ kind: "all" as const }], excluded: [] }] } });
 const options: AgentTokenOptions = {
@@ -166,6 +166,14 @@ async function openMenu(page: Page) {
   await bar(page).getByRole("button", { name: "Menu", exact: true }).tap();
   await expect(page.getByRole("button", { name: "Close menu", exact: true })).toBeVisible();
 }
+
+test("System fits a maximum-length node ID on a phone", async ({ page }) => {
+  const model = await fixture(page);
+  await page.goto(`${baseUrl}/ui/admin/system`);
+  await expect(page.getByText(config.nodeId, { exact: true })).toBeVisible();
+  expect(await layoutProblems(page)).toEqual([]);
+  expect(model.errors).toEqual([]);
+});
 
 for (const viewport of VIEWPORTS) {
   const narrow = viewport.width <= 900;

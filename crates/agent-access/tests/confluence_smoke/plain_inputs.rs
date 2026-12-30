@@ -5,14 +5,27 @@ use serde_json::{Value, json};
 
 const PAGE_URL: &str = "https://example.atlassian.net/wiki/spaces/ENG/pages/123456/Runbook";
 
-fn cli(base: &str) -> Command {
+fn cli(broker: &RunningBroker) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agent-access"));
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("AGENT_ACCESS_") {
             command.env_remove(key);
         }
     }
-    command.args(["--url", base, "--token-value", "plain-input-token"]);
+    command.env(
+        "XDG_CONFIG_HOME",
+        broker.directory().path().join("cli-config-home"),
+    );
+    command.args([
+        "--url",
+        &broker.public_url(),
+        "--identity-header",
+        "Authorization",
+        "--identity-scheme",
+        "Bearer",
+        "--token-value",
+        "plain-input-token",
+    ]);
     command
 }
 
@@ -80,8 +93,7 @@ token_refs = [{}]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
     let broker = start().await;
-    let base = broker.public_url();
-    let mut mcp = list_mcp::StdioMcp::start(cli(&base));
+    let mut mcp = list_mcp::StdioMcp::start(cli(&broker));
     mcp.request(
         "initialize",
         json!({
@@ -213,7 +225,7 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
     // Generic invocation and JSON send keep their own omitted-input default;
     // the relaxed published schema lets the provider explain the missing locator.
     for inputs in [None, Some("{}")] {
-        let mut command = cli(&base);
+        let mut command = cli(&broker);
         command.args(["invoke", "confluence.page.view"]);
         if let Some(inputs) = inputs {
             command.args(["--input-json", inputs]);
@@ -234,7 +246,7 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
             request["inputs"] = inputs;
         }
         let success = request["inputs"].get("url").is_some();
-        let output = cli(&base)
+        let output = cli(&broker)
             .args(["send", "--request-json", &request.to_string()])
             .output()
             .unwrap();

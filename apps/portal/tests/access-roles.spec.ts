@@ -136,10 +136,11 @@ test("Auditor inspects managed grants, principals, tokens and system without adm
   for (const name of ["Issue token", "Issue setup token", "Issue admin token"]) await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/admin/system`);
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toBeVisible();
+  const runtime = page.getByRole("region", { name: "Runtime", exact: true });
+  await expect(runtime.getByText("broker-west", { exact: true })).toBeVisible();
+  await expect(runtime.getByText("42", { exact: true })).toBeVisible();
   await expect(page.getByText("PostgreSQL ownership", { exact: true })).toBeVisible();
   await expect(page.getByText("300 ms before refresh", { exact: true })).toBeVisible();
-  await expect(page.getByText("broker-west", { exact: true })).toBeVisible();
-  await expect(page.getByText("42", { exact: true })).toBeVisible();
   await expect(page.getByText("Last confirmed 7s before sample", { exact: true })).toBeVisible();
   await expect(page.getByText("Complete", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Reload config", exact: true })).toHaveCount(0);

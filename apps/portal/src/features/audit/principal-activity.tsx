@@ -96,7 +96,14 @@ export function PrincipalActivity({ principalId, frame }: { principalId: string;
       >
         <Seg label="Time range" size="sm" value={filters.range} onChange={(range) => url.setFilters({ range, from: "", to: "" })} options={RANGE_OPTIONS} />
         <Seg label="Decision" size="sm" value={filters.decision} onChange={(decision) => url.setFilters({ decision })} options={DECISION_OPTIONS} />
-        <FilterInput label="Search" value={filters.q} onChange={(q) => url.setFilters({ q })} placeholder={'Search: words, "a phrase", or prefix*'} debounceMs={400} />
+        <FilterInput
+          key={url.searchResetKey}
+          label="Search"
+          value={filters.q}
+          onChange={(q) => url.setSearch(q, url.searchGeneration)}
+          placeholder={'Search: words, "a phrase", or prefix*'}
+          debounceMs={400}
+        />
         <ToolbarSummary grow>
           {model.loading ? (
             "Loading records…"
