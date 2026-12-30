@@ -1465,10 +1465,8 @@ async fn snapshot_oauth_jira_and_confluence_use_existing_access_during_a_cut() {
     fixture.atlassian_connected(&atlassian, 1, "connect").await;
     let consented = atlassian.received_requests().await.unwrap().len();
     let issue = format!("{JIRA_GATEWAY}/issue/ENG-1");
-    let page = format!("{CONFLUENCE_GATEWAY}/rest/api/content/123456");
     mount_gateway(&atlassian, &issue, 1, jira_issue()).await;
-    mount_gateway(&atlassian, &page, 1, personal_page()).await;
-    let [page_location, space_location] = mount_personal_page_location(&atlassian, 1).await;
+    let [page, space] = mount_personal_page(&atlassian, 1).await;
 
     let store = fixture.runtime.managed_store().unwrap();
     store.activate_request_snapshot().await;
@@ -1499,6 +1497,10 @@ async fn snapshot_oauth_jira_and_confluence_use_existing_access_during_a_cut() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["result"]["space"], "~alice");
+    assert_eq!(
+        body["result"]["body"],
+        json!({"format":"markdown","value":"notes"})
+    );
     let bearer = "Bearer atlassian-access-1";
     assert_eq!(
         gateway_requests(&atlassian, consented).await,
@@ -1506,11 +1508,11 @@ async fn snapshot_oauth_jira_and_confluence_use_existing_access_during_a_cut() {
             format!("GET {issue} {bearer}"),
             format!("GET {issue} {bearer}"),
             format!("GET {issue} {bearer}"),
-            format!("GET {page_location} {bearer}"),
-            format!("GET {space_location} {bearer}"),
             format!("GET {page} {bearer}"),
-            format!("GET {page_location} {bearer}"),
-            format!("GET {space_location} {bearer}"),
+            format!("GET {space} {bearer}"),
+            format!("GET {page} {bearer}"),
+            format!("GET {page} {bearer}"),
+            format!("GET {space} {bearer}"),
         ]
     );
     assert_eq!(refreshes(&atlassian, consented).await, 0);
