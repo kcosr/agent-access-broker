@@ -6,6 +6,10 @@ use agent_access_atlassian::{
 };
 use agent_access_provider::host::UpstreamClientFactory;
 
+#[path = "attachment_backend.rs"]
+mod attachment_backend;
+pub(crate) use attachment_backend::*;
+
 #[path = "hierarchy_backend.rs"]
 mod hierarchy_backend;
 pub use hierarchy_backend::*;
@@ -75,6 +79,7 @@ pub trait ConfluenceBackend: Send + Sync {
     async fn page_metadata(
         &self,
         page_id: &str,
+        space: Option<&ConfluenceSpace>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError>;
 
@@ -121,6 +126,8 @@ pub trait ConfluenceBackend: Send + Sync {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError>;
 
@@ -744,6 +751,7 @@ pub struct ConfluenceAttachment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfluenceAttachmentListPage {
     pub attachments: Vec<ConfluenceAttachment>,
+    /// The opaque v2 cursor. Never relay a query string.
     pub next_position: Option<String>,
 }
 
@@ -1279,6 +1287,95 @@ impl HttpConfluenceBackend {
 }
 
 impl HttpConfluenceBackend {
+    /// The page response names a numeric space. An admitted operation already
+    /// knows that space’s exact key and aliases. Comment owner discovery can
+    /// run before admission and must resolve the returned ID itself.
+    async fn current_page(
+        &self,
+        page_id: &str,
+        body_format: Option<&str>,
+        space: Option<&ConfluenceSpace>,
+        credential: &AtlassianCredential,
+        operation: &'static str,
+    ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
+        if !numeric_content_id(page_id) {
+            return Err(ConfluenceBackendError::ScopeUnresolved);
+        }
+        let mut url = self
+            .api_v2_base(credential)?
+            .join(&format!("pages/{page_id}"))
+            .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
+        url.query_pairs_mut().append_pair("status", "current");
+        if let Some(format) = body_format {
+            url.query_pairs_mut().append_pair("body-format", format);
+        }
+        let started = Instant::now();
+        let client = self.request_client(credential)?;
+        let response = send_confluence_request(
+            client,
+            credential,
+            client
+                .request(Method::GET, url)
+                .header("Accept", "application/json"),
+            UpstreamCall::new(operation),
+        )
+        .await?;
+        let status = response.status().as_u16();
+        let value =
+            confluence_response_value(response, self.limits.max_upstream_response_bytes).await?;
+        // Parent evidence belongs to the separate, grant-dependent location
+        // proof. A container-only read need not understand a page's parent.
+        let node = hierarchy_backend::node_from_value(
+            &value,
+            ConfluenceNodeKind::Page,
+            page_id,
+            ConfluenceContentStatus::Current,
+            false,
+        )?;
+        let resolved;
+        let space = match space {
+            Some(space) if space.id == node.space_id => space,
+            Some(_) => return Err(ConfluenceBackendError::ScopeUnresolved),
+            None => {
+                resolved = self.space_by_id(&node.space_id, credential).await?.value;
+                if resolved.id != node.space_id {
+                    return Err(hierarchy_backend::malformed_metadata());
+                }
+                &resolved
+            }
+        };
+        let page = ConfluencePage {
+            id: node.id,
+            title: value
+                .get("title")
+                .and_then(Value::as_str)
+                .ok_or_else(hierarchy_backend::malformed_metadata)?
+                .to_owned(),
+            space: space.key.clone(),
+            space_alias: space.alias.clone(),
+            space_web_url: space.web_url.clone(),
+            web_url: confluence_webui_link(&value),
+            status: Some(node.status.as_str().to_owned()),
+            version: node
+                .version
+                .ok_or_else(hierarchy_backend::malformed_metadata)?,
+            created_at: optional_confluence_string_at(&value, &["/createdAt"]),
+            updated_at: optional_confluence_string_at(&value, &["/version/createdAt"]),
+            created_by: confluence_account_id_summary(
+                value.get("authorId").and_then(Value::as_str),
+            ),
+            updated_by: confluence_account_id_summary(
+                value.pointer("/version/authorId").and_then(Value::as_str),
+            ),
+            bodies: current_page_body(&value, body_format)?,
+        };
+        Ok(ConfluenceBackendResponse {
+            value: page,
+            status,
+            duration_ms: elapsed_ms(started),
+        })
+    }
+
     pub(crate) fn request_client(
         &self,
         credential: &AtlassianCredential,
@@ -1521,33 +1618,11 @@ impl ConfluenceBackend for HttpConfluenceBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        space: Option<&ConfluenceSpace>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        let mut url = self
-            .api_base(credential)?
-            .join(&format!("content/{page_id}"))
-            .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-        url.query_pairs_mut()
-            .append_pair("expand", "space,version,history");
-        let started = Instant::now();
-        let client = self.request_client(credential)?;
-        let response = send_confluence_request(
-            client,
-            credential,
-            client
-                .request(Method::GET, url.clone())
-                .header("Accept", "application/json"),
-            UpstreamCall::new("page.metadata"),
-        )
-        .await?;
-        let status = response.status().as_u16();
-        let value =
-            confluence_response_value(response, self.limits.max_upstream_response_bytes).await?;
-        Ok(ConfluenceBackendResponse {
-            value: page_from_value(value)?,
-            status,
-            duration_ms: elapsed_ms(started),
-        })
+        self.current_page(page_id, None, space, credential, "page.metadata")
+            .await
     }
 
     async fn page_hierarchy(
@@ -1749,35 +1824,12 @@ impl ConfluenceBackend for HttpConfluenceBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        let mut url = self
-            .api_base(credential)?
-            .join(&format!("content/{page_id}"))
-            .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-        url.query_pairs_mut().append_pair(
-            "expand",
-            "space,version,history,body.storage,body.atlas_doc_format",
-        );
-        let started = Instant::now();
-        let client = self.request_client(credential)?;
-        let response = send_confluence_request(
-            client,
-            credential,
-            client
-                .request(Method::GET, url.clone())
-                .header("Accept", "application/json"),
-            UpstreamCall::new("page.get"),
-        )
-        .await?;
-        let status = response.status().as_u16();
-        let value =
-            confluence_response_value(response, self.limits.max_upstream_response_bytes).await?;
-        Ok(ConfluenceBackendResponse {
-            value: page_from_value(value)?,
-            status,
-            duration_ms: elapsed_ms(started),
-        })
+        self.current_page(page_id, body_format, Some(space), credential, "page.get")
+            .await
     }
 
     async fn space_by_key(
@@ -2576,116 +2628,27 @@ impl ConfluenceBackend for HttpConfluenceBackend {
         page_id: &str,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<Vec<ConfluenceAttachment>>, ConfluenceBackendError> {
-        let mut url = self
-            .api_base(credential)?
-            .join(&format!("content/{page_id}/child/attachment"))
-            .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-        url.query_pairs_mut()
-            .append_pair("expand", "version,metadata,extensions")
-            .append_pair("limit", "200");
-        let api_base = self.api_base(credential)?;
-        let started = Instant::now();
-        let mut attachments = Vec::new();
-        for attempt in 1..=100 {
-            let client = self.request_client(credential)?;
-            let response = send_confluence_request(
-                client,
-                credential,
-                client
-                    .request(Method::GET, url.clone())
-                    .header("Accept", "application/json"),
-                UpstreamCall::new("attachment.list").with_attempt(attempt),
-            )
-            .await?;
-            let status = response.status().as_u16();
-            let value =
-                confluence_response_value(response, self.limits.max_upstream_response_bytes)
-                    .await?;
-            let page = attachment_page_from_value(value, page_id)?;
-            attachments.extend(page.attachments);
-            let Some(next) = page.next_link else {
-                return Ok(ConfluenceBackendResponse {
-                    value: attachments,
-                    status,
-                    duration_ms: elapsed_ms(started),
-                });
-            };
-            url = next_attachment_page_url(
-                &url,
-                &api_base,
-                page_id,
-                &next,
-                &self.config.allowed_upstream_hosts,
-            )?;
-        }
-        Err(ConfluenceBackendError::Protocol(
-            "Confluence attachment pagination limit exceeded".to_string(),
-        ))
+        self.published_attachments(AttachmentOwner::Page(page_id), credential)
+            .await
     }
 
     async fn page_attachments_page(
         &self,
         page_id: &str,
         max_results: u32,
-        next_position: Option<&str>,
+        cursor: Option<&str>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluenceAttachmentListPage>, ConfluenceBackendError>
     {
-        let mut url = self
-            .api_base(credential)?
-            .join(&format!("content/{page_id}/child/attachment"))
-            .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs
-                .append_pair("expand", "version,metadata,extensions,container")
-                .append_pair("limit", &max_results.to_string());
-            for (key, value) in decoded_attachment_next_position(next_position, false)? {
-                pairs.append_pair(&key, &value);
-            }
-        }
-        let api_base = self.api_base(credential)?;
-        let started = Instant::now();
-        let client = self.request_client(credential)?;
-        let response = send_confluence_request(
-            client,
+        self.attachment_page(
+            AttachmentOwner::Page(page_id),
+            ConfluenceContentStatus::Current,
+            max_results,
+            cursor,
             credential,
-            client
-                .request(Method::GET, url.clone())
-                .header("Accept", "application/json"),
             UpstreamCall::new("attachment.page"),
         )
-        .await?;
-        let status = response.status().as_u16();
-        let value =
-            confluence_response_value(response, self.limits.max_upstream_response_bytes).await?;
-        let page = attachment_list_page_from_value(value, page_id)?;
-        if page.attachments.len() > max_results as usize {
-            return Err(ConfluenceBackendError::Protocol(
-                "Confluence attachment list returned more attachments than requested".to_string(),
-            ));
-        }
-        let next_position = page
-            .next_link
-            .as_deref()
-            .map(|next| {
-                next_attachment_page_position(
-                    &url,
-                    &api_base,
-                    page_id,
-                    next,
-                    &self.config.allowed_upstream_hosts,
-                )
-            })
-            .transpose()?;
-        Ok(ConfluenceBackendResponse {
-            value: ConfluenceAttachmentListPage {
-                attachments: page.attachments,
-                next_position,
-            },
-            status,
-            duration_ms: elapsed_ms(started),
-        })
+        .await
     }
 
     async fn blog_attachments(
@@ -2693,191 +2656,65 @@ impl ConfluenceBackend for HttpConfluenceBackend {
         blog_id: &str,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<Vec<ConfluenceAttachment>>, ConfluenceBackendError> {
-        let mut url = self
-            .api_base(credential)?
-            .join(&format!("content/{blog_id}/child/attachment"))
-            .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-        url.query_pairs_mut()
-            .append_pair("expand", "version,metadata,extensions,container")
-            .append_pair("limit", "200");
-        let api_base = self.api_base(credential)?;
-        let started = Instant::now();
-        let mut attachments = Vec::new();
-        for attempt in 1..=100 {
-            let client = self.request_client(credential)?;
-            let response = send_confluence_request(
-                client,
-                credential,
-                client
-                    .request(Method::GET, url.clone())
-                    .header("Accept", "application/json"),
-                UpstreamCall::new("blog.attachment.lookup").with_attempt(attempt),
-            )
-            .await?;
-            let status = response.status().as_u16();
-            let value =
-                confluence_response_value(response, self.limits.max_upstream_response_bytes)
-                    .await?;
-            let page = attachment_list_page_from_value(value, blog_id)?;
-            attachments.extend(page.attachments);
-            let Some(next) = page.next_link else {
-                return Ok(ConfluenceBackendResponse {
-                    value: attachments,
-                    status,
-                    duration_ms: elapsed_ms(started),
-                });
-            };
-            url = next_attachment_page_url(
-                &url,
-                &api_base,
-                blog_id,
-                &next,
-                &self.config.allowed_upstream_hosts,
-            )?;
-        }
-        Err(ConfluenceBackendError::Protocol(
-            "Confluence blog attachment pagination limit exceeded".to_string(),
-        ))
+        self.published_attachments(AttachmentOwner::Blog(blog_id), credential)
+            .await
     }
 
     async fn blog_attachments_page(
         &self,
         blog_id: &str,
         max_results: u32,
-        next_position: Option<&str>,
+        cursor: Option<&str>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluenceAttachmentListPage>, ConfluenceBackendError>
     {
-        let mut url = self
-            .api_v2_base(credential)?
-            .join(&format!("blogposts/{blog_id}/attachments"))
-            .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("limit", &max_results.to_string());
-            for (key, value) in decoded_attachment_next_position(next_position, false)? {
-                pairs.append_pair(&key, &value);
-            }
-        }
-        let api_base = self.api_v2_base(credential)?;
-        let started = Instant::now();
-        let client = self.request_client(credential)?;
-        let response = send_confluence_request(
-            client,
+        self.attachment_page(
+            AttachmentOwner::Blog(blog_id),
+            ConfluenceContentStatus::Current,
+            max_results,
+            cursor,
             credential,
-            client
-                .request(Method::GET, url.clone())
-                .header("Accept", "application/json"),
             UpstreamCall::new("blog.attachment.page"),
         )
-        .await?;
-        let status = response.status().as_u16();
-        let value =
-            confluence_response_value(response, self.limits.max_upstream_response_bytes).await?;
-        let page = attachment_list_page_from_value(value, blog_id)?;
-        if page.attachments.len() > max_results as usize {
-            return Err(ConfluenceBackendError::Protocol(
-                "Confluence blog attachment list returned more attachments than requested"
-                    .to_string(),
-            ));
-        }
-        let next_position = page
-            .next_link
-            .as_deref()
-            .map(|next| {
-                next_blog_attachment_page_position(
-                    &url,
-                    &api_base,
-                    blog_id,
-                    next,
-                    &self.config.allowed_upstream_hosts,
-                )
-            })
-            .transpose()?;
-        Ok(ConfluenceBackendResponse {
-            value: ConfluenceAttachmentListPage {
-                attachments: page.attachments,
-                next_position,
-            },
-            status,
-            duration_ms: elapsed_ms(started),
-        })
+        .await
     }
 
     async fn page_draft_attachments_page(
         &self,
         page_id: &str,
         max_results: u32,
-        next_position: Option<&str>,
+        cursor: Option<&str>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluenceAttachmentListPage>, ConfluenceBackendError>
     {
-        let mut url = self
-            .api_v2_base(credential)?
-            .join(&format!("pages/{page_id}/attachments"))
-            .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("limit", &max_results.to_string());
-            for (key, value) in decoded_attachment_next_position(next_position, false)? {
-                pairs.append_pair(&key, &value);
-            }
-        }
-        let api_base = self.api_v2_base(credential)?;
-        let started = Instant::now();
-        let client = self.request_client(credential)?;
-        let response = send_confluence_request(
-            client,
+        self.attachment_page(
+            AttachmentOwner::Page(page_id),
+            ConfluenceContentStatus::Draft,
+            max_results,
+            cursor,
             credential,
-            client
-                .request(Method::GET, url.clone())
-                .header("Accept", "application/json"),
             UpstreamCall::new("page.draft.attachment.list"),
         )
-        .await?;
-        let status = response.status().as_u16();
-        let value =
-            confluence_response_value(response, self.limits.max_upstream_response_bytes).await?;
-        let page = attachment_list_page_from_value(value, page_id)?;
-        if page.attachments.len() > max_results as usize {
-            return Err(ConfluenceBackendError::Protocol(
-                "Confluence page draft attachment list returned more attachments than requested"
-                    .to_string(),
-            ));
-        }
-        let next_position = page
-            .next_link
-            .as_deref()
-            .map(|next| {
-                next_draft_page_attachment_page_position(
-                    &url,
-                    &api_base,
-                    page_id,
-                    next,
-                    &self.config.allowed_upstream_hosts,
-                )
-            })
-            .transpose()?;
-        Ok(ConfluenceBackendResponse {
-            value: ConfluenceAttachmentListPage {
-                attachments: page.attachments,
-                next_position,
-            },
-            status,
-            duration_ms: elapsed_ms(started),
-        })
+        .await
     }
 
     async fn blog_draft_attachments_page(
         &self,
         blog_id: &str,
         max_results: u32,
-        next_position: Option<&str>,
+        cursor: Option<&str>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluenceAttachmentListPage>, ConfluenceBackendError>
     {
-        self.blog_attachments_page(blog_id, max_results, next_position, credential)
-            .await
+        self.attachment_page(
+            AttachmentOwner::Blog(blog_id),
+            ConfluenceContentStatus::Draft,
+            max_results,
+            cursor,
+            credential,
+            UpstreamCall::new("blog.draft.attachment.list"),
+        )
+        .await
     }
 
     async fn blog_attachment_content(
@@ -3021,7 +2858,7 @@ impl ConfluenceBackend for HttpConfluenceBackend {
         )
         .await?;
         let status = response.status().as_u16();
-        let header_next_links = comment_next_links_from_headers(response.headers())?;
+        let header_next_links = next_links_from_headers(response.headers())?;
         let value =
             confluence_response_value(response, self.limits.max_upstream_response_bytes).await?;
         let page = comment_list_page_from_value(value, request.kind)?;
@@ -3078,7 +2915,7 @@ impl ConfluenceBackend for HttpConfluenceBackend {
         )
         .await?;
         let status = response.status().as_u16();
-        let header_next_links = comment_next_links_from_headers(response.headers())?;
+        let header_next_links = next_links_from_headers(response.headers())?;
         let value =
             confluence_response_value(response, self.limits.max_upstream_response_bytes).await?;
         let page = comment_list_page_from_value(value, kind)?;
@@ -3455,218 +3292,6 @@ pub(crate) fn confluence_upstream_error(error: UpstreamError) -> ConfluenceBacke
     }
 }
 
-pub(crate) fn next_attachment_page_url(
-    current_url: &Url,
-    api_base: &Url,
-    page_id: &str,
-    raw_next: &str,
-    allowed_upstream_hosts: &[String],
-) -> Result<Url, ConfluenceBackendError> {
-    let parsed = Url::parse(raw_next)
-        .or_else(|_| api_base.join(raw_next))
-        .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-    if !same_origin(&parsed, api_base) {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence attachment pagination changed origin".to_string(),
-        ));
-    }
-    if !attachment_list_path_matches(&parsed, page_id) {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence attachment pagination changed resource".to_string(),
-        ));
-    }
-    let Some(query) = parsed.query() else {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence attachment pagination link is missing query".to_string(),
-        ));
-    };
-    let mut next_url = current_url.clone();
-    next_url.set_query(Some(query));
-    ensure_url_allowed(&next_url, allowed_upstream_hosts)?;
-    Ok(next_url)
-}
-
-pub(crate) fn next_attachment_page_position(
-    current_url: &Url,
-    api_base: &Url,
-    page_id: &str,
-    raw_next: &str,
-    allowed_upstream_hosts: &[String],
-) -> Result<String, ConfluenceBackendError> {
-    let next_url = next_attachment_page_url(
-        current_url,
-        api_base,
-        page_id,
-        raw_next,
-        allowed_upstream_hosts,
-    )?;
-    let allowed = decoded_attachment_next_position(next_url.query(), true)?;
-    if allowed.is_empty() {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence attachment pagination link is missing a continuation position".to_string(),
-        ));
-    }
-    Ok(allowed
-        .into_iter()
-        .map(|(key, value)| {
-            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-            encoded.append_pair(&key, &value);
-            encoded.finish()
-        })
-        .collect::<Vec<_>>()
-        .join("&"))
-}
-
-pub(crate) fn next_blog_attachment_page_url(
-    current_url: &Url,
-    api_base: &Url,
-    blog_id: &str,
-    raw_next: &str,
-    allowed_upstream_hosts: &[String],
-) -> Result<Url, ConfluenceBackendError> {
-    let parsed = Url::parse(raw_next)
-        .or_else(|_| api_base.join(raw_next))
-        .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-    if !same_origin(&parsed, api_base) {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence blog attachment pagination changed origin".to_string(),
-        ));
-    }
-    if !blog_attachment_list_path_matches(&parsed, blog_id) {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence blog attachment pagination changed resource".to_string(),
-        ));
-    }
-    let Some(query) = parsed.query() else {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence blog attachment pagination link is missing query".to_string(),
-        ));
-    };
-    let mut next_url = current_url.clone();
-    next_url.set_query(Some(query));
-    ensure_url_allowed(&next_url, allowed_upstream_hosts)?;
-    Ok(next_url)
-}
-
-pub(crate) fn next_blog_attachment_page_position(
-    current_url: &Url,
-    api_base: &Url,
-    blog_id: &str,
-    raw_next: &str,
-    allowed_upstream_hosts: &[String],
-) -> Result<String, ConfluenceBackendError> {
-    let next_url = next_blog_attachment_page_url(
-        current_url,
-        api_base,
-        blog_id,
-        raw_next,
-        allowed_upstream_hosts,
-    )?;
-    let allowed = decoded_attachment_next_position(next_url.query(), true)?;
-    if allowed.is_empty() {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence blog attachment pagination link is missing a continuation position"
-                .to_string(),
-        ));
-    }
-    Ok(allowed
-        .into_iter()
-        .map(|(key, value)| {
-            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-            encoded.append_pair(&key, &value);
-            encoded.finish()
-        })
-        .collect::<Vec<_>>()
-        .join("&"))
-}
-
-pub(crate) fn next_draft_page_attachment_page_position(
-    current_url: &Url,
-    api_base: &Url,
-    page_id: &str,
-    raw_next: &str,
-    allowed_upstream_hosts: &[String],
-) -> Result<String, ConfluenceBackendError> {
-    let parsed = Url::parse(raw_next)
-        .or_else(|_| api_base.join(raw_next))
-        .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
-    if !same_origin(&parsed, api_base) {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence page draft attachment pagination changed origin".to_string(),
-        ));
-    }
-    if !draft_page_attachment_list_path_matches(&parsed, page_id) {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence page draft attachment pagination changed resource".to_string(),
-        ));
-    }
-    let Some(query) = parsed.query() else {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence page draft attachment pagination link is missing query".to_string(),
-        ));
-    };
-    let mut next_url = current_url.clone();
-    next_url.set_query(Some(query));
-    ensure_url_allowed(&next_url, allowed_upstream_hosts)?;
-    let allowed = decoded_attachment_next_position(next_url.query(), true)?;
-    if allowed.is_empty() {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence page draft attachment pagination link is missing a continuation position"
-                .to_string(),
-        ));
-    }
-    Ok(allowed
-        .into_iter()
-        .map(|(key, value)| {
-            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-            encoded.append_pair(&key, &value);
-            encoded.finish()
-        })
-        .collect::<Vec<_>>()
-        .join("&"))
-}
-
-pub(crate) fn decoded_attachment_next_position(
-    next_position: Option<&str>,
-    allow_confluence_echo_params: bool,
-) -> Result<Vec<(String, String)>, ConfluenceBackendError> {
-    let Some(next_position) = next_position else {
-        return Ok(Vec::new());
-    };
-    let pairs = url::form_urlencoded::parse(next_position.as_bytes()).collect::<Vec<_>>();
-    if pairs.is_empty() {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence attachment pagination position is empty".to_string(),
-        ));
-    }
-    let mut allowed = Vec::new();
-    for (key, value) in pairs {
-        match key.as_ref() {
-            "start" | "cursor" => {
-                if value.is_empty() {
-                    return Err(ConfluenceBackendError::Protocol(
-                        "Confluence attachment pagination position is empty".to_string(),
-                    ));
-                }
-                allowed.push((key.into_owned(), value.into_owned()));
-            }
-            "limit" | "expand" if allow_confluence_echo_params => {}
-            _ => {
-                return Err(ConfluenceBackendError::Protocol(
-                    "Confluence attachment pagination position includes unsupported parameters"
-                        .to_string(),
-                ));
-            }
-        }
-    }
-    if allowed.len() != 1 {
-        return Err(ConfluenceBackendError::Protocol(
-            "Confluence attachment pagination position is ambiguous".to_string(),
-        ));
-    }
-    Ok(allowed)
-}
-
 /// The cursor of a comment or reply list's `next` link; see
 /// [`next_page_cursor`] for the link rules.
 pub(crate) fn next_comment_page_cursor(
@@ -3707,6 +3332,11 @@ pub(crate) fn next_page_cursor(
     let parsed = Url::parse(raw_next)
         .or_else(|_| current_url.join(raw_next))
         .map_err(|error| ConfluenceBackendError::Protocol(error.to_string()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(ConfluenceBackendError::Protocol(format!(
+            "Confluence {resource_name} pagination link contains user info or a fragment"
+        )));
+    }
     if !same_origin(&parsed, site_base) {
         return Err(ConfluenceBackendError::Protocol(format!(
             "Confluence {resource_name} pagination changed origin"
@@ -3769,19 +3399,28 @@ pub(crate) fn next_comment_page_cursor_from_sources(
     header_next_links: &[String],
     allowed_upstream_hosts: &[String],
 ) -> Result<Option<String>, ConfluenceBackendError> {
+    reconcile_next_cursor(body_next, header_next_links, |raw| {
+        next_comment_page_cursor(current_url, site_base, raw, allowed_upstream_hosts)
+    })
+}
+
+fn reconcile_next_cursor(
+    body_next: Option<&str>,
+    header_next_links: &[String],
+    parse: impl Fn(&str) -> Result<String, ConfluenceBackendError>,
+) -> Result<Option<String>, ConfluenceBackendError> {
     let mut cursor: Option<String> = None;
     for raw_next in body_next
         .into_iter()
         .chain(header_next_links.iter().map(String::as_str))
     {
-        let next_cursor =
-            next_comment_page_cursor(current_url, site_base, raw_next, allowed_upstream_hosts)?;
+        let next_cursor = parse(raw_next)?;
         if cursor
             .as_ref()
             .is_some_and(|existing| existing != &next_cursor)
         {
             return Err(ConfluenceBackendError::Protocol(
-                "Confluence comment pagination returned ambiguous next links".to_string(),
+                "Confluence pagination returned ambiguous next links".to_string(),
             ));
         }
         cursor = Some(next_cursor);
@@ -3789,14 +3428,14 @@ pub(crate) fn next_comment_page_cursor_from_sources(
     Ok(cursor)
 }
 
-pub(crate) fn comment_next_links_from_headers(
+pub(crate) fn next_links_from_headers(
     headers: &reqwest::header::HeaderMap,
 ) -> Result<Vec<String>, ConfluenceBackendError> {
     let mut next_links = Vec::new();
     for value in headers.get_all(reqwest::header::LINK).iter() {
         let value = value.to_str().map_err(|_| {
             ConfluenceBackendError::Protocol(
-                "Confluence comment pagination Link header is invalid".to_string(),
+                "Confluence pagination Link header is invalid".to_string(),
             )
         })?;
         for link_value in split_link_header_values(value)? {
@@ -3807,7 +3446,7 @@ pub(crate) fn comment_next_links_from_headers(
     }
     if next_links.len() > 1 {
         return Err(ConfluenceBackendError::Protocol(
-            "Confluence comment pagination Link header is ambiguous".to_string(),
+            "Confluence pagination Link header is ambiguous".to_string(),
         ));
     }
     Ok(next_links)
@@ -3841,7 +3480,7 @@ pub(crate) fn split_link_header_values(value: &str) -> Result<Vec<String>, Confl
     }
     if in_quote || in_target || escaped {
         return Err(ConfluenceBackendError::Protocol(
-            "Confluence comment pagination Link header is malformed".to_string(),
+            "Confluence pagination Link header is malformed".to_string(),
         ));
     }
     let part = value[start..].trim();
@@ -3857,17 +3496,17 @@ pub(crate) fn next_link_from_link_value(
     let value = value.trim();
     let Some(rest) = value.strip_prefix('<') else {
         return Err(ConfluenceBackendError::Protocol(
-            "Confluence comment pagination Link header is malformed".to_string(),
+            "Confluence pagination Link header is malformed".to_string(),
         ));
     };
     let Some((target, params)) = rest.split_once('>') else {
         return Err(ConfluenceBackendError::Protocol(
-            "Confluence comment pagination Link header is malformed".to_string(),
+            "Confluence pagination Link header is malformed".to_string(),
         ));
     };
     if target.trim().is_empty() {
         return Err(ConfluenceBackendError::Protocol(
-            "Confluence comment pagination Link header target is empty".to_string(),
+            "Confluence pagination Link header target is empty".to_string(),
         ));
     }
     let mut rel_is_next = false;
@@ -3895,7 +3534,7 @@ pub(crate) fn unquote_link_param_value(value: &str) -> Result<String, Confluence
     };
     let Some(inner) = inner.strip_suffix('"') else {
         return Err(ConfluenceBackendError::Protocol(
-            "Confluence comment pagination Link header parameter is malformed".to_string(),
+            "Confluence pagination Link header parameter is malformed".to_string(),
         ));
     };
     let mut result = String::new();
@@ -3904,7 +3543,7 @@ pub(crate) fn unquote_link_param_value(value: &str) -> Result<String, Confluence
         if character == '\\' {
             let Some(escaped) = chars.next() else {
                 return Err(ConfluenceBackendError::Protocol(
-                    "Confluence comment pagination Link header parameter is malformed".to_string(),
+                    "Confluence pagination Link header parameter is malformed".to_string(),
                 ));
             };
             result.push(escaped);
@@ -3915,41 +3554,14 @@ pub(crate) fn unquote_link_param_value(value: &str) -> Result<String, Confluence
     Ok(result)
 }
 
-pub(crate) fn validate_comment_cursor(cursor: &str) -> Result<(), ConfluenceBackendError> {
+pub(crate) fn validate_page_cursor(cursor: &str) -> Result<(), ConfluenceBackendError> {
     if cursor.trim().is_empty() || cursor.chars().any(char::is_control) {
         Err(ConfluenceBackendError::Protocol(
-            "Confluence comment pagination cursor is invalid".to_string(),
+            "Confluence pagination cursor is invalid".to_string(),
         ))
     } else {
         Ok(())
     }
-}
-
-pub(crate) fn attachment_list_path_matches(url: &Url, page_id: &str) -> bool {
-    let segments = url
-        .path_segments()
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    segments.ends_with(&["content", page_id, "child", "attachment"])
-}
-
-pub(crate) fn blog_attachment_list_path_matches(url: &Url, blog_id: &str) -> bool {
-    let segments = url
-        .path_segments()
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    segments.ends_with(&["blogposts", blog_id, "attachments"])
-}
-
-pub(crate) fn draft_page_attachment_list_path_matches(url: &Url, page_id: &str) -> bool {
-    let segments = url
-        .path_segments()
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    segments.ends_with(&["pages", page_id, "attachments"])
 }
 
 pub(crate) async fn confluence_response_value(
@@ -4544,6 +4156,42 @@ pub(crate) fn confluence_updated_by(value: &Value) -> Option<ConfluenceCommentAu
     )
 }
 
+/// Only the representation requested from the v2 single-page endpoint
+/// participates in presentation. An absent optional body is metadata-only.
+fn current_page_body(
+    value: &Value,
+    body_format: Option<&str>,
+) -> Result<BTreeMap<String, String>, ConfluenceBackendError> {
+    let Some(format) = body_format else {
+        return Ok(BTreeMap::new());
+    };
+    let malformed =
+        || ConfluenceBackendError::Protocol("Confluence page body is malformed".to_owned());
+    let Some(body) = value.get("body").filter(|body| !body.is_null()) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(source) = body
+        .as_object()
+        .ok_or_else(malformed)?
+        .get(format)
+        .filter(|source| !source.is_null())
+    else {
+        return Ok(BTreeMap::new());
+    };
+    if source
+        .get("representation")
+        .is_some_and(|name| name != format)
+    {
+        return Err(malformed());
+    }
+    let content = source
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or_else(malformed)?;
+    Ok(BTreeMap::from([(format.to_owned(), content.to_owned())]))
+}
+
+/// CQL search still returns v1 content with an expanded space and history.
 pub(crate) fn page_from_value(value: Value) -> Result<ConfluencePage, ConfluenceBackendError> {
     if value.get("type").and_then(Value::as_str) != Some("page") {
         return Err(ConfluenceBackendError::Protocol(
@@ -5318,88 +4966,53 @@ pub(crate) fn first_attachment_from_value_with_required_parent(
     attachment_from_value_with_required_parent(first, page_id)
 }
 
-pub(crate) fn attachments_from_value(
-    value: Value,
-    page_id: &str,
-) -> Result<Vec<ConfluenceAttachment>, ConfluenceBackendError> {
-    let results = value
-        .get("results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ConfluenceBackendError::Protocol("attachment results missing".to_string())
-        })?;
-    results
-        .iter()
-        .cloned()
-        .map(|item| attachment_from_value(item, page_id))
-        .collect()
-}
-
-pub(crate) fn attachment_list_from_value(
-    value: Value,
-    page_id: &str,
-) -> Result<Vec<ConfluenceAttachment>, ConfluenceBackendError> {
-    let results = value
-        .get("results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ConfluenceBackendError::Protocol("attachment results missing".to_string())
-        })?;
-    results
-        .iter()
-        .cloned()
-        .map(|item| attachment_from_value_with_required_parent(item, page_id))
-        .collect()
-}
-
-pub(crate) fn attachment_page_from_value(
-    value: Value,
-    page_id: &str,
-) -> Result<ConfluenceAttachmentPage, ConfluenceBackendError> {
-    let next_link = value
-        .pointer("/_links/next")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    Ok(ConfluenceAttachmentPage {
-        attachments: attachments_from_value(value, page_id)?,
-        next_link,
-    })
-}
-
-pub(crate) fn attachment_list_page_from_value(
-    value: Value,
-    page_id: &str,
-) -> Result<ConfluenceAttachmentPage, ConfluenceBackendError> {
-    let next_link = value
-        .pointer("/_links/next")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    Ok(ConfluenceAttachmentPage {
-        attachments: attachment_list_from_value(value, page_id)?,
-        next_link,
-    })
-}
-
+/// v1 upload receipts use nested media and size metadata. The v2 list
+/// reader supplies only the documented top-level fields after checking
+/// the owning page or blog.
 pub(crate) fn attachment_from_value(
     value: Value,
     page_id: &str,
 ) -> Result<ConfluenceAttachment, ConfluenceBackendError> {
-    let id = value
-        .get("id")
+    if value
+        .get("pageId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != page_id)
+        || !is_page_id(page_id)
+    {
+        return Err(ConfluenceBackendError::Protocol(
+            "attachment page id did not match requested page".to_string(),
+        ));
+    }
+    attachment_metadata(
+        page_id,
+        value.get("id"),
+        value.get("title").or_else(|| value.get("filename")),
+        value
+            .pointer("/metadata/mediaType")
+            .or_else(|| value.get("mediaType")),
+        value
+            .pointer("/extensions/fileSize")
+            .or_else(|| value.get("fileSize")),
+    )
+}
+
+fn attachment_metadata(
+    page_id: &str,
+    id: Option<&Value>,
+    filename: Option<&Value>,
+    raw_content_type: Option<&Value>,
+    size: Option<&Value>,
+) -> Result<ConfluenceAttachment, ConfluenceBackendError> {
+    let id = id
         .and_then(Value::as_str)
         .filter(|id| is_attachment_id(id))
         .ok_or_else(|| ConfluenceBackendError::Protocol("attachment id missing".to_string()))?
         .to_string();
-    let filename = value
-        .get("title")
-        .or_else(|| value.get("filename"))
+    let filename = filename
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| ConfluenceBackendError::Protocol("attachment filename missing".to_string()))?
         .to_string();
-    let raw_content_type = value
-        .pointer("/metadata/mediaType")
-        .or_else(|| value.get("mediaType"));
     let media_type_declaration = match raw_content_type {
         None | Some(Value::Null) => MediaTypeDeclaration::unspecified(),
         Some(Value::String(value)) => MediaTypeDeclaration::parse(value),
@@ -5412,20 +5025,9 @@ pub(crate) fn attachment_from_value(
         .filter(|value| media_type_essence(value).is_some())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let size = value
-        .pointer("/extensions/fileSize")
-        .or_else(|| value.get("fileSize"))
+    let size = size
         .and_then(Value::as_u64)
         .ok_or_else(|| ConfluenceBackendError::Protocol("attachment size missing".to_string()))?;
-    let response_page_id = value
-        .get("pageId")
-        .and_then(Value::as_str)
-        .unwrap_or(page_id);
-    if response_page_id != page_id || !is_page_id(response_page_id) {
-        return Err(ConfluenceBackendError::Protocol(
-            "attachment page id did not match requested page".to_string(),
-        ));
-    }
     Ok(ConfluenceAttachment {
         id,
         page_id: page_id.to_string(),
@@ -5442,7 +5044,7 @@ pub(crate) fn attachment_from_value_with_required_parent(
 ) -> Result<ConfluenceAttachment, ConfluenceBackendError> {
     let response_page_id = attachment_parent_page_id(&value).ok_or_else(|| {
         ConfluenceBackendError::Protocol(
-            "attachment parent page id missing from list response".to_string(),
+            "attachment parent page id missing from upload response".to_string(),
         )
     })?;
     if response_page_id != page_id || !is_page_id(response_page_id) {

@@ -33,14 +33,14 @@ const PAGE_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 /// broker instances, whose clocks may differ by up to a minute.
 const PAGE_TOKEN_CLOCK_SKEW: Duration = Duration::from_secs(60);
 
-/// `attachment.list` pages: Confluence's next attachment position. Stable
+/// `attachment.list` pages: Confluence's opaque v2 attachment cursor. Stable
 /// when `broker_tokens.hash_key_ref` is configured. Declared without a
 /// payload cap; [`ConfluenceContinuations::new`] sizes it from the response
 /// limit.
 const ATTACHMENT_LIST_PAGES: ContinuationFamily = ContinuationFamily::new(
     "confluence",
     "attachment-list-page",
-    3,
+    4,
     ContinuationLifetime::StableWhenConfigured,
     0,
 )
@@ -51,7 +51,7 @@ const ATTACHMENT_LIST_PAGES: ContinuationFamily = ContinuationFamily::new(
 const BLOG_ATTACHMENT_LIST_PAGES: ContinuationFamily = ContinuationFamily::new(
     "confluence",
     "blog-attachment-list-page",
-    3,
+    4,
     ContinuationLifetime::StableWhenConfigured,
     0,
 )
@@ -76,7 +76,7 @@ const COMMENT_LIST_PAGES: ContinuationFamily = ContinuationFamily::new(
 const DRAFT_ATTACHMENT_LIST_PAGES: ContinuationFamily = ContinuationFamily::new(
     "confluence",
     "draft-attachment-list-page",
-    5,
+    6,
     ContinuationLifetime::StableWhenConfigured,
     0,
 )
@@ -195,12 +195,14 @@ impl ConfluenceContinuations {
         context: &AdmittedContext,
         access: &ExecutionAccess,
         page: &ConfluencePage,
+        space_id: &str,
         max_results: u32,
     ) -> Result<ContinuationBinding, ProviderError> {
         Ok(self
             .route_binding(&self.attachment_pages, context, access)?
             .text("pageId", &page.id)
             .text("space", &page.space)
+            .text("spaceId", space_id)
             .number("maxResults", u64::from(max_results)))
     }
 
@@ -209,10 +211,11 @@ impl ConfluenceContinuations {
         context: &AdmittedContext,
         access: &ExecutionAccess,
         page: &ConfluencePage,
+        space_id: &str,
         max_results: u32,
         position: &str,
     ) -> Result<String, ProviderError> {
-        let binding = self.attachment_binding(context, access, page, max_results)?;
+        let binding = self.attachment_binding(context, access, page, space_id, max_results)?;
         self.seal_list(ListPages::Attachment, &binding, position)
     }
 
@@ -221,12 +224,12 @@ impl ConfluenceContinuations {
         context: &AdmittedContext,
         access: &ExecutionAccess,
         page: &ConfluencePage,
+        space_id: &str,
         max_results: u32,
         token: &str,
     ) -> Result<String, ProviderError> {
-        let binding = self.attachment_binding(context, access, page, max_results)?;
-        let position = self.open_list(ListPages::Attachment, &binding, token)?;
-        checked_position(ListPages::Attachment, position)
+        let binding = self.attachment_binding(context, access, page, space_id, max_results)?;
+        self.open_list(ListPages::Attachment, &binding, token)
     }
 
     fn blog_attachment_binding(
@@ -265,8 +268,7 @@ impl ConfluenceContinuations {
         token: &str,
     ) -> Result<String, ProviderError> {
         let binding = self.blog_attachment_binding(context, access, blog, max_results)?;
-        let position = self.open_list(ListPages::BlogAttachment, &binding, token)?;
-        checked_position(ListPages::BlogAttachment, position)
+        self.open_list(ListPages::BlogAttachment, &binding, token)
     }
 
     fn comment_binding(
@@ -307,8 +309,7 @@ impl ConfluenceContinuations {
         token: &str,
     ) -> Result<String, ProviderError> {
         let binding = self.comment_binding(context, access, list)?;
-        let cursor = self.open_list(ListPages::Comment, &binding, token)?;
-        checked_cursor(ListPages::Comment, cursor)
+        self.open_list(ListPages::Comment, &binding, token)
     }
 
     fn draft_attachment_binding(
@@ -358,8 +359,7 @@ impl ConfluenceContinuations {
         token: &str,
     ) -> Result<String, ProviderError> {
         let binding = self.draft_attachment_binding(context, access, handle, max_results)?;
-        let position = self.open_list(ListPages::DraftAttachment, &binding, token)?;
-        checked_position(ListPages::DraftAttachment, position)
+        self.open_list(ListPages::DraftAttachment, &binding, token)
     }
 
     fn seal_list(
@@ -379,9 +379,20 @@ impl ConfluenceContinuations {
         binding: &ContinuationBinding,
         token: &str,
     ) -> Result<String, ProviderError> {
-        self.signer
+        let cursor = self
+            .signer
             .open_relayed(binding, None, token)
-            .map_err(|error| list_token_failure(pages, error))
+            .map_err(|error| list_token_failure(pages, error))?;
+        validate_page_cursor(&cursor).map_err(|_| {
+            ProviderError::deny(
+                ReasonCode::InputInvalid,
+                format!(
+                    "Confluence {} pagination token cursor is invalid",
+                    pages.label()
+                ),
+            )
+        })?;
+        Ok(cursor)
     }
 
     /// Mints the durable handle for `handle`'s draft, owned as the admitted
@@ -715,34 +726,6 @@ fn list_token_failure(pages: ListPages, error: ContinuationError) -> ProviderErr
         format!("Confluence {label} pagination token is expired"),
     ))
     .report(error)
-}
-
-/// An attachment position from a token still names exactly one supported
-/// Confluence position parameter.
-fn checked_position(pages: ListPages, position: String) -> Result<String, ProviderError> {
-    decoded_attachment_next_position(Some(&position), false).map_err(|_| {
-        ProviderError::deny(
-            ReasonCode::InputInvalid,
-            format!(
-                "Confluence {} pagination token position is invalid",
-                pages.label()
-            ),
-        )
-    })?;
-    Ok(position)
-}
-
-fn checked_cursor(pages: ListPages, cursor: String) -> Result<String, ProviderError> {
-    validate_comment_cursor(&cursor).map_err(|_| {
-        ProviderError::deny(
-            ReasonCode::InputInvalid,
-            format!(
-                "Confluence {} pagination token cursor is invalid",
-                pages.label()
-            ),
-        )
-    })?;
-    Ok(cursor)
 }
 
 fn pagination_signing_unavailable() -> ProviderError {

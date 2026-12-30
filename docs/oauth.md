@@ -567,9 +567,6 @@ list may be omitted.
 
 ### Atlassian scopes
 
-Confluence `space.list` needs `read:space:confluence`. Existing connections are
-not broadened automatically; missing upstream permission remains a denial.
-
 Scopes are deployment configuration: the integration's permissions allow them
 and the profile requests them. The example above covers work on Jira issues
 and Confluence content. Choose additional scopes for the actions you grant.
@@ -582,16 +579,16 @@ and Confluence content. Choose additional scopes for the actions you grant.
   then reconnect affected users before granting search. Listing and changing
   watchers by known account ID only need the work scopes. See the
   [granular scopes and Jira permissions](providers-jira.md#issue-watchers).
-- Confluence: the classic scopes of its REST API v1 calls
-  (`read:confluence-content.all`, `write:confluence-content`,
-  `search:confluence`, `write:confluence-file` and
-  `readonly:content.attachment:confluence`) and the granular scopes of its v2
-  calls (`read:page:confluence`, `write:page:confluence`,
-  `delete:page:confluence`, `read:space:confluence`,
-  `read:content.metadata:confluence`, `read:hierarchical-content:confluence`,
-  `read:attachment:confluence`, `read:comment:confluence`,
-  `write:comment:confluence` and `delete:comment:confluence`). Atlassian
-  allows classic and granular scopes together.
+- Confluence uses granular v2 scopes for page and blog reads
+  (`read:page:confluence`), space checks and `space.list` (`read:space:confluence`)
+  and attachment metadata (`read:attachment:confluence`). Include the
+  [read scopes for ancestors](providers-confluence.md#oauth-connections)
+  such as folders when required. The example combines the page, space and
+  attachment scopes with classic v1 scopes for CQL search, moves, uploads
+  and binary downloads. It also includes `read:confluence-content.all`,
+  which is broader than the documented requirements for these calls.
+  Check the action table before adopting the full sample or narrowing an
+  existing profile.
 
 [Jira's](providers-jira.md#oauth-connections) and
 [Confluence's](providers-confluence.md#oauth-connections) provider guides list

@@ -52,6 +52,11 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
+  `ProviderInvocation::output_content_format()` to choose an upstream source
+  for the format selected by the host.
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
+
 - **Shared PostgreSQL audit history.** Select one audit destination and
   [provision its schema and roles](docs/postgresql-audit.md) separately
   from managed access. The portal and CLI can query committed history
@@ -103,6 +108,14 @@ All notable changes to this project are documented in this file.
   ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186), [#187](https://github.com/kcosr/agent-access-broker/pull/187), [#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
 
 ### Fixed
+
+- Restore [Confluence](docs/providers-confluence.md) page reads and attachment
+  checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).
+  Restart in-progress attachment listings without a token. Each response
+  lists at most 250 attachments. Page views can return null author display
+  names. Markdown and text request ADF when enabled, otherwise storage.
+  A missing source leaves the body absent.
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
 
 - The portal waits for import settings before showing the new service form.
   Opening the dialog while the catalog loads can no longer erase the service

@@ -27,7 +27,7 @@ impl ConfluenceBackend for NormalizedReadBackend {
         if kind != ConfluenceNodeKind::Page || status != ConfluenceContentStatus::Current {
             return Err(ConfluenceBackendError::NotFound);
         }
-        let page = self.page_metadata(id, credential).await?;
+        let page = self.page_metadata(id, None, credential).await?;
         Ok(ConfluenceBackendResponse {
             value: read_fixture_node(&page.value),
             status: page.status,
@@ -125,6 +125,7 @@ impl ConfluenceBackend for NormalizedReadBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &agent_access_confluence::AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.calls.lock().unwrap().push("page_metadata");
@@ -132,7 +133,7 @@ impl ConfluenceBackend for NormalizedReadBackend {
             return Err(ConfluenceBackendError::NotFound);
         }
         Ok(ConfluenceBackendResponse {
-            value: self.page.clone(),
+            value: read_fixture_page(&self.page, None),
             status: 200,
             duration_ms: 1,
         })
@@ -141,14 +142,17 @@ impl ConfluenceBackend for NormalizedReadBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         _credential: &agent_access_confluence::AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.calls.lock().unwrap().push("page");
         if page_id != self.page.id {
             return Err(ConfluenceBackendError::NotFound);
         }
+        assert_eq!(space.key, self.page.space);
         Ok(ConfluenceBackendResponse {
-            value: self.page.clone(),
+            value: read_fixture_page(&self.page, body_format),
             status: 200,
             duration_ms: 1,
         })
