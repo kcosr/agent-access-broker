@@ -2,8 +2,8 @@ use super::*;
 
 const JIRA: &str = "/rest/api/3/issue/ENG-1";
 const LOCATION: &str = "/wiki/api/v2/pages/123456";
+const PAGE: &str = "/wiki/api/v2/pages/123456?body-format=storage&status=current";
 const SPACE: &str = "/wiki/api/v2/spaces/7";
-const PAGE: &str = "/wiki/rest/api/content/123456";
 const ACTIONS: [(&str, &str, &str); 2] = [
     ("jira", "issue.view", "project-ENG"),
     ("confluence", "page.view", "space-ENG"),
@@ -15,12 +15,16 @@ fn response(path: &str) -> Value {
             "project":{"key":"ENG"},"summary":"Broken build",
             "status":{"name":"Open"},"issuetype":{"name":"Task"},"description":null
         }}),
-        LOCATION => json!({"id":"123456","spaceId":"7","status":"current","parentId":null,
-                         "version":{"number":7}}),
+        LOCATION | PAGE => {
+            let mut page = json!({"id":"123456","spaceId":"7","status":"current","parentId":null,
+                                  "version":{"number":7},"title":"Notes"});
+            if path == PAGE {
+                page["body"] =
+                    json!({"storage":{"representation":"storage","value":"<p>notes</p>"}});
+            }
+            page
+        }
         SPACE => json!({"id":"7","key":"ENG","status":"current","homepageId":"123456"}),
-        PAGE => json!({"id":"123456","type":"page","status":"current","title":"Notes",
-                     "space":{"key":"ENG"},"version":{"number":7},
-                     "body":{"storage":{"value":"<p>notes</p>"}}}),
         _ => panic!("unexpected provider path {path}"),
     }
 }
@@ -51,17 +55,24 @@ fn credential(request: &str) -> &'static str {
 }
 
 pub(super) fn respond(request: &str, calls: &Calls) -> String {
-    let path = request
+    let target = request
         .strip_prefix("GET ")
         .unwrap()
-        .split(['?', ' '])
-        .next()
-        .unwrap();
-    calls
-        .lock()
+        .split_once(' ')
         .unwrap()
-        .push((path.into(), credential(request)));
-    response(path).to_string()
+        .0;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    // Distinguish the v2 body request from location checks on the same path.
+    let path = if path == LOCATION && !query.is_empty() {
+        let mut params = query.split('&').collect::<Vec<_>>();
+        params.sort_unstable();
+        format!("{path}?{}", params.join("&"))
+    } else {
+        path.to_owned()
+    };
+    let body = response(&path);
+    calls.lock().unwrap().push((path, credential(request)));
+    body.to_string()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -114,7 +125,9 @@ async fn fixture(source: Source) -> (BrokerRuntime, HeaderMap, Tenant) {
         "https://localhost/wiki/rest/api/**".into(),
         "https://localhost/wiki/api/v2/**".into(),
     ];
-    wiki.content.page_formats = vec!["storage".into()];
+    // With both sources enabled, a lost admission choice would request ADF.
+    wiki.content.page_formats = vec!["storage".into(), "atlas_doc_format".into()];
+    wiki.content.preferred_output_format = Some(OutputContentFormat::Storage);
     config.policy.grants.clear();
     for (service, action, resource) in ACTIONS {
         config.policy.grants.push(PolicyGrantConfig {
@@ -219,7 +232,13 @@ async fn disconnected(source: Source, membership: Membership) {
                 let result = reply.envelope.result.unwrap();
                 match service {
                     "jira" => assert_eq!(result["key"], "ENG-1"),
-                    "confluence" => assert_eq!(result["space"], "ENG"),
+                    "confluence" => {
+                        assert_eq!(result["space"], "ENG");
+                        assert_eq!(
+                            result["body"],
+                            json!({"format":"storage","value":"<p>notes</p>"})
+                        );
+                    }
                     _ => unreachable!(),
                 }
             }
