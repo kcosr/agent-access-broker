@@ -2260,12 +2260,13 @@ tracing/log captures, errors, object identifiers, and metric labels.
 Deterministic Confluence normalized-read coverage uses the same top-level
 protocol and capability checks. Descriptor tests enumerate exactly 26 body-capable
 actions across page/blog/draft views, body-bearing comment/reply collections,
-comment views, and mutation readbacks. They cover root, wrapped, and collection
-placement; native blog-storage normalization; empty/missing representation maps;
-configured-out body omission; present-empty bodies; and deterministic
-ADF-before-storage selection. Serialized
-ADF source bytes are bounded before one parse, and malformed selected ADF fails
-without falling back to storage.
+comment views, and mutation readbacks. They cover root, wrapped and collection
+placement, native blog-storage normalization, empty or missing representation
+maps, disabled sources and present-empty bodies. For `page.view`, check
+the v2 request's single `body-format` against the admitted output format.
+Markdown and text request ADF when enabled, otherwise storage. Metadata-only
+reads omit `body-format`. Bound serialized ADF bytes before parsing. Missing
+or malformed ADF must never trigger another request for storage.
 
 Confluence storage golden/adversarial tests cover standard HTML, namespaced
 `ac:`/`ri:` references, macros, active-content suppression, entities, unknown
@@ -2275,8 +2276,7 @@ Body-free actions remain body-free, collection bodies are replaced in place,
 and verification errors preserve their original outcome. Confluence exact ADF and
 storage selections must return the requested configured source, omitting optional
 bodies when that source is absent; required draft/comment source absence remains
-an error. Validate all fetched configured representations, even an unselected one.
-Retain blog/draft storage reads when blog writes are disabled.
+an error. Retain blog/draft storage reads when blog writes are disabled.
 
 Confluence CLI tests derive output-content flags from capabilities, reject
 unsupported selections and retain JSON output. Source and selected-body bounds,

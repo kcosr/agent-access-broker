@@ -981,9 +981,10 @@ actions.
   declare returned rich bodies: page/blog/draft views, body-bearing comment and
   reply collections, single comment views, and supported comment/reply writes.
   Each returned body is one tagged value. Configured-out page/comment bodies are
-  omitted, while existing blog/draft storage read support is retained. Markdown
-  and text use available ADF before storage; exact native output uses only that
-  source. Body-free searches and attachment results remain body-free.
+  omitted, while existing blog/draft storage read support is retained. Current
+  page views request one v2 representation. Markdown and text use ADF when
+  configured, otherwise storage. Native output selects its own source.
+  Searches and attachment lists return metadata only.
 - **GitLab REST** (`gitlab`) — repository-scoped project, issue, merge-request,
   review discussion, current/historical diff, branch, protected branch, file,
   REST commit, CI pipeline, and CI job actions.
@@ -1127,9 +1128,9 @@ Finalization uses the same pinned descriptor and format to replace each declared
 body with `{format,value}`. ADF is an object; the other values are strings. The
 ordinary JSON envelope and surrounding metadata remain structured on every
 interface. Optional/null/empty source rules are explicit in `bodyFields`.
-Confluence validates every fetched configured source before discarding unselected
-ones. A malformed or absent source, conversion failure or exhausted budget never
-causes a second format selection or upstream request.
+A provider can use `ProviderInvocation::output_content_format()` to request the
+source for the pinned format. An absent or malformed source, conversion failure
+or exhausted budget never causes a second format selection or upstream request.
 
 Client preferences use `defaults.preferred_output_content_format` and its
 environment equivalent. Service content sections use `preferred_output_format`.

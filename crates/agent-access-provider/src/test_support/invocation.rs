@@ -2,7 +2,10 @@
 //! way the host admits them: an anonymous caller in the `internal` execution
 //! context, service credential mode, action-only authority, and no
 //! credentials unless supplied.
-use crate::host::{AdmittedRequestParts, CompanionReads, admitted_request, invocation};
+use crate::host::{
+    AdmittedRequestParts, CompanionReads, admitted_request, invocation, with_output_content_format,
+};
+use crate::presentation::OutputContentFormat;
 use crate::{
     AdmittedRequest, BrokerBodyPart, CorrelationContext, CredentialMode, DelegatedCredential,
     ExecutionAccess, ExecutionCredential, InvocationAuthority, InvocationIdentity, LookupAccess,
@@ -24,6 +27,7 @@ pub struct InvocationBuilder {
     authorized_companion_reads: CompanionReads,
     execution: ExecutionAccess,
     lookup_access: Option<LookupAccess>,
+    output_content_format: Option<OutputContentFormat>,
     body_parts: Vec<BrokerBodyPart>,
     resource_attributes: ResourceAttributes,
     state: Option<ProviderState>,
@@ -44,6 +48,7 @@ impl InvocationBuilder {
             authorized_companion_reads: CompanionReads::default(),
             execution: ExecutionAccess::None,
             lookup_access: None,
+            output_content_format: None,
             body_parts: Vec::new(),
             resource_attributes: ResourceAttributes::default(),
             state: None,
@@ -177,6 +182,12 @@ impl InvocationBuilder {
         self
     }
 
+    /// Supply the concrete format the host selected at admission.
+    pub fn output_content_format(mut self, format: OutputContentFormat) -> Self {
+        self.output_content_format = Some(format);
+        self
+    }
+
     pub fn body_parts(mut self, body_parts: Vec<BrokerBodyPart>) -> Self {
         self.body_parts = body_parts;
         self
@@ -223,12 +234,13 @@ impl InvocationBuilder {
 
     pub fn build(self) -> ProviderInvocation {
         let request = self.admitted();
-        invocation(
+        let invocation = invocation(
             request,
             self.body_parts,
             self.resource_attributes,
             self.state,
-        )
+        );
+        with_output_content_format(invocation, self.output_content_format)
     }
 }
 
@@ -249,6 +261,7 @@ impl From<ProviderInvocation> for InvocationBuilder {
             authorized_companion_reads: context.authorized_companion_reads(),
             execution: invocation.execution().clone(),
             lookup_access: invocation.lookup_access().cloned(),
+            output_content_format: invocation.output_content_format(),
             body_parts: invocation.body_parts().to_vec(),
             resource_attributes: invocation.resource_attributes().clone(),
             state: invocation.state().cloned(),

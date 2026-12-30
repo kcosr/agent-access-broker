@@ -1802,10 +1802,10 @@ max_scan_bytes = 16777216            # default
 - `[providers.confluence.content].page_formats` is a native-representation
   allowlist containing only `atlas_doc_format` and/or `storage`. Current page
   create/update advertise their enabled native formats and advertise
-  `markdown`/`plain_text` only when `storage` is enabled. Returned current page
-  bodies use one selected representation; Markdown/text selection uses present
-  ADF first, otherwise present storage. An empty list omits the current page
-  body and its output-body capability. The list defaults to empty.
+  `markdown`/`plain_text` only when `storage` is enabled. For Markdown or text,
+  `page.view` requests `atlas_doc_format` whenever enabled, otherwise `storage`.
+  A missing requested source omits `body` without a second request. The default
+  empty list enables metadata only and removes the output-format capability.
 - `[providers.confluence.content].blog_formats` and `comment_formats` are native
   allowlists containing only `storage`. Current blog writes, blog drafts, and
   comment writes advertise `storage`, `markdown`, and `plain_text` when storage

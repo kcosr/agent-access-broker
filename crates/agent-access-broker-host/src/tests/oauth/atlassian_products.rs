@@ -15,13 +15,13 @@ use agent_access_core::{
 };
 use agent_access_provider::test_support::TestHost;
 use agent_access_provider::{OAuthClientAuth, OAuthRotation, OAuthScopeMode, OAuthTokenEncoding};
-use wiremock::matchers::{body_partial_json, query_param};
+use wiremock::matchers::{body_partial_json, query_param, query_param_is_missing};
 
 const JIRA_GATEWAY: &str = "/ex/jira/11111111-2222-4333-8444-555555555555/rest/api/3";
 const CONFLUENCE_GATEWAY: &str = "/ex/confluence/11111111-2222-4333-8444-555555555555/wiki";
 /// Jira work scopes. Watcher candidate search requires additional consent.
 const JIRA_SCOPES: [&str; 2] = ["read:jira-work", "write:jira-work"];
-/// The Confluence scopes of the action inventory.
+/// The sample profile's combined classic and granular Confluence scopes.
 const CONFLUENCE_SCOPES: [&str; 15] = [
     "read:confluence-content.all",
     "write:confluence-content",
@@ -451,31 +451,45 @@ fn jira_issue() -> ResponseTemplate {
     }))
 }
 
-fn personal_page() -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(personal_page_json())
-}
-
-fn personal_page_json() -> Value {
+fn personal_search_result() -> Value {
     json!({
         "id": "123456", "type": "page", "status": "current", "title": "Notes",
-        "space": {"key": "~alice"}, "version": {"number": 7},
-        "body": {"storage": {"value": "<p>notes</p>"}}
+        "space": {"key": "~alice"}, "version": {"number": 7}
     })
 }
 
-async fn mount_personal_page_location(atlassian: &MockServer, token_number: u32) -> [String; 2] {
+async fn mount_personal_page(atlassian: &MockServer, token_number: u32) -> [String; 2] {
     let node = format!("{CONFLUENCE_GATEWAY}/api/v2/pages/123456");
     let space = format!("{CONFLUENCE_GATEWAY}/api/v2/spaces/7");
-    mount_gateway(
-        atlassian,
-        &node,
-        token_number,
-        ResponseTemplate::new(200).set_body_json(json!({
-            "id":"123456", "spaceId":"7", "status":"current", "parentId":null,
-            "version":{"number":7}
-        })),
-    )
-    .await;
+    let page = json!({
+        "id":"123456", "spaceId":"7", "status":"current", "parentId":null,
+        "title":"Notes", "authorId":"creator-1", "version":{"number":7,"authorId":"editor-1"}
+    });
+    // Only the execution read requests a body. The surrounding location
+    // checks use the same v2 page URL without body-format.
+    let get_page = || {
+        Mock::given(method("GET"))
+            .and(path(node.as_str()))
+            .and(header_is(
+                "authorization",
+                format!("Bearer atlassian-access-{token_number}").as_str(),
+            ))
+    };
+    get_page()
+        .and(query_param_is_missing("body-format"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&page))
+        .expect(2)
+        .mount(atlassian)
+        .await;
+    let mut with_body = page;
+    with_body["body"] = json!({"storage":{"representation":"storage","value":"<p>notes</p>"}});
+    get_page()
+        .and(query_param("status", "current"))
+        .and(query_param("body-format", "storage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(with_body))
+        .expect(1)
+        .mount(atlassian)
+        .await;
     mount_gateway(
         atlassian,
         &space,
@@ -500,7 +514,6 @@ async fn a_person_reads_jira_and_a_personal_confluence_space_through_the_gateway
     let consented = atlassian.received_requests().await.unwrap().len();
     let issue = format!("{JIRA_GATEWAY}/issue/ENG-1");
     let comments = format!("{issue}/comment");
-    let page = format!("{CONFLUENCE_GATEWAY}/rest/api/content/123456");
     let search = format!("{CONFLUENCE_GATEWAY}/rest/api/content/search");
     mount_gateway(&atlassian, &issue, 1, jira_issue()).await;
     mount_gateway(
@@ -511,8 +524,7 @@ async fn a_person_reads_jira_and_a_personal_confluence_space_through_the_gateway
             .set_body_json(json!({"startAt": 0, "maxResults": 50, "total": 0, "comments": []})),
     )
     .await;
-    mount_gateway(&atlassian, &page, 1, personal_page()).await;
-    let [page_location, space_location] = mount_personal_page_location(&atlassian, 1).await;
+    let [page, space] = mount_personal_page(&atlassian, 1).await;
     Mock::given(method("GET"))
         .and(path(search.as_str()))
         .and(query_param(
@@ -521,7 +533,8 @@ async fn a_person_reads_jira_and_a_personal_confluence_space_through_the_gateway
         ))
         .and(header_is("authorization", "Bearer atlassian-access-1"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"results": [personal_page_json()]})),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"results": [personal_search_result()]})),
         )
         .mount(&atlassian)
         .await;
@@ -555,6 +568,18 @@ async fn a_person_reads_jira_and_a_personal_confluence_space_through_the_gateway
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["result"]["space"], "~alice");
+    assert_eq!(
+        body["result"]["body"],
+        json!({"format":"markdown","value":"notes"})
+    );
+    assert_eq!(
+        body["result"]["createdBy"],
+        json!({"accountId":"creator-1","displayName":null})
+    );
+    assert_eq!(
+        body["result"]["updatedBy"],
+        json!({"accountId":"editor-1","displayName":null})
+    );
     let (status, body) = fixture
         .invoke_product(
             "confluence",
@@ -580,11 +605,11 @@ async fn a_person_reads_jira_and_a_personal_confluence_space_through_the_gateway
             format!("GET {comments} {bearer}"),
             // page.view: current evidence before policy, the read, then the
             // final page/space proof before releasing content.
-            format!("GET {page_location} {bearer}"),
-            format!("GET {space_location} {bearer}"),
             format!("GET {page} {bearer}"),
-            format!("GET {page_location} {bearer}"),
-            format!("GET {space_location} {bearer}"),
+            format!("GET {space} {bearer}"),
+            format!("GET {page} {bearer}"),
+            format!("GET {page} {bearer}"),
+            format!("GET {space} {bearer}"),
             format!("GET {search} {bearer}"),
         ]
     );
@@ -1195,9 +1220,7 @@ async fn a_refresh_response_lost_in_transit_requires_reconnect() {
     fixture
         .atlassian_connected(&atlassian, 3, "reconnect")
         .await;
-    let page = format!("{CONFLUENCE_GATEWAY}/rest/api/content/123456");
-    mount_gateway(&atlassian, &page, 3, personal_page()).await;
-    mount_personal_page_location(&atlassian, 3).await;
+    mount_personal_page(&atlassian, 3).await;
     let (status, body) = fixture
         .invoke_product(
             "confluence",
@@ -1207,6 +1230,7 @@ async fn a_refresh_response_lost_in_transit_requires_reconnect() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["body"]["value"], "notes");
 }
 
 /// With `atlassian-bearer-token` beside OAuth, people use OAuth and a

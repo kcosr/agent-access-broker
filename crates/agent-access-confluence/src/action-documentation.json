@@ -27,7 +27,7 @@
   },
   "attachment.download": {
     "scope": "Authorize the current page location using space, exact-page or page/folder subtree resources. Owner-bound comment and attachment actions resolve the actual page and membership; each action needs its own permission. An exact page does not cover child pages.",
-    "attachments": "Use the current content locator; draft attachments require the separate draft actions. Add, list and download are independently authorized; attachment delete is not exposed. Use a returned attachmentId; the provider proves attachment membership before releasing bounded raw bytes.",
+    "attachments": "Use a returned attachmentId. The provider checks that the attachment is current and belongs to the authorized page before streaming bounded raw bytes. Drafts have separate actions. Add, list and download require individual grants. Attachment deletion is unsupported.",
     "inputExamples": [
       {
         "label": "Canonical inputs",
@@ -42,7 +42,7 @@
   },
   "attachment.list": {
     "scope": "Authorize the current page location using space, exact-page or page/folder subtree resources. Owner-bound comment and attachment actions resolve the actual page and membership; each action needs its own permission. An exact page does not cover child pages.",
-    "attachments": "Use the current content locator; draft attachments require the separate draft actions. Add, list and download are independently authorized; attachment delete is not exposed. Listing is body-free. Use a returned attachmentId with attachment.download.",
+    "attachments": "Lists current attachments without bodies. Use a returned attachmentId with attachment.download. Drafts have separate actions. Add, list and download require individual grants. Attachment deletion is unsupported.",
     "inputExamples": [
       {
         "label": "Canonical inputs",
@@ -51,7 +51,7 @@
         }
       }
     ],
-    "pagination": "Pass returned nextPageToken unchanged as nextPageToken with the same target and effective maxResults. Tokens expire 15 minutes after issuance and every page is reauthorized. Stable signing-key configuration lets list tokens survive reload/restart while their bindings remain valid; runtime-key tokens do not. Rejecting a token requires restarting this listing without it; do not treat it as an upstream cursor.",
+    "pagination": "The effective maxResults is capped at the smaller of the configured search limit and 250. Pass nextPageToken unchanged with the same target and effective limit. Tokens expire after 15 minutes. Every page is reauthorized. Only stable signing keys allow tokens to survive reloads or restarts. If a token is rejected, restart the listing without it.",
     "typedCommand": "Typed CLI wrapper: agent-access confluence page attachment list [OPTIONS] [PAGE_ID]; run agent-access confluence page attachment list --help for flags and input alternatives.",
     "resourceIdentities": "A disclosed /wiki/content/page/ID selector is a stable identity, not a browser URL. Extract its immutable ID and supply pageId. Exact identity follows the same object after an external move; space/token boundaries still test current placement. Browser URL alternatives must name the resolved current space key or alias."
   },
@@ -71,7 +71,7 @@
   },
   "blog.attachment.download": {
     "scope": "Authorize the current blog location using space or exact-blog resources. Page/folder resources confer no blog authority. Owner-bound comment and attachment actions resolve the actual blog and membership; each action needs its own permission.",
-    "attachments": "Use the current content locator; draft attachments require the separate draft actions. Add, list and download are independently authorized; attachment delete is not exposed. Use a returned attachmentId; the provider proves attachment membership before releasing bounded raw bytes.",
+    "attachments": "Use a returned attachmentId. The provider checks that the attachment is current and belongs to the authorized blog post before streaming bounded raw bytes. Drafts have separate actions. Add, list and download require individual grants. Attachment deletion is unsupported.",
     "inputExamples": [
       {
         "label": "Canonical inputs",
@@ -86,7 +86,7 @@
   },
   "blog.attachment.list": {
     "scope": "Authorize the current blog location using space or exact-blog resources. Page/folder resources confer no blog authority. Owner-bound comment and attachment actions resolve the actual blog and membership; each action needs its own permission.",
-    "attachments": "Use the current content locator; draft attachments require the separate draft actions. Add, list and download are independently authorized; attachment delete is not exposed. Listing is body-free. Use a returned attachmentId with blog.attachment.download.",
+    "attachments": "Lists current attachments without bodies. Use a returned attachmentId with blog.attachment.download. Drafts have separate actions. Add, list and download require individual grants. Attachment deletion is unsupported.",
     "inputExamples": [
       {
         "label": "Canonical inputs",
@@ -95,7 +95,7 @@
         }
       }
     ],
-    "pagination": "Pass returned nextPageToken unchanged as nextPageToken with the same target and effective maxResults. Tokens expire 15 minutes after issuance and every page is reauthorized. Stable signing-key configuration lets list tokens survive reload/restart while their bindings remain valid; runtime-key tokens do not. Rejecting a token requires restarting this listing without it; do not treat it as an upstream cursor.",
+    "pagination": "The effective maxResults is capped at the smaller of the configured search limit and 250. Pass nextPageToken unchanged with the same target and effective limit. Tokens expire after 15 minutes. Every page is reauthorized. Only stable signing keys allow tokens to survive reloads or restarts. If a token is rejected, restart the listing without it.",
     "typedCommand": "Typed CLI wrapper: agent-access confluence blog attachment list [OPTIONS] [BLOG_ID]; run agent-access confluence blog attachment list --help for flags and input alternatives.",
     "resourceIdentities": "A disclosed /wiki/content/blog/ID selector is a stable identity, not a browser URL. Extract its immutable ID and supply blogId. Exact identity follows the same object after an external move; space/token boundaries still test current placement. Browser URL alternatives must name the resolved current space key or alias."
   },
@@ -163,7 +163,7 @@
         }
       }
     ],
-    "pagination": "Pass returned nextPageToken unchanged as nextPageToken with the same target and effective maxResults. Tokens expire 15 minutes after issuance and every page is reauthorized. Stable signing-key configuration lets list tokens survive reload/restart while their bindings remain valid; runtime-key tokens do not. Rejecting a token requires restarting this listing without it; do not treat it as an upstream cursor.",
+    "pagination": "The effective maxResults is capped at the smaller of the configured search limit and 250. Pass nextPageToken unchanged with the same target and effective limit. Tokens expire after 15 minutes. Every page is reauthorized. Only stable signing keys allow tokens to survive reloads or restarts. If a token is rejected, restart the listing without it.",
     "typedCommand": "Typed CLI wrapper: agent-access confluence blog draft attachment list [OPTIONS] --draft-handle <DRAFT_HANDLE> <BLOG_ID>; run agent-access confluence blog draft attachment list --help for flags and input alternatives.",
     "resourceIdentities": "Resource identity URIs are neither browser URLs nor signed draft handles. Supply blogId and draftHandle from the returned draft receipt. The handle remains bound to its operational space and parent; a content grant following an externally moved root does not repair or rebind an existing handle."
   },
@@ -650,7 +650,7 @@
         }
       }
     ],
-    "pagination": "Pass returned nextPageToken unchanged as nextPageToken with the same target and effective maxResults. Tokens expire 15 minutes after issuance and every page is reauthorized. Stable signing-key configuration lets list tokens survive reload/restart while their bindings remain valid; runtime-key tokens do not. Rejecting a token requires restarting this listing without it; do not treat it as an upstream cursor.",
+    "pagination": "The effective maxResults is capped at the smaller of the configured search limit and 250. Pass nextPageToken unchanged with the same target and effective limit. Tokens expire after 15 minutes. Every page is reauthorized. Only stable signing keys allow tokens to survive reloads or restarts. If a token is rejected, restart the listing without it.",
     "typedCommand": "Typed CLI wrapper: agent-access confluence page draft attachment list [OPTIONS] --draft-handle <DRAFT_HANDLE> <PAGE_ID>; run agent-access confluence page draft attachment list --help for flags and input alternatives.",
     "resourceIdentities": "Resource identity URIs are neither browser URLs nor signed draft handles. Supply pageId and draftHandle from the returned draft receipt. The handle remains bound to its operational space and parent; a content grant following an externally moved root does not repair or rebind an existing handle."
   },
@@ -1020,7 +1020,7 @@
   },
   "page.view": {
     "scope": "Authorize the current page location using space, exact-page or page/folder subtree resources. Owner-bound comment and attachment actions resolve the actual page and membership; each action needs its own permission. An exact page does not cover child pages.",
-    "presentation": "Returns current page metadata and one {format,value} body, defaulting to a Markdown preference. outputContentFormat supports markdown, text and configured adf/storage sources. Markdown/text use present ADF before storage; malformed configured sources fail. Missing selected native source or disabled content omits body. ADF output is an object; selection makes no extra request.",
+    "presentation": "Returns metadata and an optional {format,value} body. outputContentFormat supports markdown (default preference), text and configured adf/storage formats. Markdown and text request ADF when enabled, otherwise storage. A missing source omits body. Malformed content fails the request. The Broker never fetches a second source. ADF output is an object.",
     "inputExamples": [
       {
         "label": "Canonical inputs",
@@ -1035,7 +1035,7 @@
         }
       }
     ],
-    "resultMetadata": "Created/updated actor and time fields are included when Confluence supplies them.",
+    "resultMetadata": "Created and updated times and account IDs are included when available. Both createdBy.displayName and updatedBy.displayName may be null.",
     "typedCommand": "Typed CLI wrapper: agent-access confluence page view [OPTIONS] [PAGE_ID]; run agent-access confluence page view --help for flags and input alternatives.",
     "resourceIdentities": "A disclosed /wiki/content/page/ID selector is a stable identity, not a browser URL. Extract its immutable ID and supply pageId. Exact identity follows the same object after an external move; space/token boundaries still test current placement. Browser URL alternatives must name the resolved current space key or alias."
   },

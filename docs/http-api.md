@@ -2612,14 +2612,14 @@ permissions (`includeComments`, `includeWorklogs` or `includeBodies`). Format
 selection alone never fetches a body or follows pagination. Search snippets, property JSON,
 file contents and binary downloads do not become rich bodies by inference.
 
-For Confluence Markdown/text, valid available ADF takes precedence over storage.
-All fetched configured sources are validated before unselected sources are
-removed. A missing explicitly selected native source on an optional page/blog
-omits `body`; it does not substitute another source. Required draft/comment
-sources still fail when missing. Malformed content, conversion errors and size
-exhaustion never trigger format fallback. All source, aggregate and final-result
-bounds apply. A read whose default Markdown exceeds an output cap can be issued
-again explicitly in a supported native format; source limits still apply.
+Confluence `page.view` requests one source. Markdown and text use ADF when
+configured, otherwise storage. Exact `adf` and `storage` select their respective
+sources. A missing requested source on an optional page or blog omits `body`
+without a second request. Missing required draft or comment sources fail.
+Malformed content, conversion errors and size limits never trigger format
+fallback. All source, aggregate and final-result bounds apply. If Markdown
+exceeds an output cap, request a supported native format in a separate read.
+Source limits still apply.
 
 If a body-bearing mutation completes but presentation or final-size validation
 fails, the compact result contains `mutationStatus: "applied"` and

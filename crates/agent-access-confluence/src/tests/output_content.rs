@@ -167,31 +167,79 @@ async fn configured_page_body_sources_conform_before_and_after_selection() {
         &["atlas_doc_format"],
         &["storage", "atlas_doc_format"],
     ] {
-        let mut backend = backend_for_action("page.view");
-        let page = backend.pages.get_mut("123456").unwrap();
-        page.bodies = BTreeMap::from([
-            ("storage".into(), "<p>Selected page</p>".into()),
-            ("atlas_doc_format".into(), adf.to_string()),
-        ]);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"98765", "key":"ENG", "status":"current"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/123456"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"123456", "title":"Page", "spaceId":"98765", "status":"current",
+                "version":{"number":3},
+                "body":{
+                    "storage":{"representation":"storage","value":"<p>Selected page</p>"},
+                    "atlas_doc_format":{"representation":"atlas_doc_format","value":adf.to_string()}
+                }
+            })))
+            .mount(&server)
+            .await;
         let mut config = confluence_config();
         config.content.page_formats = sources.iter().map(ToString::to_string).collect();
         let descriptor = confluence_descriptor(&config);
         let action = descriptor.action("page.view").unwrap();
-        let provider =
-            ConfluenceProvider::with_backend(config, ProviderLimits::default(), Arc::new(backend));
-        let outcome = provider
-            .invoke_fixture(invocation("page.view", json!({"pageId":"123456"})))
-            .await
-            .unwrap();
+        let provider = ConfluenceProvider::with_backend(
+            config,
+            ProviderLimits::default(),
+            Arc::new(http_confluence_v2_backend_for_server(&server)),
+        );
+        let request = || invocation("page.view", json!({"pageId":"123456"}));
         let Some(presentation) = action.presentation else {
+            let outcome = provider.invoke_fixture(request()).await.unwrap();
             assert!(outcome.result.get("body").is_none());
+            assert!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|req| req.url.query_pairs().all(|(key, _)| key != "body-format"))
+            );
             continue;
         };
-        assert_eq!(
-            outcome.result["body"].as_object().unwrap().len(),
-            sources.len()
-        );
         for format in presentation.output_content_formats() {
+            let expected_source = match format {
+                OutputContentFormat::Storage => "storage",
+                _ if sources.contains(&"atlas_doc_format") => "atlas_doc_format",
+                _ => "storage",
+            };
+            let before = server.received_requests().await.unwrap().len();
+            let outcome = provider
+                .invoke_fixture(
+                    InvocationBuilder::from(request())
+                        .output_content_format(*format)
+                        .build(),
+                )
+                .await
+                .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let body_requests = requests[before..]
+                .iter()
+                .filter(|req| req.url.query_pairs().any(|(key, _)| key == "body-format"))
+                .collect::<Vec<_>>();
+            assert_eq!(body_requests.len(), 1);
+            assert_eq!(
+                body_requests[0].url.query_pairs().collect::<Vec<_>>(),
+                [
+                    ("status".into(), "current".into()),
+                    ("body-format".into(), expected_source.into())
+                ]
+            );
+            assert_eq!(outcome.result["body"].as_object().unwrap().len(), 1);
+            assert!(outcome.result["body"].get(expected_source).is_some());
             let options = resolve_response_options(
                 Some(presentation),
                 None,
@@ -215,6 +263,47 @@ async fn configured_page_body_sources_conform_before_and_after_selection() {
             assert_eq!(selected, metadata);
         }
     }
+}
+
+#[tokio::test]
+async fn missing_adf_does_not_trigger_a_second_fetch_or_select_unsolicited_storage() {
+    let server = MockServer::start().await;
+    let backend = http_confluence_v2_backend_for_server(&server);
+    let space = fixture_space("ENG");
+    let credential = AtlassianCredential::from_static(credential());
+    for (id, source) in [
+        ("101", Value::Null),
+        (
+            "102",
+            json!({"representation":"storage","value":"wrong format"}),
+        ),
+        (
+            "103",
+            json!({"representation":"atlas_doc_format","value":false}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/pages/{id}")))
+            .and(query_param("body-format", "atlas_doc_format"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":id, "title":"Page", "spaceId":space.id, "status":"current",
+                "version":{"number":2}, "body":{
+                    "storage":{"value":"<p>unrequested</p>"},"atlas_doc_format":source
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = backend
+            .page(id, Some("atlas_doc_format"), &space, &credential)
+            .await;
+        if source.is_null() {
+            assert!(result.unwrap().value.bodies.is_empty());
+        } else {
+            assert!(matches!(result, Err(ConfluenceBackendError::Protocol(_))));
+        }
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }
 
 #[tokio::test]

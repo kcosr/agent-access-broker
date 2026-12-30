@@ -364,6 +364,12 @@ the declared native format, without trying lower preference tiers. Body-free
 actions ignore preferences and reject exact choices. `ResolvedPresentation`
 privately retains the chosen format and matching descriptor for `present_result`.
 
+The host passes that same selection to `host::with_output_content_format`
+when dispatching the invocation. If the upstream API accepts only one body
+source, choose it using `ProviderInvocation::output_content_format()`. Return
+the source in the declared provider result shape for the host to present.
+Do not resolve preferences again or fetch another source when one is missing.
+
 Catalog `bodyFields` metadata comes from `ActionPresentation::body_fields()`.
 It uses envelope-rooted owner pointers, explicit optional and nullable prefixes,
 a literal terminal field, terminal optional/null flags, and optional owner
@@ -866,6 +872,7 @@ only view of the operation:
 | `universal_reach()` | Whether an opted-in read has universal same-mode resource coverage for disclosing metadata already carried in the same upstream response. |
 | `companion_read_authorized(action)` | Whether the named direct companion read is authorized for the admitted resources in the selected credential mode. |
 | `inputs()` | The caller's inputs as supplied; the host does not validate them against the action's schema. |
+| `output_content_format()` | The concrete output format selected at admission, or `None` for actions without a presentation. |
 | `execution()`, `lookup_access()` | The selected execution material and any [lookup access](#lookup-access). |
 | `body_parts()`, `resource_attributes()`, `state()` | Staged body parts, the admitted resource's private attributes and provider state. |
 
@@ -2322,7 +2329,8 @@ production runtime behavior:
 - `InvocationBuilder` builds an `AdmittedRequest` (`admitted()`) or a
   `ProviderInvocation` (`build()`) the way the host admits them: authority,
   credential mode, static or delegated credentials and lookup access, body
-  parts, private attributes and state.
+  parts, private attributes and state. Set the resolved format with
+  `.output_content_format(format)` for actions with a presentation.
 - `basic_credential`, `bearer_credential`, `credential_with_profile`,
   `delegated_binding_id` and `test_signing_key` construct host values. Test
   support reads no credential material either: with this feature, compare a

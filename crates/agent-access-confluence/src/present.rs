@@ -129,6 +129,32 @@ pub(super) fn presentation(
     Some(ActionPresentation::new(bodies, formats, native))
 }
 
+/// Confluence v2 accepts one native representation. Use the host's pinned
+/// selection for native output and the configured native source for conversion.
+pub(super) fn page_body_format(
+    config: &ConfluenceContentConfig,
+    selected: Option<OutputContentFormat>,
+) -> Result<Option<&'static str>, super::ProviderError> {
+    let Some(page) = presentation("page.view", config) else {
+        return Ok(None);
+    };
+    let source = match selected {
+        Some(OutputContentFormat::Markdown | OutputContentFormat::Text) | None => {
+            page.native_output_content_format()
+        }
+        Some(format) => format,
+    };
+    match source {
+        OutputContentFormat::Adf if page.output_content_formats().contains(&source) => {
+            Ok(Some("atlas_doc_format"))
+        }
+        OutputContentFormat::Storage if page.output_content_formats().contains(&source) => {
+            Ok(Some("storage"))
+        }
+        _ => Err(super::ProviderStateError::TypeMismatch.into()),
+    }
+}
+
 struct ConfluenceBodyMap;
 impl EmbeddedBodyCodec for ConfluenceBodyMap {
     fn supported_formats(&self) -> &'static [OutputContentFormat] {

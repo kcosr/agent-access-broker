@@ -271,6 +271,7 @@ pub fn agent_access_provider::host::strip_scope_locator_details(agent_access_pro
 pub fn agent_access_provider::host::token_as_basic(impl core::convert::Into<alloc::string::String>) -> agent_access_provider::CredentialPlacement
 pub async fn agent_access_provider::host::with_correlation_context<F>(agent_access_provider::CorrelationContext, F) -> <F as core::future::future::Future>::Output where F: core::future::future::Future
 pub async fn agent_access_provider::host::with_hook_context<F: core::future::future::Future>(agent_access_provider::host::HookContext, F) -> <F as core::future::future::Future>::Output
+pub fn agent_access_provider::host::with_output_content_format(agent_access_provider::ProviderInvocation, core::option::Option<agent_access_provider::presentation::OutputContentFormat>) -> agent_access_provider::ProviderInvocation
 pub async fn agent_access_provider::host::with_provider_context<F>(agent_access_provider::CorrelationContext, alloc::string::String, alloc::string::String, F) -> <F as core::future::future::Future>::Output where F: core::future::future::Future
 pub async fn agent_access_provider::host::with_provider_finalization<F: core::future::future::Future>(agent_access_provider::ProviderFinalizationContext, F) -> <F as core::future::future::Future>::Output
 pub mod agent_access_provider::presentation
@@ -4307,6 +4308,7 @@ pub fn agent_access_provider::ProviderInvocation::execution_context(&self) -> &s
 pub fn agent_access_provider::ProviderInvocation::identity(&self) -> &agent_access_provider::InvocationIdentity
 pub fn agent_access_provider::ProviderInvocation::inputs(&self) -> &serde_json::value::Value
 pub fn agent_access_provider::ProviderInvocation::lookup_access(&self) -> core::option::Option<&agent_access_provider::LookupAccess>
+pub fn agent_access_provider::ProviderInvocation::output_content_format(&self) -> core::option::Option<agent_access_provider::presentation::OutputContentFormat>
 pub fn agent_access_provider::ProviderInvocation::resource_attributes(&self) -> &agent_access_provider::ResourceAttributes
 pub fn agent_access_provider::ProviderInvocation::resource_scopes(&self) -> core::result::Result<&agent_access_provider::ResourceScopes, agent_access_provider::AuthorityMismatch>
 pub fn agent_access_provider::ProviderInvocation::search_authorization(&self) -> core::result::Result<&agent_access_provider::SearchAuthorization, agent_access_provider::AuthorityMismatch>
