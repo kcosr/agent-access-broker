@@ -172,14 +172,18 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
       return;
     }
     // Custom starts from the bounds the list shows now (whole seconds, as the inputs edit them).
-    const from = resolveAuditRange(filters, Date.now()).from;
-    setFilters({ range, from: from ? new Date(Math.floor(Date.parse(from) / 1000) * 1000).toISOString() : "", to: "" });
+    setFilters((current) => {
+      const from = resolveAuditRange(current, Date.now()).from;
+      return { range, from: from ? new Date(Math.floor(Date.parse(from) / 1000) * 1000).toISOString() : "", to: "" };
+    });
   };
   const setService = (service: string) => {
     // Drop an action known to belong to another suggested service; keep manual and historical values.
     const suggested = suggestions.services.some((option) => option.value === service);
-    const action = suggested && service !== filters.service ? auditActionAfterServiceChange(filters.action, service, suggestions.actionSources) : filters.action;
-    setFilters({ service, action });
+    setFilters((current) => ({
+      service,
+      action: suggested && service !== current.service ? auditActionAfterServiceChange(current.action, service, suggestions.actionSources) : current.action
+    }));
   };
   return (
     <Sidebar label={scope === "admin" ? "Audit filters" : "Activity filters"}>
@@ -188,7 +192,12 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
         <p className="pt-audit-side-note">Records can arrive late or be missing. Refresh to check again.</p>
         <SidebarQuick note={active ? `${active} ${plural(active, "filter")} active` : undefined}>
           {active ? (
-            <button type="button" className="wb-side-quick-btn" onClick={url.clearFilters}>
+            <button
+              type="button"
+              className="wb-side-quick-btn"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={url.clearFilters}
+            >
               Clear all
             </button>
           ) : (
@@ -216,6 +225,7 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
       </SidebarSection>
       <SidebarSection title="Service" activeCount={filters.service ? 1 : 0}>
         <FacetCombobox
+          key={`service:${url.searchResetKey}`}
           label="Service"
           value={filters.service}
           options={suggestions.services}
@@ -227,6 +237,7 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
       {scope === "admin" ? (
         <SidebarSection title="Principal" activeCount={filters.principal ? 1 : 0}>
           <FacetCombobox
+            key={`principal:${url.searchResetKey}`}
             label="Principal"
             value={filters.principal}
             options={suggestions.principals}
@@ -238,6 +249,7 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
       ) : null}
       <SidebarSection title="Action" activeCount={filters.action ? 1 : 0}>
         <FacetCombobox
+          key={`action:${url.searchResetKey}`}
           label="Action"
           value={filters.action}
           options={suggestions.actions(filters.service)}
@@ -258,10 +270,10 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
               ))}
             </Select>
           </Field>
-          <TextFacet label="Reason code" value={filters.reasonCode} placeholder="service_action_denied" onApply={(reasonCode) => setFilters({ reasonCode })} />
-          <TextFacet label="Node" value={filters.node} onApply={(node) => setFilters({ node })} />
-          <TextFacet label="Token ID" value={filters.tokenId} onApply={(tokenId) => setFilters({ tokenId })} />
-          <TextFacet label="Request ID" value={filters.requestId} placeholder="Broker or agent request ID" onApply={(requestId) => setFilters({ requestId })} />
+          <TextFacet key={`reasonCode:${url.searchResetKey}`} label="Reason code" value={filters.reasonCode} placeholder="service_action_denied" onApply={(reasonCode) => setFilters({ reasonCode })} />
+          <TextFacet key={`node:${url.searchResetKey}`} label="Node" value={filters.node} onApply={(node) => setFilters({ node })} />
+          <TextFacet key={`tokenId:${url.searchResetKey}`} label="Token ID" value={filters.tokenId} onApply={(tokenId) => setFilters({ tokenId })} />
+          <TextFacet key={`requestId:${url.searchResetKey}`} label="Request ID" value={filters.requestId} placeholder="Broker or agent request ID" onApply={(requestId) => setFilters({ requestId })} />
         </div>
       </SidebarSection>
       {suggestions.unavailable ? <p className="pt-audit-side-note">Audit suggestions are unavailable. You can still enter filters.</p> : null}
@@ -281,9 +293,10 @@ function AuditToolbar({ url, model, onRefresh }: { url: AuditUrl; model: AuditEv
         }
       >
         <FilterInput
+          key={url.searchResetKey}
           label="Search"
           value={url.filters.q}
-          onChange={(q) => url.setFilters({ q })}
+          onChange={(q) => url.setSearch(q, url.searchGeneration)}
           placeholder={'Search: words, "a phrase", or prefix*'}
           debounceMs={400}
         />
