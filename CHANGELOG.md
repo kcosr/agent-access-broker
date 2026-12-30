@@ -24,6 +24,7 @@ All notable changes to this project are documented in this file.
 - [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
   `ProviderInvocation::output_content_format()` to choose an upstream source
   for the format selected by the host.
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
 
 ### Changed
 
@@ -49,6 +50,7 @@ All notable changes to this project are documented in this file.
   lists at most 250 attachments. Page views can return null author display
   names. Markdown and text request ADF when enabled, otherwise storage.
   A missing source leaves the body absent.
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
 
 - Preserve compatible queued invocations through managed import edits. Recheck
   current grants after waits and recalculate affected service rates without
