@@ -7,6 +7,8 @@ import { useLocation, useNavigationType, type Location, type NavigationType } fr
 export type LiveRouterLocation = {
   location: Location;
   historyAction: NavigationType;
+  /** Monotonic count of browser history POP transitions on the data router, or null outside LiveLocationProvider. */
+  popSeq: number | null;
 };
 
 type LiveLocationGetter = () => LiveRouterLocation;
@@ -25,5 +27,5 @@ export function useLiveLocationGetter(): LiveLocationGetter {
   const getter = useContext(LiveLocationContext);
   const location = useLocation();
   const historyAction = useNavigationType();
-  return getter ?? (() => ({ location, historyAction }));
+  return getter ?? (() => ({ location, historyAction, popSeq: null }));
 }
