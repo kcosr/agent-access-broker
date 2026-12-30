@@ -50,6 +50,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Preserve rapid consecutive filter, search, and open-record changes in the
+  portal Audit, Activity, and principal activity views, keep Clear filters
+  working while a facet field is focused, and discard pending search drafts on
+  Clear all or browser Back/Forward.
+
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
   checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).
   Restart in-progress attachment listings without a token. Each response

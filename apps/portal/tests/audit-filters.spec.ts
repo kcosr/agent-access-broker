@@ -60,6 +60,7 @@ type FixtureOptions = {
   timeout?: boolean;
   paged?: boolean;
   viewport?: { width: number; height: number };
+  embeddedSearch?: string;
 };
 
 async function fixture(page: Page, options: FixtureOptions = {}) {
@@ -126,6 +127,24 @@ async function fixture(page: Page, options: FixtureOptions = {}) {
         service: "jira", displayName: "Jira", brokerHosts: [], executionContexts: ["default"],
         actions: [{ scope: "unscoped" as const, action: "issue.view", description: "View issue", readOnly: true, requiredScopeTypes: [],  executionContexts: ["default"],  }]
       }] });
+    } else if (endpoint === "/v1/admin/principals/alice") {
+      body = envelope({
+        principalId: "alice",
+        kind: "human",
+        displayName: "Alice Example",
+        email: "alice@example.test",
+        status: "active",
+        role: "user",
+        selfServiceEnabled: true,
+        signInMethods: [],
+        agentTokenIssuancePolicy: { source: "none", contexts: [] },
+        groupMemberships: [],
+        activePolicyGroupSubjects: [],
+        policyReferenceSections: [],
+        createdAt: "2026-09-01T00:00:00Z",
+        updatedAt: "2026-09-01T00:00:00Z",
+        version: 1
+      });
     } else if (endpoint === "/v1/credentials") {
       body = envelope({ connections: [], retained: [] });
     } else {
@@ -133,8 +152,15 @@ async function fixture(page: Page, options: FixtureOptions = {}) {
     }
     await route.fulfill({ json: body });
   });
-  await page.goto(`${baseUrl}/ui/${tier === "self" ? "activity" : "admin/audit"}`);
-  await expect(page.getByRole("main", { name: tier === "self" ? "Activity" : "Audit", exact: true })).toBeVisible();
+  const target = options.embeddedSearch !== undefined
+    ? `${baseUrl}/ui/admin/principals/alice/activity${options.embeddedSearch}`
+    : `${baseUrl}/ui/${tier === "self" ? "activity" : "admin/audit"}`;
+  await page.goto(target);
+  if (options.embeddedSearch !== undefined) {
+    await expect(page.getByRole("main").getByRole("table", { name: "Activity records", exact: true })).toBeVisible();
+  } else {
+    await expect(page.getByRole("main", { name: tier === "self" ? "Activity" : "Audit", exact: true })).toBeVisible();
+  }
   return { requests, apiRequests };
 }
 
@@ -752,4 +778,322 @@ test("combined edits remain explicit in list, drawer and timeline while cleared 
   await rowLinks(page).filter({ hasText: "Cleared display name of Git repository “Platform API”" }).click();
   await expect(drawer.getByText("Platform API → Not set", { exact: true })).toBeVisible();
   await expect(drawer.getByRole("link", { name: "Repositories under engineering", exact: true })).toBeVisible();
+});
+
+test("adjacent filter edits without a render wait keep service, clear action and clear-all cleanly", async ({ page }) => {
+  const warnings: string[] = [];
+  page.on("console", (message) => {
+    if (message.type() === "warning" || message.type() === "error") warnings.push(message.text());
+  });
+  const { requests } = await fixture(page, { failed: true });
+  await expect(page.getByText("Audit suggestions are unavailable. You can still enter filters.", { exact: true })).toBeVisible();
+  const service = page.getByRole("combobox", { name: "Service", exact: true });
+  const action = page.getByRole("combobox", { name: "Action", exact: true });
+  await service.click();
+  const brokerOption = page.getByRole("listbox", { name: "Service", exact: true }).getByRole("option", { name: /^broker/ });
+  // Service selection followed immediately by action entry without waiting for a React render.
+  await brokerOption.evaluate(async (option: HTMLElement, input: HTMLInputElement) => {
+    option.click();
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "auth.*");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await Promise.resolve();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  }, await action.elementHandle());
+  await expect.poll(() => requests.at(-1)?.searchParams.get("action")).toBe("auth.*");
+  expect(new URL(page.url()).searchParams.get("service")).toBe("broker");
+  expect(new URL(page.url()).searchParams.get("action")).toBe("auth.*");
+  expect(requests.at(-1)?.searchParams.get("service")).toBe("broker");
+  await expect(rowLinks(page)).toHaveText(["auth.local.login on broker"]);
+
+  // Action clear followed immediately by prepared search submission.
+  const clearAction = action.locator("xpath=..").getByRole("button", { name: "Clear selection" });
+  const search = page.getByRole("searchbox", { name: "Search", exact: true });
+  await search.fill("confluence");
+  await clearAction.evaluate((button: HTMLElement, input: HTMLInputElement) => {
+    button.click();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  }, await search.elementHandle());
+  await expect.poll(() => requests.at(-1)?.searchParams.get("q")).toBe("confluence");
+  expect(new URL(page.url()).searchParams.has("action")).toBe(false);
+  expect(new URL(page.url()).searchParams.get("service")).toBe("broker");
+  expect(requests.at(-1)?.searchParams.has("action")).toBe(false);
+  expect(requests.at(-1)?.searchParams.get("service")).toBe("broker");
+
+  // Clear all followed immediately by selecting Denied.
+  const clearAll = page.getByRole("button", { name: "Clear all", exact: true });
+  const denied = page.getByRole("button", { name: /^Denied/ });
+  await clearAll.evaluate((clearBtn: HTMLElement, deniedBtn: HTMLElement) => {
+    clearBtn.click();
+    deniedBtn.click();
+  }, await denied.elementHandle());
+  await expect.poll(() => requests.at(-1)?.searchParams.get("decision")).toBe("deny");
+  const finalParams = new URL(page.url()).searchParams;
+  expect(finalParams.get("decision")).toBe("deny");
+  expect(finalParams.has("service")).toBe(false);
+  expect(finalParams.has("q")).toBe(false);
+  expect(requests.at(-1)?.searchParams.has("service")).toBe(false);
+  expect(requests.at(-1)?.searchParams.has("q")).toBe(false);
+  expect(warnings.filter((text) => /router|flushSync|state update/i.test(text))).toEqual([]);
+});
+
+test("adjacent record open, switch, close, Back/Forward and filter edits preserve both directions", async ({ page }) => {
+  const { requests } = await fixture(page);
+  const denied = page.getByRole("button", { name: /^Denied/ });
+  const allowed = page.getByRole("button", { name: /^Allowed/ });
+  const firstRow = rowLinks(page).first();
+
+  // Open record link then immediately click Denied without a render wait.
+  await firstRow.evaluate((link: HTMLElement, button: HTMLElement) => {
+    link.click();
+    button.click();
+  }, await denied.elementHandle());
+  await expect.poll(() => requests.at(-1)?.searchParams.get("decision")).toBe("deny");
+  expect(new URL(page.url()).searchParams.get("request")).toBe(REQUEST_ID);
+  expect(new URL(page.url()).searchParams.get("record")).toBe("login");
+  expect(new URL(page.url()).searchParams.get("decision")).toBe("deny");
+  const drawer = page.getByRole("complementary", { name: "Allowed: auth.local.login on broker" });
+  await expect(drawer).toBeVisible();
+
+  // Switch record via timeline then immediately click Allowed.
+  await drawer.getByRole("tab", { name: /^Timeline/ }).click();
+  const secondStep = page.getByRole("list", { name: "Request timeline" }).getByRole("button").nth(1);
+  await expect(secondStep).toBeVisible();
+  await secondStep.evaluate((step: HTMLElement, button: HTMLElement) => {
+    step.click();
+    button.click();
+  }, await allowed.elementHandle());
+  await expect.poll(() => requests.at(-1)?.searchParams.get("decision")).toBe("allow");
+  expect(new URL(page.url()).searchParams.get("record")).toBe("success");
+  expect(new URL(page.url()).searchParams.get("decision")).toBe("allow");
+  await expect(page.getByRole("complementary", { name: "Allowed: tokens.issue on broker" })).toBeVisible();
+
+  // Close drawer then immediately click Denied: drawer must stay closed.
+  const anyDrawer = page.getByRole("complementary").filter({ has: page.getByRole("tab", { name: "Summary", exact: true }) });
+  const closeButton = page.getByRole("complementary", { name: "Allowed: tokens.issue on broker" }).getByRole("button", { name: "Close", exact: true });
+  await closeButton.evaluate((closeBtn: HTMLElement, button: HTMLElement) => {
+    closeBtn.click();
+    button.click();
+  }, await denied.elementHandle());
+  await expect.poll(() => requests.at(-1)?.searchParams.get("decision")).toBe("deny");
+  expect(new URL(page.url()).searchParams.has("request")).toBe(false);
+  expect(new URL(page.url()).searchParams.has("record")).toBe(false);
+  expect(new URL(page.url()).searchParams.get("decision")).toBe("deny");
+  await expect(anyDrawer).toHaveCount(0);
+
+  // Filter then immediately open record link (reverse order).
+  const issueRow = rowLinks(page).filter({ hasText: "issue.view on jira" });
+  await allowed.evaluate((button: HTMLElement, link: HTMLElement) => {
+    button.click();
+    link.click();
+  }, await issueRow.elementHandle());
+  await expect.poll(() => requests.at(-1)?.searchParams.get("decision")).toBe("allow");
+  expect(new URL(page.url()).searchParams.get("decision")).toBe("allow");
+  expect(new URL(page.url()).searchParams.get("record")).toBe("issue");
+  await expect(page.getByRole("complementary", { name: "Allowed: issue.view on jira" })).toBeVisible();
+
+  // Browser Back then immediately click Denied on popstate before React commits:
+  // merges against the restored closed-drawer entry.
+  await denied.evaluate((button: HTMLElement) => {
+    window.addEventListener("popstate", () => button.click(), { once: true });
+    window.history.back();
+  });
+  await expect.poll(() => requests.at(-1)?.searchParams.get("decision")).toBe("deny");
+  expect(new URL(page.url()).searchParams.get("decision")).toBe("deny");
+  expect(new URL(page.url()).searchParams.has("request")).toBe(false);
+  await expect(anyDrawer).toHaveCount(0);
+
+  // Push a fresh open-drawer entry, navigate Back, then browser Forward + immediate Allowed on popstate:
+  // merges against the restored open-drawer Forward entry.
+  await firstRow.click();
+  await expect(page).toHaveURL(/record=login/);
+  await page.goBack();
+  await expect(page).not.toHaveURL(/request=/);
+  await allowed.evaluate((button: HTMLElement) => {
+    window.addEventListener("popstate", () => button.click(), { once: true });
+    window.history.forward();
+  });
+  await expect.poll(() => requests.at(-1)?.searchParams.get("decision")).toBe("allow");
+  expect(new URL(page.url()).searchParams.get("decision")).toBe("allow");
+  expect(new URL(page.url()).searchParams.get("record")).toBe("login");
+  await expect(page.getByRole("complementary", { name: "Allowed: auth.local.login on broker" })).toBeVisible();
+});
+
+test("adjacent same-row toggles, row switch-backs and modified clicks respect live open state", async ({ page }) => {
+  await fixture(page);
+  const anyDrawer = page.getByRole("complementary").filter({ has: page.getByRole("tab", { name: "Summary", exact: true }) });
+  const firstRow = rowLinks(page).filter({ hasText: "auth.local.login on broker" });
+  const secondRow = rowLinks(page).filter({ hasText: "issue.view on jira" });
+
+  // Two rapid clicks on the same closed row before React commits open then close it.
+  await firstRow.evaluate((link: HTMLElement) => {
+    link.click();
+    link.click();
+  });
+  await expect(anyDrawer).toHaveCount(0);
+  expect(new URL(page.url()).searchParams.has("request")).toBe(false);
+  expect(new URL(page.url()).searchParams.has("record")).toBe(false);
+
+  // Open row A, then switch to row B and immediately click row A again before React commits:
+  // row A stays open instead of closing from its stale rendered href.
+  await firstRow.click();
+  await expect(page.getByRole("complementary", { name: "Allowed: auth.local.login on broker" })).toBeVisible();
+  await secondRow.evaluate((rowB: HTMLElement, rowA: HTMLElement) => {
+    rowB.click();
+    rowA.click();
+  }, await firstRow.elementHandle());
+  await expect(page.getByRole("complementary", { name: "Allowed: auth.local.login on broker" })).toBeVisible();
+  expect(new URL(page.url()).searchParams.get("record")).toBe("login");
+
+  // Modified click keeps the real href for native browser handling and does not hijack the current tab.
+  await expect(secondRow).toHaveAttribute("href", new RegExp(`record=issue$`));
+  const popup = page.context().waitForEvent("page").catch(() => null);
+  await secondRow.click({ modifiers: ["Control"] });
+  const opened = await popup;
+  if (opened) {
+    await expect(opened).toHaveURL(/record=issue/);
+    await opened.close();
+  }
+  expect(new URL(page.url()).searchParams.get("record")).toBe("login");
+});
+
+test("held mousedown on Clear filters survives a focused facet draft and delayed events response", async ({ page }) => {
+  await fixture(page, { emptyHistory: true });
+  await choose(page, "Service", /^broker/);
+  await expect(page.getByText("No matching records", { exact: true })).toBeVisible();
+  const action = page.getByRole("combobox", { name: "Action", exact: true });
+  await action.click();
+  await action.fill("tokens");
+  await action.press("Escape");
+
+  // Delay any events fetch triggered by action=tokens so a blur-driven refetch would show skeletons.
+  let releaseDelayed!: () => void;
+  const delayed = new Promise<void>((resolve) => (releaseDelayed = resolve));
+  let sawBlurActionFetch = false;
+  await page.route((url) => url.pathname.endsWith("/audit/events") && url.searchParams.get("action") === "tokens", async (route) => {
+    sawBlurActionFetch = true;
+    await delayed;
+    await route.fallback();
+  });
+
+  const clearFilters = page.getByRole("button", { name: "Clear filters", exact: true });
+  const box = await clearFilters.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(200);
+  await expect(clearFilters).toBeVisible();
+  await page.mouse.up();
+  releaseDelayed();
+
+  await expect(page).toHaveURL(/\/ui\/admin\/audit$/);
+  expect(sawBlurActionFetch).toBe(false);
+  await expect(action).toHaveValue("");
+  // Blurring afterwards must not commit the discarded draft.
+  await page.getByRole("searchbox", { name: "Search", exact: true }).click();
+  await expect(page).toHaveURL(/\/ui\/admin\/audit$/);
+});
+
+test("pending search debounce merges across unrelated edits and invalidates on clear-all and Back", async ({ page }) => {
+  const { requests } = await fixture(page);
+  const search = page.getByRole("searchbox", { name: "Search", exact: true });
+  const denied = page.getByRole("button", { name: /^Denied/ });
+
+  // Type a pending draft, click an unrelated filter before the 400 ms debounce fires:
+  // draft text survives and merges with decision=deny when the timer fires.
+  await search.fill("pending-query");
+  await denied.click();
+  await expect(search).toHaveValue("pending-query");
+  await expect.poll(() => requests.at(-1)?.searchParams.get("q"), { timeout: 2000 }).toBe("pending-query");
+  expect(new URL(page.url()).searchParams.get("decision")).toBe("deny");
+  expect(new URL(page.url()).searchParams.get("q")).toBe("pending-query");
+  expect(requests.at(-1)?.searchParams.get("decision")).toBe("deny");
+
+  // Clear all while applied q is already empty and a new draft is pending:
+  // the obsolete debounce callback must not re-apply the draft.
+  await page.getByRole("button", { name: "Clear all", exact: true }).click();
+  await expect(page).toHaveURL(/\/ui\/admin\/audit$/);
+  await denied.click();
+  await expect(page).toHaveURL(/decision=deny/);
+  await search.fill("stale-draft");
+  await page.getByRole("button", { name: "Clear all", exact: true }).click();
+  await expect(search).toHaveValue("");
+  await page.waitForTimeout(600);
+  expect(new URL(page.url()).searchParams.has("q")).toBe(false);
+  expect(requests.at(-1)?.searchParams.has("q")).toBe(false);
+
+  // History Back invalidates a pending draft even when both entries had empty q.
+  await rowLinks(page).first().click();
+  await expect(page).toHaveURL(/record=login/);
+  await search.fill("back-draft");
+  await page.goBack();
+  await expect(page).not.toHaveURL(/record=/);
+  await expect(search).toHaveValue("");
+  await page.waitForTimeout(600);
+  expect(new URL(page.url()).searchParams.has("q")).toBe(false);
+});
+
+test("adjacent service change drops known incompatible action and keeps manual historical action", async ({ page }) => {
+  await fixture(page, { extraHistory: true });
+  const action = page.getByRole("combobox", { name: "Action", exact: true });
+  const service = page.getByRole("combobox", { name: "Service", exact: true });
+
+  // Enter a known Jira action, then immediately switch service to broker without a render wait.
+  await service.click();
+  const brokerOption = page.getByRole("listbox", { name: "Service", exact: true }).getByRole("option", { name: /^broker/ });
+  await action.evaluate(async (input: HTMLInputElement, option: HTMLElement) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "issue.view");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await Promise.resolve();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    option.click();
+  }, await brokerOption.elementHandle());
+  await expect(page).toHaveURL(/service=broker/);
+  expect(new URL(page.url()).searchParams.has("action")).toBe(false);
+
+  // Enter a manual historical action, then immediately switch service to jira: action is preserved.
+  await service.click();
+  const jiraOption = page.getByRole("listbox", { name: "Service", exact: true }).getByRole("option", { name: /^jira/ });
+  await action.evaluate(async (input: HTMLInputElement, option: HTMLElement) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "historical.read");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await Promise.resolve();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    option.click();
+  }, await jiraOption.elementHandle());
+  await expect(page).toHaveURL(/service=jira/);
+  expect(new URL(page.url()).searchParams.get("action")).toBe("historical.read");
+});
+
+test("self Activity and embedded principal Activity preserve live edits, fixed principal and parent parameters", async ({ page }) => {
+  // Self Activity adjacent edits.
+  const selfView = await fixture(page, { tier: "self" });
+  const deniedSelf = page.getByRole("button", { name: /^Denied/ });
+  const searchSelf = page.getByRole("searchbox", { name: "Search", exact: true });
+  await searchSelf.fill("self-query");
+  await deniedSelf.evaluate((button: HTMLElement, input: HTMLInputElement) => {
+    button.click();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  }, await searchSelf.elementHandle());
+  await expect.poll(() => selfView.requests.at(-1)?.searchParams.get("q")).toBe("self-query");
+  expect(new URL(page.url()).searchParams.get("decision")).toBe("deny");
+  expect(new URL(page.url()).searchParams.has("principal")).toBe(false);
+  expect(selfView.requests.at(-1)?.searchParams.get("decision")).toBe("deny");
+
+  // Embedded principal Activity preserves unrelated parent parameters and fixed principal across adjacent edits.
+  const embedded = await fixture(page, { embeddedSearch: "?panel=keep" });
+  const range1h = page.getByRole("group", { name: "Time range", exact: true }).getByRole("button", { name: "1h", exact: true });
+  const decisionDeny = page.getByRole("group", { name: "Decision", exact: true }).getByRole("button", { name: "Denied", exact: true });
+  await range1h.evaluate((r: HTMLElement, d: HTMLElement) => {
+    r.click();
+    d.click();
+  }, await decisionDeny.elementHandle());
+  await expect.poll(() => embedded.requests.at(-1)?.searchParams.get("decision")).toBe("deny");
+  const embeddedUrl = new URL(page.url()).searchParams;
+  expect(embeddedUrl.get("panel")).toBe("keep");
+  expect(embeddedUrl.get("range")).toBe("1h");
+  expect(embeddedUrl.get("decision")).toBe("deny");
+  expect(embeddedUrl.has("principal")).toBe(false);
+  expect(embedded.requests.at(-1)?.searchParams.get("principal")).toBe("alice");
+  expect(embedded.requests.at(-1)?.searchParams.get("decision")).toBe("deny");
 });
