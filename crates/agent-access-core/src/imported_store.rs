@@ -100,13 +100,34 @@ impl ImportedServiceRecord {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedCatalog {
     pub revision: u64,
-    pub services: Vec<ImportedServiceRecord>,
+    /// Records are immutable and shared across successive runtime snapshots.
+    pub services: Vec<Arc<ImportedServiceRecord>>,
 }
 impl ImportedCatalog {
     pub fn service(&self, service: &str) -> Option<&ImportedServiceRecord> {
         self.services
             .iter()
             .find(|r| r.definition.service == service)
+            .map(Arc::as_ref)
+    }
+
+    /// Both the transaction and offline type planning use store order.
+    pub(crate) fn with_record(&self, record: ImportedServiceRecord) -> Self {
+        let mut next = self.clone();
+        match next
+            .services
+            .binary_search_by(|r| r.definition.service.cmp(&record.definition.service))
+        {
+            Ok(i) => next.services[i] = Arc::new(record),
+            Err(i) => next.services.insert(i, Arc::new(record)),
+        }
+        next
+    }
+
+    fn checked(self) -> Result<Self, ManagedStoreError> {
+        // Includes retained tombstones, but never pending manifests or plaintext.
+        check_json_size(&self, 64 * 1024 * 1024)?;
+        Ok(self)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -170,7 +191,7 @@ pub struct ImportedPreviewWriteRequest {
 /// open. After this returns successfully, publishing `value` must be infallible.
 #[derive(Debug)]
 pub struct ImportedMutationResult<T> {
-    /// The validator and result share the exact rows read back before commit.
+    /// The validator and result share the same transaction-checked catalog.
     pub catalog: Arc<ImportedCatalog>,
     pub value: T,
 }
@@ -180,6 +201,14 @@ pub struct ImportedMutationResult<T> {
 pub enum PreparedImportOutcome<T> {
     Committed(ImportedMutationResult<T>, super::ImportedTypeEffects),
     ConfirmationRequired(&'static str),
+}
+
+/// Advisory grant IDs for the import preview. Commit checks current grants
+/// separately in the write transaction.
+#[derive(Default)]
+pub struct ImportedGrantSummary {
+    pub all: Vec<String>,
+    pub by_action: BTreeMap<String, Vec<String>>,
 }
 
 impl ManagedStore {
@@ -217,6 +246,34 @@ impl ManagedStore {
         }
         discovery_versions(&conn, &record)
     }
+    pub fn imported_grant_summary(
+        &self,
+        service: &str,
+    ) -> Result<ImportedGrantSummary, ManagedStoreError> {
+        let conn = self.connection.lock().unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT grant_id, actions_json FROM policy_grants
+             WHERE service = ?1 AND status != 'deleted' ORDER BY grant_order",
+            )
+            .map_err(sql_unavailable)?;
+        let mut rows = statement.query([service]).map_err(sql_unavailable)?;
+        let mut summary = ImportedGrantSummary::default();
+        while let Some(row) = rows.next().map_err(sql_unavailable)? {
+            let id: String = row.get(0).map_err(sql_unavailable)?;
+            let actions: String = row.get(1).map_err(sql_unavailable)?;
+            for action in super::policy_grant_actions(&actions)? {
+                summary
+                    .by_action
+                    .entry(action)
+                    .or_default()
+                    .push(id.clone());
+            }
+            summary.all.push(id);
+        }
+        Ok(summary)
+    }
+
     pub fn imported_preview(
         &self,
         service: &str,
@@ -227,17 +284,30 @@ impl ManagedStore {
         };
         let record = service_record(&conn, service)?
             .ok_or_else(|| input_invalid("imported service was not found"))?;
-        if preview.service_version != record.version
-            || preview.catalog_revision != revision(&conn)?
-            || discovery_versions(&conn, &record).ok().as_ref()
-                != Some(&preview.credential_versions)
-            || DateTime::parse_from_rfc3339(&preview.expires_at).map_err(|_| invalid_data())?
-                <= Utc::now()
-        {
+        current_preview(&conn, &record, revision(&conn)?, preview)
+    }
+
+    /// An intervening edit invalidates the preview, even if the requested
+    /// service did not change. The admitted service view remains readable.
+    /// Acceptance requires a present preview and rechecks both versions.
+    pub fn imported_preview_for(
+        &self,
+        catalog: &ImportedCatalog,
+        service: &str,
+    ) -> Result<Option<ImportedPreview>, ManagedStoreError> {
+        let record = catalog
+            .service(service)
+            .ok_or_else(|| input_invalid("imported service was not found"))?;
+        let conn = self.connection.lock().unwrap();
+        if revision(&conn)? != catalog.revision {
             return Ok(None);
         }
-        Ok(Some(preview))
+        let Some(preview) = preview(&conn, service)? else {
+            return Ok(None);
+        };
+        current_preview(&conn, record, catalog.revision, preview)
     }
+
     pub fn create_imported_service<T>(
         &self,
         definition: ImportedServiceDefinition,
@@ -277,7 +347,7 @@ impl ManagedStore {
         if let Some(routes) = &gateway_routes {
             super::imported_gateway_routes::write(&tx, &definition.service, None, routes)?;
         }
-        finish(tx, validate)
+        self.finish_import(tx, &definition.service, validate)
     }
     /// Updates an imported service. An acceptance whose resource type
     /// changes delete attribute values or drop types must also publish the
@@ -447,7 +517,6 @@ impl ManagedStore {
                 "accepted credential modes must be retained as unavailable bindings",
             ));
         }
-        validate_retained_actions(&request.actions, &old.actions)?;
         // The accepted credential declaration is fixed once stored, and it
         // bounds the import's credential modes after every update, including
         // the acceptance that stores it.
@@ -486,6 +555,11 @@ impl ManagedStore {
             let definition_json =
                 bounded_json(&action.definition, crate::imports::IMPORT_MAX_TOOL_BYTES)?;
             let hash = sha256_hex(definition_json.as_bytes());
+            // Structural equality alone misses a change from -0.0 to +0.0.
+            // Keep rewriting if the durable definition hash needs repairing.
+            if !changed && old_action.is_some_and(|old| old.definition_hash == hash) {
+                continue;
+            }
             let source =
                 serde_json::to_string(&action.definition.source).map_err(|_| invalid_data())?;
             tx.execute("INSERT INTO imported_actions(service,action,source_json,definition_json,definition_hash,status,version) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(service,action) DO UPDATE SET definition_json=excluded.definition_json,definition_hash=excluded.definition_hash,status=excluded.status,version=excluded.version", params![request.definition.service,action.definition.action,source,definition_json,hash,action.status.as_str(),db_version(version)?]).map_err(sql_unavailable)?;
@@ -544,7 +618,12 @@ impl ManagedStore {
             [&request.definition.service],
         )
         .map_err(sql_unavailable)?;
-        let result = finish(tx, |catalog| validate(catalog, transaction, prepared))?;
+        // Release both input action lists before decoding the committed service.
+        drop(old);
+        drop(request.actions);
+        let result = self.finish_import(tx, &request.definition.service, |catalog| {
+            validate(catalog, transaction, prepared)
+        })?;
         Ok(PreparedImportOutcome::Committed(result, effects))
     }
     pub fn write_imported_preview<T>(
@@ -636,7 +715,7 @@ impl ManagedStore {
         };
         tx.execute("INSERT INTO imported_previews(service,preview_json) VALUES(?1,?2) ON CONFLICT(service) DO UPDATE SET preview_json=excluded.preview_json",params![request.service,bounded_json(&pending,IMPORT_MAX_MANIFEST_BYTES + 262144)?]).map_err(sql_unavailable)?;
         touch(&tx, &request.service, &request.actor)?;
-        finish(tx, validate)
+        self.finish_import(tx, &request.service, validate)
     }
 }
 
@@ -959,19 +1038,68 @@ fn touch(conn: &Connection, service: &str, actor: &str) -> Result<(), ManagedSto
     conn.execute("UPDATE imported_services SET version=version+1,updated_at=?2,updated_by=?3 WHERE service=?1", params![service,normalized_now_string(),actor]).map_err(sql_unavailable)?;
     Ok(())
 }
-fn finish<T>(
-    tx: rusqlite::Transaction<'_>,
-    validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
-) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
-    tx.execute(
-        "UPDATE imported_catalog_revision SET revision=revision+1 WHERE singleton=1",
-        [],
-    )
-    .map_err(sql_unavailable)?;
-    let catalog = Arc::new(catalog(&tx)?);
-    let value = validate(&catalog)?;
-    tx.commit().map_err(sql_unavailable)?;
-    Ok(ImportedMutationResult { catalog, value })
+impl ManagedStore {
+    fn finish_import<T>(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        service: &str,
+        validate: impl FnOnce(&Arc<ImportedCatalog>) -> Result<T, ManagedStoreError>,
+    ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
+        tx.execute(
+            "UPDATE imported_catalog_revision SET revision=revision+1 WHERE singleton=1",
+            [],
+        )
+        .map_err(sql_unavailable)?;
+        let catalog = Arc::new(match &self.import_writer {
+            Some(writer) => changed_catalog(&tx, &writer.base, service)?,
+            // Direct store callers have no admitted runtime to share.
+            None => catalog(&tx)?,
+        });
+        let value = validate(&catalog)?;
+        tx.commit().map_err(sql_unavailable)?;
+        Ok(ImportedMutationResult { catalog, value })
+    }
+}
+
+/// All supported writers advance the catalog and the affected service in the
+/// same immediate transaction. Read the edited record in full, including
+/// generated versions, then check the complete set of identities and versions
+/// before reusing the other immutable records.
+fn changed_catalog(
+    tx: &rusqlite::Transaction<'_>,
+    base: &ImportedCatalog,
+    service: &str,
+) -> Result<ImportedCatalog, ManagedStoreError> {
+    let revision = revision(tx)?;
+    if base.revision.checked_add(1) != Some(revision) {
+        return Err(ManagedStoreError::VersionConflict);
+    }
+    let record = service_record(tx, service)?.ok_or_else(invalid_data)?;
+    let previous = base.service(service).map_or(0, |old| old.version);
+    if previous.checked_add(1) != Some(record.version) {
+        return Err(ManagedStoreError::VersionConflict);
+    }
+    let mut next = base.with_record(record);
+    next.revision = revision;
+    let mut statement = tx
+        .prepare("SELECT service, version FROM imported_services ORDER BY service")
+        .map_err(sql_unavailable)?;
+    let mut rows = statement.query([]).map_err(sql_unavailable)?;
+    for expected in &next.services {
+        let row = rows
+            .next()
+            .map_err(sql_unavailable)?
+            .ok_or(ManagedStoreError::VersionConflict)?;
+        if row.get::<_, String>(0).map_err(sql_unavailable)? != expected.definition.service
+            || row_version(row, 1).map_err(sql_unavailable)? != expected.version
+        {
+            return Err(ManagedStoreError::VersionConflict);
+        }
+    }
+    if rows.next().map_err(sql_unavailable)?.is_some() {
+        return Err(ManagedStoreError::VersionConflict);
+    }
+    next.checked()
 }
 /// Checks the metadata an acceptance stores against the accepted record. The
 /// execution credential's declaration is fixed once stored: stored slots and
@@ -1011,6 +1139,22 @@ fn write_accepted_metadata(
     )
     .map_err(sql_unavailable)?;
     Ok(())
+}
+fn current_preview(
+    conn: &Connection,
+    record: &ImportedServiceRecord,
+    catalog_revision: u64,
+    preview: ImportedPreview,
+) -> Result<Option<ImportedPreview>, ManagedStoreError> {
+    if preview.service_version != record.version
+        || preview.catalog_revision != catalog_revision
+        || discovery_versions(conn, record).ok().as_ref() != Some(&preview.credential_versions)
+        || DateTime::parse_from_rfc3339(&preview.expires_at).map_err(|_| invalid_data())?
+            <= Utc::now()
+    {
+        return Ok(None);
+    }
+    Ok(Some(preview))
 }
 fn preview(conn: &Connection, service: &str) -> Result<Option<ImportedPreview>, ManagedStoreError> {
     let json: Option<String> = conn
@@ -1060,15 +1204,17 @@ fn catalog_at(
     )?;
     let services = names
         .iter()
-        .map(|name| service_record_at(conn, name, schema)?.ok_or_else(invalid_data))
+        .map(|name| {
+            service_record_at(conn, name, schema)?
+                .map(Arc::new)
+                .ok_or_else(invalid_data)
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let result = ImportedCatalog {
+    ImportedCatalog {
         revision: revision(conn)?,
         services,
-    };
-    // Includes retained tombstones, but never pending manifests or plaintext.
-    check_json_size(&result, 64 * 1024 * 1024)?;
-    Ok(result)
+    }
+    .checked()
 }
 pub(crate) fn contains_service(
     conn: &Connection,
@@ -1143,27 +1289,21 @@ fn service_record_at(
     }
     let status = serde_json::from_value(Value::String(status)).map_err(|_| invalid_data())?;
     let mut statement = conn.prepare("SELECT definition_json,status,version,definition_hash FROM imported_actions WHERE service=?1 ORDER BY action").map_err(sql_unavailable)?;
-    let rows: Vec<(String, String, u64, String)> = collect_rows(
-        statement
-            .query_map([service], |r| {
-                Ok((r.get(0)?, r.get(1)?, row_version(r, 2)?, r.get(3)?))
-            })
-            .map_err(sql_unavailable)?,
-    )?;
-    let actions = rows
-        .into_iter()
-        .map(|(definition, status, version, definition_hash)| {
-            Ok(ImportedActionRecord {
-                definition: serde_json::from_str(&definition)
-                    .map(|crate::ObjectOnly(definition)| definition)
-                    .map_err(|_| invalid_data())?,
-                status: serde_json::from_value(Value::String(status))
-                    .map_err(|_| invalid_data())?,
-                version,
-                definition_hash,
-            })
-        })
-        .collect::<Result<Vec<_>, ManagedStoreError>>()?;
+    let mut rows = statement.query([service]).map_err(sql_unavailable)?;
+    let mut actions = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_unavailable)? {
+        let definition: String = row.get(0).map_err(sql_unavailable)?;
+        let status: String = row.get(1).map_err(sql_unavailable)?;
+
+        actions.push(ImportedActionRecord {
+            definition: serde_json::from_str(&definition)
+                .map(|crate::ObjectOnly(definition)| definition)
+                .map_err(|_| invalid_data())?,
+            status: serde_json::from_value(Value::String(status)).map_err(|_| invalid_data())?,
+            version: row_version(row, 2).map_err(sql_unavailable)?,
+            definition_hash: row.get(3).map_err(sql_unavailable)?,
+        });
+    }
     let mut statement = conn.prepare("SELECT purpose,material_version FROM imported_secret_material WHERE service=?1 ORDER BY purpose").map_err(sql_unavailable)?;
     let versions: Vec<(String, String)> = collect_rows(
         statement
@@ -1321,7 +1461,7 @@ impl ManagedStore {
             material_version: row.material_version,
             token_digest: Sha256::digest(request.token.as_bytes()).into(),
         };
-        finish(tx, |catalog| validate(catalog, &proof))
+        self.finish_import(tx, &proof.service, |catalog| validate(catalog, &proof))
     }
     pub fn delete_imported_secret<T>(
         &self,
@@ -1351,7 +1491,7 @@ impl ManagedStore {
             [&request.service],
         )
         .map_err(sql_unavailable)?;
-        finish(tx, validate)
+        self.finish_import(tx, &request.service, validate)
     }
     /// The host must authorize the purpose and compare its admitted service and
     /// action revisions before resolving. A stale token is never substituted.

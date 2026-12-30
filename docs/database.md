@@ -1753,6 +1753,18 @@ grant confirmation requirements. A grant change completed during preparation
 remains in effect. Once a commit is possible, the writer finishes publication
 even if the HTTP client disconnects.
 
+Each portal import write advances the catalog revision and the edited
+service's version in one immediate transaction. Before commit the Broker
+reads that service back in full and checks the name and version of every
+service against the expected catalog. It reuses unchanged records from the
+active runtime. The complete catalog must still satisfy the storage,
+discovery and policy checks.
+
+Use the Broker to modify imports. Direct database writes are unsupported.
+An edit to one service can miss a change to another service's data if both
+its version and the catalog revision were left unchanged. Startup and file
+reload read all records again.
+
 `imported_gateway_routes` stores the complete current and historical routing
 universe of an HTTP gateway. Its generic envelope, content hash and generation
 are internal runtime state, omitted from ordinary service-record JSON and Debug

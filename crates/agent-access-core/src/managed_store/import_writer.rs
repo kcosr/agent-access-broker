@@ -21,24 +21,38 @@ pub enum UnconfirmedImportChange {
     Acceptance(BTreeSet<String>),
 }
 
-/// Transaction preconditions for a prepared portal import. `policy_generation`
-/// is read from the current policy under the publisher lock. Discovery also
+/// Transaction preconditions for a prepared portal import. Discovery also
 /// retains precisely the stored type inputs used to plan its quarantine.
 pub struct PreparedImportWriter {
     pub principal: String,
     pub credential: ImportCredential,
     pub deadline: Instant,
-    pub policy_generation: Option<u64>,
     pub unconfirmed: Option<UnconfirmedImportChange>,
     pub discovery_usage: Option<ImportedTypeUsage>,
+}
+
+/// Bound only by the runtime under the publication lock.
+pub(super) struct ImportWriter {
+    pub(super) base: Arc<ImportedCatalog>,
+    policy_generation: Option<u64>,
+    checks: PreparedImportWriter,
 }
 
 impl ManagedStore {
     /// Scope the proof to the handle performing this write. The published
     /// runtime retains its own ordinary store handle.
-    pub fn for_import_writer(&self, writer: PreparedImportWriter) -> Self {
+    pub(crate) fn for_import_writer(
+        &self,
+        checks: PreparedImportWriter,
+        base: Arc<ImportedCatalog>,
+        policy_generation: Option<u64>,
+    ) -> Self {
         Self {
-            import_writer: Some(Arc::new(writer)),
+            import_writer: Some(Arc::new(ImportWriter {
+                base,
+                policy_generation,
+                checks,
+            })),
             ..self.clone()
         }
     }
@@ -58,10 +72,10 @@ impl ManagedStore {
         let Some(writer) = &self.import_writer else {
             return Ok(());
         };
-        if actor != writer.principal {
+        if actor != writer.checks.principal {
             return Err(ManagedStoreError::RightMissing);
         }
-        match &writer.credential {
+        match &writer.checks.credential {
             ImportCredential::Classless => (),
             _ if principal.kind != "user" => return Err(ManagedStoreError::RightMissing),
             ImportCredential::AdminToken(id) => {
@@ -88,7 +102,7 @@ impl ManagedStore {
         {
             return Err(ManagedStoreError::VersionConflict);
         }
-        if Instant::now() >= writer.deadline {
+        if Instant::now() >= writer.checks.deadline {
             return Err(ManagedStoreError::Unavailable(
                 "import publication wait expired".into(),
             ));
@@ -107,7 +121,7 @@ impl ManagedStore {
         let Some(change) = self
             .import_writer
             .as_ref()
-            .and_then(|writer| writer.unconfirmed.as_ref())
+            .and_then(|writer| writer.checks.unconfirmed.as_ref())
         else {
             return Ok(None);
         };
@@ -120,10 +134,7 @@ impl ManagedStore {
             .query_map([service], |row| row.get::<_, String>(0))
             .map_err(sql_unavailable)?;
         for row in rows {
-            let actions: Vec<String> = serde_json::from_str(&row.map_err(sql_unavailable)?)
-                .map_err(|_| {
-                    ManagedStoreError::SchemaInvalid("policy grant actions are malformed".into())
-                })?;
+            let actions = policy_grant_actions(&row.map_err(sql_unavailable)?)?;
             let message = match change {
                 Bindings => {
                     "credential binding changes affect existing grants; confirmAffectedGrants is required"
@@ -146,7 +157,7 @@ impl ManagedStore {
         if let Some(usage) = self
             .import_writer
             .as_ref()
-            .and_then(|writer| writer.discovery_usage.as_ref())
+            .and_then(|writer| writer.checks.discovery_usage.as_ref())
             && !usage.is_empty()
             && imported_resource_types::type_usage(tx, usage.keys().map(String::as_str))? != *usage
         {

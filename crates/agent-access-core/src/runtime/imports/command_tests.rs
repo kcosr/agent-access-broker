@@ -148,7 +148,7 @@ fn config() -> BrokerConfig {
 fn catalog(record: ImportedServiceRecord) -> ImportedCatalog {
     ImportedCatalog {
         revision: 1,
-        services: vec![record],
+        services: vec![record.into()],
     }
 }
 

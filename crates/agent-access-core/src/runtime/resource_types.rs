@@ -302,13 +302,8 @@ impl super::BrokerRuntime {
         writer: crate::PreparedImportWriter,
     ) -> Result<crate::PreparedImportOutcome<super::BrokerRuntime>, crate::ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard()?;
-        let store = self.managed_store.as_ref().ok_or_else(|| {
-            crate::ManagedStoreError::InputInvalid(
-                "imported services require managed storage".into(),
-            )
-        })?;
         let service = request.definition.service.clone();
-        store.for_import_writer(writer).update_prepared_import(
+        self.import_writer(writer)?.update_prepared_import(
             request,
             prepared,
             |catalog, transaction, prepared| {
@@ -462,7 +457,7 @@ mod tests {
     fn catalog(records: Vec<ImportedServiceRecord>) -> ImportedCatalog {
         ImportedCatalog {
             revision: 1,
-            services: records,
+            services: records.into_iter().map(Arc::new).collect(),
         }
     }
 

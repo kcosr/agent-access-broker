@@ -151,7 +151,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
         actor: "admin".into(),
     };
     let stale = reloaded
-        .prepare_imported_service_change(record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     assert!(
         store
@@ -173,7 +173,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
         *reloaded.imported_catalog()
     );
     let stale = reloaded
-        .prepare_imported_service_change(record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     assert!(
         store
@@ -194,7 +194,10 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
         *reloaded.imported_catalog()
     );
     let wrong_plaintext = reloaded
-        .prepare_imported_service_change(record, Some(Some("import-transport-initial".to_owned())))
+        .prepare_imported_service_change(
+            record.clone(),
+            Some(Some("import-transport-initial".to_owned())),
+        )
         .unwrap();
     assert!(
         store
@@ -225,7 +228,10 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
     // transaction callback only assembles the immutable catalog and runtime.
     let record = reloaded.imported_catalog().service("transported").unwrap();
     let providers = reloaded
-        .prepare_imported_service_change(record, Some(Some("import-transport-rotated".to_owned())))
+        .prepare_imported_service_change(
+            record.clone(),
+            Some(Some("import-transport-rotated".to_owned())),
+        )
         .unwrap();
     let request = ImportedSecretWriteRequest {
         service: "transported".into(),
@@ -283,7 +289,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
     // accidentally resurrect the previous transport provider during preparation.
     let record = rotated.imported_catalog().service("transported").unwrap();
     let providers = rotated
-        .prepare_imported_service_change(record, Some(None))
+        .prepare_imported_service_change(record.clone(), Some(None))
         .unwrap();
     let deleted = rotated
         .managed_store()
