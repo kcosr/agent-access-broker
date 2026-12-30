@@ -336,8 +336,8 @@ reset it, removing a cap discards it and enabling starts empty. Forecasts share
 actual arbitration rules, reserve no capacity and never extend deadlines;
 new contention can make an accepted request infeasible. Revalidate the
 original identity after a wait, never remap it, and preserve absolute request
-and operation deadlines. Observed pending cancellation and runtime publication
-remove tickets without dispatch; delivery loss after admission does not cancel
+and operation deadlines. Managed catalog changes preserve compatible tickets. Observed pending
+cancellation and configuration reload remove tickets without dispatch; delivery loss after admission does not cancel
 owned operations. Client timeout alone cannot prove nonapplication.
 
 Expose live limits only in the caller-filtered single-service detail response

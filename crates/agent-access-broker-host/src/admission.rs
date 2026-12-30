@@ -1,6 +1,6 @@
 //! Pending rate-admission ownership. No owner in this module runs provider work.
 use crate::ingress::invocation_limits::{AdmissionCancellation, AdmissionCancellationReason};
-use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
+use crate::state::{AppState, ReloadableState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{BrokerResponse, GovernedOperationContext};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -9,6 +9,30 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+
+/// Rebind after a wait without crossing a configuration or caller change.
+/// For a resolved operation compare the two immutable action maps directly.
+/// The current pointer can already be visible before old flags are retired.
+/// An incompatible operation stays pinned for its ordinary denial path.
+pub(crate) fn after_wait(
+    state: &ReloadableState,
+    admitted: Arc<RuntimeSnapshot>,
+    selection: Option<(&str, &str)>,
+) -> Arc<RuntimeSnapshot> {
+    let current = state.current();
+    if !Arc::ptr_eq(&current, &admitted)
+        && current.same_lifecycle(&admitted)
+        && selection.is_none_or(|(service, action)| {
+            admitted
+                .runtime
+                .selection_current(&current.runtime, service, action)
+        })
+    {
+        current
+    } else {
+        admitted
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum AdmissionSurface {
@@ -177,7 +201,7 @@ pub(crate) async fn admit(
     let epoch = match state
         .reloadable
         .shared_invocations
-        .runtime_epoch(|| Arc::ptr_eq(&state.reloadable.current(), snapshot))
+        .runtime_epoch(|| state.reloadable.current().same_lifecycle(snapshot))
     {
         Ok(epoch) => epoch,
         Err(removal) => {
@@ -221,6 +245,11 @@ pub(crate) async fn admit(
     let resolver_permits = permits.clone();
     let resolver_registration = registration.clone();
     let request = InvocationAdmissionRequest {
+        check_selection: Arc::new(
+            snapshot
+                .runtime
+                .queued_action_check(&service, &context.operation.action),
+        ),
         epoch,
         principal,
         max_wait: snapshot
@@ -243,7 +272,7 @@ pub(crate) async fn admit(
                     .runtime
                     .effective_invocation_limit(&principal, &service)
                     .await
-                    .map(|effective| effective.limit())
+                    .map(Into::into)
             })
         }),
     };

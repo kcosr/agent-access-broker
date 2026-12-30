@@ -771,7 +771,7 @@ async fn openapi_gateway_selected_personal_material_is_fenced_after_rotation_rem
 }
 
 #[tokio::test]
-async fn openapi_gateway_catalog_publication_cancels_queued_original_requests() {
+async fn openapi_gateway_incompatible_publication_refuses_queued_original_requests() {
     for change in [
         PublicationChange::RotateShared,
         PublicationChange::DisableService,
@@ -810,13 +810,13 @@ async fn openapi_gateway_catalog_publication_cancels_queued_original_requests() 
         assert!(!response.status().is_success(), "{change:?}");
         assert_eq!(
             response.headers()[REASON_CODE_HEADER],
-            "operation_cancelled",
+            "service_action_denied",
             "{change:?}"
         );
         response.bytes().await.unwrap();
         assert_eq!(upstream.api_requests().len(), 1, "{change:?}");
         let terminal = fixture.terminal("publication-queue-waiter").await;
-        assert_eq!(terminal["reasonCode"], "operation_cancelled");
+        assert_eq!(terminal["reasonCode"], "service_action_denied");
         fixture.stop().await;
     }
 }
@@ -893,5 +893,57 @@ async fn openapi_gateway_stream_already_forwarding_finishes_its_original_snapsho
         upstream.api_requests()[1].headers[AUTHORIZATION],
         format!("Bearer {ROTATED}")
     );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn openapi_gateway_keeps_waiter_across_label_and_rate_edits() {
+    let upstream = Upstream::start().await;
+    let fixture = Fixture::ready_with(&upstream, UpstreamAuth::Bearer, &["read_item"], |config| {
+        config.limits.request_body_timeout_ms = 30_000;
+        config.limits.invocations.default = Some(agent_access_core::InvocationLimitConfig {
+            requests: 1,
+            window: "10s".into(),
+            max_wait: Some("20s".into()),
+        });
+    })
+    .await;
+    let seed = fixture
+        .gateway(Method::GET, "/items/alpha", "continuity-seed")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed.status(), StatusCode::OK);
+    seed.bytes().await.unwrap();
+    let request = fixture.gateway(Method::GET, "/items/alpha", "continuity-waiter");
+    let pending = tokio::spawn(async move { request.send().await.unwrap() });
+    fixture.wait_for_queue("alice", 1).await;
+    for step in 0..3 {
+        let detail = fixture.detail().await;
+        let mut edit = versions(&detail);
+        edit["definition"] = detail["service"]["definition"].clone();
+        if step < 2 {
+            edit["definition"]["displayName"] = json!(format!("Edited label {step}"));
+        } else {
+            edit["definition"]["invocationLimit"] = json!({"requests":2,"windowSeconds":10});
+        }
+        fixture
+            .admin_ok(Method::PATCH, "/v1/admin/imports/inventory", Some(edit))
+            .await;
+        if step < 2 {
+            assert!(
+                !pending.is_finished(),
+                "label edit removed the queued request"
+            );
+            assert_eq!(upstream.api_requests().len(), 1);
+        }
+    }
+    let response = tokio::time::timeout(Duration::from_secs(4), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes().await.unwrap();
+    assert_eq!(upstream.api_requests().len(), 2);
     fixture.stop().await;
 }

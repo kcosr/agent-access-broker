@@ -286,9 +286,10 @@ Sensitive output markers remain advisory in both transports.
 
 Explicit cancellation before provider dispatch prevents execution. Session closure,
 including at shutdown, and reload do not synthesize explicit cancellation for
-already admitted work. Runtime publication and shutdown do remove pending rate
-admission without dispatch; ordinary session preservation does not preserve a
-queued call across publication.
+already admitted work. A configuration reload or shutdown removes pending rate admissions without
+dispatch. Compatible managed catalog changes preserve the session and queued
+call. The Broker checks the original tool binding before execution and never
+remaps the call to a different action.
 Once dispatched, the broker owns execution until completion or the bounded
 deadline. It submits a terminal record without waiting for storage. A lost
 HTTP response or missing record leaves the outcome uncertain. An oversized

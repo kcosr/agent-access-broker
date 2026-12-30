@@ -387,7 +387,13 @@ False adds no read-only ceiling. Management-token classes reject this member.
 Each service entry contains actions and optional `resources` references with
 `resourceIds` and `resourceGroupIds`. Missing resources follow grants; a present
 empty selection permits no resource access. Group membership, resource contexts,
-and enabled state resolve against the captured runtime policy snapshot.
+and enabled state resolve against one policy snapshot at the final grant
+decision. A call still waiting for scope resolution sees changes published
+during the wait. An operation already authorized keeps its grant decision
+while independent caller and credential checks continue to apply. A call
+admitted under a configuration that has since been reloaded uses that
+configuration’s last published policy. This includes grant changes up to
+the reload, even if an intervening import edit replaced the runtime.
 
 Selected IDs are immutable on issued tokens. Policy changes do not rewrite token
 rows. Invalid stored caveats fail closed. Catalog deletion checks live token
@@ -1763,11 +1769,12 @@ publish together after a successful transaction; offline startup reconstructs
 the committed catalog. Administrator request cancellation does not release the
 publication lock while a database mutation is still running.
 Credential writes use an offline prepared contract bound to purpose, exact
-definition/accepted metadata, service version and catalog revision. The
-transaction rechecks that binding; the host separately holds the admitted
-snapshot fence, including for personal and administered credential saves. A
-first personal save and a draft delivery change cannot silently repurpose each
-other's material. Derived administrative `credentialInputs` descriptions are
+definition, accepted metadata and service version. Shared slot writes also
+require the expected catalog revision. For personal saves, including
+administrator saves on behalf of a user, the host and transaction both check
+the complete admitted service record. An unrelated catalog edit can proceed
+without interrupting a save. A first personal save and a draft delivery
+change cannot silently repurpose each other's material. Derived administrative `credentialInputs` descriptions are
 not stored in service records, previews or manifest hashes.
 
 Each service may retain up to 2,048 non-retired actions and 16 MiB of their

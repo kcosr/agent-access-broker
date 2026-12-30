@@ -8,6 +8,8 @@ use crate::{ImportedActionStatus, ImportedCatalog, ImportedServiceRecord, Import
 #[cfg(test)]
 mod authentication_tests;
 mod authority;
+mod continuity;
+pub(super) use continuity::ActionFences;
 mod credentials;
 mod documents;
 mod gateway;
@@ -860,13 +862,9 @@ impl BrokerRuntime {
     }
 
     pub fn imported_action_available(&self, service: &str, action: &str) -> bool {
-        let Some(record) = self.imported_catalog.service(service) else {
-            return true;
-        };
-        self.imported_service_dispatchable(service)
-            && record.actions.iter().any(|entry| {
-                entry.definition.action == action && entry.status == ImportedActionStatus::Enabled
-            })
+        self.compiled_action_current(service, action)
+            && (!self.import_dispatch.contains_key(service)
+                || self.imported_service_dispatchable(service))
     }
 
     /// Whether the imported `service` still dispatches under this
@@ -908,9 +906,14 @@ impl BrokerRuntime {
                     let name = &record.definition.service;
                     let prior = previous
                         .filter(|old| {
-                            old.imported_catalog.service(name) == Some(record)
-                                && old.managed_store.as_ref().map(ManagedStore::path)
-                                    == self.managed_store.as_ref().map(ManagedStore::path)
+                            old.imported_catalog.service(name).is_some_and(|prior| {
+                                if Arc::ptr_eq(&old.config, &self.config) {
+                                    prior.same_service_execution(record)
+                                } else {
+                                    prior == record
+                                }
+                            }) && old.managed_store.as_ref().map(ManagedStore::path)
+                                == self.managed_store.as_ref().map(ManagedStore::path)
                                 && old
                                     .config
                                     .identity
@@ -943,8 +946,9 @@ impl BrokerRuntime {
                                     }
                                     _ => false,
                                 }
-                                && destination_allowed(&old.config, &record.definition)
-                                    == destination_allowed(&self.config, &record.definition)
+                                && (Arc::ptr_eq(&old.config, &self.config)
+                                    || destination_allowed(&old.config, &record.definition)
+                                        == destination_allowed(&self.config, &record.definition))
                                 && adapter_context(&old.config, record).command
                                     == adapter_context(&self.config, record).command
                                 && old.imported_executable_available(name)
@@ -973,24 +977,63 @@ impl BrokerRuntime {
                 })
                 .collect(),
         );
+        self.import_actions = Arc::new(self.prepare_action_fences(previous));
     }
 
     pub fn retire_import_dispatch(&self) {
+        for actions in self.import_actions.values() {
+            for flag in actions.values() {
+                flag.store(false, Ordering::Release);
+            }
+        }
         for flag in self.import_dispatch.values() {
             flag.store(false, Ordering::Release);
         }
     }
 
     pub fn retire_superseded_import_dispatch(&self, replacement: &Self) {
+        let (_, retire) = self.prepare_dispatch_retirement(replacement);
+        retire();
+    }
+
+    /// Compare catalogs outside the admission critical section. The closure
+    /// touches only superseded flags, never the whole catalog or any I/O.
+    pub fn prepare_dispatch_retirement(
+        &self,
+        replacement: &Self,
+    ) -> (Vec<String>, impl FnOnce() + use<>) {
+        let mut changed = Vec::new();
+        let mut retired = Vec::new();
         for (service, old) in self.import_dispatch.iter() {
+            let start = retired.len();
             if replacement
                 .import_dispatch
                 .get(service)
                 .is_none_or(|new| !Arc::ptr_eq(old, new))
             {
-                old.store(false, Ordering::Release);
+                retired.push(old.clone());
+            }
+            let next = replacement.import_actions.get(service);
+            for (action, flag) in &self.import_actions[service] {
+                if next
+                    .and_then(|actions| actions.get(action))
+                    .is_none_or(|new| !Arc::ptr_eq(flag, new))
+                {
+                    retired.push(flag.clone());
+                }
+            }
+            if start != retired.len()
+                || self.invocation_limits.service_limit(service)
+                    != replacement.invocation_limits.service_limit(service)
+            {
+                changed.push(service.clone());
             }
         }
+        (changed, move || {
+            for flag in retired {
+                flag.store(false, Ordering::Release);
+            }
+        })
     }
 
     /// Prepare a new coherent runtime without restarting any host subsystem.
@@ -1029,6 +1072,15 @@ impl BrokerRuntime {
                 return Err(ManagedStoreError::InputInvalid(format!(
                     "imported service {name} collides with {owner}"
                 )));
+            }
+            if *name != changed_service {
+                // Preparation proved the record and executable
+                // unchanged under this configuration. An imported descriptor
+                // can only bind types declared by its own service. Reuse it
+                // instead of compiling every other action schema in the writer.
+                let descriptor = self.services.get(name).ok_or_else(preparation_mismatch)?;
+                services.insert(name.clone(), descriptor.clone());
+                continue;
             }
             let old = self.imported_catalog.service(name);
             let newly_enabled = record.status == ImportedServiceStatus::Enabled
@@ -1095,7 +1147,7 @@ impl BrokerRuntime {
                 )
             })?;
             if record.status != ImportedServiceStatus::Enabled
-                || !destination_allowed(&config, &record.definition)
+                || (*name == changed_service && !destination_allowed(&config, &record.definition))
             {
                 return Err(ManagedStoreError::InputInvalid(
                     "prepared provider is not an enabled permitted import".into(),
@@ -1168,7 +1220,7 @@ impl BrokerRuntime {
             .filter_map(|service| {
                 let mut descriptor = (**service).clone();
                 descriptor.actions.retain(|action| {
-                    self.imported_action_available(&descriptor.service, &action.action)
+                    self.compiled_action_current(&descriptor.service, &action.action)
                 });
                 (!descriptor.actions.is_empty())
                     .then(|| {

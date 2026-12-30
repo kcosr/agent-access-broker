@@ -28,12 +28,17 @@ impl InvocationLimiter {
                 for principal in &state.scheduler.services[&service].ring {
                     let key = (principal.clone(), service.clone());
                     let queue = &state.scheduler.queues[&key];
+                    let usable = queue_usable(&state.scheduler, &key);
                     for entry in &queue.entries {
+                        if !usable {
+                            let deadline = entry.ticket.rate_deadline;
+                            wake = Some(wake.map_or(deadline, |at| at.min(deadline)));
+                        }
                         if let Some(bound) = entry.ticket.hard_deadline {
                             wake = Some(wake.map_or(bound.at, |at| at.min(bound.at)));
                         }
                     }
-                    if queue_usable(&state.scheduler, &key)
+                    if usable
                         && let Some(head) = queue.entries.front()
                         && head.opportunity_ns != u64::MAX
                     {
@@ -176,28 +181,51 @@ impl InvocationLimiter {
         now: Instant,
         refused: &mut Vec<(Key, Arc<Ticket>, InvocationLimit)>,
     ) {
+        let check_selections = state
+            .scheduler
+            .services
+            .get_mut(service)
+            .is_some_and(|queue| std::mem::take(&mut queue.check_selections));
         for key in service_keys(&state.scheduler, service) {
+            let unresolved = cached_limit(&state.scheduler, &key).is_none();
             let removals = state.scheduler.queues[&key]
                 .entries
                 .iter()
                 .enumerate()
                 .filter_map(|(index, entry)| {
-                    let reason = entry.ticket.cancellation.reason();
-                    (reason.is_some()
-                        || entry
-                            .ticket
-                            .hard_deadline
-                            .is_some_and(|bound| now >= bound.at))
-                    .then_some((index, reason))
+                    let ticket = &entry.ticket;
+                    let error = if let Some(reason) = ticket.cancellation.reason() {
+                        InvocationAdmissionError::Cancelled(ticket.removal(reason))
+                    } else if ticket.hard_deadline.is_some_and(|bound| now >= bound.at) {
+                        return Some((index, None));
+                    } else if check_selections && let Err(error) = (ticket.check_selection)() {
+                        selection_retired(error, Some(ticket.enqueued))
+                    } else if unresolved && now >= ticket.rate_deadline {
+                        // A healthy write fence can make a turn infeasible
+                        // without any store outage. Preserve its normal 429.
+                        let settings = &state.scheduler.settings[&key];
+                        if settings.changing != 0 || !settings.refresh_failed {
+                            return Some((index, None));
+                        }
+                        InvocationAdmissionError::Resolution {
+                            error: ProviderError::error(
+                                ReasonCode::ManagedStoreUnavailable,
+                                "unable to resolve the invocation limit before the wait deadline",
+                            ),
+                            waited: true,
+                            waited_milliseconds: milliseconds(ticket.enqueued.elapsed()),
+                        }
+                    } else {
+                        return None;
+                    };
+                    Some((index, Some(error)))
                 })
                 .collect::<Vec<_>>();
-            for (index, reason) in removals.into_iter().rev() {
+            for (index, error) in removals.into_iter().rev() {
                 let limit = state.scheduler.queues[&key].limit;
                 let ticket = take_ticket(state, &key, index, false);
-                if let Some(reason) = reason {
-                    ticket.finish(Err(InvocationAdmissionError::Cancelled(
-                        ticket.removal(reason),
-                    )));
+                if let Some(error) = error {
+                    ticket.finish(Err(error));
                 } else {
                     refused.push((key.clone(), ticket, limit));
                 }

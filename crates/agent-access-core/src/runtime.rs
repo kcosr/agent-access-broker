@@ -33,6 +33,7 @@ mod command_dispatch;
 mod containment;
 use containment::{candidate_is_universe, containment_contract_error};
 mod access_keys;
+mod decision;
 mod discovery;
 
 mod gateway_access;
@@ -1930,6 +1931,7 @@ pub struct BrokerRuntime {
     imported_gateway_diagnostics: Arc<BTreeMap<String, imports::ImportedGatewayDiagnostic>>,
     effective_credentials: Arc<crate::CredentialsConfig>,
     import_dispatch: Arc<BTreeMap<String, Arc<AtomicBool>>>,
+    import_actions: Arc<imports::ActionFences>,
     /// Command-import budgets and live process supervisors, carried from
     /// each generation to the next, as import dispatch fences are.
     command_registry: crate::imports::CommandRegistry,
@@ -1941,6 +1943,7 @@ pub struct BrokerRuntime {
     /// This generation's resource types and their owners.
     resource_types: Arc<EffectiveResourceTypes>,
     policy_snapshot: Arc<ArcSwap<PolicySnapshot>>,
+    managed_decisions: decision::ManagedDecisions,
     policy_mutation_lock: Arc<Mutex<()>>,
     identity_sources: Arc<Vec<IdentitySourceResolver>>,
     managed_store: Option<ManagedStore>,
@@ -2648,6 +2651,7 @@ impl BrokerRuntime {
             imported_credential_contracts: Arc::new(imported_credential_contracts),
             imported_gateway_diagnostics: Arc::new(imported_gateway_diagnostics),
             import_dispatch: Arc::new(BTreeMap::new()),
+            import_actions: Arc::default(),
             command_registry: previous
                 .map(|previous| previous.command_registry.clone())
                 .unwrap_or_default(),
@@ -2655,6 +2659,7 @@ impl BrokerRuntime {
             invocation_limits,
             resource_types: Arc::new(resource_types),
             policy_snapshot,
+            managed_decisions: Default::default(),
             policy_mutation_lock: Arc::new(Mutex::new(())),
             managed_store,
             credential_key_ring,
@@ -4144,8 +4149,11 @@ impl BrokerRuntime {
         identity: &IdentityContext,
         service: &str,
     ) -> bool {
-        let policy_snapshot = self.policy_snapshot();
-        let Some(capabilities) = self.services.get(service) else {
+        let Ok((live, policy_snapshot)) = self.decision_context() else {
+            return false;
+        };
+        let active = live.as_deref().unwrap_or(self);
+        let Some(capabilities) = active.services.get(service) else {
             return false;
         };
         has_per_user_setup_grant(identity, capabilities, &policy_snapshot.grants)
@@ -4355,8 +4363,7 @@ impl BrokerRuntime {
             CorrelationContext::new(agent_request_id.clone(), broker_request_id.clone());
         // Preflight has completed before this entry point. Both independent policy
         // selections use this one fresh snapshot, without a new dispatch fence.
-        let policy_snapshot = self.policy_snapshot();
-        let policy_generation = policy_snapshot.generation();
+        let policy_generation = self.policy_generation();
         let mut finalize_context = FinalizeContext {
             required_actions: Vec::new(),
             admission,
@@ -4407,6 +4414,8 @@ impl BrokerRuntime {
             }
             self.enforce_invocation_identity_admission(&identity)
                 .await?;
+            let policy_snapshot = self.decision_policy(Some((&service, &action)))?;
+            finalize_context.policy_generation = policy_snapshot.generation();
             let token_caveats = parsed_agent_invoke_token_caveats(&identity)?;
             self.enforce_agent_invoke_token_caveats_with(
                 token_caveats.as_ref(),
@@ -4455,10 +4464,10 @@ impl BrokerRuntime {
                 finalize_context.matched_grant = Some(policy.matched_grant);
                 return Err(policy_planning_drift_error());
             }
-            Ok((policy, token_caveats))
+            Ok((policy, token_caveats, policy_snapshot))
         }
         .await;
-        let (policy, token_caveats) = match primary {
+        let (policy, token_caveats, policy_snapshot) = match primary {
             Ok(value) => value,
             Err(error) => {
                 return Err(Box::new(
@@ -4475,7 +4484,7 @@ impl BrokerRuntime {
                 reason_code: None,
                 matched_grant: None,
                 credential_mode: None,
-                policy_generation,
+                policy_generation: policy_snapshot.generation(),
             };
             let decision = (|| {
                 self.enforce_agent_invoke_token_caveats_with(
@@ -4830,8 +4839,7 @@ impl BrokerRuntime {
             CorrelationContext::new(agent_request_id.clone(), broker_request_id.clone());
         let response_options = request.response_options();
         let started = Instant::now();
-        let policy_snapshot = self.policy_snapshot();
-        let policy_generation = policy_snapshot.generation();
+        let mut policy_generation = self.policy_generation();
         let domain_reasons = self.service_domain_reasons(&service);
         let Some(provider) = self.providers.get(&service).cloned() else {
             return Err(Box::new(owned::PreparationFailure::new(
@@ -5010,24 +5018,7 @@ impl BrokerRuntime {
 
         let lookup_scopes_before_policy = action_descriptor.lookup.before_policy();
         let containment_scope = self.action_containment_scope(&service, &action);
-        let (containment_evidence_level, containment_roots) = self.containment_lookup_requirements(
-            &policy_snapshot,
-            &identity,
-            &execution_context,
-            &service,
-            &action,
-            token_caveats.as_ref(),
-        );
-        let containment_root_provenance = self.containment_root_provenance(
-            &policy_snapshot,
-            &identity,
-            &execution_context,
-            &service,
-            &action,
-            token_caveats.as_ref(),
-            &containment_roots,
-        );
-        let initial_context = FinalizeContext {
+        let mut initial_context = FinalizeContext {
             required_actions: Vec::new(),
             admission: admission_audit,
             search_authorization: None,
@@ -5050,6 +5041,14 @@ impl BrokerRuntime {
             audit_inputs: audit_inputs.clone(),
             started,
         };
+        let current_policy = |context: &FinalizeContext| {
+            self.decision_policy(Some((&service, &action)))
+                .map_err(|error| {
+                    Box::new(owned::PreparationFailure::new(context.clone(), Err(error)))
+                })
+        };
+        let mut policy_snapshot = current_policy(&initial_context)?;
+        initial_context.policy_generation = policy_snapshot.generation();
         // This synchronous phase sees no credentials or upstream state. Do not
         // expose local handle diagnostics until the action has a viable grant.
         let scope_identity =
@@ -5136,6 +5135,11 @@ impl BrokerRuntime {
             None
         };
 
+        if locator_state.is_some() {
+            policy_snapshot = current_policy(&initial_context)?;
+        }
+        policy_generation = policy_snapshot.generation();
+        initial_context.policy_generation = policy_generation;
         let pre_scope_lookup = match self
             .resolve_pre_scope_lookup_if_required(
                 &policy_snapshot,
@@ -5181,6 +5185,49 @@ impl BrokerRuntime {
 
         let personal_lookup_connection =
             self.personal_lookup_connection(&service, &pre_scope_lookup);
+        initial_context.personal_lookup_connection = personal_lookup_connection.clone();
+        if lookup_scopes_before_policy {
+            let latest = current_policy(&initial_context)?;
+            if !Arc::ptr_eq(&latest, &policy_snapshot) {
+                policy_snapshot = latest;
+                policy_generation = policy_snapshot.generation();
+                initial_context.policy_generation = policy_generation;
+                let plan = self.plan_pre_scope_lookup(
+                    &policy_snapshot,
+                    &identity,
+                    &execution_context,
+                    &service,
+                    &action,
+                );
+                if let Err(error) = pre_scope_lookup.check_plan(plan) {
+                    return Err(Box::new(owned::PreparationFailure::new(
+                        initial_context.clone(),
+                        Err(error),
+                    )));
+                }
+            }
+        }
+        let (containment_evidence_level, containment_roots) = self.containment_lookup_requirements(
+            &policy_snapshot,
+            &identity,
+            &execution_context,
+            &service,
+            &action,
+            token_caveats.as_ref(),
+        );
+        let provenance = |snapshot: &PolicySnapshot| {
+            self.containment_root_provenance(
+                snapshot,
+                &identity,
+                &execution_context,
+                &service,
+                &action,
+                token_caveats.as_ref(),
+                &containment_roots,
+            )
+        };
+        let mut containment_root_provenance = provenance(&policy_snapshot);
+        let lookup_generation = policy_generation;
         let mut audit_search_authorization = None;
         let mut command_authorization = None;
         let mut containment_authority = None;
@@ -5190,7 +5237,7 @@ impl BrokerRuntime {
         {
             let admission = self
                 .admit_command_enforced(command_authority::CommandAdmissionRequest {
-                    snapshot: &policy_snapshot,
+                    snapshot: &mut policy_snapshot,
                     identity: &identity,
                     context: &execution_context,
                     service: &service,
@@ -5202,6 +5249,7 @@ impl BrokerRuntime {
                     domain_reasons,
                 })
                 .await;
+            policy_generation = policy_snapshot.generation();
             match admission {
                 Ok(admission) => {
                     command_authorization = Some(admission.authorization);
@@ -5442,6 +5490,14 @@ impl BrokerRuntime {
                     )));
                 }
             };
+            // Scope resolution may have waited across both an import publication
+            // and a later grant edit. Decide once on the active policy without
+            // replaying the lookup or borrowing evidence it did not collect.
+            let latest = current_policy(&initial_context)?;
+            let policy_changed = !Arc::ptr_eq(&latest, &policy_snapshot);
+            policy_snapshot = latest;
+            policy_generation = policy_snapshot.generation();
+            initial_context.policy_generation = policy_generation;
             let (scope_evidence, provider_state) = scope_resolution.into_parts();
             match scope_evidence {
                 ScopeEvidence::Containment(evidence) => {
@@ -5465,12 +5521,39 @@ impl BrokerRuntime {
                             Err(containment_contract_error()),
                         )));
                     }
-                    let scopes = evidence.projection(
-                        &containment_scope
-                            .as_ref()
-                            .expect("validated containment scope")
-                            .scope,
-                    );
+                    let scope = containment_scope
+                        .as_ref()
+                        .expect("validated containment scope");
+                    let required_level = if policy_changed {
+                        let (level, roots) = self.containment_lookup_requirements(
+                            &policy_snapshot,
+                            &identity,
+                            &execution_context,
+                            &service,
+                            &action,
+                            token_caveats.as_ref(),
+                        );
+                        if roots.iter().any(|root| !containment_roots.contains(root))
+                            || (level != containment_evidence_level
+                                && evidence
+                                    .validate(
+                                        &scope.contract,
+                                        self.resource_types.registry(),
+                                        level,
+                                    )
+                                    .is_err())
+                        {
+                            return Err(Box::new(owned::PreparationFailure::new(
+                                initial_context.clone(),
+                                Err(decision::lookup_conflict()),
+                            )));
+                        }
+                        containment_root_provenance = provenance(&policy_snapshot);
+                        level
+                    } else {
+                        containment_evidence_level
+                    };
+                    let scopes = evidence.projection(&scope.scope);
                     match self.admit_containment_evidence(
                         &policy_snapshot,
                         &identity,
@@ -5479,7 +5562,7 @@ impl BrokerRuntime {
                         &action,
                         token_caveats.as_ref(),
                         evidence,
-                        containment_evidence_level,
+                        required_level,
                     ) {
                         Ok(admission) => {
                             containment_authority = Some(admission.authority);
@@ -5612,6 +5695,27 @@ impl BrokerRuntime {
                 }
             }
         };
+        // A shared lookup may lead to a personal winner, but only if the
+        // current grants would also have permitted the shared lookup.
+        if match &pre_scope_lookup {
+            PreScopeLookup::None => false,
+            PreScopeLookup::PerUser(_) => policy.credential_mode != "per_user",
+            PreScopeLookup::Shared(_) => {
+                lookup_generation != policy_generation
+                    && self.plan_pre_scope_lookup(
+                        &policy_snapshot,
+                        &identity,
+                        &execution_context,
+                        &service,
+                        &action,
+                    ) != PreScopeLookupPlan::UseSharedLookupCredential
+            }
+        } {
+            return Err(Box::new(owned::PreparationFailure::new(
+                initial_context.clone(),
+                Err(decision::lookup_conflict()),
+            )));
+        }
         // A command import's admission is recorded for every later outcome.
         // A command-enforced call may pass several grants' credentials and
         // reports one mode only when its grants share it.
@@ -6196,10 +6300,7 @@ impl BrokerRuntime {
             .collect::<Vec<_>>();
 
         if candidates.is_empty() {
-            return Err(ProviderError::deny(
-                ReasonCode::ServiceActionDenied,
-                "policy denied service action for resolved scopes",
-            ));
+            return Err(decision::denied_action(false));
         }
         let top_band = top_policy_band(candidates);
         let credential_mode = single_policy_credential_mode(&top_band)?;
@@ -6764,7 +6865,7 @@ impl BrokerRuntime {
         resource_scopes: &ResourceScopes,
     ) -> Result<(), ProviderError> {
         let parsed = parsed_agent_invoke_token_caveats(identity)?;
-        let snapshot = self.policy_snapshot();
+        let snapshot = self.decision_policy(Some((service, action)))?;
         self.enforce_agent_invoke_token_caveats_with(
             parsed.as_ref(),
             service,

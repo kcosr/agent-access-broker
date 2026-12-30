@@ -66,6 +66,11 @@ impl Model {
                 )
             }),
         };
+        let check_selections = state
+            .scheduler
+            .services
+            .get(service)
+            .is_some_and(|queue| queue.check_selections);
         for principal in &model.ring {
             let key = (principal.clone(), service.to_owned());
             let queue = &state.scheduler.queues[&key];
@@ -81,6 +86,7 @@ impl Model {
                 .iter()
                 .filter(|entry| {
                     entry.ticket.cancellation.reason().is_none()
+                        && (!check_selections || (entry.ticket.check_selection)().is_ok())
                         && entry
                             .ticket
                             .hard_deadline

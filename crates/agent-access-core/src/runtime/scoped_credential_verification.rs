@@ -81,8 +81,8 @@ impl BrokerRuntime {
         &'a self,
         probe: &'a ScalarProbe<'_>,
         identity: &'a IdentityContext,
+        policy_snapshot: Arc<PolicySnapshot>,
     ) -> impl Iterator<Item = PolicyCandidate> + 'a {
-        let policy_snapshot = self.policy_snapshot();
         probe
             .descriptor
             .actions
@@ -122,7 +122,7 @@ impl BrokerRuntime {
         }
         let scopes = ResourceScopes::from([(probe.scope.to_owned(), vec![target])]);
         if !self
-            .scalar_verification_candidates(probe, identity)
+            .scalar_verification_candidates(probe, identity, self.decision_policy(None)?)
             .any(|candidate| candidate_authorizes_scopes(&candidate, &scopes))
         {
             let kind = probe.kind.target_name();
@@ -198,7 +198,7 @@ impl BrokerRuntime {
     ) -> Option<Vec<String>> {
         let probe = self.scalar_verification(service, ProbeKind::Job).ok()?;
         let candidates = self
-            .scalar_verification_candidates(&probe, identity)
+            .scalar_verification_candidates(&probe, identity, self.decision_policy(None).ok()?)
             .collect::<Vec<_>>();
         let mut aliases = probe.provider.resource_roots(probe.resource_type.id());
         aliases.retain(|alias| {

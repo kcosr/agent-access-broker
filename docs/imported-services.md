@@ -251,6 +251,18 @@ request fails with a version conflict. Refresh the record and review again. A pr
 also expires after configuration changes or selected discovery-credential rotation.
 A canceled HTTP response waiter does not abandon a committed catalog publication.
 
+A label change keeps compatible operations running, including calls already
+waiting for admission. A change to the imported rate recalculates eligibility
+within each original deadline. Calls can still receive a rate refusal if the
+new limit leaves no eligible turn in that time.
+
+The Broker checks current grants at the final authorization decision and
+keeps an admitted transfer under its original grant. It checks the selected
+action, routing and credentials independently before dispatch. Disabling a
+service or quarantining an action prevents affected pending work from using
+the old selection. The Broker never redirects a prepared call to a new account
+or endpoint. A configuration reload and shutdown still cancel pending admission.
+
 ### Classification and read-only identity access
 
 The Read-only / Write-capable classification is the administrator's reviewed

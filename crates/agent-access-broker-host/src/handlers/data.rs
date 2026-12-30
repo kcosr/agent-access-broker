@@ -396,7 +396,7 @@ pub(crate) async fn capabilities(
     .await
     {
         Ok(context) => {
-            discovery_blocking(request_id.clone(), move || {
+            discovery_blocking(&state, context, request_id.clone(), move |context| {
                 let _permits = context._permits;
                 let body = context.snapshot.runtime.capabilities(
                     &context.identity,
@@ -436,7 +436,7 @@ pub(crate) async fn services(
     .await
     {
         Ok(context) => {
-            discovery_blocking(request_id.clone(), move || {
+            discovery_blocking(&state, context, request_id.clone(), move |context| {
                 let _permits = context._permits;
                 (
                     StatusCode::OK,
@@ -589,7 +589,10 @@ async fn service_detail_response(
     // The worker owns a permit reference even when the deadline or request
     // cancels its JoinHandle. It returns the admitted context with static data.
     let permits = context._permits.clone();
+    let owner = state.reloadable.clone();
     let static_detail = tokio::task::spawn_blocking(move || {
+        let mut context = context;
+        context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
         let capabilities = context.snapshot.runtime.service_capabilities(
             &context.identity,
             context
@@ -743,7 +746,7 @@ async fn service_discovery_response(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    discovery_blocking(request_id.clone(), move || {
+    discovery_blocking(&state, context, request_id.clone(), move |context| {
         let _permits = context._permits;
         let invalid = |message: &str| {
             envelope_response(input_error_envelope(
@@ -863,10 +866,18 @@ fn bounded_resource_access_response(
 /// File reads and credential decryption must not block async HTTP workers. The
 /// closure owns request permits until all local discovery work has completed.
 async fn discovery_blocking(
+    state: &AppState,
+    mut context: DiscoveryContext,
     request_id: String,
-    work: impl FnOnce() -> axum::response::Response + Send + 'static,
+    work: impl FnOnce(DiscoveryContext) -> axum::response::Response + Send + 'static,
 ) -> axum::response::Response {
-    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
+    let owner = state.reloadable.clone();
+    tokio::task::spawn_blocking(move || {
+        context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
+        work(context)
+    })
+    .await
+    .unwrap_or_else(|_| {
         envelope_response(discovery_unavailable_envelope(request_id)).into_response()
     })
 }
@@ -1120,6 +1131,7 @@ async fn discovery_context_with_capacity(
             ));
         }
     };
+    let snapshot = crate::admission::after_wait(&state.reloadable, snapshot, None);
     observability::record_principal(&identity.principal);
     if let Some(execution_context) = execution_context.as_ref()
         && let Err(error) = snapshot
@@ -1354,6 +1366,11 @@ async fn admit_invoke_with_identity(
             Ok(admitted) => admitted,
             Err(response) => return Err(Box::new(envelope_response(*response).into_response())),
         };
+    let snapshot = crate::admission::after_wait(
+        &state.reloadable,
+        snapshot,
+        Some((&context.operation.service, &context.operation.action)),
+    );
     Ok(AdmittedInvocation {
         snapshot,
         context,
