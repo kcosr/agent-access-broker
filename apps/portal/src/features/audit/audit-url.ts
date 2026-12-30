@@ -63,46 +63,58 @@ export function useAuditUrl({ scope, principalId }: AuditUrlOptions) {
   const filtersKey = auditFiltersSearch(filters, scope);
   const [problem, setProblem] = useState<string | null>(null);
 
-  // Track active route/view identity and committed history key so stale
-  // callbacks cannot write across route, scope, principal or POP boundaries.
-  // State is adjusted during render (React's commit-safe pattern) and refs
-  // sync in useLayoutEffect so abandoned concurrent renders never advance
-  // draft generations early.
+  // Track active route/view identity, committed history key, and monotonic
+  // router POP sequence so stale callbacks cannot write across route, scope,
+  // principal or POP boundaries (including a rapid PUSH -> POP returning to
+  // the same history key before React commits the intermediate PUSH). State is
+  // adjusted during render (React's commit-safe pattern) and refs sync in
+  // useLayoutEffect so abandoned concurrent renders never advance draft
+  // generations early.
   const identity = `${location.pathname}\0${scope}\0${principalId ?? ""}`;
-  const [draftReset, setDraftReset] = useState({
+  const livePopSeq = getLiveLocation().popSeq;
+  const [draftReset, setDraftReset] = useState(() => ({
     identity,
     key: location.key,
+    popSeq: livePopSeq,
     generation: 0
-  });
+  }));
   let searchGeneration = draftReset.generation;
   if (draftReset.identity !== identity) {
     searchGeneration += 1;
-    setDraftReset({ identity, key: location.key, generation: searchGeneration });
+    setDraftReset({ identity, key: location.key, popSeq: livePopSeq, generation: searchGeneration });
+  } else if (livePopSeq !== null) {
+    if (draftReset.popSeq !== livePopSeq || draftReset.key !== location.key) {
+      if (draftReset.popSeq !== livePopSeq) searchGeneration += 1;
+      setDraftReset({ identity, key: location.key, popSeq: livePopSeq, generation: searchGeneration });
+    }
   } else if (draftReset.key !== location.key) {
     if (navigationType === "POP") searchGeneration += 1;
-    setDraftReset({ identity, key: location.key, generation: searchGeneration });
+    setDraftReset({ identity, key: location.key, popSeq: null, generation: searchGeneration });
   }
 
   const identityRef = useRef(identity);
   const committedKeyRef = useRef(location.key);
+  const committedPopSeqRef = useRef(livePopSeq);
   const searchGenerationRef = useRef(searchGeneration);
   useLayoutEffect(() => {
     identityRef.current = identity;
     committedKeyRef.current = location.key;
+    committedPopSeqRef.current = livePopSeq;
     if (searchGeneration > searchGenerationRef.current) {
       searchGenerationRef.current = searchGeneration;
     }
-  }, [identity, location.key, searchGeneration]);
+  }, [identity, location.key, livePopSeq, searchGeneration]);
 
-  const bumpSearchGeneration = useCallback((key?: string) => {
+  const bumpSearchGeneration = useCallback((next?: { key?: string; popSeq?: number | null }) => {
     searchGenerationRef.current += 1;
-    const next = searchGenerationRef.current;
+    const generation = searchGenerationRef.current;
     setDraftReset((current) => ({
       identity: current.identity,
-      key: key ?? current.key,
-      generation: Math.max(current.generation, next)
+      key: next?.key ?? current.key,
+      popSeq: next?.popSeq !== undefined ? next.popSeq : current.popSeq,
+      generation: Math.max(current.generation, generation)
     }));
-    return next;
+    return generation;
   }, []);
 
   const searchFor = useCallback(
@@ -116,9 +128,15 @@ export function useAuditUrl({ scope, principalId }: AuditUrlOptions) {
     if (identityRef.current !== identity) return null;
     const live = getLiveLocation();
     if (live.location.pathname !== location.pathname) return null;
-    if (live.historyAction === "POP" && live.location.key !== committedKeyRef.current) {
+    if (live.popSeq !== null) {
+      if (live.popSeq !== committedPopSeqRef.current) {
+        committedPopSeqRef.current = live.popSeq;
+        committedKeyRef.current = live.location.key;
+        bumpSearchGeneration({ key: live.location.key, popSeq: live.popSeq });
+      }
+    } else if (live.historyAction === "POP" && live.location.key !== committedKeyRef.current) {
       committedKeyRef.current = live.location.key;
-      bumpSearchGeneration(live.location.key);
+      bumpSearchGeneration({ key: live.location.key });
     }
     return live.location;
   }, [identity, getLiveLocation, location.pathname, bumpSearchGeneration]);
