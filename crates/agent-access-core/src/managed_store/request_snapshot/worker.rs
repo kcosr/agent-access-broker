@@ -595,10 +595,12 @@ impl ManagedStore {
         }
         let epoch = self.driver().pool_epoch();
         let started = Elapsed::now();
+        let expected = self.binding.requests.expected_revision();
         let tx = self.begin(Class::Snapshot).await?;
         let revision = Revision::read(tx.raw()).await;
         tx.rollback().await?;
         let (observed, versions) = revision?;
+        self.binding.requests.reconcile_revision(expected, observed);
         self.observe_policy(versions, started, permit.generation(), epoch);
         if observed != records.revision {
             self.binding.requests.metrics.reload_adopt_discarded();
@@ -1242,15 +1244,15 @@ impl ManagedStore {
                 let started = Elapsed::now();
                 let row = self.driver().poll_request_snapshot_revision().await?;
                 let observed = Revision::decode(&row)?;
+                if observed != expected {
+                    cache.observe_poll(expected, observed);
+                }
                 self.observe_policy(
                     schema::PolicyVersions::decode(&row)?,
                     started,
                     current_admission,
                     pool_epoch,
                 );
-                if observed != expected {
-                    cache.observe_poll(expected, observed);
-                }
             }
             // Re-evaluate *after* the poll. A concurrent local edit, reload,
             // pool invalidation, catalog deadline or drift observation can
@@ -1343,6 +1345,27 @@ impl Cache {
             allow_incremental: false,
         }
     }
+
+    pub(in crate::managed_store) fn expected_revision(&self) -> Option<Revision> {
+        self.state.read().expect("request snapshot").latest
+    }
+
+    // A policy read can beat a delayed preload. Evict unexplained older data
+    // before giving this read any credit, while respecting the local journal.
+    pub(in crate::managed_store) fn reconcile_revision(
+        &self,
+        expected: Option<Revision>,
+        observed: Revision,
+    ) {
+        if let Some(previous) = expected.or_else(|| self.expected_revision())
+            && previous != observed
+            && (expected.is_some() || previous.number <= observed.number)
+            && self.observe_poll(previous, observed)
+        {
+            self.wake.notify_one();
+        }
+    }
+
     // A poll can sample an intermediate revision while ordered local
     // commits advance latest again. Each writer already checked the
     // preceding revision and invalidated the affected keys. Conversely,

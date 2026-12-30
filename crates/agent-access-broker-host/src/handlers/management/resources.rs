@@ -38,7 +38,7 @@ pub(crate) async fn committed_catalog_mutation<T, F, Fut>(
 ) -> Response
 where
     T: Serialize + Send + Sync + 'static,
-    F: FnOnce(agent_access_core::BrokerRuntime) -> Fut + Send + 'static,
+    F: FnOnce(agent_access_core::BrokerRuntime) -> Fut + Clone + Send + 'static,
     Fut: Future<
             Output = Result<
                 agent_access_core::ManagedCatalogMutationResult<T>,
@@ -52,10 +52,7 @@ where
     let owner_target = target.clone();
     let owner = crate::state::spawn_with_permit(async move {
         let context = owner_context;
-        match reloadable
-            .managed_policy_mutation_from_snapshot(context.snapshot.clone(), mutate)
-            .await
-        {
+        match context.publish_policy(&reloadable, mutate).await {
             Ok(result) => {
                 management_committed_catalog_audit_completion(&context, operation, &result).await;
                 management_pre_audited_success_response(

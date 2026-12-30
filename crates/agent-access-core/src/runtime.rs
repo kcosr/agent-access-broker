@@ -1731,7 +1731,7 @@ static UNRESOLVED_RESOURCE_TYPE: ResourceTypeDescriptor = ResourceTypeDescriptor
 );
 
 #[derive(Debug, Clone)]
-struct PolicySnapshot {
+pub(crate) struct PolicySnapshot {
     authority: PolicyAuthority,
     generation: u64,
     grants: Vec<RuntimePolicyGrant>,
@@ -3221,6 +3221,18 @@ impl BrokerRuntime {
         self.managed_store.as_ref()
     }
 
+    /// Attach authority to the writer's private runtime, including any clones
+    /// it passes into another task. Clear it before publishing a replacement.
+    pub fn with_deferred_policy_writer(
+        mut self,
+        writer: Option<crate::DeferredPolicyWriter>,
+    ) -> Self {
+        if let Some(store) = &mut self.managed_store {
+            store.deferred_writer = writer.map(Arc::new);
+        }
+        self
+    }
+
     pub async fn create_managed_policy_grant(
         &self,
         request: ManagedPolicyGrantCreateRequest,
@@ -3461,6 +3473,38 @@ impl BrokerRuntime {
         Ok(())
     }
 
+    /// Reuse activation validation without rereading files or reconstructing providers.
+    pub(crate) fn prepare_policy_refresh(
+        &self,
+        state: crate::ManagedPolicyState,
+        subjects: &ManagedPolicySubjectCatalog,
+    ) -> Result<Arc<PolicySnapshot>, RuntimeError> {
+        validated_policy_snapshot(
+            &imports::retention_config_with_contracts(
+                &self.config,
+                &self.imported_catalog,
+                &self.imported_credential_contracts,
+            ),
+            &self.services,
+            &self.imported_catalog,
+            self.resource_types.registry(),
+            state,
+            subjects,
+        )
+        .map(Arc::new)
+    }
+
+    pub(crate) fn same_policy_publisher(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.policy_snapshot, &other.policy_snapshot)
+            && self.shares_import_catalog(other)
+            && self.config_generation == other.config_generation
+    }
+
+    /// Called under the confirmation lock by both the local publisher and observer.
+    pub(crate) fn swap_managed_policy(&self, policy: Arc<PolicySnapshot>) -> Arc<PolicySnapshot> {
+        self.policy_snapshot.swap(policy)
+    }
+
     fn publish_managed_policy_result(
         &self,
         result: ManagedPolicyMutationResult,
@@ -3475,7 +3519,8 @@ impl BrokerRuntime {
             result.active_grants.clone(),
             result.catalog.clone(),
         );
-        self.with_policy_publication(|| self.policy_snapshot.store(Arc::new(snapshot)));
+        let policy = Arc::new(snapshot);
+        self.with_policy_publication(|| self.swap_managed_policy(policy));
         Ok(result)
     }
 
@@ -7996,11 +8041,22 @@ async fn load_policy_snapshot(
         .load_policy_for_activation()
         .await
         .map_err(runtime_managed_store_error)?;
+    validated_policy_snapshot(config, services, imported, resource_types, state, &subjects)
+}
+
+fn validated_policy_snapshot(
+    config: &BrokerConfig,
+    services: &BTreeMap<String, Arc<ServiceDescriptor>>,
+    imported: &crate::ImportedCatalog,
+    resource_types: &ResourceTypeRegistry,
+    state: crate::ManagedPolicyState,
+    subjects: &ManagedPolicySubjectCatalog,
+) -> Result<PolicySnapshot, RuntimeError> {
     resource_management::validate_attribute_bindings(resource_types, &state.catalog)
         .map_err(runtime_managed_store_error)?;
     validate_managed_policy_grants(
         config,
-        &subjects,
+        subjects,
         services,
         imported,
         resource_types,

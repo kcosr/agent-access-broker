@@ -57,6 +57,7 @@ pub(crate) struct ManagementContext {
     pub(crate) principal_role: Option<PrincipalRole>,
     pub(crate) credential_purpose: agent_access_core::CredentialManagementPurpose,
     pub(crate) policy_management_authorities: Vec<EffectiveServicePolicyManagementAuthority>,
+    pub(super) publication_deadline: tokio::time::Instant,
     _permits: RequestPermits,
 }
 
@@ -1061,7 +1062,13 @@ pub(crate) async fn management_context(
             .await,
         ));
     }
+    // Retain the original budget across detached completion/audit tasks.
+    let limit = tokio::time::Instant::now() + state.reloadable.reload_timeout;
+    let publication_deadline = crate::ingress::request_lifetime::RequestLifetime::current()
+        .deadline()
+        .map_or(limit, |deadline| limit.min(deadline.at));
     Ok(ManagementContext {
+        publication_deadline,
         snapshot,
         request_id,
         broker_request_id,

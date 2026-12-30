@@ -233,7 +233,75 @@ pub(super) async fn management_authority_conn(
     })
 }
 
+/// Authority retained for the original portal intent, without token material.
+pub struct DeferredPolicyActor {
+    pub principal: String,
+    pub token_id: String,
+    pub token_class: BrokerTokenClass,
+    pub browser_session: bool,
+    pub scope: PolicyWriteScope,
+}
+
+/// A portal write that yielded before effects. The checked transaction
+/// verifies this authority and the original waiting deadline.
+pub struct DeferredPolicyWriter {
+    pub deadline: tokio::time::Instant,
+    pub actor: Option<DeferredPolicyActor>,
+}
+
 impl ManagedStore {
+    /// Recheck inside the exclusive transaction so a token, login or role
+    /// change cannot intervene between the decision and the mutation.
+    pub(super) async fn recheck_policy_writer(
+        &self,
+        tx: &Session,
+    ) -> Result<(), ManagedStoreError> {
+        let Some(check) = &self.deferred_writer else {
+            return Ok(());
+        };
+        if let Some(actor) = &check.actor {
+            let token = broker_token_by_id_principal_class(
+                tx,
+                &actor.token_id,
+                &actor.principal,
+                actor.token_class.clone(),
+            )
+            .await?;
+            if token.revoked_at.is_some() {
+                return Err(ManagedStoreError::BrokerTokenRevoked);
+            }
+            if timestamp_is_past(token.expires_at.as_deref()) {
+                return Err(ManagedStoreError::BrokerTokenExpired);
+            }
+            if token.paused_at.is_some() {
+                return Err(ManagedStoreError::BrokerTokenPaused);
+            }
+            if actor.browser_session
+                && !access_keys::live_browser_session(tx, &actor.principal, &actor.token_id).await?
+            {
+                return Err(ManagedStoreError::BrokerTokenRevoked);
+            }
+            let current =
+                management_authority_conn(self.microsoft_directory, tx, &actor.principal).await?;
+            match (&current.policy_write_scope, &actor.scope) {
+                (PolicyWriteScope::Global, _) if current.principal.kind == "user" => (),
+                (
+                    PolicyWriteScope::Services { services },
+                    PolicyWriteScope::Services { services: admitted },
+                ) if token.token_class == BrokerTokenClass::UserManage
+                    && !admitted.is_empty()
+                    && admitted.is_subset(services) => {}
+                _ => return Err(ManagedStoreError::RightMissing),
+            }
+        }
+        if tokio::time::Instant::now() >= check.deadline {
+            return Err(ManagedStoreError::Unavailable(
+                "managed publication wait expired".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn management_authority(
         &self,
         principal_id: &str,

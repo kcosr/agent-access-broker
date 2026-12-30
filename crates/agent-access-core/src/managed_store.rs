@@ -600,6 +600,8 @@ impl Drop for CredentialMaterialCommit {
 pub struct ManagedStore {
     scope: Arc<StorageScope>,
     binding: Arc<storage::Binding>,
+    /// Only the private handle owned by a deferred portal publication.
+    pub(crate) deferred_writer: Option<Arc<DeferredPolicyWriter>>,
     #[cfg(any(test, feature = "test-support"))]
     fixture: Option<crate::postgresql::test_support::ManagedFixture>,
     identity_key_ring: Arc<Mutex<Option<CredentialKeyRing>>>,

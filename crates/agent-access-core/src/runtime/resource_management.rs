@@ -159,7 +159,8 @@ impl BrokerRuntime {
             result.active_grants.clone(),
             result.catalog.clone(),
         );
-        self.with_policy_publication(|| self.policy_snapshot.store(Arc::new(snapshot)));
+        let policy = Arc::new(snapshot);
+        self.with_policy_publication(|| self.swap_managed_policy(policy));
         Ok(result)
     }
 }

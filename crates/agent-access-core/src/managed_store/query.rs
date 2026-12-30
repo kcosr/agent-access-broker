@@ -458,7 +458,12 @@ impl ManagedStore {
     ) -> Result<Session, ManagedStoreError> {
         let permit = self.term().admit()?;
         let tx = Box::pin(self.driver().begin(Class::Exclusive)).await?;
-        self.attach_checked(tx, permit, Some(publication)).await
+        let session = self.attach_checked(tx, permit, Some(publication)).await?;
+        if let Err(error) = Box::pin(self.recheck_policy_writer(&session)).await {
+            let _ = session.rollback().await;
+            return Err(error);
+        }
+        Ok(session)
     }
 
     /// Wait for a confirmed shared guard, then combine the authority and

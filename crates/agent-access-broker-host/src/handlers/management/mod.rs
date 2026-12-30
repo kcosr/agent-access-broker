@@ -10,6 +10,7 @@ pub(crate) mod credentials;
 pub(crate) mod directory;
 pub(crate) mod oauth;
 pub(crate) mod policy;
+mod publication;
 pub(crate) mod resources;
 pub(crate) mod service_limits;
 pub(crate) mod user;

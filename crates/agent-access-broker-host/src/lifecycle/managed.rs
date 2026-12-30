@@ -39,7 +39,7 @@ struct Published {
     requests: Arc<crate::owner_drain::OwnerDrain>,
 }
 
-/// The listener and the integrity monitor are mandatory while active.
+/// The listener, request and policy maintenance and integrity monitor are mandatory while active.
 /// A worker can also disappear by panic, before the next join is polled.
 pub(super) struct ActiveWorker {
     pub(super) shutdown: ShutdownCoordinator,
@@ -557,14 +557,19 @@ impl Lifecycle for Service {
         }
         start_workers(state);
         if let Some(store) = state.current().runtime.managed_store().cloned() {
-            let publication = state.policy_mutation_lock.clone();
+            let current = state.clone();
             let shutdown = cycle.shutdown.clone();
+            let worker = ActiveWorker {
+                shutdown: shutdown.clone(),
+                term: term.clone(),
+            };
             cycle.tasks.tasks.spawn(
                 async move {
+                    let _worker = worker;
                     tokio::select! {
                         _ = shutdown.wait() => Ok(()),
                         _ = store.maintain_request_snapshots() => Ok(()),
-                        _ = store.monitor_policy(&publication) => Ok(()),
+                        _ = store.monitor_policy(&current.policy_mutation_lock, || current.current().runtime.clone()) => Ok(()),
                     }
                 }
                 .with_current_subscriber(),

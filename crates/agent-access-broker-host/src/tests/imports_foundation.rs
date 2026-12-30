@@ -14,6 +14,7 @@ use agent_access_core::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 mod mcp_names;
+mod publication;
 
 pub(super) struct Fixture {
     _directory: tempfile::TempDir,

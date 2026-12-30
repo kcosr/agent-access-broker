@@ -52,6 +52,14 @@ pub(crate) struct AppState {
     pub(crate) reloadable: Arc<ReloadableState>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogBasis {
+    /// Resolve the entire operation on the serialized active catalog.
+    Current,
+    /// Preserve an earlier client version or prepared candidate.
+    Prepared,
+}
+
 pub(crate) struct ReloadableState {
     pub(crate) config_path: PathBuf,
     /// Listener paths are fixed at startup; reload rereads their contents.
@@ -72,6 +80,10 @@ pub(crate) struct ReloadableState {
     /// Shared so that a reload can hand its guard to the owner that finishes
     /// a published generation after the reload's waiter is gone.
     pub(crate) policy_mutation_lock: Arc<TokioMutex<()>>,
+    /// Preserve each writer's turn while the observer catches up. A policy
+    /// repair or deletion can absorb P while an import awaits that same P.
+    pub(crate) portal_policy_publishers: TokioMutex<()>,
+    pub(crate) portal_import_publishers: TokioMutex<()>,
     pub(crate) reload_lock: TokioMutex<()>,
     pub(crate) reload_in_progress: AtomicBool,
     pub(crate) shared_ingress: Arc<IngressGuards>,
@@ -117,6 +129,8 @@ pub(crate) struct ReloadableState {
     pub(crate) sign_in_completion_barrier: Mutex<Option<Arc<McpBlockingBarrier>>>,
     #[cfg(test)]
     pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
+    #[cfg(test)]
+    pub(crate) before_writer_catch_up: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     /// Pauses an access key resolution's store lookup and reports when
     /// the task has released the route's capacity.
     #[cfg(test)]
@@ -988,6 +1002,8 @@ impl ReloadableState {
             active_lock_set: ArcSwap::from(Arc::clone(&snapshot.state_locks)),
             state_lock_history: Mutex::new(vec![Arc::downgrade(&snapshot.state_locks)]),
             policy_mutation_lock: Arc::new(TokioMutex::new(())),
+            portal_policy_publishers: TokioMutex::new(()),
+            portal_import_publishers: TokioMutex::new(()),
             reload_lock: TokioMutex::new(()),
             reload_in_progress: AtomicBool::new(false),
             shared_ingress: Arc::new(IngressGuards::new()),
@@ -1021,6 +1037,8 @@ impl ReloadableState {
             sign_in_completion_barrier: Mutex::new(None),
             #[cfg(test)]
             before_token_store_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_writer_catch_up: Mutex::new(None),
             #[cfg(test)]
             access_key_resolution_store_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1281,7 +1299,7 @@ impl ReloadableState {
         F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, ManagedStoreError>> + Send + 'static,
     {
-        self.publish_mutation(snapshot, false, move |runtime| async move {
+        self.publish_mutation(snapshot, CatalogBasis::Current, move |runtime| async move {
             let result = operation(runtime.clone()).await?;
             Ok((runtime, result))
         })
@@ -1361,8 +1379,7 @@ impl ReloadableState {
         next
     }
 
-    /// Own the complete DB commit and runtime publication even when the HTTP
-    /// waiter disappears. Adapter discovery and preparation happen before this.
+    #[cfg(test)]
     pub(crate) async fn imported_service_mutation<T, F, Fut>(
         self: &Arc<Self>,
         snapshot: Arc<RuntimeSnapshot>,
@@ -1373,13 +1390,16 @@ impl ReloadableState {
         F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(BrokerRuntime, T), ManagedStoreError>> + Send + 'static,
     {
-        self.publish_mutation(snapshot, true, operation).await
+        self.publish_mutation(snapshot, CatalogBasis::Prepared, operation)
+            .await
     }
 
-    async fn publish_mutation<T, F, Fut>(
+    /// Own the complete DB commit and publication even when the HTTP waiter
+    /// disappears. Prepared work still belongs to its original catalog.
+    pub(crate) async fn publish_mutation<T, F, Fut>(
         self: &Arc<Self>,
         snapshot: Arc<RuntimeSnapshot>,
-        prepared_catalog: bool,
+        basis: CatalogBasis,
         operation: F,
     ) -> Result<T, ManagedStoreError>
     where
@@ -1392,7 +1412,7 @@ impl ReloadableState {
             let _guard = state.policy_mutation_lock.lock().await;
             let current = state.current();
             if !current.same_lifecycle(&snapshot)
-                || (prepared_catalog && !Arc::ptr_eq(&current, &snapshot))
+                || (matches!(basis, CatalogBasis::Prepared) && !Arc::ptr_eq(&current, &snapshot))
             {
                 return Err(ManagedStoreError::VersionConflict);
             }

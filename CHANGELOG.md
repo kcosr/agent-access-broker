@@ -49,6 +49,8 @@ All notable changes to this project are documented in this file.
   and credentials remain valid. Token and credential usage times
   for these requests are approximate. Tune [snapshot checks, refresh and
   expiry](docs/configuration.md#request-snapshot-checks) per instance.
+  The owner refreshes grants and resources in place. Compatible calls
+  continue while the next validated policy is prepared.
   Set `[postgresql].policy_max_age` to refuse new work requiring managed
   policy when confirmation expires. Inspect cache age, policy confirmation
   and ordinary data pool use in **Admin → System** or `admin config status`.
@@ -60,7 +62,7 @@ All notable changes to this project are documented in this file.
   the Broker stops serving until a fresh activation. Reconcile uncertain
   writes before retrying. See
   [availability and recovery](docs/availability.md).
-  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178), [#180](https://github.com/kcosr/agent-access-broker/pull/180))
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178), [#180](https://github.com/kcosr/agent-access-broker/pull/180), [#183](https://github.com/kcosr/agent-access-broker/pull/183))
 
 ### Changed
 

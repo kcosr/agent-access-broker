@@ -71,6 +71,7 @@ impl StorageScope {
         ManagedStore {
             scope: self.clone(),
             binding,
+            deferred_writer: None,
             identity_key_ring: Arc::default(),
             oauth_revocation: Arc::default(),
             account_username_policy: Arc::default(),

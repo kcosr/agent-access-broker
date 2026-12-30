@@ -151,7 +151,7 @@ pub struct ResourceReference {
     pub effect: Option<String>,
 }
 
-async fn policy_state(tx: &Session) -> Result<ManagedPolicyState, ManagedStoreError> {
+pub(super) async fn policy_state(tx: &Session) -> Result<ManagedPolicyState, ManagedStoreError> {
     let state = ManagedPolicyState {
         revision: policy_revision(tx).await?,
         active_grants: policy_grants(tx, Some("active")).await?,

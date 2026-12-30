@@ -160,17 +160,41 @@ latency. A ready Broker can be using the live lookup path.
 
 ### Policy confirmation
 
-The owner publishes managed policy edits immediately. In the background it
-compares the installed policy generation and imported catalog revision with
-PostgreSQL. A grant edit alone does not require a full request snapshot read.
-If unexpected versions remain after local edits finish publishing, Broker
-pauses affected decisions for a recheck. A confirmed mismatch logs
-`broker_policy_version_mismatch` and requires fresh activation.
+Portal edits publish locally as part of the management operation. Each
+instance observes PostgreSQL independently using the existing request
+snapshot poll. A standby still has to win ownership and validate its view
+before it can serve. Never edit tables directly to propagate a change.
 
-By default a delayed check produces a warning. To stop new decisions when
-confirmation is too old, set `[postgresql].policy_max_age`. Age starts when
-the last successful matching read began. Failed or superseded reads cannot
-reset it. Replacing a connection or reopening admission on the same
+On a higher policy generation with the same import revision, the owner
+reads grants, groups, resources and subjects in one checked snapshot.
+It validates the graph away from serving requests and installs the whole
+replacement at once. Until then, the last confirmed policy stays eligible
+within its original freshness limit. This means a removal observed from
+PostgreSQL takes effect at publication, not at the first poll. A grant
+edit alone leaves the request cache warm. Changed request evidence,
+including credential and resource material, is checked independently.
+This version still requires fresh activation on a confirmed external
+catalog change.
+
+A later local edit cannot be overwritten by an older read. During a burst
+the owner may install a validated intermediate generation and proceed to
+the next one. A management operation needing a newer basis may wait for
+catch-up before any effect. It keeps its authority, version conditions and
+deadline. A conflicting client version still fails. Never assume a grant
+deletion took effect without a successful response. Account disable and
+token revocation remain available independently of the refresh queue.
+
+A deferred write rechecks the token, any browser sign-in and the manager's
+authority before it changes data. A delegated manager must retain the full
+set of services admitted with the operation. Losing a delegation during
+the wait can therefore refuse a write targeting another service.
+
+A slow or failed read logs a warning and retries with backoff. With no
+`[postgresql].policy_max_age`, stale grants can remain usable indefinitely
+during a persistent read failure. Set a limit to bound that risk. Age is
+measured from the start of the last successful check or installed
+candidate read. Detecting a change, retrying it or publishing a local edit
+does not reset the clock. Replacing a connection or reopening admission on the same
 ownership term does not erase a completed check. A read spanning either
 change is discarded. A new term starts without evidence. Broker checks
 elapsed time locally. With a limit set, Broker
@@ -193,12 +217,26 @@ and material alongside the live ownership check. Command launch and
 credential verification also check the selected service at launch.
 These checks never give an older secret extra time to run.
 
+A cancelled or interrupted validation supplies no proof about the graph.
+The owner retries an operational failure under the original age limit.
+If two checked reads of the same authoritative graph fail validation,
+the owner refuses managed decisions even with no age limit. Inspect
+`broker_policy_refresh_invalid`, correct the underlying configuration or
+data through supported management operations and verify that a validated
+replacement installs. A broken graph can prevent even an unrelated grant
+edit. Use the stopped recovery procedure if a valid repair cannot be
+published. A confirmed regression, lost authority, contradictory write
+receipt or uncertain publication still requires fresh activation. Do not
+replay a write whose outcome is uncertain.
+
 A ready Broker can return HTTP 503 for affected requests. Expiry alone does
 not change readiness, release ownership or trigger takeover. Inspect
 [`result.managedStorage`](http-api.md#admin-config-reload-and-status) on
 the serving Broker. Check `policyConfirmation.available` even when a check
 is pending or delayed. Watch `broker_policy_confirmation` events for delays,
-expiry and recovery. Check PostgreSQL connectivity, slow snapshot reads and
+expiry and recovery. Use `broker_policy_refresh_failed` and
+`broker_policy_refresh_installed` to track retries and progress.
+Check PostgreSQL connectivity, slow snapshot reads and
 data pool contention.
 
 ### Usage times
