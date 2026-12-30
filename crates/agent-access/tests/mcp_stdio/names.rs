@@ -25,38 +25,18 @@ async fn aggregate_names_omit_conflicts_preserve_helpers_and_refresh_without_rec
         {"service":"services","displayName":"Helper conflict fixture","surface":"invoke","credentialVerificationSupported":true,"scopedMcpReady":true,"availability":{"state":"available","requirements":[],"message":"Locally available"},"scopeTypes":[],
          "actions":[action("list")]}
     ]);
-    let current = Arc::new(Mutex::new(catalog));
-    let response = current.clone();
-    Mock::given(method("GET"))
-        .and(path("/v1/spec/catalog"))
-        .respond_with(move |_: &wiremock::Request| {
-            ResponseTemplate::new(200).set_body_json(response.lock().unwrap().clone())
-        })
-        .mount(&server)
-        .await;
-    for service in ["fake", "services"] {
-        let response = current.clone();
-        Mock::given(method("GET"))
-            .and(path(format!("/v1/services/{service}")))
-            .respond_with(move |_: &wiremock::Request| {
-                let catalog = response.lock().unwrap();
-                let definition = catalog["services"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|value| value["service"] == service)
-                    .unwrap();
-                ResponseTemplate::new(200).set_body_json(definition)
-            })
-            .mount(&server)
-            .await;
-    }
-    let response = current.clone();
+    let current = stdio_broker::mount(&server, catalog).await;
     Mock::given(method("GET"))
         .and(path("/v1/services"))
-        .respond_with(move |_: &wiremock::Request| {
-            ResponseTemplate::new(200).set_body_json(response.lock().unwrap()["services"].clone())
-        })
+        .and(wiremock::matchers::query_param("summary", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"services":[
+            {"service":"fake","displayName":"Naming fixture","surface":"invoke",
+             "availability":{"state":"available","requirements":[],"message":"Locally available"},
+             "actions":[overlong,"echo","item.read","item_read"]},
+            {"service":"services","displayName":"Helper conflict fixture","surface":"invoke",
+             "availability":{"state":"available","requirements":[],"message":"Locally available"},
+             "actions":["list"]}
+        ]})))
         .expect(1)
         .mount(&server)
         .await;

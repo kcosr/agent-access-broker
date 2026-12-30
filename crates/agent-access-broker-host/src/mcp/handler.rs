@@ -9,7 +9,7 @@ use crate::{
 use agent_access_core::{
     BrokerRuntime, DiscoverySelection, InvocationControl, InvokeRequest, PreparedDiscoveredService,
     SelectedService, ServiceDiscovery,
-    mcp::{self, McpView, PreparedRegistry, PreparedService, ProjectionMode, ToolTarget},
+    mcp::{self, McpView, PreparedRegistry, ProjectionMode, ToolTarget},
 };
 use axum::response::IntoResponse;
 use rmcp::{
@@ -113,8 +113,6 @@ impl Handler {
         selection: &'a DiscoverySelection<'_>,
         inspect: Option<&str>,
     ) -> Result<Projection<'a>, ErrorData> {
-        let runtime = selection.runtime();
-        let failed = || Self::projection_error(request);
         let scoped = request.view.service();
         let (services, discovery) = match inspect {
             Some(service) => {
@@ -129,35 +127,16 @@ impl Handler {
                 None,
             ),
         };
-        let visible = DiscoverySelection::allows_api_services(&request.identity);
-        let prepared = services
-            .iter()
-            .filter(|_| visible)
-            .map(|selected| {
-                let service = selected.descriptor.service.as_str();
-                Some(PreparedService {
-                    service,
-                    scoped_mcp_ready: runtime.scoped_mcp_ready(service),
-                    availability: selected.availability.as_ref().map(|status| status.state),
-                    actions: selected
-                        .actions
-                        .iter()
-                        .map(|action| runtime.prepared_mcp_action(service, &action.action))
-                        .collect::<Option<Vec<_>>>()?,
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(failed)?;
-        let registry = PreparedRegistry::select(
-            runtime.prepared_mcp_helpers(scoped).ok_or_else(failed)?,
-            &request.view,
-            prepared.into_iter(),
-            ProjectionMode::Http,
-            request.output_schemas,
-            request.preferred_output_content_format,
-            runtime.config().mcp.max_catalog_bytes,
-        )
-        .map_err(|_| failed())?;
+        let registry = selection
+            .mcp_registry(
+                &request.identity,
+                &services,
+                &request.view,
+                ProjectionMode::Http,
+                request.output_schemas,
+                request.preferred_output_content_format,
+            )
+            .map_err(|_| Self::projection_error(request))?;
         Ok(Projection {
             registry,
             services,

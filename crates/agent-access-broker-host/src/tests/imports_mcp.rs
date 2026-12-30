@@ -823,12 +823,8 @@ async fn snapshot_imported_mcp_discovers_and_calls_with_the_selected_credential_
     let store = fixture.runtime.managed_store().unwrap();
     store.activate_request_snapshot().await;
     let control = store.disconnect_for_test().await;
-    // TestBroker skips the managed listener. Supply its per-request admission
-    // explicitly, including a fresh one for the catalog and the invocation.
-    for (principal, service, action, expected_token) in [
-        ("alice", "one", "update", "Bearer service-one-secret"),
-        ("bob", "two", "inspect", "Bearer bob-two-secret"),
-    ] {
+    // TestBroker skips the managed listener. Admit each request separately.
+    let discover = async |principal: &str, operation: &str, uri: &str| {
         let response = store
             .term()
             .admit()
@@ -836,15 +832,33 @@ async fn snapshot_imported_mcp_discovers_and_calls_with_the_selected_credential_
             .scope(authed_context_json_request(
                 fixture.app.clone(),
                 Method::GET,
-                "/v1/spec/catalog",
-                &format!("catalog-{principal}"),
+                uri,
+                &format!("{operation}-{principal}"),
                 &fixture.tokens[principal],
                 "internal",
                 None,
             ))
             .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let catalog = response_json(response).await;
+        assert_eq!(response.status(), StatusCode::OK, "{operation}");
+        response_json(response).await
+    };
+    for (principal, service, action, tool, expected_token) in [
+        (
+            "alice",
+            "one",
+            "update",
+            "update_item",
+            "Bearer service-one-secret",
+        ),
+        (
+            "bob",
+            "two",
+            "inspect",
+            "read_item",
+            "Bearer bob-two-secret",
+        ),
+    ] {
+        let catalog = discover(principal, "catalog", "/v1/spec/catalog").await;
         let selected = catalog["services"]
             .as_array()
             .unwrap()
@@ -859,6 +873,36 @@ async fn snapshot_imported_mcp_discovers_and_calls_with_the_selected_credential_
                 .any(|a| a["action"] == action),
             "{selected}"
         );
+        let summary = discover(
+            principal,
+            "summary",
+            &format!("/v1/services?summary=true&service={service}"),
+        )
+        .await;
+        assert_eq!(summary["services"][0]["service"], service);
+        let stdio = format!("/v1/spec/catalog?format=stdio-v1&service={service}&outputSchemas=on");
+        let list = discover(principal, "list", &format!("{stdio}&op=list")).await;
+        assert!(
+            list["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == tool)
+        );
+        let resolved = discover(
+            principal,
+            "resolve",
+            &format!("{stdio}&op=resolve&name={tool}"),
+        )
+        .await;
+        assert_eq!(resolved["result"]["target"]["action"]["action"], action);
+        let detail = discover(
+            principal,
+            "describe",
+            &format!("{stdio}&op=describe&targetService={service}&action={action}"),
+        )
+        .await;
+        assert_eq!(detail["result"]["detail"]["mcpTool"]["name"], tool);
         let (status, body) = store
             .term()
             .admit()
@@ -899,4 +943,12 @@ async fn snapshot_imported_mcp_discovers_and_calls_with_the_selected_credential_
         .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
         .await
         .unwrap();
+    let resolved = discover(
+        "bob",
+        "reconnected",
+        "/v1/spec/catalog?format=stdio-v1&op=resolve&service=two&outputSchemas=off&name=read_item",
+    )
+    .await;
+    assert_eq!(resolved["result"]["target"]["action"]["action"], "inspect");
+    assert!(fixture.upstream.requests.lock().unwrap().is_empty());
 }

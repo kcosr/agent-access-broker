@@ -1,6 +1,6 @@
 # HTTP API reference
 
-Runtime catalogs use `agent-access.catalog.v3`. Every service includes
+Ordinary runtime catalogs use `agent-access.catalog.v3`. Every service includes
 `scopedMcpReady`; every action includes `scopedMcpName` as an exact name or null.
 These fields describe service-specific MCP projection only; canonical action IDs,
 grants, invoke routes, and send envelopes are independent of that projection.
@@ -386,7 +386,7 @@ Health and discovery:
 | `GET` | `/v1/broker/status` | Immutable assembly, host, SDK and compiled module identity, and contract versions |
 | `GET` | `/v1/resource-types` | Registered resource types, labels, examples, supported selectors, and exclusion capability |
 | `GET` | `/v1/capabilities` | Capability bundle (identity summary plus visible services) |
-| `GET` | `/v1/services` | Visible services |
+| `GET` | `/v1/services` | Visible services or [compact summaries](#compact-service-summaries) |
 | `GET` | `/v1/services/{service}` | One service's visible capabilities |
 | `GET` | `/v1/services/{service}/resource-access` | Effective local access per action/type, paginated registered references, and explicit live-listing hints |
 | `GET` | `/v1/services/{service}/actions` | Action names, optionally filtered to one concrete resource |
@@ -610,8 +610,15 @@ already buffered bytes before the stream fails.
 Discard any incomplete document and request a fresh view. A `HEAD` response
 includes the length and has no body to drain.
 
-Supported query parameters are `auth=include|omit`, `visibility=caller|all`,
-and `format=json`. `auth=omit` removes rendered auth descriptions but does not
+The ordinary spec routes accept `auth=include|omit`, `visibility=caller|all`
+and `format=json` (default). Only `/v1/spec/catalog` also accepts
+[`format=stdio-v1`](#prepared-stdio-discovery). Each option may appear once.
+Ordinary JSON ignores unrelated query parameters. Supplying stdio options
+without `format=stdio-v1` returns HTTP 400. The stdio format rejects
+malformed encoding, unknown fields, empty values and options for the wrong
+operation with HTTP 400 `input_invalid`.
+
+For ordinary JSON, `auth=omit` removes rendered auth descriptions but does not
 make the route public. `visibility=caller` is the default and filters provider
 actions and HTTP routes to what the caller can invoke or manage, including
 token class, broker-token service allowlists, non-invoke surface exclusion,
@@ -3051,6 +3058,73 @@ remain available to management, credential/OAuth setup, grants, token scopes
 and audit. Gateway addresses and authentication are supplied through native-client
 setup. A caller may explicitly inspect resource access for a known gateway ID.
 
+### Compact service summaries
+
+`GET /v1/services` returns the full array of visible service capabilities.
+`GET /v1/services?summary=true` uses the same admission, execution context
+and credential checks. It returns a `services` array sorted by ID, omitting
+schemas and live limits. Each entry lists one invoke service's visible action IDs.
+
+```json
+{"services":[{"service":"jira","displayName":"Jira","surface":"invoke","actions":["issue.view","search"],"availability":{"state":"available","requirements":[],"message":"Required credentials are locally available."}}]}
+```
+
+With `summary=true`, optional `service` selects an exact canonical service ID
+and `prefix` matches the beginning of the service ID, case sensitively.
+The Broker applies both filters when supplied together. A lookup with no visible match
+returns `{"services":[]}`. Omit all query fields for the full list.
+Supplying `service` or `prefix` without `summary=true` returns HTTP 400.
+In summary requests, unknown, repeated, empty or malformed options return
+HTTP 400 `input_invalid`.
+
+### Prepared stdio discovery
+
+`GET /v1/spec/catalog?format=stdio-v1&op=list&outputSchemas=off` returns
+tools for the authenticated caller. It works with the HTTP MCP listener
+disabled. Send the usual request ID and identity headers. The response uses
+the spec route's `no-store` policy. The request never carries invocation
+arguments, local paths, files or secret inputs.
+
+Supply `format=stdio-v1`, one `op` and `outputSchemas=on|off` on every request.
+Optional `service` selects a single canonical service. Omit it for the
+aggregate view. Optional `preferredOutputContentFormat` accepts `markdown`, `text`,
+`adf` or `storage`. Omit `visibility` or use `caller`. The Broker rejects `auth`,
+`visibility=all` and parameters for a different operation.
+
+| `op` | Additional query fields | Successful `result` |
+| --- | --- | --- |
+| `list` | Optional opaque `cursor` | `op`, ordered `tools` and optional `nextCursor` |
+| `resolve` | Required exact wire `name` | `op`, `name` and `target` |
+| `describe` | Required canonical `targetService` and `action` | `op`, `targetService`, `action` and `detail` |
+
+A successful response identifies the format and connection scope.
+For example, an unknown or hidden name in the aggregate view returns
+
+```json
+{"format":"stdio-v1","service":null,"result":{"op":"resolve","name":"unknown","target":"unavailable"}}
+```
+
+For a scoped request, `service` echoes the selected ID. A helper target
+looks like `{"helper":"services_list"}`. A provider target has an `action`
+member containing canonical `service` and `action`, `scopedMcpName`, `io`,
+`sensitiveInputPointers`, `sensitiveOutputPointers`, `outputContentFormats`,
+`nativeOutputContentFormat`, `defaultOutputContentFormat` and `bodyFields`.
+The CLI validates the target, handles local files and derives the invoke URL
+from the canonical IDs. The Broker authorizes that separate POST again.
+
+`describe` requires both service and caller catalog visibility. A hidden
+service receives the same HTTP 403 as an unknown service. In a scoped
+view `targetService` must equal `service`. In an aggregate view it identifies
+the target while preserving aggregate naming and conflict rules. See
+[action details](mcp.md#discovery-helpers).
+
+Each request checks the current visible registry against 64 MiB. Each
+`stdio-v1` response must fit 16 MiB including its wrapper and cursor.
+Lists include up to 100 tools per page. Follow `nextCursor` even on short
+pages. An invalid cursor or an item that cannot fit returns HTTP 400
+`input_invalid`. Restart a stale listing without a cursor. See
+[cursor scope and lifetime](mcp.md#discovery-and-permissions).
+
 ### Live service limits
 
 `GET /v1/services/{service}`, `agent-access services describe SERVICE`, and the
@@ -3141,8 +3215,8 @@ error/deadline contract.
 
 ### Credential availability
 
-Caller service objects in `/v1/services`, service detail, `/v1/capabilities`,
-and `/v1/spec/catalog` include `availability`. Administrative `visibility=all`
+Caller service objects in `/v1/services`, service detail, `/v1/capabilities`
+and the ordinary JSON catalog include `availability`. Administrative `visibility=all`
 catalogs omit this caller-specific field. For example, an authorized service
 with a missing personal credential returns:
 

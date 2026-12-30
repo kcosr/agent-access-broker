@@ -140,7 +140,15 @@ async fn identity_outage_is_not_a_signed_out_session_or_a_credential_denial() {
             .await,
     )
     .await;
-    for uri in ["/v1/services", "/v1/spec/catalog"] {
+    let list = "/v1/spec/catalog?format=stdio-v1&op=list&outputSchemas=off";
+    for uri in [
+        "/v1/services",
+        "/v1/spec/catalog",
+        "/v1/services?summary=true",
+        list,
+        "/v1/spec/catalog?format=stdio-v1&op=resolve&outputSchemas=on&name=fake_echo",
+        "/v1/spec/catalog?format=stdio-v1&op=describe&outputSchemas=off&targetService=fake&action=echo",
+    ] {
         for response in [
             fixture.browser_request(Method::GET, uri, None).await,
             fixture.token_request(&fixture.agent_tokens[0], uri).await,
@@ -179,6 +187,9 @@ async fn identity_outage_is_not_a_signed_out_session_or_a_credential_denial() {
             .status(),
         StatusCode::OK
     );
+    let recovered = fixture.token_request(&fixture.agent_tokens[0], list).await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    assert!(response_json(recovered).await["result"]["tools"].is_array());
 }
 
 #[tokio::test]

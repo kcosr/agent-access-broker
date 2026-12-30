@@ -1,11 +1,11 @@
 //! Caller-filtered action discovery and local-file adaptation. Authorization stays at the broker.
+use agent_access_core::InvokeRequest;
 use agent_access_core::mcp::{
-    McpView, OutputSchemas, ProjectionMode, STDIO_MAX_CATALOG_BYTES, ToolRegistry, ToolTarget,
+    McpView, OutputSchemas, STDIO_MAX_RESPONSE_BYTES, StdioAction, StdioTarget,
 };
-use agent_access_core::{ApiActionSpec, ApiCatalog, InvokeRequest};
 use agent_access_provider::{ActionIo, presentation::ResponseOptions};
 use anyhow::{Context, Result, bail};
-use rmcp::model::{CallToolResult, ContentBlock, MetaObject, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -13,59 +13,21 @@ use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_JSON_BYTES: u64 = STDIO_MAX_RESPONSE_BYTES as u64;
 const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SECRET_BYTES: u64 = 1024 * 1024;
-
-#[derive(Debug)]
-pub(super) struct ToolListing {
-    pub tools: Vec<Tool>,
-    pub binding: Value,
-}
-
-pub(super) async fn list_tools(
-    settings: &crate::ResolvedCliSettings,
-    view: &McpView,
-    output_schemas: OutputSchemas,
-) -> Result<ToolListing> {
-    let catalog = fetch_catalog(settings).await?;
-    Ok(ToolListing {
-        tools: project_catalog(&catalog, view, output_schemas)?,
-        // Cursors bind schema selection and content preference; text copies do not affect discovery.
-        binding: json!({"view":view,"outputSchemas":output_schemas,"identity":catalog.identity,"executionContext":catalog.execution_context,"preferredOutputContentFormat":settings.preferred_output_content_format}),
-    })
-}
-
-fn project_catalog(
-    catalog: &ApiCatalog,
-    view: &McpView,
-    output_schemas: OutputSchemas,
-) -> Result<Vec<Tool>> {
-    ToolRegistry::build(
-        catalog,
-        view,
-        ProjectionMode::Stdio,
-        output_schemas,
-        STDIO_MAX_CATALOG_BYTES,
-    )?
-    .definitions()
-    .into_iter()
-    .map(|definition| {
-        serde_json::from_value(definition).context("could not project runtime action")
-    })
-    .collect()
-}
 
 #[cfg(test)]
 pub(crate) fn tool_name(service: &str, action: &str) -> String {
     agent_access_core::mcp::tool_name(service, action)
 }
 
-pub(crate) fn input_schema(action: &ApiActionSpec) -> Value {
+#[cfg(test)]
+pub(crate) fn input_schema(action: &agent_access_core::ApiActionSpec) -> Value {
     agent_access_core::mcp::input_schema(action, agent_access_core::mcp::ProjectionMode::Stdio)
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Arguments {
     inputs: Option<Value>,
@@ -96,10 +58,14 @@ pub(super) async fn call_tool(
     arguments: Map<String, Value>,
     include_text_copy: bool,
 ) -> Result<CallToolResult> {
-    // Detail has its own bounded control admission. Its authoritative readiness
-    // and authenticated limits projection let this helper retain scoped-view
-    // checks without an execution-capacity-dependent catalog round trip.
-    if matches!(view, McpView::Service(_)) && name == "services_describe" {
+    if !agent_access_core::mcp::valid_scoped_name(name) {
+        return Err(UnknownToolError.into());
+    }
+    // Aggregate helpers use their own access rules. Both detail endpoints
+    // validate the scoped view themselves before returning any data.
+    if matches!(name, "services_describe" | "actions_describe")
+        || (matches!(view, McpView::Aggregate) && agent_access_core::mcp::is_helper(name))
+    {
         return super::discovery::call(
             settings,
             view,
@@ -110,67 +76,22 @@ pub(super) async fn call_tool(
         )
         .await;
     }
-    // Aggregate discovery keeps its ordinary broker authorization, including
-    // permitted anonymous reads. Fixed helper names are reserved, so resolve
-    // them through the same bounded registry generator
-    // without requiring the authenticated provider catalog first.
-    if matches!(view, McpView::Aggregate) {
-        let helpers = ToolRegistry::build(
-            &agent_access_core::empty_catalog(json!({})),
-            view,
-            ProjectionMode::Stdio,
-            output_schemas,
-            STDIO_MAX_CATALOG_BYTES,
-        )?;
-        if let Some(ToolTarget::Helper(helper)) = helpers.resolve(name) {
+    let action = match super::stdio::resolve(settings, view, output_schemas, name).await? {
+        StdioTarget::Unavailable => return Err(UnknownToolError.into()),
+        StdioTarget::Helper(helper) => {
             return super::discovery::call(
                 settings,
                 view,
                 output_schemas,
-                helper.as_str(),
+                &helper,
                 arguments,
                 include_text_copy,
             )
             .await;
         }
-    }
-    let catalog = fetch_catalog(settings).await?;
-    // Dispatch resolves through the same projection the connection lists.
-    let registry = ToolRegistry::build(
-        &catalog,
-        view,
-        ProjectionMode::Stdio,
-        output_schemas,
-        STDIO_MAX_CATALOG_BYTES,
-    )?;
-    let (selected_service, selected_action) =
-        match registry.resolve(name).ok_or(UnknownToolError)? {
-            ToolTarget::Helper(helper) => {
-                return super::discovery::call(
-                    settings,
-                    view,
-                    output_schemas,
-                    helper.as_str(),
-                    arguments,
-                    include_text_copy,
-                )
-                .await;
-            }
-            ToolTarget::Action { service, action } => (service, action),
-        };
-    let (service, action) = catalog
-        .services
-        .iter()
-        .find(|service| &service.service == selected_service)
-        .and_then(|service| {
-            service
-                .actions
-                .iter()
-                .find(|action| &action.action == selected_action)
-                .map(|action| (&service.service, action))
-        })
-        .ok_or(UnknownToolError)?;
-    agent_access_core::mcp::check_declared_arguments(&arguments, &input_schema(action))?;
+        StdioTarget::Action(action) => action,
+    };
+    action.check_declared_arguments(&arguments)?;
     if arguments.contains_key("inputs") == arguments.contains_key("requestFile") {
         bail!("provide exactly one of inputs or requestFile");
     }
@@ -179,14 +100,15 @@ pub(super) async fn call_tool(
     if let Some(output) = args.output_path.as_deref() {
         require_absolute(output)?;
     }
-    let inputs = {
-        let args = args.clone();
-        let action = action.clone();
-        tokio::task::spawn_blocking(move || resolve_inputs(&args, &action))
-            .await
-            .context("local input task failed")??
-    };
-    let options = response_options(settings, &args, action)?;
+    let options = response_options(settings, &args, &action)?;
+    let (args, action, inputs) = tokio::task::spawn_blocking(move || {
+        let mut args = args;
+        let inputs = resolve_inputs(&mut args, &action)?;
+        Ok::<_, anyhow::Error>((args, action, inputs))
+    })
+    .await
+    .context("local input task failed")??;
+    let service = &action.service;
     let route = format!("/v1/invoke/{service}/{}", action.action);
     let endpoint = crate::endpoint(&settings.url, &route)?;
     let mut reserved = crate::output::ResponseOutput::prepare(
@@ -378,12 +300,12 @@ fn invoke_request(inputs: Value, options: ResponseOptions) -> InvokeRequest {
 fn response_options(
     settings: &crate::ResolvedCliSettings,
     args: &Arguments,
-    action: &ApiActionSpec,
+    action: &StdioAction,
 ) -> Result<ResponseOptions> {
-    crate::resolve_response_options(
+    crate::resolve_output_formats(
         settings,
         args.output_content_format,
-        Some(action),
+        Some(&action.output_content_formats),
         &action.action,
     )
     .map_err(|error| {
@@ -395,17 +317,17 @@ fn response_options(
     })
 }
 
-fn resolve_inputs(args: &Arguments, action: &ApiActionSpec) -> Result<Value> {
+fn resolve_inputs(args: &mut Arguments, action: &StdioAction) -> Result<Value> {
     resolve_inputs_with_env(args, action, |name| std::env::var(name))
 }
 
 fn resolve_inputs_with_env(
-    args: &Arguments,
-    action: &ApiActionSpec,
+    args: &mut Arguments,
+    action: &StdioAction,
     read_env: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
 ) -> Result<Value> {
-    let inputs = match (&args.inputs, &args.request_file) {
-        (Some(inputs), None) => inputs.clone(),
+    let inputs = match (args.inputs.take(), &args.request_file) {
+        (Some(inputs), None) => inputs,
         (None, Some(path)) => serde_json::from_slice(&read_local_file(path, MAX_JSON_BYTES)?)
             .map_err(|_| anyhow::anyhow!("requestFile must contain valid JSON"))?,
         _ => bail!("provide exactly one of inputs or requestFile"),
@@ -413,7 +335,7 @@ fn resolve_inputs_with_env(
     if !inputs.is_object() {
         bail!("action inputs must be a JSON object");
     }
-    let mut envelope = json!({"inputs":inputs});
+    let mut envelope = Value::Object(Map::from_iter([("inputs".into(), inputs)]));
     if args.request_file.is_none() {
         for pointer in &action.sensitive_input_pointers {
             if crate::json_pointer_or_descendant_exists(&envelope, pointer) {
@@ -590,32 +512,6 @@ pub(crate) fn mcp_http_client(
     crate::build_http_client(builder, &settings.tls)
 }
 
-async fn fetch_catalog(settings: &crate::ResolvedCliSettings) -> Result<ApiCatalog> {
-    let client = mcp_http_client(settings, false)?;
-    let response = crate::request_builder(
-        client.get(crate::endpoint(&settings.url, "/v1/spec/catalog")?),
-        settings,
-    )
-    .send()
-    .await
-    .map_err(|_| anyhow::anyhow!("broker catalog request failed"))?;
-    let (status, value) = decode_json(response, crate::ResponseShape::Object).await?;
-    if status >= 400 {
-        bail!("broker catalog request rejected (HTTP {status})");
-    }
-    if value.get("version").and_then(Value::as_str) != Some(agent_access_core::API_CATALOG_VERSION)
-    {
-        bail!("unsupported broker catalog version");
-    }
-    let mut catalog = crate::parse_runtime_catalog(value)
-        .map_err(|_| anyhow::anyhow!("invalid broker catalog"))?;
-    agent_access_core::mcp::apply_output_content_preference(
-        &mut catalog,
-        settings.preferred_output_content_format,
-    );
-    Ok(catalog)
-}
-
 async fn decode_invocation_json(response: reqwest::Response) -> Result<(u16, Value)> {
     decode_json_with_timeout_message(
         response,
@@ -633,10 +529,23 @@ pub(crate) async fn decode_json(
 }
 
 async fn decode_json_with_timeout_message(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     shape: crate::ResponseShape,
     timeout_message: &'static str,
 ) -> Result<(u16, Value)> {
+    let (status, bytes) = read_json_bytes(response, timeout_message).await?;
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("broker response is not valid JSON"))?;
+    if !crate::response_shape_valid(status, shape, &value) {
+        bail!("broker response has an invalid shape");
+    }
+    Ok((status, value))
+}
+
+pub(super) async fn read_json_bytes(
+    mut response: reqwest::Response,
+    timeout_message: &'static str,
+) -> Result<(u16, Vec<u8>)> {
     let status = response.status().as_u16();
     if (300..400).contains(&status) {
         bail!("broker redirects are not supported");
@@ -659,21 +568,42 @@ async fn decode_json_with_timeout_message(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("broker response is not valid JSON"))?;
-    if !crate::response_shape_valid(status, shape, &value) {
-        bail!("broker response has an invalid shape");
-    }
-    Ok((status, value))
+    Ok((status, bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::{stdio, tests::settings};
+    use agent_access_core::{
+        ApiActionSpec, ApiCatalog,
+        mcp::{ProjectionMode, STDIO_MAX_CATALOG_BYTES, ToolRegistry},
+    };
+    use rmcp::model::Tool;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{body_json, header, method, path},
+        matchers::{body_json, header, method, path, query_param, query_param_is_missing},
     };
+
+    fn project_catalog(
+        catalog: &ApiCatalog,
+        view: &McpView,
+        output_schemas: OutputSchemas,
+    ) -> Result<Vec<Tool>> {
+        ToolRegistry::build(
+            catalog,
+            view,
+            ProjectionMode::Stdio,
+            output_schemas,
+            STDIO_MAX_CATALOG_BYTES,
+        )?
+        .definitions()
+        .into_iter()
+        .map(|definition| {
+            serde_json::from_value(definition).context("could not project runtime action")
+        })
+        .collect()
+    }
 
     fn action() -> ApiActionSpec {
         serde_json::from_value(json!({
@@ -700,32 +630,29 @@ mod tests {
         });
         catalog
     }
-    fn capabilities_fixture(service: &agent_access_core::ApiServiceSpec) -> Value {
-        let mut value = serde_json::to_value(service).unwrap();
-        value["credentialVerificationSupported"] = json!(true);
-        value
-    }
-    fn settings(server: &MockServer) -> crate::ResolvedCliSettings {
-        crate::ResolvedCliSettings {
-            url: server.uri(),
-            request_timeout_ms: 30_000,
-            tls: Default::default(),
-            token: Some("broker-secret".into()),
-            token_from_literal_arg: false,
-            identity_header: "X-Agent-Access-Identity-Token".into(),
-            identity_scheme: "raw".into(),
-            allow_insecure_broker_http: false,
-            preferred_output_content_format: None,
-        }
-    }
     fn args(value: Value) -> Arguments {
         serde_json::from_value(value).unwrap()
     }
-    async fn serve_catalog(server: &MockServer, action: ApiActionSpec) {
+    fn resolution(service: Option<&str>, name: &str, target: Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "format":"stdio-v1", "service":service,
+            "result":{"op":"resolve","name":name,"target":target}
+        }))
+    }
+    async fn serve_tool(server: &MockServer, action: ApiActionSpec) {
+        let name = tool_name("jira-team", &action.action);
         Mock::given(method("GET"))
             .and(path("/v1/spec/catalog"))
+            .and(query_param("format", "stdio-v1"))
+            .and(query_param("op", "resolve"))
+            .and(query_param("name", &name))
+            .and(query_param_is_missing("service"))
             .and(header("X-Agent-Access-Identity-Token", "broker-secret"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(catalog(action)))
+            .respond_with(resolution(
+                None,
+                &name,
+                json!({"action":StdioAction::new("jira-team", &action)}),
+            ))
             .mount(server)
             .await;
     }
@@ -762,7 +689,7 @@ mod tests {
                 }
                 _ => json!({"inputs":{}}),
             };
-            serve_catalog(&server, action).await;
+            serve_tool(&server, action).await;
             Mock::given(method("POST"))
                 .and(path("/v1/invoke/jira-team/issue.view"))
                 .respond_with(
@@ -993,7 +920,7 @@ mod tests {
         let server = MockServer::start().await;
         let mut settings = settings(&server);
         settings.preferred_output_content_format = Some(Storage);
-        let mut action = action();
+        let mut action = StdioAction::new("jira-team", &action());
         action.output_content_formats = vec![Markdown, Text, Adf];
         let selected = response_options(
             &settings,
@@ -1063,7 +990,11 @@ mod tests {
                 projected.is_valid(&request),
                 "secret-only {field} update is valid before injection"
             );
-            let inputs = resolve_inputs(&args(request.clone()), &action).unwrap();
+            let inputs = resolve_inputs(
+                &mut args(request.clone()),
+                &StdioAction::new("gitlab", &action),
+            )
+            .unwrap();
             assert_eq!(inputs[field], secret, "must inject the selected {field}");
             assert!(
                 original.is_valid(&inputs),
@@ -1182,25 +1113,28 @@ mod tests {
 
     #[test]
     fn environment_secret_sources_resolve_and_fail_closed_with_bounded_values() {
-        let mut action = action();
+        let mut action = StdioAction::new("jira-team", &action());
         action.sensitive_input_pointers = vec!["/inputs/token".into()];
-        let arguments = args(json!({"inputs":{},"secretSources":[{
-            "pointer":"/inputs/token","source":{"type":"env","name":"MCP_TEST_SECRET"}
-        }]}));
-        let resolved = resolve_inputs_with_env(&arguments, &action, |name| {
+        let arguments = || {
+            args(json!({"inputs":{},"secretSources":[{
+                "pointer":"/inputs/token","source":{"type":"env","name":"MCP_TEST_SECRET"}
+            }]}))
+        };
+        let resolved = resolve_inputs_with_env(&mut arguments(), &action, |name| {
             assert_eq!(name, "MCP_TEST_SECRET");
             Ok("environment-secret".into())
         })
         .unwrap();
         assert_eq!(resolved["token"], "environment-secret");
-        let missing =
-            resolve_inputs_with_env(&arguments, &action, |_| Err(std::env::VarError::NotPresent))
-                .unwrap_err();
+        let missing = resolve_inputs_with_env(&mut arguments(), &action, |_| {
+            Err(std::env::VarError::NotPresent)
+        })
+        .unwrap_err();
         assert_eq!(
             missing.to_string(),
             "secret source environment variable is not set"
         );
-        let at_limit = resolve_inputs_with_env(&arguments, &action, |_| {
+        let at_limit = resolve_inputs_with_env(&mut arguments(), &action, |_| {
             Ok("x".repeat(MAX_SECRET_BYTES as usize))
         })
         .unwrap();
@@ -1208,7 +1142,7 @@ mod tests {
             at_limit["token"].as_str().unwrap().len(),
             MAX_SECRET_BYTES as usize
         );
-        let oversized = resolve_inputs_with_env(&arguments, &action, |_| {
+        let oversized = resolve_inputs_with_env(&mut arguments(), &action, |_| {
             Ok("x".repeat(MAX_SECRET_BYTES as usize + 1))
         })
         .unwrap_err();
@@ -1221,28 +1155,44 @@ mod tests {
         let file = temp.path().join("request.json");
         std::fs::write(&file, br#"{"issue":"ABC-1"}"#).unwrap();
         assert_eq!(
-            resolve_inputs(&args(json!({"requestFile":file})), &action()).unwrap()["issue"],
+            resolve_inputs(
+                &mut args(json!({"requestFile":file})),
+                &StdioAction::new("jira-team", &action())
+            )
+            .unwrap()["issue"],
             "ABC-1"
         );
         assert!(read_local_file(&file, 2).is_err());
         assert!(read_local_file(temp.path(), 100).is_err());
         assert!(read_local_file(Path::new("relative.json"), 100).is_err());
-        assert!(resolve_inputs(&args(json!({"inputs":{},"requestFile":file})), &action()).is_err());
-        assert!(resolve_inputs(&args(json!({"inputs":null})), &action()).is_err());
+        assert!(
+            resolve_inputs(
+                &mut args(json!({"inputs":{},"requestFile":file})),
+                &StdioAction::new("jira-team", &action())
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_inputs(
+                &mut args(json!({"inputs":null})),
+                &StdioAction::new("jira-team", &action())
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn sensitive_values_require_local_sources_and_stdin_is_rejected() {
-        let mut action = action();
+        let mut action = StdioAction::new("jira-team", &action());
         action.sensitive_input_pointers = vec!["/inputs/token".into()];
-        assert!(resolve_inputs(&args(json!({"inputs":{"token":"secret"}})), &action).is_err());
+        assert!(resolve_inputs(&mut args(json!({"inputs":{"token":"secret"}})), &action).is_err());
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("secret");
         std::fs::write(&file, "local-secret").unwrap();
         let source = json!({"pointer":"/inputs/token","source":{"type":"file","path":file}});
         assert_eq!(
             resolve_inputs(
-                &args(json!({"inputs":{},"secretSources":[source.clone()]})),
+                &mut args(json!({"inputs":{},"secretSources":[source.clone()]})),
                 &action
             )
             .unwrap()["token"],
@@ -1250,63 +1200,28 @@ mod tests {
         );
         assert!(
             resolve_inputs(
-                &args(json!({"inputs":{},"secretSources":[source.clone(),source]})),
+                &mut args(json!({"inputs":{},"secretSources":[source.clone(),source]})),
                 &action
             )
             .is_err()
         );
-        assert!(resolve_inputs(&args(json!({"inputs":{},"secretSources":[{"pointer":"/inputs/token","source":{"type":"stdin"}}]})),&action).is_err());
-        assert!(resolve_inputs(&args(json!({"inputs":{},"secretSources":[{"pointer":"/inputs/other","source":{"type":"file","path":file}}]})),&action).is_err());
+        assert!(resolve_inputs(&mut args(json!({"inputs":{},"secretSources":[{"pointer":"/inputs/token","source":{"type":"stdin"}}]})),&action).is_err());
+        assert!(resolve_inputs(&mut args(json!({"inputs":{},"secretSources":[{"pointer":"/inputs/other","source":{"type":"file","path":file}}]})),&action).is_err());
     }
 
     #[tokio::test]
-    async fn catalog_version_is_checked_before_the_current_shape() {
+    async fn mismatched_resolution_prevents_dispatch_before_local_files() {
         let server = MockServer::start().await;
-        for version in [
-            "agent-access.catalog.v1",
-            agent_access_core::API_CATALOG_VERSION,
-        ] {
-            for missing_action_name in [false, true] {
-                server.reset().await;
-                let mut value = serde_json::to_value(catalog(action())).unwrap();
-                value["version"] = json!(version);
-                if missing_action_name {
-                    value["services"][0]["actions"][0]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("scopedMcpName");
-                } else {
-                    value["services"][0]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("scopedMcpReady");
-                }
-                Mock::given(method("GET"))
-                    .and(path("/v1/spec/catalog"))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(value))
-                    .mount(&server)
-                    .await;
-                let error = fetch_catalog(&settings(&server)).await.unwrap_err();
-                assert_eq!(
-                    error.to_string(),
-                    if version == agent_access_core::API_CATALOG_VERSION {
-                        "invalid broker catalog"
-                    } else {
-                        "unsupported broker catalog version"
-                    }
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn invalid_registry_rejects_provider_dispatch_before_local_files() {
-        let server = MockServer::start().await;
-        let mut value = catalog(action());
-        value.services.push(value.services[0].clone());
+        let name = tool_name("jira-team", "issue.view");
         Mock::given(method("GET"))
             .and(path("/v1/spec/catalog"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(value))
+            .and(query_param("op", "resolve"))
+            .respond_with(resolution(
+                None,
+                &name,
+                json!({"action":StdioAction::new("other", &action())}),
+            ))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -1336,10 +1251,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "runtime catalog has duplicate action identities"
-        );
+        assert_eq!(error.to_string(), "invalid broker stdio-v1 response");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.query_pairs().count(), 4);
+        assert!(requests[0].body.is_empty());
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "preserve");
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         server.verify().await;
@@ -1357,7 +1273,8 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/services"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .and(query_param("summary", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"services":[]})))
             .expect(1)
             .mount(&server)
             .await;
@@ -1413,21 +1330,22 @@ mod tests {
     #[tokio::test]
     async fn scoped_registry_routes_identical_raw_names_and_rejects_other_names_before_local_io() {
         let server = MockServer::start().await;
-        let mut value = catalog(action());
-        value.services[0].actions[0].scoped_mcp_name = Some("OriginalRead".into());
-        let mut second = value.services[0].clone();
-        second.service = "second".into();
-        let mut other = action();
-        other.action = "other.only".into();
-        other.scoped_mcp_name = Some("OtherOnly".into());
-        second.actions.push(other);
-        value.services.push(second);
-        Mock::given(method("GET"))
-            .and(path("/v1/spec/catalog"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(value.clone()))
-            .mount(&server)
-            .await;
+        let mut spec = action();
+        spec.scoped_mcp_name = Some("OriginalRead".into());
         for service in ["jira-team", "second"] {
+            Mock::given(method("GET"))
+                .and(path("/v1/spec/catalog"))
+                .and(query_param("op", "resolve"))
+                .and(query_param("service", service))
+                .and(query_param("name", "OriginalRead"))
+                .respond_with(resolution(
+                    Some(service),
+                    "OriginalRead",
+                    json!({"action":StdioAction::new(service, &spec)}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
             Mock::given(method("POST"))
                 .and(path(format!("/v1/invoke/{service}/issue.view")))
                 .respond_with(
@@ -1464,6 +1382,14 @@ mod tests {
             tool_name("jira-team", "issue.view"),
             "unknown".into(),
         ] {
+            Mock::given(method("GET"))
+                .and(path("/v1/spec/catalog"))
+                .and(query_param("service", "jira-team"))
+                .and(query_param("name", &name))
+                .respond_with(resolution(Some("jira-team"), &name, json!("unavailable")))
+                .expect(1)
+                .mount(&server)
+                .await;
             let error = call_tool(
                 &settings(&server),
                 &McpView::Service("jira-team".into()),
@@ -1587,30 +1513,30 @@ mod tests {
     #[tokio::test]
     async fn scoped_helpers_restrict_forwarding_and_saved_results_and_require_readiness() {
         let server = MockServer::start().await;
-        let mut value = catalog(action());
-        let mut second = value.services[0].clone();
-        second.service = "second".into();
-        value.services.push(second);
-        let current = std::sync::Arc::new(std::sync::Mutex::new(value.clone()));
-        let respond = current.clone();
-        Mock::given(method("GET"))
-            .and(path("/v1/spec/catalog"))
-            .respond_with(move |_: &wiremock::Request| {
-                ResponseTemplate::new(200).set_body_json(respond.lock().unwrap().clone())
-            })
-            .mount(&server)
-            .await;
+        for helper in ["services_list", "resource_access_describe"] {
+            Mock::given(method("GET"))
+                .and(path("/v1/spec/catalog"))
+                .and(query_param("op", "resolve"))
+                .and(query_param("service", "jira-team"))
+                .and(query_param("name", helper))
+                .respond_with(resolution(
+                    Some("jira-team"),
+                    helper,
+                    json!({"helper":helper}),
+                ))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("GET"))
             .and(path("/v1/services"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(
-                    value
-                        .services
-                        .iter()
-                        .map(capabilities_fixture)
-                        .collect::<Vec<_>>(),
-                ),
-            )
+            .and(query_param("summary", "true"))
+            .and(query_param("service","jira-team"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "services":[{"service":"jira-team","displayName":"Team Jira","surface":"invoke","actions":["issue.view"],
+                    "availability":{"state":"available","requirements":[],"message":"Locally available"}}]
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -1653,8 +1579,17 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "service is outside this MCP view");
         assert_eq!(std::fs::read(&output).unwrap(), bytes);
+        Mock::given(method("GET"))
+            .and(path("/v1/spec/catalog"))
+            .and(query_param("op","resolve"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "agentRequestId":"a","brokerRequestId":"b","decision":"deny","reasonCode":"input_invalid",
+                "error":{"message":"service view is unavailable"}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
         for unavailable in [McpView::Service("missing".into()), view.clone()] {
-            current.lock().unwrap().services[0].scoped_mcp_ready = false;
             let error = call_tool(
                 &settings(&server),
                 &unavailable,
@@ -1672,35 +1607,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_action_detail_rebuilds_name_and_schema_from_one_fresh_catalog() {
+    async fn scoped_action_detail_checks_readiness_in_one_request() {
         let server = MockServer::start().await;
-        let mut initial = catalog(action());
-        initial.services[0].actions[0].scoped_mcp_name = Some("InitialName".into());
-        let mut fresh = initial.clone();
-        fresh.services[0].actions[0].scoped_mcp_name = Some("CurrentName".into());
-        fresh.services[0].actions[0].input_schema =
-            json!({"type":"object","properties":{"newField":{"type":"boolean"}}});
-        let sequence = std::sync::atomic::AtomicUsize::new(0);
-        let current = fresh.clone();
+        let mut fresh = action();
+        fresh.scoped_mcp_name = Some("CurrentName".into());
+        fresh.input_schema = json!({"type":"object","properties":{"newField":{"type":"boolean"}}});
         Mock::given(method("GET"))
             .and(path("/v1/spec/catalog"))
-            .respond_with(move |_: &wiremock::Request| {
-                ResponseTemplate::new(200).set_body_json(
-                    if sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                        &initial
-                    } else {
-                        &current
-                    },
-                )
-            })
-            .expect(2)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/services/jira-team"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(capabilities_fixture(&fresh.services[0])),
-            )
+            .and(query_param("op", "describe"))
+            .and(query_param("service", "jira-team"))
+            .and(query_param("targetService", "jira-team"))
+            .and(query_param("action", "issue.view"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "format":"stdio-v1","service":"jira-team","result":{
+                    "op":"describe","targetService":"jira-team","action":"issue.view",
+                    "detail":{
+                        "service":"jira-team","action":"issue.view","inputSchema":fresh.input_schema,
+                        "mcpTool":{"name":"CurrentName","inputSchema":input_schema(&fresh)}
+                    }
+                }
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -1720,52 +1646,42 @@ mod tests {
         let result = serde_json::to_value(result).unwrap();
         let detail = &result["structuredContent"];
         assert_eq!(detail["mcpTool"]["name"], "CurrentName");
-        assert_eq!(
-            detail["inputSchema"],
-            fresh.services[0].actions[0].input_schema
-        );
-        assert_eq!(
-            detail["mcpTool"]["inputSchema"],
-            input_schema(&fresh.services[0].actions[0])
-        );
+        assert_eq!(detail["inputSchema"], fresh.input_schema);
+        assert_eq!(detail["mcpTool"]["inputSchema"], input_schema(&fresh));
         assert!(detail.get("scopedMcpName").is_none());
         server.verify().await;
     }
 
     #[tokio::test]
-    async fn small_selected_view_still_obeys_whole_catalog_decode_limit() {
-        // Keep the native-documentation matrix's whole-response bound aligned
-        // with the actual CLI reader, independently of MCP projection limits.
+    async fn prepared_page_still_obeys_the_json_response_limit() {
         assert_eq!(MAX_JSON_BYTES, 16 * 1024 * 1024);
         let server = MockServer::start().await;
-        let mut value = catalog(action());
-        let mut unrelated = value.services[0].clone();
-        unrelated.service = "unrelated".into();
-        unrelated.actions[0].documentation =
-            Some(json!({"usage":"x".repeat(MAX_JSON_BYTES as usize)}));
-        value.services.push(unrelated);
         Mock::given(method("GET"))
             .and(path("/v1/spec/catalog"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(value))
+            .and(query_param("op", "list"))
+            .and(query_param("service", "jira-team"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
+                b' ';
+                MAX_JSON_BYTES as usize
+                    + 1
+            ]))
             .mount(&server)
             .await;
-        let error = list_tools(
+        let error = stdio::list(
             &settings(&server),
             &McpView::Service("jira-team".into()),
             OutputSchemas::On,
+            None,
         )
         .await
         .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "broker JSON response exceeds 16 MiB limit"
-        );
+        assert_eq!(error.message, "broker JSON response exceeds 16 MiB limit");
     }
 
     #[tokio::test]
     async fn fresh_catalog_and_json_invocation_share_identity_and_preserve_denials() {
         let server = MockServer::start().await;
-        serve_catalog(&server, action()).await;
+        serve_tool(&server, action()).await;
         let body =
             json!({"agentRequestId":"a","brokerRequestId":"b","decision":"deny","result":null});
         Mock::given(method("POST"))
@@ -1792,6 +1708,14 @@ mod tests {
         let result = serde_json::to_value(result).unwrap();
         assert_eq!(result["isError"], true);
         assert_eq!(result["structuredContent"], body);
+        Mock::given(method("GET"))
+            .and(path("/v1/spec/catalog"))
+            .and(query_param("op", "resolve"))
+            .and(query_param("name", "unknown"))
+            .respond_with(resolution(None, "unknown", json!("unavailable")))
+            .expect(1)
+            .mount(&server)
+            .await;
         let missing = call_tool(
             &settings(&server),
             &McpView::Aggregate,
@@ -1803,6 +1727,20 @@ mod tests {
         .await
         .unwrap_err();
         assert!(missing.downcast_ref::<UnknownToolError>().is_some());
+        for name in ["", "not a wire name", &"x".repeat(129)] {
+            let error = call_tool(
+                &settings(&server),
+                &McpView::Aggregate,
+                OutputSchemas::On,
+                name,
+                Map::new(),
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.is::<UnknownToolError>());
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -1811,7 +1749,7 @@ mod tests {
         let mut action = action();
         action.read_only = false;
         action.sensitive_output_pointers = vec!["/result/private".into()];
-        serve_catalog(&server, action).await;
+        serve_tool(&server, action).await;
         let body = allow(json!({"private":"sensitive-body","items":[1,2],"nextCursor":"next"}));
         Mock::given(method("POST"))
             .and(path("/v1/invoke/jira-team/issue.view"))
@@ -1868,7 +1806,7 @@ mod tests {
         let mut action = action();
         action.read_only = false;
         action.sensitive_output_pointers = vec!["/result/secret".into()];
-        serve_catalog(&server, action).await;
+        serve_tool(&server, action).await;
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("response.json");
         let race_destination = destination.clone();
@@ -1912,7 +1850,7 @@ mod tests {
             let mut action = action();
             action.read_only = false;
             action.sensitive_output_pointers = vec!["/result/secret".into()];
-            serve_catalog(&server, action).await;
+            serve_tool(&server, action).await;
             let directory = tempfile::tempdir().unwrap();
             let destination = directory.path().join("output.json");
             let race_destination = destination.clone();
@@ -1964,7 +1902,7 @@ mod tests {
                 if raw {
                     action.io = agent_access_provider::raw_download_io();
                 }
-                serve_catalog(&server, action).await;
+                serve_tool(&server, action).await;
                 Mock::given(method("POST"))
                     .respond_with(ResponseTemplate::new(500))
                     .expect(0)
@@ -2010,7 +1948,7 @@ mod tests {
             (200, json!({"unexpected":"response"})),
         ] {
             let server = MockServer::start().await;
-            serve_catalog(&server, action()).await;
+            serve_tool(&server, action()).await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(status).set_body_json(body.clone()))
                 .mount(&server)
@@ -2059,7 +1997,7 @@ mod tests {
                 "/result",
                 "description",
             )];
-            serve_catalog(&server, action).await;
+            serve_tool(&server, action).await;
             let body = allow(json!({"description":formatted.clone()}));
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
@@ -2093,7 +2031,7 @@ mod tests {
             let server = MockServer::start().await;
             let mut action = action();
             action.read_only = read_only;
-            serve_catalog(&server, action).await;
+            serve_tool(&server, action).await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(500))
                 .expect(0)
@@ -2120,7 +2058,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_arguments_are_named_without_values_before_local_io_or_dispatch() {
         let server = MockServer::start().await;
-        serve_catalog(&server, action()).await;
+        serve_tool(&server, action()).await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(500))
             .expect(0)
@@ -2215,7 +2153,7 @@ mod tests {
             ),
         ] {
             let server = MockServer::start().await;
-            serve_catalog(&server, action()).await;
+            serve_tool(&server, action()).await;
             let mut envelope = json!({
                 "agentRequestId":"agent","brokerRequestId":"broker","decision":"error",
                 "service":"jira-team","action":"issue.view","resourceScopes":{},
@@ -2280,7 +2218,7 @@ mod tests {
         for status in [200, 403] {
             let server = MockServer::start().await;
             let body = if status == 200 {
-                json!([])
+                json!({"services":[]})
             } else {
                 json!({"agentRequestId":"a","brokerRequestId":"b","decision":"deny","reason":"forbidden"})
             };
@@ -2336,18 +2274,35 @@ mod tests {
             .mount(&broker)
             .await;
         assert!(
-            list_tools(&settings(&broker), &McpView::Aggregate, OutputSchemas::On)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("redirects")
+            stdio::list(
+                &settings(&broker),
+                &McpView::Aggregate,
+                OutputSchemas::On,
+                None
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("redirects")
         );
     }
 
     #[tokio::test]
     async fn malformed_broker_json_is_safe_and_does_not_kill_the_server() {
         let broker = MockServer::start().await;
-        serve_catalog(&broker, action()).await;
+        serve_tool(&broker, action()).await;
+        let mut tools =
+            project_catalog(&catalog(action()), &McpView::Aggregate, OutputSchemas::On).unwrap();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        Mock::given(method("GET"))
+            .and(path("/v1/spec/catalog"))
+            .and(query_param("op", "list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "format":"stdio-v1", "service":null, "result":{"op":"list","tools":tools}
+            })))
+            .expect(1)
+            .mount(&broker)
+            .await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string("upstream-password-secret"))
             .mount(&broker)
@@ -2364,11 +2319,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "broker response is not valid JSON");
         assert_eq!(
-            list_tools(&settings(&broker), &McpView::Aggregate, OutputSchemas::On)
-                .await
-                .unwrap()
-                .tools
-                .len(),
+            stdio::list(
+                &settings(&broker),
+                &McpView::Aggregate,
+                OutputSchemas::On,
+                None
+            )
+            .await
+            .unwrap()
+            .tools
+            .len(),
             6
         );
     }
@@ -2382,7 +2342,7 @@ mod tests {
             metadata_header: agent_access_provider::RESULT_METADATA_HEADER.into(),
             metadata_encoding: agent_access_provider::HeaderEncoding::Base64Json,
         };
-        serve_catalog(&server, action).await;
+        serve_tool(&server, action).await;
         let metadata = allow(json!({"size":3,"sha256":"0".repeat(64)}));
         Mock::given(method("POST"))
             .and(header("Accept", "application/octet-stream"))
@@ -2425,7 +2385,7 @@ mod tests {
             metadata_header: agent_access_provider::RESULT_METADATA_HEADER.into(),
             metadata_encoding: agent_access_provider::HeaderEncoding::Base64Json,
         };
-        serve_catalog(&server, action).await;
+        serve_tool(&server, action).await;
         let metadata = allow(
             json!({"size":null,"sha256":crate::finalize_sha256(Sha256::new().chain_update(b"abc"))}),
         );
@@ -2480,7 +2440,7 @@ mod tests {
         action.read_only = false;
         action.io = agent_access_provider::raw_download_io();
         action.sensitive_output_pointers = vec!["/result/safeLocators".into()];
-        serve_catalog(&server, action).await;
+        serve_tool(&server, action).await;
         let metadata = allow(json!({
             "size":3, "sha256":"0".repeat(64),
             "mutationStatus":"applied_unverified", "retrySafe":false,
@@ -2592,7 +2552,7 @@ mod tests {
                 "filename".into(),
             ]),
         };
-        serve_catalog(&server, action).await;
+        serve_tool(&server, action).await;
         Mock::given(method("POST"))
             .and(path("/v1/invoke/jira-team/issue.view"))
             .respond_with(ResponseTemplate::new(200).set_body_json(allow(json!({"uploaded":true}))))
@@ -2689,7 +2649,7 @@ mod tests {
             selected.native_output_content_format = Some(OutputContentFormat::Markdown);
             selected.default_output_content_format = Some(OutputContentFormat::Markdown);
             selected.body_fields = vec![BodyField::new("/result", "description").optional()];
-            serve_catalog(&server, selected).await;
+            serve_tool(&server, selected).await;
             Mock::given(method("POST"))
                 .and(body_json(
                     json!({"inputs":{"issue":"ABC-1"},"preferredOutputContentFormat":"adf"}),

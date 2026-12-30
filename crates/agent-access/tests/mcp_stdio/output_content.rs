@@ -36,11 +36,7 @@ fn configure(config: &Path, broker: &MockServer, defaults: &str) {
 }
 
 async fn serve_catalog(broker: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/v1/spec/catalog"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(catalog()))
-        .mount(broker)
-        .await;
+    super::stdio_broker::mount(broker, catalog()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -153,11 +149,7 @@ async fn compact_allow_outcomes_keep_original_status_and_reason_without_success_
         let broker = MockServer::start().await;
         let mut required_body = catalog();
         required_body["services"][0]["actions"][0]["bodyFields"][0]["optional"] = json!(false);
-        Mock::given(method("GET"))
-            .and(path("/v1/spec/catalog"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(required_body))
-            .mount(&broker)
-            .await;
+        super::stdio_broker::mount(&broker, required_body).await;
         let receipt = json!({"agentRequestId":"agent","brokerRequestId":"broker","decision":"allow","service":"jira","action":"issue.view","resourceScopes":{},"reasonCode":"verification_mismatch","reason":"Original provider outcome","result":{"mutationStatus":mutation,"retrySafe":retry_safe}});
         Mock::given(method("POST"))
             .and(path("/v1/invoke/jira/issue.view"))
@@ -192,11 +184,7 @@ async fn compact_allow_outcomes_keep_original_status_and_reason_without_success_
 async fn server_presentation_failure_receipt_survives_stdio_inline_and_file_output() {
     for (file, existing) in [(false, false), (true, false), (true, true)] {
         let broker = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/spec/catalog"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(presentation_failure::catalog()))
-            .mount(&broker)
-            .await;
+        super::stdio_broker::mount(&broker, presentation_failure::catalog()).await;
         let receipt = presentation_failure::receipt();
         Mock::given(method("POST"))
             .and(path("/v1/invoke/jira/issue.update"))

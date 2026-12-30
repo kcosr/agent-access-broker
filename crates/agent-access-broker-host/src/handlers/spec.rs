@@ -2,7 +2,7 @@ use crate::handlers::auth::BrowserSession;
 use crate::handlers::common::{
     CallerAdmission, acquire_caller_guard, acquire_global_concurrency_guard,
     check_auth_source_rate_guard, discovery_unavailable_envelope, envelope_response,
-    request_id_from_headers, resolve_request_identity_pending,
+    not_found_envelope, request_id_from_headers, resolve_request_identity_pending,
 };
 use crate::handlers::management::common::{
     management_admin_authorized, read_management_authority, restrict_management_authority,
@@ -18,11 +18,11 @@ use agent_access_core::{
 };
 use agent_access_provider::{Decision, ReasonCode, ResourceScopes};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, VARY};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
-use serde::Deserialize;
+mod query;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -71,12 +71,11 @@ impl PreparedSpecConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default)]
 pub(crate) struct SpecQuery {
     auth: Option<String>,
     visibility: Option<String>,
-    format: Option<String>,
+    stdio: Option<agent_access_core::mcp::StdioRequest>,
 }
 
 struct SpecContext {
@@ -116,7 +115,7 @@ pub(crate) async fn spec_catalog(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(query): Query<SpecQuery>,
+    RawQuery(query): RawQuery,
 ) -> impl IntoResponse {
     spec_document_response(state, remote_addr, headers, query, "catalog").await
 }
@@ -125,7 +124,7 @@ pub(crate) async fn spec_openapi(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(query): Query<SpecQuery>,
+    RawQuery(query): RawQuery,
 ) -> impl IntoResponse {
     spec_document_response(state, remote_addr, headers, query, "openapi").await
 }
@@ -134,7 +133,7 @@ pub(crate) async fn spec_send_schema(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(query): Query<SpecQuery>,
+    RawQuery(query): RawQuery,
 ) -> impl IntoResponse {
     spec_document_response(state, remote_addr, headers, query, "send-schema").await
 }
@@ -143,7 +142,7 @@ async fn spec_document_response(
     state: AppState,
     remote_addr: SocketAddr,
     headers: HeaderMap,
-    query: SpecQuery,
+    raw_query: Option<String>,
     document: &'static str,
 ) -> axum::response::Response {
     let request_id =
@@ -151,13 +150,23 @@ async fn spec_document_response(
             Ok(request_id) => request_id,
             Err(response) => return envelope_response(*response).into_response(),
         };
+    let query = match SpecQuery::parse(raw_query.as_deref(), document) {
+        Ok(query) => query,
+        Err(message) => {
+            return envelope_response(spec_error_envelope(
+                request_id,
+                new_broker_request_id(),
+                document,
+                ReasonCode::InputInvalid,
+                message,
+            ))
+            .into_response();
+        }
+    };
     let auth = match parse_auth_mode(&query, &request_id, document) {
         Ok(auth) => auth,
         Err(response) => return envelope_response(*response).into_response(),
     };
-    if let Err(response) = validate_format(&query, &request_id, document) {
-        return envelope_response(*response).into_response();
-    }
     let mut context = match spec_context(&state, remote_addr, &headers, request_id, document).await
     {
         Ok(context) => context.after_wait(&state.reloadable),
@@ -255,18 +264,51 @@ async fn spec_document_response(
         if let Some(authority) = &mut managed {
             restrict_management_authority(selected.runtime(), authority);
         }
-        let access = access_for_authority(&context, &query, managed.as_ref());
-        let rendered = render_document(&context, &access, &selected, auth, document)
-            .await
-            .and_then(json_body)
-            .map(|mut response| {
-                let headers = response.headers_mut();
-                headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                if let Some(vary) = &context.snapshot.prepared_spec.vary {
-                    headers.insert(VARY, vary.clone());
+        let rendered = if let Some(request) = query.stdio.as_ref() {
+            match selected
+                .stdio_document(
+                    &context.identity,
+                    context.execution_context.as_ref(),
+                    request,
+                )
+                .await
+            {
+                Ok(doc) => Some(doc),
+                Err(agent_access_core::mcp::StdioError::HiddenService(service)) => {
+                    return Ok(Some(
+                        envelope_response(not_found_envelope(
+                            context.request_id,
+                            new_broker_request_id(),
+                            service,
+                        ))
+                        .into_response(),
+                    ));
                 }
-                super::data::retain_discovery_permits(response, Arc::new(context.permits))
-            });
+                Err(agent_access_core::mcp::StdioError::Projection(error)) => {
+                    return Ok(Some(
+                        envelope_response(spec_error_envelope(
+                            context.request_id,
+                            new_broker_request_id(),
+                            document,
+                            ReasonCode::InputInvalid,
+                            error.0,
+                        ))
+                        .into_response(),
+                    ));
+                }
+            }
+        } else {
+            let access = access_for_authority(&context, &query, managed.as_ref());
+            render_document(&context, &access, &selected, auth, document).await
+        };
+        let rendered = rendered.and_then(json_body).map(|mut response| {
+            let headers = response.headers_mut();
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Some(vary) = &context.snapshot.prepared_spec.vary {
+                headers.insert(VARY, vary.clone());
+            }
+            super::data::retain_discovery_permits(response, Arc::new(context.permits))
+        });
         Ok::<_, agent_access_provider::ProviderError>(rendered)
     })
     .await;
@@ -441,14 +483,15 @@ async fn spec_access(
         )));
     }
     // An agent token can never obtain management visibility. This applies
-    // even if its principal is also an administrator.
-    let managed = if token_class(context) == Some(BrokerTokenClass::AgentInvoke) {
-        None
-    } else {
-        read_management_authority(&context.snapshot, &context.identity)
-            .await
-            .ok()
-    };
+    // even if its principal is also an administrator. Stdio only needs the caller catalog.
+    let managed =
+        if query.stdio.is_some() || token_class(context) == Some(BrokerTokenClass::AgentInvoke) {
+            None
+        } else {
+            read_management_authority(&context.snapshot, &context.identity)
+                .await
+                .ok()
+        };
     // Role and token class determine the requested view. The raw per-service
     // authority must still be restricted after selecting the current catalog.
     Ok((
@@ -671,23 +714,6 @@ fn parse_auth_mode(
     }
 }
 
-fn validate_format(
-    query: &SpecQuery,
-    request_id: &str,
-    document: &str,
-) -> Result<(), Box<BrokerResponse<Value>>> {
-    match query.format.as_deref().unwrap_or("json") {
-        "json" => Ok(()),
-        _ => Err(Box::new(spec_error_envelope(
-            request_id.to_string(),
-            new_broker_request_id(),
-            document,
-            ReasonCode::InputInvalid,
-            "format must be json",
-        ))),
-    }
-}
-
 /// No producer task or accumulating queue. The transport pulls bounded
 /// pieces, and dropping the body releases every unconsumed reference.
 pub(crate) fn json_body(document: JsonDocument) -> Option<axum::response::Response> {
@@ -839,7 +865,12 @@ max_concurrent_requests_per_principal = 1
         }
 
         let broker = spec_broker().await;
-        for document in ["catalog", "openapi.json", "send-schema.json"] {
+        for document in [
+            "catalog",
+            "openapi.json",
+            "send-schema.json",
+            "catalog?format=stdio-v1&op=list&outputSchemas=off",
+        ] {
             let held = get(&broker, document).await;
             assert_eq!(held.status(), StatusCode::OK);
             let body = held.into_body();
