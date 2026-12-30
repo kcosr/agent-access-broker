@@ -2155,7 +2155,7 @@ async fn differential_live_vs_snapshot_matrix_matches_across_domains_and_increme
                             .await
                             .unwrap();
                         assert_eq!(snap_import_cred, live_import_cred);
-                        let mut stale_import = import_record.clone();
+                        let mut stale_import = (**import_record).clone();
                         stale_import
                             .slot_versions
                             .insert(ImportedCredentialPurpose::Execution, "stale-version".into());

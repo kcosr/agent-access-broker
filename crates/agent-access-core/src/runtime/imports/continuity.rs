@@ -24,14 +24,23 @@ impl BrokerRuntime {
             .services
             .iter()
             .map(|record| {
+                let record: &ImportedServiceRecord = record;
                 let service = &record.definition.service;
                 let old = previous.filter(|old| {
                     old.import_dispatch
                         .get(service)
                         .is_some_and(|prior| Arc::ptr_eq(prior, &self.import_dispatch[service]))
                 });
-                let prior: BTreeMap<_, _> = old
-                    .and_then(|old| old.imported_catalog.service(service))
+                let prior = old.and_then(|old| old.imported_catalog.service(service));
+                // A shared record still has exactly the same enabled actions.
+                // Never carry retired flags forward.
+                if prior.is_some_and(|prior| std::ptr::eq(prior, record))
+                    && let Some(flags) = old.and_then(|old| old.import_actions.get(service))
+                    && flags.values().all(|flag| flag.load(Ordering::Acquire))
+                {
+                    return (service.clone(), flags.clone());
+                }
+                let prior: BTreeMap<_, _> = prior
                     .into_iter()
                     .flat_map(|record| &record.actions)
                     .map(|entry| (&entry.definition.action, entry))

@@ -1718,7 +1718,7 @@ async fn the_fill_goes_on_when_an_imported_service_change_publishes_between_its_
                 .clone();
             candidate.status = request.status;
             let prepared = runtime
-                .prepare_imported_service_change(&candidate, None)
+                .prepare_imported_service_change(candidate, None)
                 .await?;
             let result = runtime
                 .managed_store()

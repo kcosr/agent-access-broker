@@ -72,6 +72,7 @@ impl StorageScope {
             scope: self.clone(),
             binding,
             deferred_writer: None,
+            import_base: None,
             identity_key_ring: Arc::default(),
             oauth_revocation: Arc::default(),
             account_username_policy: Arc::default(),

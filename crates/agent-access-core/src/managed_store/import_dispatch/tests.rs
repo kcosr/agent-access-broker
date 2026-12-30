@@ -113,7 +113,8 @@ async fn edit(
         .await
         .unwrap()
         .catalog
-        .services[0]
+        .service(SERVICE)
+        .unwrap()
         .clone()
 }
 
@@ -207,7 +208,8 @@ async fn preview(
         .await
         .unwrap()
         .catalog
-        .services[0]
+        .service(SERVICE)
+        .unwrap()
         .clone()
 }
 
@@ -274,7 +276,8 @@ async fn execution_and_transport_rotation_each_reject_the_old_selection() {
             .await
             .unwrap()
             .catalog
-            .services[0]
+            .service(SERVICE)
+            .unwrap()
             .clone()
     };
     write(Purpose::Execution, "first").await;

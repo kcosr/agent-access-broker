@@ -400,7 +400,7 @@ mod tests {
         };
         let before = CONTRACT_CALLS.load(Ordering::SeqCst);
         let prepared = runtime
-            .prepare_imported_service_change(&record, None)
+            .prepare_imported_service_change(record.clone(), None)
             .await
             .unwrap();
         assert_eq!(CONTRACT_CALLS.load(Ordering::SeqCst), before + 1);
@@ -408,7 +408,7 @@ mod tests {
             .with_imported_catalog(
                 Arc::new(ImportedCatalog {
                     revision: 1,
-                    services: vec![record.clone()],
+                    services: vec![record.clone().stored()],
                 }),
                 prepared,
             )

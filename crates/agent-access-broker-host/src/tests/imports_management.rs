@@ -100,6 +100,8 @@ async fn admin_import_flow_is_versioned_explicit_and_persistent() {
     let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
+    let untouched = broker.runtime().imported_catalog().services[0].clone();
+    assert_eq!(untouched.definition.service, "observability");
     let mut definition = definition();
     definition.service = "toolbox".into();
     let (status, created) = request(
@@ -174,6 +176,15 @@ async fn admin_import_flow_is_versioned_explicit_and_persistent() {
     assert_eq!(
         enabled["result"]["scopedMcp"],
         json!({"ready":true,"issues":[],"truncated":false})
+    );
+    assert!(
+        broker
+            .runtime()
+            .imported_catalog()
+            .services
+            .iter()
+            .any(|record| std::sync::Arc::ptr_eq(record, &untouched)),
+        "portal writes to toolbox must reuse the untouched observability record"
     );
     let (status, denied) = request(
         &app,

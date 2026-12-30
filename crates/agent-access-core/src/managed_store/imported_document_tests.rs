@@ -47,7 +47,7 @@ async fn uploaded_document_atomic_preview_and_exact_bytes_survive_restart() {
     let bytes = b"{ \"marker\": \"source-only-private-content\", \"paths\": {} }\n";
     let prepared = prepared_document(&draft, bytes);
     assert!(!format!("{prepared:?}").contains("source-only-private-content"));
-    let saved = store
+    let saved = prepared_store(&store, &draft)
         .write_imported_document_preview(document_preview(&draft), &prepared, accept)
         .await
         .unwrap()
@@ -134,7 +134,7 @@ async fn uploaded_document_failed_candidate_and_stale_proof_preserve_source_prev
         store.imported_document(&draft.services[0]).await,
         Err(ManagedStoreError::VersionConflict)
     ));
-    let mut mismatched = saved.services[0].clone();
+    let mut mismatched = (**saved.services[0]).clone();
     mismatched.document = None;
     assert!(matches!(
         store.imported_document(&mismatched).await,

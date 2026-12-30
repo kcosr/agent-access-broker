@@ -607,6 +607,8 @@ pub struct ManagedStore {
     binding: Arc<storage::Binding>,
     /// Only the private handle owned by a deferred portal publication.
     pub(crate) deferred_writer: Option<Arc<DeferredPolicyWriter>>,
+    /// The exact catalog of the runtime entering this publication attempt.
+    pub(crate) import_base: Option<Arc<ImportedCatalog>>,
     #[cfg(any(test, feature = "test-support"))]
     fixture: Option<crate::postgresql::test_support::ManagedFixture>,
     identity_key_ring: Arc<Mutex<Option<CredentialKeyRing>>>,
@@ -8612,6 +8614,12 @@ async fn policy_grant_by_id(
     policy_grant_from_row(rows.first().ok_or(ManagedStoreError::PolicyGrantNotFound)?)
 }
 
+fn policy_grant_actions(json: &str) -> Result<Vec<String>, ManagedStoreError> {
+    serde_json::from_str(json).map_err(|_| {
+        ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
+    })
+}
+
 fn policy_grant_from_row(row: &Record) -> Result<ManagedPolicyGrantRecord, ManagedStoreError> {
     let grant_id: String = row.get(0)?;
     let status: String = row.get(7)?;
@@ -8646,9 +8654,7 @@ fn policy_grant_from_row(row: &Record) -> Result<ManagedPolicyGrantRecord, Manag
             "policy grant {grant_id} execution contexts are malformed"
         )));
     }
-    let actions = serde_json::from_str(&row.get::<String>(3)?).map_err(|_| {
-        ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
-    })?;
+    let actions = policy_grant_actions(&row.get::<String>(3)?)?;
     let crate::ObjectOnly(resources) =
         serde_json::from_str(&row.get::<String>(4)?).map_err(|_| {
             ManagedStoreError::SchemaInvalid(

@@ -63,9 +63,7 @@ impl UnconfirmedImportChange {
             )
             .await?;
         for row in rows {
-            let actions: Vec<String> = serde_json::from_str(&row?).map_err(|_| {
-                ManagedStoreError::SchemaInvalid("policy grant actions are malformed".into())
-            })?;
+            let actions = policy_grant_actions(&row?)?;
             let message = match self {
                 Bindings => {
                     "credential binding changes affect existing grants; confirmAffectedGrants is required"

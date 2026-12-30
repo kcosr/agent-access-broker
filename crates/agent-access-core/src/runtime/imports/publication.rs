@@ -26,14 +26,7 @@ impl BrokerRuntime {
         {
             return Ok(self.resource_types.clone());
         }
-        let mut candidate = (*self.imported_catalog).clone();
-        candidate
-            .services
-            .retain(|r| &r.definition.service != service);
-        candidate.services.push(record.clone());
-        candidate
-            .services
-            .sort_by(|l, r| l.definition.service.cmp(&r.definition.service));
+        let candidate = self.imported_catalog.with_record(record.clone())?;
         self.imported_resource_types(&candidate).map(Arc::new)
     }
 
@@ -44,8 +37,8 @@ impl BrokerRuntime {
         let record = &compiled.record;
         let service = &record.definition.service;
         let types = self.proposed_types(record)?;
-        let contract = compiled.credential_contracts.get(service);
-        let provider = compiled.providers.get(service);
+        let contract = compiled.contract.as_ref();
+        let provider = compiled.provider.as_ref();
         // The descriptor builder consumes the service definition, approved
         // metadata, credential contract and action definitions. Transport
         // evidence and execution versions are still checked separately.

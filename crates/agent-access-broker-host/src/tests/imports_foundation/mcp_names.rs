@@ -26,7 +26,7 @@ async fn commit(
     record: ImportedServiceRecord,
 ) -> Result<BrokerRuntime, ManagedStoreError> {
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .await?;
     runtime
         .managed_store()
@@ -40,13 +40,17 @@ async fn commit(
 }
 
 async fn create(runtime: &BrokerRuntime, service: &str) -> BrokerRuntime {
-    let mut record = runtime.imported_catalog().services[0].clone();
+    let mut record = runtime
+        .imported_catalog()
+        .service("observability")
+        .unwrap()
+        .clone();
     record.definition.service = service.into();
     record.status = ImportedServiceStatus::Draft;
     record.actions.clear();
     record.slot_versions.clear();
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .await
         .unwrap();
     let mutation = runtime

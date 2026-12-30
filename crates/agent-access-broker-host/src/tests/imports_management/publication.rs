@@ -678,13 +678,17 @@ async fn unversioned_create_reprepares_if_another_catalog_wins_during_preparatio
     // Simulate a catalog publication outside the local portal queue.
     state
         .imported_service_mutation(before, |runtime| async move {
-            let mut other = runtime.imported_catalog().services[0].clone();
+            let mut other = runtime
+                .imported_catalog()
+                .service("observability")
+                .unwrap()
+                .clone();
             other.definition.service = "other_import".into();
             other.status = ImportedServiceStatus::Draft;
             other.actions.clear();
             other.slot_versions.clear();
             let providers = runtime
-                .prepare_imported_service_change(&other, None)
+                .prepare_imported_service_change(other.clone(), None)
                 .await?;
             let winner = runtime
                 .managed_store()
