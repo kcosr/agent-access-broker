@@ -702,7 +702,7 @@ mod tests {
             }
             let catalog = ImportedCatalog {
                 revision: 1,
-                services: vec![record.into()],
+                services: vec![record.stored()],
             };
             let contracts = resolve_credential_contracts(&config, &catalog);
             let events = CapturedEvents::default();

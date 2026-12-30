@@ -457,7 +457,10 @@ mod tests {
     fn catalog(records: Vec<ImportedServiceRecord>) -> ImportedCatalog {
         ImportedCatalog {
             revision: 1,
-            services: records.into_iter().map(Arc::new).collect(),
+            services: records
+                .into_iter()
+                .map(ImportedServiceRecord::stored)
+                .collect(),
         }
     }
 

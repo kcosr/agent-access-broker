@@ -22,6 +22,7 @@ impl BrokerRuntime {
             .services
             .iter()
             .map(|record| {
+                let record: &ImportedServiceRecord = record;
                 let service = &record.definition.service;
                 let old = previous.filter(|old| {
                     old.import_dispatch
@@ -31,7 +32,7 @@ impl BrokerRuntime {
                 let prior = old.and_then(|old| old.imported_catalog.service(service));
                 // A shared record still has exactly the same enabled actions.
                 // Never carry retired flags forward.
-                if prior.is_some_and(|prior| std::ptr::eq(prior, record.as_ref()))
+                if prior.is_some_and(|prior| std::ptr::eq(prior, record))
                     && let Some(flags) = old.and_then(|old| old.import_actions.get(service))
                     && flags.values().all(|flag| flag.load(Ordering::Acquire))
                 {
