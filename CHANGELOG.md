@@ -28,6 +28,12 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- [Admin > System](docs/portal-guide/admin-maintenance.md#check-configuration-status)
+  shows the Broker node ID and policy generation alongside the configuration
+  generation. The page waits for the current viewer's status before displaying
+  values or enabling **Reload config**.
+  ([#179](https://github.com/kcosr/agent-access-broker/pull/179))
+
 - The Broker prepares discovery schemas when it loads or changes a service.
   HTTP specs, service listings and HTTP MCP reuse them while checking current
   access. The Broker groups streamed JSON fragments and requests prompt TCP

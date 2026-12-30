@@ -291,8 +291,11 @@ For the full sequence, see
 ## Check configuration status
 
 1. Open **Admin > System** using the gear.
-2. Inspect **Runtime**, including **Generation**, **Loaded**, **Config hash**,
-   **Identity authority**, and **Policy authority**.
+2. In **Runtime**, use **Node ID** to match the Broker to its audit records.
+   **Generation** tracks configuration reloads. **Policy generation** tracks
+   managed policy changes independently and matches **Generation** for
+   file-owned policy. Check **Loaded**, **Config hash**, **Identity authority**
+   and **Policy authority** to verify the active configuration.
 3. When auditing is enabled, inspect **Audit delivery**. Use **Refresh** to
    check the backlog, writer health and loss counts. A healthy writer can
    have earlier losses. Escalate privileged drops or uncertain writes to the

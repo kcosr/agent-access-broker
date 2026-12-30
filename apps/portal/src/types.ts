@@ -711,7 +711,9 @@ export type ConfigStatusResult = {
   } | null;
   microsoftDirectory: { enabled: boolean; failingMappings: number };
   microsoftEnrollment: { available: boolean; tenantId: string | null };
+  nodeId: string;
   generation: number;
+  policyGeneration: number;
   configHash: string;
   loadedAt: string;
   identityAuthority: string;

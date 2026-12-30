@@ -10,7 +10,7 @@ let server: Server;
 let baseUrl: string;
 const envelope = (result: unknown) => ({ ok: true, result });
 const principal = (id = "target") => ({ principalId: id, kind: "user", role: "user", selfServiceEnabled: true, displayName: id, groups: [], status: "active", createdAt: "2026-09-29T00:00:00Z", updatedAt: "2026-09-29T00:00:00Z", createdBy: "admin", signInMethods: { localPassword: "active", microsoft: "absent" }, agentTokenIssuance: { mode: "inherit", allowedExecutionContexts: [] }, agentTokenIssuancePolicy: { source: "default", contexts: [] }, groupMemberships: [], policyReferenceSections: [], activePolicyGroupSubjects: [] });
-const config = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: "2026-09-29T00:00:00Z", configHash: "fixture" };
+const config = { identityAuthority: "managed", policyAuthority: "managed", nodeId: "broker-west", generation: 1, policyGeneration: 42, loadedAt: "2026-09-29T00:00:00Z", configHash: "fixture" };
 const catalog = { services: [{ service: "jira", displayName: "Jira", surface: "http", actions: [{ action: "read", description: "Read", readOnly: true, requiredScopeTypes: [], credentialModes: ["service"] }], resourceScopes: {}, configuredCredentialModes: ["service"] }], subjects: { users: [], groups: [], anonymous: false }, resources: [], resourceGroups: [], executionContexts: { allowedValues: ["default"], defaultContext: "default" } };
 const options = { policyGeneration: 1, agentTokenIssuancePolicy: { source: "user", contexts: [{ executionContext: "default", mode: "write_capable", groupIds: [] }] }, executionContexts: ["default"], services: [], resources: [], resourceGroups: [] };
 const grant = { grantRef: "managed-read", grantId: "managed-read", writable: true, version: 1, subjects: ["user:target"], service: "jira", actions: ["read"], credentialMode: "service", executionContexts: ["default"], status: "active", resources: { resourceIds: [], resourceGroupIds: [] } };
@@ -120,6 +120,9 @@ test("Auditor inspects managed grants, principals, tokens and system without adm
   for (const name of ["Issue token", "Issue setup token", "Issue admin token"]) await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/admin/system`);
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toBeVisible();
+  const runtime = page.getByRole("region", { name: "Runtime", exact: true });
+  await expect(runtime.getByText("broker-west", { exact: true })).toBeVisible();
+  await expect(runtime.getByText("42", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Reload config", exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/tokens`);
   await expect(page.getByRole("button", { name: "Issue token", exact: true }).first()).toBeEnabled();
