@@ -135,7 +135,7 @@ pub(super) fn prepare_change(
         Change::SecretPut(purpose) => {
             let service = service.ok_or_else(|| invalid("service is required"))?;
             let body: SecretBody = parse(body)?;
-            let mut record = checked_record(&runtime, &service, &body.versions)?;
+            let mut record = checked_record(&runtime, &service, &body.versions)?.clone();
             runtime.require_import_destination(&record.definition)?;
             if record.status == ImportedServiceStatus::Retired {
                 return Err(invalid("retired imports cannot receive credentials"));
@@ -177,7 +177,7 @@ pub(super) fn prepare_change(
         Change::SecretDelete(purpose) => {
             let service = service.ok_or_else(|| invalid("service is required"))?;
             let versions = parse_versions(body)?;
-            let mut record = checked_record(&runtime, &service, &versions)?;
+            let mut record = checked_record(&runtime, &service, &versions)?.clone();
             record.slot_versions.remove(&purpose);
             let providers = runtime.prepare_imported_service_change(
                 &record,
@@ -204,21 +204,13 @@ pub(super) fn prepare_change(
             let record = runtime
                 .imported_catalog()
                 .service(&service)
-                .cloned()
                 .ok_or_else(|| invalid("imported service was not found"))?;
             let Prepared {
                 request,
                 classification_changes,
                 unconfirmed,
-            } = prepare_update(
-                &runtime,
-                store,
-                &record,
-                actor,
-                &config_revision,
-                body,
-                kind,
-            )?;
+            } = prepare_update(&runtime, store, record, actor, &config_revision, body, kind)?;
+            let previous_metadata = record.accepted_metadata.clone();
             let mut candidate = record.clone();
             candidate.definition = request.definition.clone();
             candidate.status = request.status;
@@ -270,7 +262,7 @@ pub(super) fn prepare_change(
                 }
                 let completion = super::super::import_types::acceptance_audit(
                     &service,
-                    record.accepted_metadata.as_ref(),
+                    previous_metadata.as_ref(),
                     accepted_metadata.as_ref(),
                     &effects,
                 );

@@ -2756,6 +2756,14 @@ return HTTP 408 with an explicit deadline message. Invoke timeouts retain HTTP 4
 `body_malformed` with a distinct deadline message; Git retains its timeout reasons.
 Downstream HTTP MCP uses its own configured intake limits.
 
+`streaming_idle_timeout_ms` (default 30000) also bounds idle delivery of the
+three HTTP specs, the service list, single-service detail and capabilities.
+The interval starts when the document is ready for HTTP and restarts each
+time the transport takes a nonempty chunk. A transfer can take longer overall
+while it makes progress. On expiry the Broker drops the unread document and
+releases both concurrency slots. An incomplete response ends with a stream
+error when the transport next requests data.
+
 Identity resolution precedes caller-specific checks. Consequently, rate rejections do not avoid the
 identity lookup itself. Local login retains rate checks before password hashing.
 

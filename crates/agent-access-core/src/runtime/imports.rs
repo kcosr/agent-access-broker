@@ -1050,7 +1050,7 @@ impl BrokerRuntime {
     /// No managed-store access occurs here, so this can finalize a DB candidate.
     pub fn with_imported_catalog(
         &self,
-        catalog: ImportedCatalog,
+        catalog: Arc<ImportedCatalog>,
         prepared: PreparedImportedProviders,
     ) -> Result<Self, ManagedStoreError> {
         crate::imports_config::validate_imported_gateway_bindings(&self.config, &catalog)
@@ -1199,7 +1199,7 @@ impl BrokerRuntime {
         let mut gateway_configs = config.gateways.clone();
         gateway_configs.extend(managed_gateway_configs(&config, &catalog));
         next.gateway_configs = Arc::new(gateway_configs);
-        next.imported_catalog = Arc::new(catalog);
+        next.imported_catalog = catalog;
         next.imported_credential_contracts = Arc::new(contracts);
         let mut diagnostics = (*self.imported_gateway_diagnostics).clone();
         diagnostics.remove(&changed_service);

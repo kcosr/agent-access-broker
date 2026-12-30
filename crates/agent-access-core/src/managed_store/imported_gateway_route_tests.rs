@@ -77,7 +77,7 @@ fn gateway_routes_are_durable_beyond_previews_and_private_to_runtime() {
         ManagedStoreOpenMode::Startup,
     )
     .unwrap();
-    assert_eq!(reopened.imported_catalog().unwrap(), saved);
+    assert_eq!(reopened.imported_catalog().unwrap(), *saved);
     assert!(
         reopened
             .imported_preview("observability")
@@ -101,7 +101,7 @@ fn gateway_routes_failed_publication_preserves_prior_generation_and_preview() {
     let mut refresh = gateway_pending(&created);
     refresh.gateway_routes = Some(gateway_route_candidate("/new"));
     assert!(store.write_imported_preview(refresh, reject).is_err());
-    assert_eq!(store.imported_catalog().unwrap(), created);
+    assert_eq!(store.imported_catalog().unwrap(), *created);
     assert!(store.imported_preview("observability").unwrap().is_none());
     let mut refresh = gateway_pending(&created);
     refresh.gateway_routes = Some(gateway_route_candidate("/new"));
@@ -115,7 +115,7 @@ fn gateway_routes_failed_publication_preserves_prior_generation_and_preview() {
         store.write_imported_preview(stale, accept),
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert_eq!(store.imported_catalog().unwrap(), saved);
+    assert_eq!(store.imported_catalog().unwrap(), *saved);
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn gateway_routes_hash_corruption_is_rejected_and_unknown_envelope_is_retained_u
         ManagedStoreOpenMode::Startup,
     )
     .unwrap();
-    assert_eq!(reopened.imported_catalog().unwrap(), created);
+    assert_eq!(reopened.imported_catalog().unwrap(), *created);
     reopened
         .connection
         .lock()

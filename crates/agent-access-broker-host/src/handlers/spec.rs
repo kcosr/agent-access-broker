@@ -688,17 +688,14 @@ pub(crate) fn json_body(document: JsonDocument) -> Option<axum::response::Respon
     let length = document.len()?;
     // Each body item can become a separate HTTP/2 DATA frame. Group adjacent
     // schema pieces, punctuation and reference indices only as the socket
-    // asks for them. A single large piece passes through without copying.
+    // asks for them. Detach even a single slice so HTTP buffering cannot
+    // pin a large shared schema when the unread document expires.
     let limit = length.min(16 * 1024);
     let mut pieces = document.into_chunks().peekable();
     let frames = std::iter::from_fn(move || {
         let first = pieces.next()?;
-        let Some(second) = pieces.next_if(|p| first.len() + p.len() <= limit) else {
-            return Some(first);
-        };
         let mut frame = bytes::BytesMut::with_capacity(limit);
         frame.extend_from_slice(&first);
-        frame.extend_from_slice(&second);
         while let Some(piece) = pieces.next_if(|p| frame.len() + p.len() <= limit) {
             frame.extend_from_slice(&piece);
         }
@@ -709,6 +706,7 @@ pub(crate) fn json_body(document: JsonDocument) -> Option<axum::response::Respon
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json")
         .header(CONTENT_LENGTH, length)
+        .extension(crate::ingress::body::DiscoveryLength(length))
         .body(Body::from_stream(stream))
         .ok()
 }
@@ -838,8 +836,7 @@ max_concurrent_requests_per_principal = 1
         for document in ["catalog", "openapi.json", "send-schema.json"] {
             let held = get(&broker, document).await;
             assert_eq!(held.status(), StatusCode::OK);
-            let mut body = held.into_body();
-            assert!(body.frame().await.unwrap().unwrap().is_data());
+            let body = held.into_body();
             let denied = get(&broker, document).await;
             assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
             let bytes = axum::body::to_bytes(denied.into_body(), 32_768)
@@ -859,17 +856,23 @@ max_concurrent_requests_per_principal = 1
                 .unwrap();
             let mut stream = next.into_body();
             let mut received = 0;
-            while let Some(frame) = stream.frame().await {
-                received += frame.unwrap().into_data().unwrap().len();
+            let state = broker.state();
+            let guards = &state.shared_ingress;
+            while received < length {
+                assert_eq!(guards.principal_in_flight_requests("reader"), 1);
+                received += stream
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap()
+                    .len();
             }
             assert_eq!(received, length);
-            assert!(
-                broker
-                    .state()
-                    .shared_ingress
-                    .try_principal_concurrency("reader", 1)
-                    .is_ok()
-            );
+            assert_eq!(guards.principal_in_flight_requests("reader"), 0);
+            assert_eq!(guards.global_in_flight_requests(), 0);
+            assert!(stream.frame().await.is_none());
         }
     }
 

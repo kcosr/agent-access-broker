@@ -794,10 +794,10 @@ fn publish_actions(
     let prepared = base.prepare_imported_service_change(&record, None).unwrap();
     let mut runtime = base
         .with_imported_catalog(
-            ImportedCatalog {
+            Arc::new(ImportedCatalog {
                 revision: 1,
                 services: vec![stored(record)],
-            },
+            }),
             prepared,
         )
         .unwrap();
@@ -2494,10 +2494,10 @@ fn publish_retained(
     );
     let prepared = base.prepare_imported_service_change(&record, None)?;
     base.with_imported_catalog(
-        ImportedCatalog {
+        Arc::new(ImportedCatalog {
             revision: 1,
             services: vec![stored(record)],
-        },
+        }),
         prepared,
     )
 }
@@ -2559,10 +2559,10 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
         );
         let prepared = base.prepare_imported_service_change(&record, None)?;
         base.with_imported_catalog(
-            ImportedCatalog {
+            Arc::new(ImportedCatalog {
                 revision: 1,
                 services: vec![stored(record)],
-            },
+            }),
             prepared,
         )
     };
@@ -2945,10 +2945,10 @@ fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
     let publish = |base: &BrokerRuntime, record: ImportedServiceRecord| {
         let prepared = base.prepare_imported_service_change(&record, None).unwrap();
         base.with_imported_catalog(
-            ImportedCatalog {
+            Arc::new(ImportedCatalog {
                 revision: base.import_catalog_revision() + 1,
                 services: vec![stored(record)],
-            },
+            }),
             prepared,
         )
         .unwrap()
@@ -3021,10 +3021,10 @@ fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
     assert!(
         refreshed
             .with_imported_catalog(
-                ImportedCatalog {
+                Arc::new(ImportedCatalog {
                     revision: 5,
                     services: vec![mismatch]
-                },
+                }),
                 prepared
             )
             .is_err()

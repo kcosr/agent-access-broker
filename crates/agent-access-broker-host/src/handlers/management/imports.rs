@@ -807,15 +807,14 @@ async fn change(
     }
 }
 
-fn checked_record(
-    runtime: &BrokerRuntime,
+fn checked_record<'a>(
+    runtime: &'a BrokerRuntime,
     service: &str,
     versions: &Versions,
-) -> Result<ImportedServiceRecord, ManagedStoreError> {
+) -> Result<&'a ImportedServiceRecord, ManagedStoreError> {
     let record = runtime
         .imported_catalog()
         .service(service)
-        .cloned()
         .ok_or_else(|| invalid("imported service was not found"))?;
     if record.version != versions.expected_version
         || runtime.import_catalog_revision() != versions.expected_catalog_revision
@@ -1454,7 +1453,7 @@ async fn publish_discovery(
                         .ok_or_else(|| invalid("import storage unavailable"))?
                         .for_import_writer(writer);
                     let store = &handle;
-                    let validate = |catalog: &ImportedCatalog| {
+                    let validate = |catalog: &Arc<ImportedCatalog>| {
                         runtime.with_imported_catalog(catalog.clone(), providers)
                     };
                     let mutation = match document {
