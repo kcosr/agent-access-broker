@@ -55,7 +55,7 @@ All notable changes to this project are documented in this file.
 - [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
   `ProviderInvocation::output_content_format()` to choose an upstream source
   for the format selected by the host.
-  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193), [#194](https://github.com/kcosr/agent-access-broker/pull/194))
 
 - **Shared PostgreSQL audit history.** Select one audit destination and
   [provision its schema and roles](docs/postgresql-audit.md) separately
@@ -115,7 +115,7 @@ All notable changes to this project are documented in this file.
   lists at most 250 attachments. Page views can return null author display
   names. Markdown and text request ADF when enabled, otherwise storage.
   A missing source leaves the body absent.
-  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193), [#194](https://github.com/kcosr/agent-access-broker/pull/194))
 
 - The portal waits for import settings before showing the new service form.
   Opening the dialog while the catalog loads can no longer erase the service
