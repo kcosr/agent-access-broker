@@ -569,6 +569,8 @@ serving any of them.
 
 HTTPS supports TLS 1.2 and TLS 1.3 with HTTP/1.1 or HTTP/2 selected through ALPN.
 A TLS client without ALPN uses HTTP/1.1. Plain HTTP listeners use HTTP/1.1.
+For HTTP/2 the Broker requests `TCP_NODELAY` so that short writes can reach
+the client promptly when it needs to update its receive window.
 The main listener serves the same API,
 MCP endpoint, browser routes, portal and health checks over either transport;
 the gateway retains its own host-matched routes. TLS does not change

@@ -116,10 +116,10 @@ async fn gateway_static_service_and_personal_credentials_survive_retirement_and_
                 .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().await.unwrap(), retained);
+        assert_eq!(store.imported_catalog().await.unwrap(), *retained);
         drop(store);
         let store = config.store();
-        assert_eq!(store.imported_catalog().await.unwrap(), retained);
+        assert_eq!(store.imported_catalog().await.unwrap(), *retained);
         assert!(config.store().check_ready(None).await.is_err());
         let summary = store
             .rewrap_credentials(&ring, "old", "new", "admin")
@@ -134,7 +134,7 @@ async fn gateway_static_service_and_personal_credentials_survive_retirement_and_
         store.check_ready(Some(&new_only)).await.unwrap();
         // Rewrap changes encryption only: both material identities, catalog
         // versions and the retained route generation/hash remain unchanged.
-        assert_eq!(store.imported_catalog().await.unwrap(), retained);
+        assert_eq!(store.imported_catalog().await.unwrap(), *retained);
         assert_eq!(
             store
                 .credential_by_id(&personal.credential_id)

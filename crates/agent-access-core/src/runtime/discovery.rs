@@ -327,12 +327,79 @@ pub struct ServiceDiscovery<'a> {
     identity: &'a IdentityContext,
     context: &'a ExecutionContext,
     snapshot: Arc<PolicySnapshot>,
-    capabilities: ServiceDescriptor,
+    capabilities: SelectedService<'a>,
     availability: ServiceAvailability,
     clauses: BTreeMap<String, Vec<EffectiveAccessClause>>,
     complex_actions: BTreeSet<String>,
     compound_budgets: BTreeMap<String, resource_access::CompoundProjectionBudget>,
     location_modes: BTreeMap<String, Vec<String>>,
+}
+
+impl DiscoverySelection<'_> {
+    /// Retain the requested service's clauses while projecting MCP names.
+    /// A second availability pass could combine a tool list from before a
+    /// credential change with resource coverage from after it. Gateway
+    /// access is explicit and never adds a gateway to the invoke listing.
+    pub async fn services_with_discovery<'a>(
+        &'a self,
+        identity: &'a IdentityContext,
+        context: &'a ExecutionContext,
+        selected: Option<&str>,
+        inspect: &str,
+    ) -> (Vec<SelectedService<'a>>, Option<ServiceDiscovery<'a>>) {
+        let Some(snapshot) = self.policy() else {
+            return (Vec::new(), None);
+        };
+        let runtime = self.runtime();
+        let mut requested = None;
+        let services = runtime
+            .available_service_descriptors(identity, context, snapshot, selected)
+            .await
+            .into_iter()
+            .filter_map(|service| {
+                let mut visible = service.descriptor;
+                if visible.descriptor.service == inspect {
+                    requested = Some(ServiceDiscovery {
+                        runtime,
+                        identity,
+                        context,
+                        snapshot: snapshot.clone(),
+                        capabilities: visible.clone(),
+                        availability: service.availability.clone(),
+                        clauses: service.clauses,
+                        complex_actions: service.complex_actions,
+                        compound_budgets: service.compound_budgets,
+                        location_modes: service.location_modes,
+                    });
+                }
+                visible.availability = Some(service.availability);
+                visible.is_invoke().then_some(visible)
+            })
+            .collect();
+        (services, requested)
+    }
+
+    pub async fn service_discovery<'a>(
+        &'a self,
+        identity: &'a IdentityContext,
+        context: &'a ExecutionContext,
+        service: &str,
+    ) -> Option<ServiceDiscovery<'a>> {
+        self.runtime()
+            .service_discovery_on(identity, context, service, self.policy()?.clone())
+            .await
+    }
+
+    pub async fn agent_service_discovery<'a>(
+        &'a self,
+        identity: &'a IdentityContext,
+        context: &'a ExecutionContext,
+        service: &str,
+    ) -> Option<ServiceDiscovery<'a>> {
+        self.service_discovery(identity, context, service)
+            .await
+            .filter(|discovery| discovery.capabilities.is_invoke())
+    }
 }
 
 impl BrokerRuntime {
@@ -346,7 +413,7 @@ impl BrokerRuntime {
     ) -> Option<ServiceDiscovery<'a>> {
         self.service_discovery(identity, context, service)
             .await
-            .filter(|discovery| matches!(discovery.capabilities.surface, ServiceSurface::Invoke))
+            .filter(|discovery| discovery.capabilities.is_invoke())
     }
 
     /// Caller-authorized service access, including gateways. This is shared by
@@ -357,7 +424,17 @@ impl BrokerRuntime {
         context: &'a ExecutionContext,
         service: &str,
     ) -> Option<ServiceDiscovery<'a>> {
-        let snapshot = self.policy_snapshot();
+        self.service_discovery_on(identity, context, service, self.policy_snapshot())
+            .await
+    }
+
+    async fn service_discovery_on<'a>(
+        &'a self,
+        identity: &'a IdentityContext,
+        context: &'a ExecutionContext,
+        service: &str,
+        snapshot: Arc<PolicySnapshot>,
+    ) -> Option<ServiceDiscovery<'a>> {
         let service = self
             .available_service_descriptors(identity, context, &snapshot, Some(service))
             .await
@@ -417,13 +494,13 @@ impl ServiceDiscovery<'_> {
     fn action_resource_type(&self, action: &str) -> Option<&ResourceType> {
         self.capabilities
             .action_resource_scope(action)
-            .and_then(|(_, binding)| binding.as_scalar().map(|(resource_type, _)| resource_type))
+            .and_then(|binding| binding.as_scalar().map(|(resource_type, _)| resource_type))
     }
 
     fn action_uses_resource_type(&self, action: &str, resource_type: &ResourceType) -> bool {
         self.capabilities
             .action_resource_scope(action)
-            .is_some_and(|(_, binding)| binding.resource_types().contains(&resource_type))
+            .is_some_and(|binding| binding.resource_types().contains(&resource_type))
     }
 
     fn location_mode_available(&self, action: &str, mode: &str) -> bool {
@@ -445,7 +522,7 @@ impl ServiceDiscovery<'_> {
             &self.snapshot,
             self.identity,
             self.context,
-            &self.capabilities.service,
+            self.capabilities.name(),
             action,
             token.as_ref(),
             resource_type,
@@ -471,7 +548,7 @@ impl ServiceDiscovery<'_> {
         }
         if self.capabilities.actions.is_empty() {
             return Ok(ActionList {
-                service: self.capabilities.service.clone(),
+                service: self.capabilities.name().to_owned(),
                 resource: resource.map(str::to_owned),
                 actions: Vec::new(),
             });
@@ -498,7 +575,7 @@ impl ServiceDiscovery<'_> {
                     kind.is_some_and(|kind| {
                         if self
                             .runtime
-                            .action_containment_scope(&self.capabilities.service, &action.action)
+                            .action_containment_scope(self.capabilities.name(), &action.action)
                             .is_some()
                         {
                             self.location_reference_visible(
@@ -522,7 +599,7 @@ impl ServiceDiscovery<'_> {
             .collect::<Vec<_>>();
         actions.sort();
         Ok(ActionList {
-            service: self.capabilities.service.clone(),
+            service: self.capabilities.name().to_owned(),
             resource: resource.map(str::to_owned),
             actions,
         })
@@ -595,7 +672,7 @@ impl ServiceDiscovery<'_> {
             }
             if let Some(scope) = self
                 .runtime
-                .action_containment_scope(&self.capabilities.service, &action.action)
+                .action_containment_scope(self.capabilities.name(), &action.action)
             {
                 let token = parsed_agent_invoke_token_caveats(self.identity)
                     .map_err(|_| "caller restrictions are invalid")?;
@@ -613,7 +690,7 @@ impl ServiceDiscovery<'_> {
                         &self.snapshot,
                         self.identity,
                         self.context,
-                        &self.capabilities.service,
+                        self.capabilities.name(),
                         &action.action,
                         token.as_ref(),
                         |mode| self.location_mode_available(&action.action, mode),
@@ -660,7 +737,7 @@ impl ServiceDiscovery<'_> {
                 resource_type: resource_type.clone(),
                 enforcement: if self
                     .runtime
-                    .command_enforced(&self.capabilities.service, &action.action)
+                    .command_enforced(self.capabilities.name(), &action.action)
                 {
                     ResourceAccessEnforcement::Command
                 } else if action.native_search.is_some() {
@@ -688,7 +765,7 @@ impl ServiceDiscovery<'_> {
             .filter_map(|action| {
                 let resource_type = action.listing_of.as_ref()?;
                 types.contains(resource_type).then(|| LiveResourceListing {
-                    service: self.capabilities.service.clone(),
+                    service: self.capabilities.name().to_owned(),
                     action: action.action.clone(),
                     resource_type: resource_type.clone(),
                 })
@@ -757,25 +834,29 @@ impl ServiceDiscovery<'_> {
         // token_scopes is intentionally skipped by IdentitySourceAudit's ordinary
         // serialization, but it is essential to cursor binding. Bind complete
         // authority metadata too, even though only reference rows are paginated.
-        let binding = json!({
-            "identity": self.identity,
-            "restrictions": self.identity.source.as_ref().and_then(|source| source.token_scopes.as_ref()),
-            "context": self.context,
-            "capabilities": self.capabilities.capabilities(),
-            "availability": self.availability,
-            "action": query.action,
-            "resourceType": query.resource_type,
-            "prefix": query.prefix,
-            "limit": limit,
-            "configGeneration": self.runtime.config_generation,
-            "importCatalogRevision": self.runtime.import_catalog_revision(),
-            "policyGeneration": self.snapshot.generation(),
-            "clauses": action_clauses,
-            "access": access,
-            "liveListings": live_listings,
-            "resources": rows,
-        });
-        let binding = serde_json::to_vec(&binding).expect("cursor binding serialization");
+        let binding = if query.cursor.is_some() || rows.len() > limit {
+            let binding = json!({
+                "identity": self.identity,
+                "restrictions": self.identity.source.as_ref().and_then(|source| source.token_scopes.as_ref()),
+                "context": self.context,
+                "capabilities": self.capabilities.cursor_capabilities().ok_or(CURSOR_ERROR)?,
+                "availability": self.availability,
+                "action": query.action,
+                "resourceType": query.resource_type,
+                "prefix": query.prefix,
+                "limit": limit,
+                "configGeneration": self.runtime.config_generation,
+                "importCatalogRevision": self.runtime.import_catalog_revision(),
+                "policyGeneration": self.snapshot.generation(),
+                "clauses": action_clauses,
+                "access": access,
+                "liveListings": live_listings,
+                "resources": rows,
+            });
+            serde_json::to_vec(&binding).expect("cursor binding serialization")
+        } else {
+            Vec::new()
+        };
         let position = match query.cursor.as_deref() {
             None => 0,
             Some(cursor) => {
@@ -820,7 +901,7 @@ impl ServiceDiscovery<'_> {
             )
         });
         Ok(ResourceAccessDescription {
-            service: self.capabilities.service.clone(),
+            service: self.capabilities.name().to_owned(),
             execution_context: self.context.clone(),
             availability: self.availability.clone(),
             coverage_semantics: ResourceCoverageSemantics::SingleTarget,
@@ -846,7 +927,7 @@ impl ServiceDiscovery<'_> {
         let mut roots = self
             .runtime
             .providers
-            .get(&self.capabilities.service)
+            .get(self.capabilities.name())
             .map(|provider| provider.resource_roots(kind.id()))
             .unwrap_or_default()
             .into_iter()
@@ -952,6 +1033,9 @@ struct ResourceCursor {
 }
 
 #[cfg(test)]
+mod selection_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
@@ -1049,6 +1133,24 @@ mod tests {
             BrokerRuntime::with_providers(config.clone(), vec![Arc::new(TwoTypeProvider)])
                 .await
                 .unwrap();
+        // The admin view keeps both scopes. The caller summary and capabilities
+        // must borrow only the one allowed action and prune its sibling's scope.
+        let caller = IdentityContext::anonymous();
+        let selection = runtime.discovery_selection().unwrap();
+        let selected = selection
+            .services(&caller, &context(), None)
+            .await
+            .pop()
+            .unwrap();
+        assert_eq!(selected.summary()["actions"], json!(["echo"]));
+        assert!(
+            !selected
+                .resource_scopes
+                .keys()
+                .any(|name| name.as_str() == "space")
+        );
+        assert_eq!(selection.all_services()[0].resource_scopes.len(), 2);
+        assert_eq!(selection.all_services()[0].actions.len(), 2);
         // Configuration validation describes `fake` from its own configuration,
         // which has no `note` action; install the grant for the injected
         // provider directly.
@@ -1626,29 +1728,21 @@ mod tests {
                 .actions
                 .is_empty()
         );
-        let same_type = view
-            .capabilities
-            .resource_scopes
-            .values()
-            .next()
-            .unwrap()
-            .clone();
-        view.capabilities
-            .resource_scopes
-            .insert("alias".into(), same_type);
+        let same_type = *view.capabilities.resource_scopes.values().next().unwrap();
+        let alias = "alias".to_string();
+        view.capabilities.resource_scopes.insert(&alias, same_type);
         assert!(
             view.resource_access(&ResourceAccessQuery::default())
                 .is_ok()
         );
-        view.capabilities.resource_scopes.insert(
-            "space".into(),
-            ResourceScopeCapabilities::new(
-                agent_access_confluence::CONFLUENCE_SPACE_RESOURCE
-                    .id()
-                    .clone(),
-                vec!["exact".into()],
-            ),
+        let space = "space".to_string();
+        let scope = ResourceScopeCapabilities::new(
+            agent_access_confluence::CONFLUENCE_SPACE_RESOURCE
+                .id()
+                .clone(),
+            vec!["exact".into()],
         );
+        view.capabilities.resource_scopes.insert(&space, &scope);
         assert!(
             view.resource_access(&ResourceAccessQuery::default())
                 .is_ok()

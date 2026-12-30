@@ -3241,8 +3241,10 @@ async fn collection_digest_tracks_canonical_authority_and_survives_unrelated_pub
     let original = digest(&snapshot, None);
     let mut republished = (*snapshot).clone();
     republished.generation += 1;
-    republished.grants.reverse();
-    republished.grants.push(republished.grants[0].clone());
+    let mut grants = republished.grants.to_vec();
+    grants.reverse();
+    grants.push(grants[0].clone());
+    republished.grants = grants.into();
     assert_eq!(digest(&republished, None), original);
     config
         .policy
@@ -3252,9 +3254,9 @@ async fn collection_digest_tracks_canonical_authority_and_survives_unrelated_pub
     assert_eq!(digest(&unrelated, None), original);
     let ceiling = token(selection(&["folder-a"], &[]), "search");
     assert_ne!(digest(&republished, Some(&ceiling)), original);
-    republished
-        .grants
-        .retain(|grant| grant.resources.resource_ids != ["folder-a"]);
+    let mut grants = republished.grants.to_vec();
+    grants.retain(|grant| grant.resources.resource_ids != ["folder-a"]);
+    republished.grants = grants.into();
     assert_ne!(digest(&republished, None), original);
     config
         .policy

@@ -297,9 +297,28 @@ pub(crate) fn trailers_failure() -> Response {
     )
 }
 
+/// Only catalog-backed operations depend on managed policy freshness.
+/// Keep policy and lifecycle failures at the pre-protocol HTTP boundary.
+fn discovery_selection(
+    admitted: &Admitted,
+) -> Result<agent_access_core::DiscoverySelection<'_>, PreProtocolFailure> {
+    admitted
+        .snapshot
+        .runtime
+        .discovery_selection()
+        .map_err(|error| {
+            if error.reason_code() == agent_access_provider::ReasonCode::VersionConflict {
+                PreProtocolFailure::Retired
+            } else {
+                PreProtocolFailure::Policy
+            }
+        })
+}
+
 enum PreProtocolFailure {
     Identity(IdentityFailure),
     Policy,
+    Retired,
     View,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1189,10 +1208,7 @@ pub(crate) async fn handle(
         // Check current freshness without replacing the native tool's original
         // execution fence. Leave session control available. Tool calls also
         // pass through ordinary admission after any service rate wait.
-        if (matches!(
-            discovery_message["method"].as_str(),
-            Some("tools/list" | "tools/call")
-        ) || (initialize && owned.view.service().is_some()))
+        if native
             && !crate::admission::after_wait(&owner, owned.snapshot.clone(), None)
                 .runtime
                 .policy_available()
@@ -1206,7 +1222,7 @@ pub(crate) async fn handle(
                 .wait_mcp_preprotocol_barrier(PreProtocolPhase::View)
                 .await;
             owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
-            handler::Handler::validate_view(&owned)
+            handler::Handler::validate_view(&owned, &discovery_selection(&owned)?)
                 .await
                 .map_err(|_| PreProtocolFailure::View)?;
         }
@@ -1214,18 +1230,26 @@ pub(crate) async fn handle(
         // queue its callback, but no identity-sensitive discovery is deferred
         // past this boundary and every proof failure keeps its HTTP status.
         worker_phase.store(PreProtocolPhase::Discovery as u8, Ordering::Release);
+        if !native && !initialize {
+            owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
+        }
         #[cfg(test)]
         owner
             .wait_mcp_preprotocol_barrier(PreProtocolPhase::Discovery)
             .await;
-        if !native && !initialize {
-            owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
-        }
-        owned.prepared_discovery = handler::Handler::new(discovery_endpoint, owned.view.clone())
-            .prepare_discovery(&owned, &discovery_message)
-            .await
-            .map(Arc::new);
-        Ok::<_, PreProtocolFailure>(owned)
+        let prepared = if !native
+            && matches!(
+                discovery_message["method"].as_str(),
+                Some("tools/list" | "tools/call")
+            ) {
+            let selection = discovery_selection(&owned)?;
+            handler::Handler::new(discovery_endpoint, owned.view.clone())
+                .prepare_discovery(&owned, &discovery_message, &selection)
+                .await
+        } else {
+            None
+        };
+        Ok::<_, PreProtocolFailure>((owned, prepared))
     });
     #[cfg(test)]
     let discovery_deadline = {
@@ -1249,8 +1273,11 @@ pub(crate) async fn handle(
         }
     };
     let final_check = tokio::time::timeout_at(discovery_deadline, final_check).await;
-    match final_check {
-        Ok(Ok(Ok(checked))) => admitted = checked,
+    let prepared = match final_check {
+        Ok(Ok(Ok((checked, prepared)))) => {
+            admitted = checked;
+            prepared
+        }
         Ok(Ok(Err(PreProtocolFailure::Identity(error)))) => {
             return identity_failure_response(
                 &state,
@@ -1271,6 +1298,9 @@ pub(crate) async fn handle(
                 .headers_mut()
                 .insert("retry-after", HeaderValue::from_static("1"));
             return response;
+        }
+        Ok(Ok(Err(PreProtocolFailure::Retired))) => {
+            return failure(StatusCode::CONFLICT, "MCP discovery catalog retired");
         }
         Ok(Ok(Err(PreProtocolFailure::View))) => {
             return failure(StatusCode::NOT_FOUND, "Service MCP view is unavailable");
@@ -1312,51 +1342,54 @@ pub(crate) async fn handle(
             )
             .await;
         }
-    }
-    if let Some(handler::PreparedDiscovery::ServiceDetail(service)) =
-        admitted.prepared_discovery.as_deref()
-    {
+    };
+    let prepared = if let Some(handler::PreparedDiscovery::ServiceDetail(pending)) = prepared {
         let owned = admitted.clone();
         let detail_state = state.clone();
-        let service_name = service.service.clone();
-        let service = service.clone();
-        let detail = tokio::time::timeout_at(
-            discovery_deadline,
-            crate::state::spawn_with_permit(async move {
-                // A store worker may not be cancelable. Keep the control lease
-                // until its result actually returns, even if HTTP timed out.
-                let detail = crate::handlers::discovery_limits::service_detail(
-                    &detail_state,
-                    &owned.snapshot,
-                    &owned.identity,
-                    service,
-                )
-                .await;
+        let service_name = pending.service.service.clone();
+        let extra = pending.extra;
+        let limit = config.max_response_bytes;
+        // Own the control lease through both the non-cancelable store lookup
+        // and SDK conversion, even if the outer HTTP deadline expires.
+        let lookup = crate::state::spawn_with_permit(async move {
+            let detail = crate::handlers::discovery_limits::service_detail(
+                &detail_state,
+                &owned.snapshot,
+                &owned.identity,
+                pending.service,
+                &pending.runtime,
+            )
+            .await;
+            (owned, detail)
+        });
+        let render = async move {
+            let (owned, detail) = lookup.await?;
+            let mut detail = match detail {
+                Ok(detail) => detail,
+                Err(error) => return Ok(Err(error)),
+            };
+            tokio::task::spawn_blocking(move || {
+                // Count live fields with the empty action array before
+                // decoding any of the selected capability documents.
+                let text = owned.include_text_copy;
+                let actions = std::mem::take(&mut detail.service.actions);
+                let result = match serde_json::to_value(detail) {
+                    Ok(skeleton) => output::detail(skeleton, extra, limit, text, |mut value| {
+                        let list = value.get_mut("actions")?.as_array_mut()?;
+                        for action in actions {
+                            list.push(action.decode().ok()?);
+                        }
+                        Some(value)
+                    }),
+                    Err(_) => output::message(output::DISCOVERY_TOO_LARGE, text),
+                };
                 drop(owned);
-                detail
-            }),
-        )
-        .await;
-        let result = match detail {
-            Ok(Ok(Ok(detail))) if tokio::time::Instant::now() < discovery_deadline => {
-                serde_json::to_value(detail)
-                    .ok()
-                    .and_then(|value| {
-                        output::result(
-                            value,
-                            false,
-                            config.max_response_bytes,
-                            admitted.include_text_copy,
-                        )
-                        .ok()
-                    })
-                    .unwrap_or_else(|| {
-                        output::message(
-                            "Discovery result exceeds MCP response limit; use narrower discovery",
-                            admitted.include_text_copy,
-                        )
-                    })
-            }
+                Ok(result)
+            })
+            .await
+        };
+        let result = match tokio::time::timeout_at(discovery_deadline, render).await {
+            Ok(Ok(Ok(result))) if tokio::time::Instant::now() < discovery_deadline => result,
             Ok(Ok(Err(error))) => {
                 let cause = match error {
                     crate::ingress::invocation_limits::InvocationObservationError::RuntimePublished => "runtime_replaced",
@@ -1394,9 +1427,11 @@ pub(crate) async fn handle(
                 );
             }
         };
-        admitted.prepared_discovery =
-            Some(Arc::new(handler::PreparedDiscovery::Helper(Ok(result))));
-    }
+        Some(handler::PreparedDiscovery::helper(Ok(result)))
+    } else {
+        prepared
+    };
+    admitted.prepared_discovery = prepared.map(Arc::new);
     if let Some(session) = parts
         .headers
         .get("mcp-session-id")

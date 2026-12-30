@@ -24,6 +24,144 @@ impl Drop for ReleaseContextWorker {
 }
 
 #[tokio::test]
+async fn streamed_discovery_holds_the_principal_lease_through_delivery_or_drop() {
+    use http_body_util::BodyExt;
+    let fixture = limit_fixture(|config| {
+        config.limits.max_concurrent_requests = 3;
+        config.limits.max_concurrent_requests_per_principal = 1;
+    })
+    .await;
+    let in_flight = || {
+        fixture
+            .state
+            .shared_ingress
+            .principal_in_flight_requests("alice")
+    };
+    for uri in ["/v1/services", "/v1/capabilities"] {
+        let request = |token: &str| {
+            authed_json_request(
+                fixture.app.clone(),
+                Method::GET,
+                uri,
+                "streamed-discovery",
+                "Authorization",
+                format!("Bearer {token}"),
+                None,
+            )
+        };
+        let response = request(ALICE).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(in_flight(), 1);
+        let body = response.into_body();
+        assert_eq!(request(ALICE).await.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(request(BOB).await.status(), StatusCode::OK);
+        drop(body);
+        assert_eq!(in_flight(), 0);
+
+        let next = request(ALICE).await;
+        assert_eq!(next.status(), StatusCode::OK);
+        let length = next.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut stream = next.into_body();
+        let mut received = 0;
+        while received < length {
+            assert_eq!(in_flight(), 1);
+            received += stream
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .len();
+        }
+        assert_eq!(received, length);
+        assert_eq!(in_flight(), 0);
+        assert_eq!(fixture.state.shared_ingress.global_in_flight_requests(), 0);
+        assert!(stream.frame().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn streamed_discovery_reclaims_both_pools_without_another_poll() {
+    use http_body_util::BodyExt;
+
+    let fixture = limit_fixture(|config| {
+        config.limits.streaming_idle_timeout_ms = 120_000;
+        config.limits.max_concurrent_requests = 8;
+        config.limits.max_concurrent_requests_per_principal = 8;
+    })
+    .await;
+    let shared = &fixture.state.shared_ingress;
+    let separate = &fixture.state.service_detail_ingress;
+    let request = |method, path: &'static str| {
+        authed_json_request(
+            fixture.app.clone(),
+            method,
+            path,
+            "stalled-discovery",
+            "Authorization",
+            format!("Bearer {ALICE}"),
+            None,
+        )
+    };
+    let mut held = Vec::new();
+    for path in [
+        "/v1/spec/catalog",
+        "/v1/spec/openapi.json",
+        "/v1/spec/send-schema.json",
+        "/v1/services",
+        "/v1/capabilities",
+        "/v1/services/fake",
+    ] {
+        let head = request(Method::HEAD, path).await;
+        assert_eq!(head.status(), StatusCode::OK, "{path}");
+        let response = request(Method::GET, path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            head.headers()["content-length"],
+            response.headers()["content-length"],
+            "{path}"
+        );
+        assert!(
+            axum::body::to_bytes(head.into_body(), 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        held.push((path, response.into_body()));
+    }
+    assert_eq!(shared.global_in_flight_requests(), 5);
+    assert_eq!(shared.principal_in_flight_requests("alice"), 5);
+    assert_eq!(separate.global_in_flight_requests(), 1);
+    assert_eq!(separate.principal_in_flight_requests("alice"), 1);
+    // This route still has the ordinary response lifetime.
+    let other = request(Method::GET, "/v1/me").await;
+    assert_eq!(other.status(), StatusCode::OK);
+    assert_eq!(shared.global_in_flight_requests(), 6);
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(shared.global_in_flight_requests(), 6);
+    assert_eq!(separate.global_in_flight_requests(), 1);
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    tokio::time::resume();
+    // Inspect both sets of counters *before* polling or dropping any GET.
+    assert_eq!(shared.global_in_flight_requests(), 1);
+    assert_eq!(shared.principal_in_flight_requests("alice"), 0);
+    assert_eq!(separate.global_in_flight_requests(), 0);
+    assert_eq!(separate.principal_in_flight_requests("alice"), 0);
+    for (path, mut body) in held {
+        assert!(body.frame().await.unwrap().is_err(), "{path}");
+        assert!(body.frame().await.is_none(), "{path}");
+    }
+    let _ = response_json(other).await;
+    assert_eq!(shared.global_in_flight_requests(), 0);
+}
+
+#[tokio::test]
 async fn live_detail_is_private_nonmutating_and_separate_from_static_discovery() {
     let fixture = limit_fixture(|config| {
         set_fake_limit(config, 2, "10s");

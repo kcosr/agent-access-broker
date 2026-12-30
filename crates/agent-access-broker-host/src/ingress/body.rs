@@ -1,4 +1,7 @@
 //! Transport admission precedes every ordinary body extractor.
+mod discovery;
+pub(crate) use discovery::{DiscoveryDelivery, DiscoveryLength, ManagedDelivery};
+
 use super::guards::{REQUEST_PERMIT, SOURCE_RATE_CHARGED};
 use super::request_lifetime::RequestLifetime;
 use crate::handlers::common::{
@@ -341,7 +344,7 @@ async fn admit_body_inner(
     RequestLifetime::current().set_body_deadline(deadline);
     let timed_out = Arc::new(AtomicBool::new(false));
     let body_timed_out = timed_out.clone();
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let frames = stream::unfold(Some((body, body_permits)), move |state| {
         let timed_out = body_timed_out.clone();
         async move {
@@ -378,6 +381,7 @@ async fn admit_body_inner(
     } else {
         Body::new(Limited::new(body, cap))
     };
+    let managed_delivery = parts.extensions.remove::<ManagedDelivery>().is_some();
     let request = Request::from_parts(parts, body);
     let retained = permit.clone();
     REQUEST_PERMIT
@@ -409,7 +413,26 @@ async fn admit_body_inner(
                 } else {
                     response
                 };
-                let (parts, body) = response.into_parts();
+                let (mut parts, body) = response.into_parts();
+                if let Some(DiscoveryLength(length)) = parts.extensions.remove() {
+                    let delivery = DiscoveryDelivery {
+                        length: if request_method == Method::HEAD {
+                            0
+                        } else {
+                            length
+                        },
+                        transport: retained,
+                        idle,
+                    };
+                    let body = if managed_delivery {
+                        // Let the same timer own the outer request lease too.
+                        parts.extensions.insert(delivery);
+                        body
+                    } else {
+                        delivery.watch(body, None)
+                    };
+                    return Response::from_parts(parts, body);
+                }
                 // Gateway HTTP framing can finish delivery without another body
                 // poll. Release this transport lease at that boundary; any
                 // unfinished upload/disposal owner retains its separate clone.

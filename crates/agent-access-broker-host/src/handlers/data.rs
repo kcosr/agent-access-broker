@@ -7,10 +7,10 @@ use crate::handlers::common::{
 use crate::observability;
 use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{
-    BrokerResponse, ErrorBody, ExecutionContext, GovernedIdentityFailureContext,
-    GovernedOperationContext, IdentityContext, IdentitySummary, InvokeRequest, OperationContext,
-    ResourceAccessQuery, ResponseEnvelope, SourceContext, new_broker_request_id,
-    upload_spool_file_prefix,
+    BrokerResponse, BrokerRuntime, ErrorBody, ExecutionContext, GovernedIdentityFailureContext,
+    GovernedOperationContext, IdentityContext, IdentitySummary, InvokeRequest, JsonDocument,
+    OperationContext, PreparedDiscoveredService, ResourceAccessQuery, ResponseEnvelope,
+    SourceContext, new_broker_request_id, upload_spool_file_prefix,
 };
 use agent_access_provider::{
     BrokerBodyPart, BrokerBodyPartSpec, Decision, ProviderError, ProviderReason,
@@ -259,27 +259,23 @@ async fn me_service_limits(
         .runtime
         .admit_agent_invoke_execution_context(identity, &execution_context)
         .is_err()
-        || !snapshot.runtime.policy_available()
     {
-        // Account and diagnostic access remains available. Do not project
-        // any service names from an unconfirmed policy.
         return Ok(Vec::new());
     }
-    let visible = snapshot
-        .runtime
-        .policy_visible_services(identity, &execution_context)
-        .into_iter()
-        .map(|service| service.service.clone())
-        .collect::<BTreeSet<_>>();
+    let Ok(selection) = snapshot.runtime.discovery_selection() else {
+        // Account access is independent of policy freshness.
+        return Ok(Vec::new());
+    };
+    let visible = selection.policy_service_names(identity, &execution_context);
     if visible.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(snapshot
-        .runtime
+    Ok(selection
+        .runtime()
         .effective_invocation_limits(&identity.principal)
         .await?
         .into_iter()
-        .filter(|limit| visible.contains(&limit.service))
+        .filter(|limit| visible.contains(limit.service.as_str()))
         .map(|limit| SelfServiceLimit {
             service: limit.service,
             requests: limit.requests,
@@ -382,6 +378,23 @@ pub(crate) async fn capabilities(
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    services_response(state, remote_addr, headers, true).await
+}
+
+pub(crate) async fn services(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    services_response(state, remote_addr, headers, false).await
+}
+
+async fn services_response(
+    state: AppState,
+    remote_addr: SocketAddr,
+    headers: HeaderMap,
+    include_identity: bool,
+) -> axum::response::Response {
     let request_id = match request_id_from_headers(&headers, String::new(), String::new()) {
         Ok(request_id) => request_id,
         Err(response) => return envelope_response(*response).into_response(),
@@ -405,19 +418,25 @@ pub(crate) async fn capabilities(
                 context,
                 request_id.clone(),
                 move |context| async move {
-                    let _permits = context._permits;
-                    let body = context
-                        .snapshot
-                        .runtime
-                        .capabilities(
-                            &context.identity,
-                            context
-                                .execution_context
-                                .as_ref()
-                                .expect("governed discovery resolves an execution context"),
-                        )
-                        .await;
-                    (StatusCode::OK, Json(body)).into_response()
+                    let selection = match context.snapshot.runtime.discovery_selection() {
+                        Ok(selection) => selection,
+                        Err(error) => {
+                            return discovery_selection_error(
+                                request_id,
+                                String::new(),
+                                String::new(),
+                                error,
+                            );
+                        }
+                    };
+                    services_document(&context, &selection, include_identity)
+                        .await
+                        .and_then(super::spec::json_body)
+                        .map(|response| retain_discovery_permits(response, context._permits))
+                        .unwrap_or_else(|| {
+                            envelope_response(discovery_unavailable_envelope(request_id))
+                                .into_response()
+                        })
                 },
             )
             .await
@@ -426,58 +445,56 @@ pub(crate) async fn capabilities(
     }
 }
 
-pub(crate) async fn services(
-    State(state): State<AppState>,
-    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let request_id = match request_id_from_headers(&headers, String::new(), String::new()) {
-        Ok(request_id) => request_id,
-        Err(response) => return envelope_response(*response).into_response(),
-    };
-    match discovery_context(
-        &state,
-        remote_addr,
-        headers,
-        request_id.clone(),
-        String::new(),
-        String::new(),
-        DiscoveryMode {
-            resolve_execution_context: true,
-        },
-    )
-    .await
-    {
-        Ok(context) => {
-            discovery_response(
-                &state,
-                context,
-                request_id.clone(),
-                move |context| async move {
-                    let _permits = context._permits;
-                    (
-                        StatusCode::OK,
-                        Json(
-                            context
-                                .snapshot
-                                .runtime
-                                .visible_services(
-                                    &context.identity,
-                                    context
-                                        .execution_context
-                                        .as_ref()
-                                        .expect("governed discovery resolves an execution context"),
-                                )
-                                .await,
-                        ),
-                    )
-                        .into_response()
-                },
-            )
-            .await
-        }
-        Err(response) => *response,
+/// Confirmation can expire between context admission and the worker's
+/// selection. Keep that failure distinct from a retired catalog denial.
+pub(super) fn discovery_selection_error(
+    request_id: String,
+    service: String,
+    action: String,
+    error: ProviderError,
+) -> axum::response::Response {
+    let broker_request_id = new_broker_request_id();
+    observability::record_broker_request_id(&broker_request_id);
+    let mut response = discovery_error_envelope(
+        request_id,
+        broker_request_id,
+        service,
+        action,
+        error.reason_code(),
+        &error.message,
+    );
+    response.envelope.decision = error.decision();
+    envelope_response(response).into_response()
+}
+
+async fn services_document(
+    context: &DiscoveryContext,
+    selection: &agent_access_core::DiscoverySelection<'_>,
+    include_identity: bool,
+) -> Option<JsonDocument> {
+    let services = selection
+        .services(&context.identity, context.execution_context.as_ref()?, None)
+        .await;
+    let mut document = JsonDocument::new();
+    if include_identity {
+        document.literal("{\"identity\":");
+        document.json(&context.identity.summary());
+        document.literal(",\"services\":");
     }
+    document.literal("[");
+    for (index, service) in services.into_iter().enumerate() {
+        if index > 0 {
+            document.literal(",");
+        }
+        document.literal("{");
+        service.prepared()?.append_fields(&mut document)?;
+        document.literal("}");
+    }
+    document.literal("]");
+    if include_identity {
+        document.literal("}");
+    }
+    Some(document)
 }
 
 pub(crate) async fn service(
@@ -531,6 +548,38 @@ fn service_detail_no_store(mut response: axum::response::Response) -> axum::resp
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// A managed publication may have landed after the admission rebind. Resolve
+/// limits against the runtime that supplied these capabilities.
+pub(crate) async fn select_service_detail(
+    runtime: &BrokerRuntime,
+    identity: &IdentityContext,
+    context: &ExecutionContext,
+    service: &str,
+    request_id: String,
+) -> Result<(BrokerRuntime, PreparedDiscoveredService), Box<axum::response::Response>> {
+    let selection = runtime.discovery_selection().map_err(|error| {
+        Box::new(discovery_selection_error(
+            request_id.clone(),
+            service.to_owned(),
+            String::new(),
+            error,
+        ))
+    })?;
+    let Some(selected) = selection
+        .services(identity, context, Some(service))
+        .await
+        .pop()
+    else {
+        let denied = not_found_envelope(request_id, new_broker_request_id(), service.to_owned());
+        return Err(Box::new(envelope_response(denied).into_response()));
+    };
+    let Some(capabilities) = selected.prepared() else {
+        let unavailable = discovery_unavailable_envelope(request_id);
+        return Err(Box::new(envelope_response(unavailable).into_response()));
+    };
+    Ok((selection.runtime().clone(), capabilities))
 }
 
 async fn service_detail_response(
@@ -612,26 +661,26 @@ async fn service_detail_response(
     // cancels its JoinHandle. It returns the admitted context with static data.
     let permits = context._permits.clone();
     let owner = state.reloadable.clone();
+    let selection_request_id = request_id.clone();
     let static_detail = crate::state::spawn_with_permit(async move {
         let mut context = context;
         context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
-        let capabilities = context
-            .snapshot
-            .runtime
-            .service_capabilities(
-                &context.identity,
-                context
-                    .execution_context
-                    .as_ref()
-                    .expect("governed discovery resolves an execution context"),
-                &service,
-            )
-            .await;
-        (context, service, capabilities)
+        let (runtime, capabilities) = select_service_detail(
+            &context.snapshot.runtime,
+            &context.identity,
+            context
+                .execution_context
+                .as_ref()
+                .expect("governed discovery resolves an execution context"),
+            &service,
+            selection_request_id,
+        )
+        .await?;
+        Ok::<_, Box<axum::response::Response>>((context, service, runtime, capabilities))
     })
     .await;
     let response = match static_detail {
-        Ok((context, service, Some(capabilities))) => {
+        Ok(Ok((context, service, runtime, capabilities))) => {
             let state = state.clone();
             // Keep the admitted context alive until that read finishes if the
             // enclosing route deadline or client drops this result receiver.
@@ -642,12 +691,19 @@ async fn service_detail_response(
                     &context.snapshot,
                     &context.identity,
                     capabilities,
+                    &runtime,
                 )
                 .await
             })
             .await;
             match live_detail {
-                Ok(Ok(detail)) => (StatusCode::OK, Json(detail)).into_response(),
+                Ok(Ok(detail)) => detail
+                    .into_document()
+                    .and_then(super::spec::json_body)
+                    .unwrap_or_else(|| {
+                        envelope_response(discovery_unavailable_envelope(request_id))
+                            .into_response()
+                    }),
                 Ok(Err(error)) => {
                     let (cause, reason_code) = match error {
                         crate::ingress::invocation_limits::InvocationObservationError::RuntimePublished => ("runtime_replaced", None),
@@ -669,12 +725,7 @@ async fn service_detail_response(
                 }
             }
         }
-        Ok((_, service, None)) => envelope_response(not_found_envelope(
-            request_id,
-            new_broker_request_id(),
-            service,
-        ))
-        .into_response(),
+        Ok(Err(response)) => *response,
         Err(_) => {
             tracing::warn!(event = "discovery_unavailable", cause = "static_worker");
             envelope_response(discovery_unavailable_envelope(request_id)).into_response()
@@ -685,7 +736,9 @@ async fn service_detail_response(
     retain_discovery_permits(response, permits)
 }
 
-fn retain_discovery_permits(
+/// Keep both admission leases until the response ends or is dropped. The
+/// wrapper forwards trailers and the original body errors unchanged.
+pub(super) fn retain_discovery_permits(
     response: axum::response::Response,
     permits: Arc<RequestPermits>,
 ) -> axum::response::Response {
@@ -785,17 +838,22 @@ async fn service_discovery_response(
                 ))
                 .into_response()
             };
-            let runtime = &context.snapshot.runtime;
+            let selection = match context.snapshot.runtime.discovery_selection() {
+                Ok(selection) => selection,
+                Err(error) => {
+                    return discovery_selection_error(request_id, service, String::new(), error);
+                }
+            };
             let execution_context = context
                 .execution_context
                 .as_ref()
                 .expect("discovery context");
             let discovery = if resource_access {
-                runtime
+                selection
                     .service_discovery(&context.identity, execution_context, &service)
                     .await
             } else {
-                runtime
+                selection
                     .agent_service_discovery(&context.identity, execution_context, &service)
                     .await
             };
@@ -1631,12 +1689,16 @@ async fn invoke_admitted(
         permits,
     } = admitted;
 
-    let action_descriptor = snapshot
+    // Keep the admitted descriptor by reference through completion. The
+    // delivery marker requires positive evidence of a non-secret action.
+    let service = snapshot
         .runtime
-        .service_descriptor(&context.operation.service)
-        .and_then(|service| service.action(&context.operation.action).cloned());
-    let raw_result_action = action_supports_raw_result(action_descriptor.as_ref());
-    let exports_secrets = action_exports_secrets(action_descriptor.as_ref());
+        .service_descriptor(&context.operation.service);
+    let action = service
+        .as_ref()
+        .and_then(|s| s.action(&context.operation.action));
+    let raw_result_action = action_supports_raw_result(action);
+    let exports_secrets = action_exports_secrets(action);
     if raw_result_requested && !raw_result_action {
         let response = snapshot
             .runtime
@@ -1725,7 +1787,7 @@ async fn invoke_admitted(
                 agent_access_core::InvocationControl::default(),
             )
             .await;
-            return completed_invocation(response, action_descriptor.as_ref());
+            return completed_invocation(response, action);
         }
         ParsedInvokeRequest::Multipart(request) => {
             Box::pin(invoke_multipart_after_metadata(
@@ -1740,7 +1802,7 @@ async fn invoke_admitted(
             .into_response();
     }
     let _permits = permits;
-    completed_invocation(response, action_descriptor.as_ref())
+    completed_invocation(response, action)
 }
 
 /// Only a finalized, fully serialized invocation with a known non-secret
@@ -2396,15 +2458,47 @@ mod tests {
     use agent_access_provider::ActionDescriptor;
     use serde_json::json;
 
+    async fn response_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_selection_preserves_policy_failure_and_catalog_retirement() {
+        use agent_access_provider::{ProviderError, ReasonCode};
+        use axum::http::StatusCode;
+
+        for (error, status, decision) in [
+            (
+                ProviderError::error(ReasonCode::ManagedStoreUnavailable, "unconfirmed"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "error",
+            ),
+            (
+                ProviderError::deny(ReasonCode::VersionConflict, "retired"),
+                StatusCode::CONFLICT,
+                "deny",
+            ),
+        ] {
+            let code = error.reason_code();
+            let response = super::discovery_selection_error(
+                "request".into(),
+                "spec".into(),
+                "catalog".into(),
+                error,
+            );
+            assert_eq!(response.status(), status);
+            let body = response_json(response).await;
+            assert_eq!(body["decision"], decision);
+            assert_eq!(body["reasonCode"], code.as_str());
+        }
+    }
+
     #[tokio::test]
     async fn resource_access_aggregate_limit_preserves_complete_results_or_returns_no_partial_body()
     {
-        async fn response_json(response: axum::response::Response) -> serde_json::Value {
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            serde_json::from_slice(&bytes).unwrap()
-        }
         let value = json!({"access":[
             {"action":"page.view","scope":"location","projectionStatus":"too_complex","reasonCode":"resource_access_too_complex"},
             {"action":"space.list","scope":"resource","coverage":[{"selector":{"kind":"exact","value":"ENG"},"restricted":false}]}

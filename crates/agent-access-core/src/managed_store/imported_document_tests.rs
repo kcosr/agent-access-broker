@@ -79,7 +79,7 @@ async fn uploaded_document_atomic_preview_and_exact_bytes_survive_restart() {
     assert_eq!(preview.catalog_revision, saved.revision);
     drop(store);
     let reopened = config.store();
-    assert_eq!(reopened.imported_catalog().await.unwrap(), saved);
+    assert_eq!(reopened.imported_catalog().await.unwrap(), *saved);
     assert_eq!(
         reopened
             .imported_document(&saved.services[0])
@@ -121,7 +121,7 @@ async fn uploaded_document_failed_candidate_and_stale_proof_preserve_source_prev
             .await,
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert_eq!(store.imported_catalog().await.unwrap(), saved);
+    assert_eq!(store.imported_catalog().await.unwrap(), *saved);
     assert_eq!(
         store.imported_preview("observability").await.unwrap(),
         preview
@@ -193,7 +193,7 @@ async fn uploaded_document_draft_settings_retain_source_and_remote_switch_delete
             .await
             .is_err()
     );
-    assert_eq!(store.imported_catalog().await.unwrap(), saved);
+    assert_eq!(store.imported_catalog().await.unwrap(), *saved);
     assert_eq!(
         store.imported_document(&saved.services[0]).await.unwrap(),
         b"{}"

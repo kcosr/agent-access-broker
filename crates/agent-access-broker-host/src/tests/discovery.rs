@@ -318,6 +318,63 @@ async fn cloudbees_ci_discovery_reports_job_inputs_and_reachable_controllers() {
 }
 
 #[tokio::test]
+async fn prepared_discovery_responses_keep_lengths_and_caller_visibility() {
+    for granted in [true, false] {
+        let mut config = fake_config("");
+        if !granted {
+            config.policy.grants.clear();
+        }
+        let broker = TestBroker::start_config(&config).await;
+        let snapshot = broker.state().current();
+        let caller = agent_access_core::IdentityContext::anonymous();
+        let context = agent_access_core::ExecutionContext::new("default").unwrap();
+        let visible = snapshot
+            .runtime
+            .service_capabilities(&caller, &context, "fake")
+            .await;
+        assert_eq!(visible.is_some(), granted);
+        let services = serde_json::to_value(visible.as_slice()).unwrap();
+        for uri in ["/v1/services", "/v1/capabilities", "/v1/services/fake"] {
+            let response = governed_get(broker.app(), uri, "prepared-discovery", &[]).await;
+            if uri == "/v1/services/fake" {
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                if !granted {
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                    let denied = response_json(response).await;
+                    assert_eq!(denied["reasonCode"], "service_action_denied");
+                    assert!(!denied.to_string().contains("echo"));
+                    continue;
+                }
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let length = response.headers()["content-length"]
+                .to_str()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), length)
+                .await
+                .unwrap();
+            assert_eq!(bytes.len(), length);
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            match uri {
+                "/v1/services" => assert_eq!(body, services),
+                "/v1/capabilities" => assert_eq!(
+                    body,
+                    json!({"identity": caller.summary(), "services": services})
+                ),
+                _ => {
+                    let mut detail = services[0].clone();
+                    detail["scopedMcpReady"] = json!(snapshot.runtime.scoped_mcp_ready("fake"));
+                    assert_eq!(body, detail);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn discovery_routes_filter_resources_actions_and_publish_schemas() {
     let broker = TestBroker::start_config(&fake_config("")).await;
     let app = broker.app();

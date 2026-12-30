@@ -131,6 +131,8 @@ pub(crate) struct ReloadableState {
     pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     #[cfg(test)]
     pub(crate) before_writer_catch_up: Mutex<Option<Arc<McpAdmissionBarrier>>>,
+    #[cfg(test)]
+    pub(crate) before_import_commit: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     /// Pauses an access key resolution's store lookup and reports when
     /// the task has released the route's capacity.
     #[cfg(test)]
@@ -239,6 +241,7 @@ pub(crate) type MicrosoftOidcTestComponents =
 
 #[derive(Clone)]
 pub(crate) struct RuntimeSnapshot {
+    pub(crate) prepared_spec: Arc<crate::handlers::spec::PreparedSpecConfig>,
     /// Cloned only for a managed edit. Every configuration publication,
     /// even a same-settings refresh, supersedes directory and writer reads.
     pub(crate) lifecycle: Arc<()>,
@@ -748,6 +751,9 @@ impl RuntimeSnapshot {
     ) -> Arc<Self> {
         runtime.retain_audit_lock(&state_locks);
         Arc::new(Self {
+            prepared_spec: Arc::new(crate::handlers::spec::PreparedSpecConfig::new(
+                runtime.config(),
+            )),
             generation,
             lifecycle: Arc::new(()),
             caller_security_epoch: 1,
@@ -1039,6 +1045,8 @@ impl ReloadableState {
             before_token_store_lock: Mutex::new(None),
             #[cfg(test)]
             before_writer_catch_up: Mutex::new(None),
+            #[cfg(test)]
+            before_import_commit: Mutex::new(None),
             #[cfg(test)]
             access_key_resolution_store_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1412,9 +1420,40 @@ impl ReloadableState {
         F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(BrokerRuntime, T), ManagedStoreError>> + Send + 'static,
     {
+        self.publish_mutation_until(snapshot, basis, None, operation)
+            .await
+    }
+
+    /// A portal writer may expire while waiting for its turn. After handoff
+    /// the store owner must finish any possible commit and its publication.
+    pub(crate) async fn publish_mutation_until<T, F, Fut>(
+        self: &Arc<Self>,
+        snapshot: Arc<RuntimeSnapshot>,
+        basis: CatalogBasis,
+        deadline: Option<tokio::time::Instant>,
+        operation: F,
+    ) -> Result<T, ManagedStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(BrokerRuntime, T), ManagedStoreError>> + Send + 'static,
+    {
         let state = self.clone();
         spawn_with_permit(async move {
-            let _guard = state.policy_mutation_lock.lock().await;
+            let lock = state.policy_mutation_lock.lock();
+            let _guard = if let Some(deadline) = deadline {
+                let expired =
+                    || ManagedStoreError::Unavailable("import publication wait expired".into());
+                let guard = tokio::time::timeout_at(deadline, lock)
+                    .await
+                    .map_err(|_| expired())?;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(expired());
+                }
+                guard
+            } else {
+                lock.await
+            };
             let current = state.current();
             if !current.same_lifecycle(&snapshot)
                 || (matches!(basis, CatalogBasis::Prepared) && !Arc::ptr_eq(&current, &snapshot))

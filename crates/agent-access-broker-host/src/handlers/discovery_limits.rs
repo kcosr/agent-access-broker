@@ -7,8 +7,8 @@ use crate::ingress::invocation_limits::{
 use crate::ingress::source::auth_source_key;
 use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
-    BrokerResponse, DiscoveredService, IdentityContext, InvocationLimit, OperationContext,
-    SourceContext, new_broker_request_id,
+    BrokerResponse, BrokerRuntime, IdentityContext, InvocationLimit, JsonDocument,
+    OperationContext, PreparedDiscoveredService, SourceContext, new_broker_request_id,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -20,10 +20,26 @@ use std::sync::Arc;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceDetail {
     #[serde(flatten)]
-    service: DiscoveredService,
+    pub(crate) service: PreparedDiscoveredService,
     scoped_mcp_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<ServiceLimits>,
+}
+
+impl ServiceDetail {
+    pub(super) fn into_document(self) -> Option<JsonDocument> {
+        let mut document = JsonDocument::new();
+        document.literal("{");
+        self.service.append_fields(&mut document)?;
+        document.literal(",\"scopedMcpReady\":");
+        document.json(&self.scoped_mcp_ready);
+        if let Some(limits) = self.limits {
+            document.literal(",\"limits\":");
+            document.json(&limits);
+        }
+        document.literal("}");
+        Some(document)
+    }
 }
 
 #[derive(Serialize)]
@@ -56,13 +72,14 @@ pub(crate) async fn service_detail(
     state: &AppState,
     snapshot: &Arc<RuntimeSnapshot>,
     identity: &IdentityContext,
-    service: DiscoveredService,
+    service: PreparedDiscoveredService,
+    selected_runtime: &BrokerRuntime,
 ) -> Result<ServiceDetail, InvocationObservationError> {
     let limiter = &state.reloadable.shared_invocations;
     let epoch = limiter
         .runtime_epoch(|| state.reloadable.current().same_lifecycle(snapshot))
         .map_err(|_| InvocationObservationError::RuntimePublished)?;
-    let scoped_mcp_ready = snapshot.runtime.scoped_mcp_ready(&service.service);
+    let scoped_mcp_ready = service.scoped_mcp_ready;
     // The anonymous bucket aggregates strangers and is not private caller
     // state. Preserve static anonymous discovery without exposing that bucket.
     if !identity.authenticated {
@@ -90,7 +107,7 @@ pub(crate) async fn service_detail(
     }
     let principal = identity.principal.clone();
     let service_name = service.service.clone();
-    let runtime = snapshot.runtime.clone();
+    let runtime = selected_runtime.clone();
     let max_wait = runtime
         .configured_invocation_limits()
         .max_wait(&service_name);
@@ -114,9 +131,8 @@ pub(crate) async fn service_detail(
             resolve_limit,
         )
         .await?;
-    let configured = snapshot.runtime.limits();
-    let aggregate = snapshot
-        .runtime
+    let configured = selected_runtime.limits();
+    let aggregate = selected_runtime
         .configured_invocation_limits()
         .aggregate_limit(&service.service);
     let capacity = ServiceCapacity {

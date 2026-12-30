@@ -1,4 +1,6 @@
 use super::*;
+use crate::ingress::guards::IngressGuards;
+use crate::owner_drain::OwnerDrain;
 use agent_access_core::postgresql::test_support::ManagedFixture;
 use futures_util::{Stream, poll};
 use http_body_util::BodyExt;
@@ -33,6 +35,145 @@ impl Drop for Stalled {
             let _ = done.send((permit.generation(), permit.can_dispatch()));
         }
     }
+}
+
+fn managed_document(
+    permit: Permit,
+    requests: &Arc<OwnerDrain>,
+    guards: &Arc<IngressGuards>,
+    body: Body,
+    length: usize,
+    idle: Duration,
+) -> Body {
+    let transfer = permit.start_transfer().unwrap();
+    ServingBody::new(body, permit, transfer, requests.register(), false).into_body(Some(
+        DiscoveryDelivery {
+            length,
+            transport: guards.try_global_concurrency(1).unwrap(),
+            idle,
+        },
+    ))
+}
+
+#[tokio::test]
+async fn managed_discovery_drain_reclaims_the_original_scope_without_polling() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let term = store.term();
+    let guards = Arc::new(IngressGuards::new());
+    let requests = Arc::new(OwnerDrain::default());
+    let permit = term.admit().unwrap();
+    let generation = permit.generation();
+    let (dropped, done) = oneshot::channel();
+    tokio::time::pause();
+    let mut body = managed_document(
+        permit,
+        &requests,
+        &guards,
+        Body::from_stream(Stalled {
+            delivered: false,
+            dropped: Some(dropped),
+        }),
+        12,
+        Duration::from_secs(2),
+    );
+    requests.begin_shutdown();
+    term.withdraw();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(requests.count(), 1);
+    assert_eq!(term.outstanding(), 1);
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    assert_eq!(requests.drain(Duration::from_secs(3)).await, 0);
+    assert_eq!(term.outstanding(), 0);
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    assert_eq!(done.await.unwrap(), (generation, false));
+    let error = body.frame().await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("discovery response stalled"));
+    assert!(body.frame().await.is_none());
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn managed_discovery_final_byte_releases_the_transfer_during_grace() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let term = store.term();
+    let guards = Arc::new(IngressGuards::new());
+    let requests = Arc::new(OwnerDrain::default());
+    let permit = term.admit().unwrap();
+    let generation = permit.generation();
+    let (dropped, done) = oneshot::channel();
+    let mut body = managed_document(
+        permit,
+        &requests,
+        &guards,
+        Body::from_stream(Stalled {
+            delivered: false,
+            dropped: Some(dropped),
+        }),
+        b"confirmed".len(),
+        Duration::from_secs(30),
+    );
+    term.reconfirm();
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(body.is_end_stream());
+    assert_eq!(requests.count(), 0);
+    assert_eq!(term.outstanding(), 0);
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    assert_eq!(done.await.unwrap(), (generation, false));
+    assert_eq!(frame, "confirmed");
+    assert!(body.frame().await.is_none());
+}
+
+#[tokio::test]
+async fn managed_discovery_lost_term_interrupts_unpolled_and_final_frames() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let term = store.term();
+    let guards = Arc::new(IngressGuards::new());
+    let requests = Arc::new(OwnerDrain::default());
+    let (dropped, done) = oneshot::channel();
+    let permit = term.admit().unwrap();
+    let generation = permit.generation();
+    let mut stalled = managed_document(
+        permit,
+        &requests,
+        &guards,
+        Body::from_stream(Stalled {
+            delivered: false,
+            dropped: Some(dropped),
+        }),
+        12,
+        Duration::from_secs(120),
+    );
+    let second = Arc::new(IngressGuards::new());
+    let final_frame = futures_util::stream::once(async {
+        // Lose authority between the two normal ServingBody checks.
+        Permit::current().unwrap().term().poison();
+        Ok::<_, Infallible>(Bytes::from_static(b"[]"))
+    });
+    let mut body = managed_document(
+        term.admit().unwrap(),
+        &requests,
+        &second,
+        Body::from_stream(final_frame),
+        2,
+        Duration::from_secs(120),
+    );
+    assert_eq!(term.outstanding(), 2);
+    assert_eq!(requests.count(), 2);
+    tokio::task::yield_now().await;
+    let error = body.frame().await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("managed response interrupted"));
+    assert_eq!(second.global_in_flight_requests(), 0);
+    requests.begin_shutdown();
+    assert_eq!(requests.drain(Duration::from_secs(2)).await, 0);
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    assert_eq!(term.outstanding(), 0);
+    assert_eq!(done.await.unwrap(), (generation, false));
+    let error = stalled.frame().await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("managed response interrupted"));
+    assert!(stalled.frame().await.is_none());
 }
 
 #[tokio::test]

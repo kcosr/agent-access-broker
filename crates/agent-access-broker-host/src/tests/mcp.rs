@@ -10,6 +10,7 @@ mod defaults;
 pub(super) mod names;
 mod nonconforming;
 pub(super) mod output_schemas;
+mod prepared;
 mod rate_wait;
 mod trusted_user;
 pub(super) use content_formats::ContentProvider;

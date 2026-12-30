@@ -591,6 +591,25 @@ identity-required envelope. Success responses are raw JSON, not
 configured identity source headers, `Authorization`, `Cookie`, and
 `X-Agent-Access-Context`.
 
+The Broker prepares action schemas at startup, reload and import publication.
+It selects the caller's visible actions and routes for each request and sends
+the resulting JSON with an exact `Content-Length`. A discovery request waiting
+through both a catalog replacement and a file reload may be unable to match
+its catalog to the final policy of its configuration. In that case the Broker
+returns HTTP 409 `version_conflict` before starting the document. Request a
+fresh view.
+
+These specs, `GET /v1/services`, `GET /v1/services/{service}` and
+`GET /v1/capabilities` stream their JSON. A reader holds global and
+per-principal slots until HTTP takes the last byte, the reader disconnects
+or the transport goes `limits.streaming_idle_timeout_ms` without taking a
+new chunk. Even a reader making slow network progress can hit this timeout
+if the transport cannot request the next chunk in time. On a timeout the
+Broker releases both slots and the unread document. A client may receive
+already buffered bytes before the stream fails.
+Discard any incomplete document and request a fresh view. A `HEAD` response
+includes the length and has no body to drain.
+
 Supported query parameters are `auth=include|omit`, `visibility=caller|all`,
 and `format=json`. `auth=omit` removes rendered auth descriptions but does not
 make the route public. `visibility=caller` is the default and filters provider

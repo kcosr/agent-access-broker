@@ -23,6 +23,7 @@ use serde_json::json;
 use tower::ServiceExt;
 
 use super::{Servers, Service, ShutdownCoordinator};
+use crate::ingress::body::{DiscoveryDelivery, ManagedDelivery};
 use crate::owner_drain::OwnerLease;
 
 #[cfg(test)]
@@ -138,6 +139,9 @@ impl Service {
         let Ok(transfer) = permit.start_transfer() else {
             return format.refused(&request);
         };
+        if monitor {
+            request.extensions_mut().insert(ManagedDelivery);
+        }
         let mut response = permit
             .scope(app.clone().oneshot(request))
             .await
@@ -155,14 +159,9 @@ impl Service {
             permit.sync_scope(|| drop(response));
             return format.unavailable(Dispatch::Interrupted);
         }
+        let discovery = response.extensions_mut().remove::<DiscoveryDelivery>();
         response.map(|body| {
-            Body::new(ServingBody::new(
-                body,
-                permit,
-                transfer,
-                request_lease,
-                completed,
-            ))
+            ServingBody::new(body, permit, transfer, request_lease, completed).into_body(discovery)
         })
     }
 }
@@ -170,7 +169,7 @@ impl Service {
 struct ActiveResponse {
     permit: Permit,
     transfer: Transfer,
-    cancelled: BoxFuture<'static, ()>,
+    cancelled: Option<BoxFuture<'static, ()>>,
     _request: OwnerLease,
     completed: bool,
 }
@@ -194,11 +193,21 @@ impl ServingBody {
             owner: Some(ActiveResponse {
                 permit,
                 transfer,
-                cancelled: Box::pin(async move { listener.cancelled().await }),
+                cancelled: Some(Box::pin(async move { listener.cancelled().await })),
                 _request: request,
                 completed,
             }),
         }
+    }
+
+    fn into_body(mut self, discovery: Option<DiscoveryDelivery>) -> Body {
+        let Some(discovery) = discovery else {
+            return Body::new(self);
+        };
+        // The watcher must release the whole ServingBody even if HTTP never
+        // polls. It observes the same transfer cancellation during drain.
+        let cancelled = self.owner.as_mut().and_then(|owner| owner.cancelled.take());
+        discovery.watch(Body::new(self), cancelled)
     }
 
     fn finish(&mut self) {
@@ -230,7 +239,11 @@ impl HttpBody for ServingBody {
             return Poll::Ready(None);
         };
         if owner.completed
-            || (owner.cancelled.as_mut().poll(cx).is_pending() && owner.transfer.can_continue())
+            || (owner
+                .cancelled
+                .as_mut()
+                .is_none_or(|cancelled| cancelled.as_mut().poll(cx).is_pending())
+                && owner.transfer.can_continue())
         {
             let frame = owner
                 .permit

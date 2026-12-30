@@ -85,7 +85,7 @@ pub(super) enum Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn previous(self) -> Option<&'a BrokerRuntime> {
+    pub(super) fn previous(self) -> Option<&'a BrokerRuntime> {
         match self {
             Self::Activation(previous) => previous,
             Self::Refresh(runtime, _) => Some(runtime),
@@ -111,6 +111,7 @@ pub(super) struct Assembly {
     pub(super) command_providers: BTreeMap<String, Arc<dyn crate::imports::CommandProvider>>,
     pub(super) imported_gateways: BTreeMap<String, Arc<dyn agent_access_provider::GatewayProtocol>>,
     pub(super) imported_gateway_diagnostics: BTreeMap<String, imports::ImportedGatewayDiagnostic>,
+    pub(super) serving: Arc<serving::ServingCatalog>,
     pub(super) policy_snapshot: Arc<ArcSwap<PolicySnapshot>>,
 }
 
@@ -138,6 +139,19 @@ pub(super) fn assemble(
         imports::resolve_credential_contracts(config, imported_catalog);
     let mut services = build_service_descriptors(config, &provider_map, &resource_types)
         .map_err(|error| CatalogBuildError::rejected("descriptors", error))?;
+    // An observed refresh keeps the deployment inputs fixed. Each import
+    // resolves only its own declared types, including retained declarations.
+    // Check the complete registry above and collisions below before reusing
+    // a descriptor. File activation always rebuilds the descriptors.
+    let prior = match source {
+        Source::Activation(_) => BTreeMap::new(),
+        Source::Refresh(runtime, _) => runtime
+            .imported_catalog
+            .services
+            .iter()
+            .map(|record| (&record.definition.service, (record, runtime)))
+            .collect(),
+    };
     for record in &imported_catalog.services {
         source.check()?;
         let name = &record.definition.service;
@@ -147,6 +161,16 @@ pub(super) fn assemble(
                 format!("retained imported service {name} collides with {owner}"),
             )
             .for_service(name));
+        }
+        if let Some(&(old, runtime)) = prior.get(name)
+            && old == record
+            && imports::same_action_number_signs(old, record)
+            && runtime.imported_credential_contracts.get(name)
+                == imported_credential_contracts.get(name)
+            && let Some(descriptor) = runtime.services.get(name)
+        {
+            services.insert(name.clone(), descriptor.clone());
+            continue;
         }
         let descriptor = imports::descriptor_with_contract(
             record,
@@ -174,7 +198,7 @@ pub(super) fn assemble(
         config,
         &inputs,
         &imported_credential_contracts,
-        resource_types.registry(),
+        &services,
         source,
         ring,
         network,
@@ -244,7 +268,22 @@ pub(super) fn assemble(
         )
         .map_err(|error| CatalogBuildError::rejected("policy_validation", error))?
     };
+    source.check()?;
+    let serving = Arc::new(serving::ServingCatalog::new(
+        config,
+        &resource_types,
+        &services,
+        imported_catalog,
+        source,
+        |name| {
+            providers.contains_key(name)
+                || imported_gateways.contains_key(name)
+                || config.gateways.contains_key(name)
+        },
+    )?);
+    source.check()?;
     Ok(Assembly {
+        serving,
         resource_types,
         imported_credential_contracts,
         imported_catalog: inputs.catalog,
@@ -317,6 +356,7 @@ impl BrokerRuntime {
         next.imported_catalog = Arc::new(assembly.imported_catalog);
         next.imported_credential_contracts = Arc::new(assembly.imported_credential_contracts);
         next.imported_gateway_diagnostics = Arc::new(assembly.imported_gateway_diagnostics);
+        next.serving = assembly.serving;
         next.policy_snapshot = assembly.policy_snapshot;
         next.finish_catalog(Some(self))
             .map_err(|error| CatalogBuildError::rejected("catalog_budget", error))?;
@@ -326,7 +366,6 @@ impl BrokerRuntime {
 
     pub(super) fn finish_catalog(&mut self, previous: Option<&Self>) -> Result<(), RuntimeError> {
         self.initialize_import_dispatch(previous);
-        self.initialize_scoped_mcp_readiness(None);
         self.check_import_catalog_budgets()
             .map_err(runtime_managed_store_error)
     }

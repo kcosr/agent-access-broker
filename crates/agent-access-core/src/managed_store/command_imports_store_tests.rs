@@ -100,7 +100,7 @@ async fn accept_command(
             accept,
         )
         .await
-        .map(|mutation| mutation.catalog)
+        .map(|mutation| Arc::unwrap_or_clone(mutation.catalog))
 }
 
 async fn command_slot(
@@ -126,7 +126,7 @@ async fn command_slot(
             |_, _| Ok(()),
         )
         .await
-        .map(|mutation| mutation.catalog)
+        .map(|mutation| Arc::unwrap_or_clone(mutation.catalog))
 }
 
 /// Every stored column of every slot row, BLOBs as hex with their storage
