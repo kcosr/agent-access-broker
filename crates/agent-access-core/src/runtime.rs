@@ -6377,17 +6377,19 @@ impl BrokerRuntime {
                     // The invocation consumes the request; keep its inputs
                     // to explain an input denial.
                     let inputs = agent_access_provider::host::admitted_inputs(&request);
+                    let invocation = agent_access_provider::host::invocation(
+                        request,
+                        body_parts,
+                        resource_attributes,
+                        state,
+                    );
+                    let invocation = agent_access_provider::host::with_output_content_format(
+                        invocation,
+                        presentation.output_content_format(),
+                    );
                     let outcome = run_provider_hook(
                         hook.clone(),
-                        dispatch::with_dispatch(
-                            dispatch,
-                            provider.invoke(agent_access_provider::host::invocation(
-                                request,
-                                body_parts,
-                                resource_attributes,
-                                state,
-                            )),
-                        ),
+                        dispatch::with_dispatch(dispatch, provider.invoke(invocation)),
                     )
                     .await;
                     #[cfg(any(test, feature = "test-support"))]

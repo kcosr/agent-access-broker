@@ -373,6 +373,7 @@ impl ConfluenceBackend for Backend {
     async fn page_metadata(
         &self,
         _: &str,
+        _space: Option<&ConfluenceSpace>,
         _: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         panic!("unexpected metadata fallback")
@@ -380,6 +381,8 @@ impl ConfluenceBackend for Backend {
     async fn page(
         &self,
         _: &str,
+        _body_format: Option<&str>,
+        _space: &ConfluenceSpace,
         _: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         panic!("unexpected page body")

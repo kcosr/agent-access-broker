@@ -1,6 +1,7 @@
 //! What the host admitted for one operation: the read-only context shared by
 //! multipart admission and invocation, and the invocation built from it.
 use crate::host::CompanionReads;
+use crate::presentation::OutputContentFormat;
 use crate::{
     BrokerBodyPart, ContainmentAuthorization, ContainmentCollectionAuthorization,
     CorrelationContext, CredentialMode, ExecutionAccess, InvocationIdentity, LookupAccess,
@@ -234,6 +235,7 @@ pub struct AdmittedRequest {
 #[derive(Debug, Clone)]
 pub struct ProviderInvocation {
     request: AdmittedRequest,
+    output_content_format: Option<OutputContentFormat>,
     body_parts: Vec<BrokerBodyPart>,
     resource_attributes: ResourceAttributes,
     state: Option<ProviderState>,
@@ -358,6 +360,17 @@ impl AdmittedRequest {
     admitted_accessors!(request);
 }
 
+/// Attach the format resolved at admission before dispatching the invocation.
+/// Use [`ResolvedPresentation::output_content_format`](crate::presentation::ResolvedPresentation::output_content_format)
+/// from the same snapshot used to present the result.
+pub fn with_output_content_format(
+    mut invocation: ProviderInvocation,
+    format: Option<OutputContentFormat>,
+) -> ProviderInvocation {
+    invocation.output_content_format = format;
+    invocation
+}
+
 impl ProviderInvocation {
     pub(crate) fn new(
         request: AdmittedRequest,
@@ -367,6 +380,7 @@ impl ProviderInvocation {
     ) -> Self {
         Self {
             request,
+            output_content_format: None,
             body_parts,
             resource_attributes,
             state,
@@ -379,6 +393,13 @@ impl ProviderInvocation {
     }
 
     admitted_accessors!(admitted);
+
+    /// The concrete body format selected at admission, or `None` when the
+    /// action has no presentation. Use this to choose a single upstream source
+    /// when necessary. The host still presents the result in this format.
+    pub fn output_content_format(&self) -> Option<OutputContentFormat> {
+        self.output_content_format
+    }
 
     /// Body parts the host consumed and validated after admission.
     pub fn body_parts(&self) -> &[BrokerBodyPart] {
@@ -554,6 +575,7 @@ mod tests {
         assert_eq!(invocation.execution_context(), "internal");
         assert_eq!(invocation.credential_mode(), CredentialMode::PerUser);
         assert_eq!(invocation.inputs(), &json!({"key": "value"}));
+        assert_eq!(invocation.output_content_format(), None);
         assert!(invocation.execution().static_credential().is_some());
         assert!(
             invocation
@@ -573,6 +595,7 @@ mod tests {
         let original = InvocationBuilder::new("svc", "act")
             .resources(scopes())
             .principal("alice")
+            .output_content_format(OutputContentFormat::Storage)
             .state(ProviderState::new("state"))
             .build();
         let state = original.state().unwrap().clone();
@@ -581,6 +604,10 @@ mod tests {
             .build();
         assert_eq!(changed.resource_scopes(), Ok(&scopes()));
         assert_eq!(changed.identity().principal, "alice");
+        assert_eq!(
+            changed.output_content_format(),
+            Some(OutputContentFormat::Storage)
+        );
         assert!(changed.state().unwrap().same(&state));
         assert_eq!(changed.credential_mode(), CredentialMode::PerUser);
     }

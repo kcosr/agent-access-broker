@@ -384,7 +384,7 @@ fn next_cursor(
             .map(|next| next.as_str().ok_or_else(backend_protocol))
             .transpose()?,
     };
-    let header_next = comment_next_links_from_headers(headers).map_err(|_| backend_protocol())?;
+    let header_next = next_links_from_headers(headers).map_err(|_| backend_protocol())?;
     let mut cursor: Option<String> = None;
     for raw in body_next
         .into_iter()

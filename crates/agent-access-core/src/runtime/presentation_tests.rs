@@ -66,13 +66,15 @@ const PRESENTATION: ActionPresentation = ActionPresentation::new(
 
 struct ContentProvider {
     preference: Option<OutputContentFormat>,
+    expected_format: OutputContentFormat,
     scopes: AtomicUsize,
     calls: AtomicUsize,
 }
 impl ContentProvider {
-    fn new(preference: Option<OutputContentFormat>) -> Self {
+    fn new(preference: Option<OutputContentFormat>, expected_format: OutputContentFormat) -> Self {
         Self {
             preference,
+            expected_format,
             scopes: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
         }
@@ -103,8 +105,9 @@ impl Provider for ContentProvider {
             .echo_scopes(request.action(), request.inputs())
             .map(ScopeResolution::resources)
     }
-    async fn invoke(&self, _request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
+    async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(request.output_content_format(), Some(self.expected_format));
         Ok(ProviderResult::new(json!({"body":"content", "id":"known"})))
     }
 }
@@ -158,7 +161,7 @@ async fn content_resolution_is_authoritative_before_scope_lookup() {
             OutputContentFormat::Markdown,
         ),
     ] {
-        let provider = Arc::new(ContentProvider::new(service));
+        let provider = Arc::new(ContentProvider::new(service, expected));
         let runtime =
             BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)])
                 .await
@@ -185,7 +188,10 @@ async fn content_resolution_is_authoritative_before_scope_lookup() {
 
 #[tokio::test]
 async fn prepared_content_pins_format_descriptor_and_body_limit() {
-    let provider = Arc::new(ContentProvider::new(Some(OutputContentFormat::Text)));
+    let provider = Arc::new(ContentProvider::new(
+        Some(OutputContentFormat::Text),
+        OutputContentFormat::Text,
+    ));
     let mut runtime =
         BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)])
             .await

@@ -120,7 +120,7 @@ fn page() -> ConfluencePage {
         updated_at: None,
         created_by: None,
         updated_by: None,
-        bodies: BTreeMap::from([("storage".into(), "<p>Runbook</p>".into())]),
+        bodies: BTreeMap::new(),
     }
 }
 
@@ -200,6 +200,7 @@ impl ConfluenceBackend for ReadBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _: Option<&ConfluenceSpace>,
         _: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         assert_eq!(page_id, "123456");
@@ -213,9 +214,18 @@ impl ConfluenceBackend for ReadBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let mut response = self.page_metadata(page_id, Some(space), credential).await?;
+        if body_format == Some("storage") {
+            response
+                .value
+                .bodies
+                .insert("storage".into(), "<p>Runbook</p>".into());
+        }
+        Ok(response)
     }
 
     async fn space_by_key(

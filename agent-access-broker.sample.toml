@@ -465,7 +465,11 @@ read_only = true
 # rotation = "rotate_refresh"
 #
 # Add read:jira-user in the app and this profile for delegated watcher candidate
-# search. After changing the profile, reconnect users before granting search.
+# search. For Confluence, choose scopes per docs/providers-confluence.md#oauth-connections.
+# This example includes the broad read:confluence-content.all scope. Add
+# read:folder:confluence, read:database:confluence, read:embed:confluence or
+# read:whiteboard:confluence in the app and profile for the ancestors you check.
+# Reconnect affected users after changing the profile.
 # [oauth.registrations.atlassian.permission_profiles.default]
 # scopes = ["read:me", "offline_access",
 #           "read:jira-work", "write:jira-work",
@@ -969,15 +973,16 @@ download_media_types = { allow = ["*/*"], deny = [] } # default
 
 [providers.confluence.content]
 # preferred_output_format = "markdown"  # soft preference; markdown | text | adf | storage
-# Native write targets and returned read representations. Normalized reads
-# preserve a returned native body and derive Markdown/text from present ADF
-# first, otherwise storage. Storage also enables normalized writes.
+# Native page formats for reads and writes. Markdown and text views request
+# ADF when enabled, otherwise storage. Missing sources omit the body.
+# Storage also enables normalized writes.
 page_formats = ["atlas_doc_format", "storage"]
 blog_formats = ["storage"]
 comment_formats = ["storage"]
 max_body_bytes = 2097152
 
 [providers.confluence.search]
+# Also limits attachment listings, which cannot exceed 250 per page.
 max_results = 50
 
 # Location proofs share these limits across initial and final checks and retries.

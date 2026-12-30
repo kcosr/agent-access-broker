@@ -10,6 +10,7 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod attachment_collections;
 mod documentation;
 mod download_media_policy;
 mod execution_matrix;
@@ -2236,7 +2237,7 @@ fn comment_pagination_sources_reject_ambiguous_link_headers() {
         ),
     );
     assert_eq!(
-        comment_next_links_from_headers(&headers).unwrap(),
+        next_links_from_headers(&headers).unwrap(),
         vec!["/wiki/api/v2/pages/123456/inline-comments?cursor=abc".to_string()]
     );
 
@@ -2247,7 +2248,7 @@ fn comment_pagination_sources_reject_ambiguous_link_headers() {
             "</wiki/api/v2/pages/123456/inline-comments?cursor=abc>; rel=\"next\", </wiki/api/v2/pages/123456/inline-comments?cursor=def>; rel=\"next\"",
         ),
     );
-    assert!(comment_next_links_from_headers(&headers).is_err());
+    assert!(next_links_from_headers(&headers).is_err());
 }
 
 /// On the Atlassian gateway, Confluence writes v2 `next` links from its site
@@ -3201,13 +3202,13 @@ fn confluence_draft_attachment_tokens_and_staged_gates_are_bound() {
         None,
     );
     let token = continuations
-        .seal_draft_attachment_page(request.context(), &credential, &handle, 2, "cursor=next")
+        .seal_draft_attachment_page(request.context(), &credential, &handle, 2, "opaque-next")
         .unwrap();
     assert_eq!(
         continuations
             .open_draft_attachment_page(request.context(), &credential, &handle, 2, &token)
             .unwrap(),
-        "cursor=next"
+        "opaque-next"
     );
     // Service-mode listings continue for another service-mode principal.
     assert_eq!(
@@ -3223,7 +3224,7 @@ fn confluence_draft_attachment_tokens_and_staged_gates_are_bound() {
                 &token
             )
             .unwrap(),
-        "cursor=next"
+        "opaque-next"
     );
     let mut moved = handle.clone();
     moved.parent = Some(ConfluenceParent {
@@ -3268,7 +3269,7 @@ fn confluence_draft_attachment_tokens_and_staged_gates_are_bound() {
         .identity(identity("agent-one"))
         .build();
     let owned = continuations
-        .seal_draft_attachment_page(per_user.context(), &credential, &handle, 2, "cursor=next")
+        .seal_draft_attachment_page(per_user.context(), &credential, &handle, 2, "opaque-next")
         .unwrap();
     let error = continuations
         .open_draft_attachment_page(
@@ -3416,24 +3417,31 @@ fn confluence_attachment_upload_validation_rejects_limit_and_integrity_mismatche
 #[test]
 fn attachment_page_parser_preserves_next_link_and_non_numeric_ids() {
     let page = attachment_page_from_value(
-        json!({
+        &json!({
             "results": [{
                 "id": "att123",
+                "fileId": "adf-file-id",
+                "pageId": "123456",
+                "status": "current",
                 "title": "diagram.png",
-                "metadata": { "mediaType": "image/png" },
-                "extensions": { "fileSize": 12 }
+                "mediaType": "image/png",
+                "fileSize": 12
             }],
             "_links": {
-                "next": "/wiki/rest/api/content/123456/child/attachment?start=200"
+                "next": "/wiki/api/v2/pages/123456/attachments?cursor=two"
             }
         }),
-        "123456",
+        AttachmentOwner::Page("123456"),
+        ConfluenceContentStatus::Current,
+        1,
     )
     .unwrap();
     assert_eq!(page.attachments[0].id, "att123");
+    assert_eq!(page.attachments[0].content_type, "image/png");
+    assert_eq!(page.attachments[0].size, 12);
     assert_eq!(
         page.next_link.as_deref(),
-        Some("/wiki/rest/api/content/123456/child/attachment?start=200")
+        Some("/wiki/api/v2/pages/123456/attachments?cursor=two")
     );
 }
 
@@ -3707,35 +3715,31 @@ fn blog_parsers_require_current_blog_shape_and_explicit_attachment_parent() {
     .unwrap();
     assert_eq!(search.blogs[0].space, "ENG");
 
-    let attachment = attachment_list_page_from_value(
-        json!({
-            "results": [{
-                "id": "att1",
-                "title": "one.txt",
-                "blogPostId": "123456",
-                "metadata": { "mediaType": "text/plain" },
-                "extensions": { "fileSize": 1 }
-            }]
-        }),
-        "123456",
-    )
-    .unwrap();
-    assert_eq!(attachment.attachments[0].page_id, "123456");
-
-    let error = attachment_list_page_from_value(
-        json!({
-            "results": [{
-                "id": "att1",
-                "title": "one.txt",
-                "metadata": { "mediaType": "text/plain" },
-                "extensions": { "fileSize": 1 }
-            }]
-        }),
-        "123456",
-    )
-    .unwrap_err();
+    let mut value = json!({
+        "results": [{
+            "id": "att1",
+            "title": "one.txt",
+            "blogPostId": "123456",
+            "status": "current",
+            "mediaType": "text/plain",
+            "fileSize": 1
+        }]
+    });
+    let parse = |value: &Value| {
+        attachment_page_from_value(
+            value,
+            AttachmentOwner::Blog("123456"),
+            ConfluenceContentStatus::Current,
+            1,
+        )
+    };
+    assert_eq!(parse(&value).unwrap().attachments[0].page_id, "123456");
+    value["results"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("blogPostId");
     assert!(
-        matches!(error, ConfluenceBackendError::Protocol(message) if message.contains("parent page id missing"))
+        matches!(parse(&value).unwrap_err(), ConfluenceBackendError::Protocol(message) if message.contains("parent"))
     );
 }
 
@@ -4439,47 +4443,36 @@ async fn blog_attachment_download_scope_lookup_defers_membership_checks() {
 #[test]
 fn attachment_pagination_next_link_must_stay_on_same_page_collection() {
     let current = Url::parse(
-        "https://example.atlassian.net/wiki/rest/api/content/123456/child/attachment?limit=200",
+        "https://example.atlassian.net/wiki/api/v2/pages/123456/attachments?limit=200&status=current",
     )
     .unwrap();
-    let api_base = Url::parse("https://example.atlassian.net/wiki/rest/api/").unwrap();
-    let allowed = vec!["https://example.atlassian.net/wiki/rest/api/**".to_string()];
-    let next = next_attachment_page_url(
-        &current,
-        &api_base,
-        "123456",
-        "/wiki/rest/api/content/123456/child/attachment?start=200&limit=200",
-        &allowed,
-    )
-    .unwrap();
+    let site = Url::parse("https://example.atlassian.net/").unwrap();
+    let allowed = vec!["https://example.atlassian.net/wiki/api/v2/**".to_string()];
+    let parse = |raw| {
+        next_page_cursor(
+            &current,
+            &site,
+            raw,
+            &allowed,
+            "attachment",
+            &["limit", "status"],
+        )
+    };
     assert_eq!(
-        next.as_str(),
-        "https://example.atlassian.net/wiki/rest/api/content/123456/child/attachment?start=200&limit=200"
+        parse("/wiki/api/v2/pages/123456/attachments?cursor=next%3D&limit=200&status=current")
+            .unwrap(),
+        "next="
     );
-
-    let error = next_attachment_page_url(
-        &current,
-        &api_base,
-        "123456",
-        "/wiki/rest/api/content/654321/child/attachment?start=200&limit=200",
-        &allowed,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, ConfluenceBackendError::Protocol(message) if message.contains("changed resource"))
-    );
-
-    let error = next_attachment_page_url(
-        &current,
-        &api_base,
-        "123456",
-        "/wiki/rest/api/content/123456/child/attachment/att123?start=200&limit=200",
-        &allowed,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, ConfluenceBackendError::Protocol(message) if message.contains("changed resource"))
-    );
+    for invalid in [
+        "/wiki/api/v2/pages/654321/attachments?cursor=next",
+        "/wiki/api/v2/pages/123456/attachments/att123?cursor=next",
+        "/wiki/api/v2/blogposts/123456/attachments?cursor=next",
+        "/wiki/api/v2/pages/123456/attachments?start=200",
+        "/wiki/api/v2/pages/123456/attachments?cursor=next&expand=version",
+        "/wiki/api/v2/pages/123456/attachments?cursor=next&cursor=abc",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
 }
 
 #[tokio::test]
@@ -4621,7 +4614,7 @@ async fn attachment_list_returns_bounded_pages_and_rejects_tampered_tokens() {
     assert_eq!(first.result["count"], 1);
     assert_eq!(first.result["hasMore"], true);
     let token = first.result["nextPageToken"].as_str().unwrap();
-    assert!(!token.contains("start=1"));
+    assert!(!token.contains("cursor-1"));
 
     let second = provider
         .invoke_fixture(invocation(
@@ -4673,7 +4666,7 @@ async fn attachment_list_returns_bounded_pages_and_rejects_tampered_tokens() {
 }
 
 #[test]
-fn attachment_list_tokens_reject_cross_bound_and_unsupported_positions() {
+fn attachment_list_tokens_reject_cross_bound_and_invalid_cursors() {
     let continuations =
         ConfluenceContinuations::new(&confluence_config(), &ProviderLimits::default(), None);
     let credential = ExecutionAccess::Static(credential());
@@ -4681,14 +4674,26 @@ fn attachment_list_tokens_reject_cross_bound_and_unsupported_positions() {
     let request = invocation("attachment.list", json!({"pageId": "123456"}));
 
     let valid = continuations
-        .seal_attachment_page(request.context(), &credential, &page, 2, "start=1")
+        .seal_attachment_page(
+            request.context(),
+            &credential,
+            &page,
+            "98765",
+            2,
+            "cursor-1",
+        )
         .unwrap();
     assert_eq!(
         continuations
-            .open_attachment_page(request.context(), &credential, &page, 2, &valid)
+            .open_attachment_page(request.context(), &credential, &page, "98765", 2, &valid)
             .unwrap(),
-        "start=1"
+        "cursor-1"
     );
+
+    let error = continuations
+        .open_attachment_page(request.context(), &credential, &page, "12345", 2, &valid)
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
 
     let mut other_page = page.clone();
     other_page.id = "654321".to_string();
@@ -4731,6 +4736,7 @@ fn attachment_list_tokens_reject_cross_bound_and_unsupported_positions() {
                 changed_request.context(),
                 &changed_credential,
                 &changed_page,
+                "98765",
                 2,
                 &valid,
             )
@@ -4743,15 +4749,29 @@ fn attachment_list_tokens_reject_cross_bound_and_unsupported_positions() {
     }
 
     let unsupported = continuations
-        .seal_attachment_page(request.context(), &credential, &page, 2, "start=1&limit=1")
+        .seal_attachment_page(
+            request.context(),
+            &credential,
+            &page,
+            "98765",
+            2,
+            "bad\ncursor",
+        )
         .unwrap();
     let error = continuations
-        .open_attachment_page(request.context(), &credential, &page, 2, &unsupported)
+        .open_attachment_page(
+            request.context(),
+            &credential,
+            &page,
+            "98765",
+            2,
+            &unsupported,
+        )
         .unwrap_err();
     assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
     assert_eq!(
         error.message,
-        "Confluence attachment pagination token position is invalid"
+        "Confluence attachment pagination token cursor is invalid"
     );
 }
 
@@ -5013,7 +5033,9 @@ async fn page_view_enforces_response_byte_cap() {
             next_page_token: None,
         },
     });
-    let provider = ConfluenceProvider::with_backend(confluence_config(), limits, backend);
+    let mut config = confluence_config();
+    config.content.page_formats = vec!["storage".into()];
+    let provider = ConfluenceProvider::with_backend(config, limits, backend);
     let error = provider
         .invoke_fixture(invocation("page.view", json!({ "pageId": "123456" })))
         .await
@@ -5024,6 +5046,7 @@ async fn page_view_enforces_response_byte_cap() {
 #[tokio::test]
 async fn page_view_enforces_configured_body_byte_cap() {
     let mut config = confluence_config();
+    config.content.page_formats = vec!["storage".into()];
     config.content.max_body_bytes = 16;
     let backend = Arc::new(StubConfluenceBackend {
         page: ConfluencePage {
@@ -5162,7 +5185,11 @@ async fn http_backend_rejects_unallowlisted_confluence_api_url_before_request() 
     config.allowed_upstream_hosts = vec!["https://other.example/wiki/rest/api/**".to_string()];
     let backend = HttpConfluenceBackend::for_tests(config, ProviderLimits::default());
     let error = backend
-        .page_metadata("123456", &AtlassianCredential::from_static(credential()))
+        .page_metadata(
+            "123456",
+            None,
+            &AtlassianCredential::from_static(credential()),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -5174,39 +5201,30 @@ async fn http_backend_rejects_unallowlisted_confluence_api_url_before_request() 
 async fn http_backend_attachment_list_fails_closed_on_overreturn_or_missing_parent() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/wiki/rest/api/content/123456/child/attachment"))
+        .and(path("/wiki/api/v2/pages/123456/attachments"))
+        .and(query_param("status", "current"))
         .and(query_param("limit", "1"))
-        .and(query_param(
-            "expand",
-            "version,metadata,extensions,container",
-        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "results": [
                 {
                     "id": "att1",
                     "title": "one.txt",
                     "pageId": "123456",
-                    "metadata": { "mediaType": "text/plain" },
-                    "extensions": { "fileSize": 1 }
+                    "status": "current", "mediaType": "text/plain",
+                    "fileSize": 1
                 },
                 {
                     "id": "att2",
                     "title": "two.txt",
                     "pageId": "123456",
-                    "metadata": { "mediaType": "text/plain" },
-                    "extensions": { "fileSize": 2 }
+                    "status": "current", "mediaType": "text/plain",
+                    "fileSize": 2
                 }
             ]
         })))
         .mount(&server)
         .await;
-    let mut config = confluence_config();
-    config.allowed_upstream_hosts = vec![format!("{}/wiki/rest/api/**", server.uri())];
-    let backend = HttpConfluenceBackend::new_with_api_base(
-        config,
-        ProviderLimits::default(),
-        Url::parse(&format!("{}/wiki/rest/api/", server.uri())).unwrap(),
-    );
+    let backend = http_confluence_backend_for_server(&server);
 
     let error = backend
         .page_attachments_page(
@@ -5223,29 +5241,20 @@ async fn http_backend_attachment_list_fails_closed_on_overreturn_or_missing_pare
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/wiki/rest/api/content/123456/child/attachment"))
+        .and(path("/wiki/api/v2/pages/123456/attachments"))
+        .and(query_param("status", "current"))
         .and(query_param("limit", "1"))
-        .and(query_param(
-            "expand",
-            "version,metadata,extensions,container",
-        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "results": [{
                 "id": "att1",
                 "title": "one.txt",
-                "metadata": { "mediaType": "text/plain" },
-                "extensions": { "fileSize": 1 }
+                "status": "current", "mediaType": "text/plain",
+                "fileSize": 1
             }]
         })))
         .mount(&server)
         .await;
-    let mut config = confluence_config();
-    config.allowed_upstream_hosts = vec![format!("{}/wiki/rest/api/**", server.uri())];
-    let backend = HttpConfluenceBackend::new_with_api_base(
-        config,
-        ProviderLimits::default(),
-        Url::parse(&format!("{}/wiki/rest/api/", server.uri())).unwrap(),
-    );
+    let backend = http_confluence_backend_for_server(&server);
 
     let error = backend
         .page_attachments_page(
@@ -5257,7 +5266,7 @@ async fn http_backend_attachment_list_fails_closed_on_overreturn_or_missing_pare
         .await
         .unwrap_err();
     assert!(
-        matches!(error, ConfluenceBackendError::Protocol(message) if message.contains("parent page id missing"))
+        matches!(error, ConfluenceBackendError::Protocol(message) if message.contains("parent did not match"))
     );
 }
 
@@ -5266,6 +5275,7 @@ async fn http_backend_blog_attachment_list_uses_v2_and_requires_parent_membershi
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/wiki/api/v2/blogposts/123456/attachments"))
+        .and(query_param("status", "current"))
         .and(query_param("limit", "1"))
         .and(query_param_is_missing("cursor"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -5273,8 +5283,8 @@ async fn http_backend_blog_attachment_list_uses_v2_and_requires_parent_membershi
                 "id": "att1",
                 "title": "one.txt",
                 "blogPostId": "123456",
-                "metadata": { "mediaType": "text/plain" },
-                "extensions": { "fileSize": 1 }
+                "status": "current", "mediaType": "text/plain",
+                "fileSize": 1
             }],
             "_links": {
                 "next": "/wiki/api/v2/blogposts/123456/attachments?cursor=cursor-2&limit=1"
@@ -5284,6 +5294,7 @@ async fn http_backend_blog_attachment_list_uses_v2_and_requires_parent_membershi
         .await;
     Mock::given(method("GET"))
         .and(path("/wiki/api/v2/blogposts/123456/attachments"))
+        .and(query_param("status", "current"))
         .and(query_param("limit", "1"))
         .and(query_param("cursor", "cursor-2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -5291,22 +5302,13 @@ async fn http_backend_blog_attachment_list_uses_v2_and_requires_parent_membershi
                 "id": "att2",
                 "title": "two.txt",
                 "blogPostId": "123456",
-                "metadata": { "mediaType": "text/plain" },
-                "extensions": { "fileSize": 2 }
+                "status": "current", "mediaType": "text/plain",
+                "fileSize": 2
             }]
         })))
         .mount(&server)
         .await;
-    let mut config = confluence_config();
-    config.allowed_upstream_hosts = vec![
-        format!("{}/wiki/rest/api/**", server.uri()),
-        format!("{}/wiki/api/v2/**", server.uri()),
-    ];
-    let backend = HttpConfluenceBackend::new_with_api_base(
-        config,
-        ProviderLimits::default(),
-        Url::parse(&format!("{}/wiki/rest/api/", server.uri())).unwrap(),
-    );
+    let backend = http_confluence_backend_for_server(&server);
 
     let first = backend
         .blog_attachments_page(
@@ -5319,10 +5321,7 @@ async fn http_backend_blog_attachment_list_uses_v2_and_requires_parent_membershi
         .unwrap();
     assert_eq!(first.value.attachments.len(), 1);
     assert_eq!(first.value.attachments[0].id, "att1");
-    assert_eq!(
-        first.value.next_position.as_deref(),
-        Some("cursor=cursor-2")
-    );
+    assert_eq!(first.value.next_position.as_deref(), Some("cursor-2"));
 
     let second = backend
         .blog_attachments_page(
@@ -5340,27 +5339,19 @@ async fn http_backend_blog_attachment_list_uses_v2_and_requires_parent_membershi
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/wiki/api/v2/blogposts/123456/attachments"))
+        .and(query_param("status", "current"))
         .and(query_param("limit", "1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "results": [{
                 "id": "att1",
                 "title": "one.txt",
-                "metadata": { "mediaType": "text/plain" },
-                "extensions": { "fileSize": 1 }
+                "status": "current", "mediaType": "text/plain",
+                "fileSize": 1
             }]
         })))
         .mount(&server)
         .await;
-    let mut config = confluence_config();
-    config.allowed_upstream_hosts = vec![
-        format!("{}/wiki/rest/api/**", server.uri()),
-        format!("{}/wiki/api/v2/**", server.uri()),
-    ];
-    let backend = HttpConfluenceBackend::new_with_api_base(
-        config,
-        ProviderLimits::default(),
-        Url::parse(&format!("{}/wiki/rest/api/", server.uri())).unwrap(),
-    );
+    let backend = http_confluence_backend_for_server(&server);
     let error = backend
         .blog_attachments_page(
             "123456",
@@ -5371,7 +5362,7 @@ async fn http_backend_blog_attachment_list_uses_v2_and_requires_parent_membershi
         .await
         .unwrap_err();
     assert!(
-        matches!(error, ConfluenceBackendError::Protocol(message) if message.contains("parent page id missing"))
+        matches!(error, ConfluenceBackendError::Protocol(message) if message.contains("parent did not match"))
     );
 }
 
@@ -5566,8 +5557,10 @@ async fn http_backend_exposes_only_allowlisted_validation_for_content_mutations(
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/wiki/rest/api/content/123456"))
-        .and(query_param("expand", "space,version,history"))
+        .and(path("/wiki/api/v2/pages/123456"))
+        .and(query_param("status", "current"))
+        .and(query_param_is_missing("body-format"))
+        .and(query_param_is_missing("expand"))
         .respond_with(ResponseTemplate::new(400).set_body_json(validation_body))
         .mount(&server)
         .await;
@@ -5601,7 +5594,11 @@ async fn http_backend_exposes_only_allowlisted_validation_for_content_mutations(
     );
 
     let lookup_error = backend
-        .page_metadata("123456", &AtlassianCredential::from_static(credential()))
+        .page_metadata(
+            "123456",
+            None,
+            &AtlassianCredential::from_static(credential()),
+        )
         .await
         .unwrap_err();
     assert_eq!(lookup_error, ConfluenceBackendError::HttpStatus(400));
@@ -5978,6 +5975,7 @@ async fn http_backend_comment_pagination_uses_link_header_and_rejects_disagreeme
 #[tokio::test]
 async fn http_backend_handles_confluence_attachment_upload_download_and_pagination() {
     let api = MockServer::start().await;
+    reject_retired_reads(&api).await;
     let media = MockServer::start().await;
     let bytes = b"downloaded!";
     let upload_bytes = b"uploaded diagram bytes";
@@ -5998,30 +5996,35 @@ async fn http_backend_handles_confluence_attachment_upload_download_and_paginati
         .mount(&api)
         .await;
     Mock::given(method("GET"))
-        .and(path("/wiki/rest/api/content/123456/child/attachment"))
+        .and(path("/wiki/api/v2/pages/123456/attachments"))
         .and(query_param("limit", "200"))
-        .and(query_param("expand", "version,metadata,extensions"))
-        .and(query_param_is_missing("start"))
+        .and(query_param("status", "current"))
+        .and(query_param_is_missing("cursor"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "results": [],
             "_links": {
-                "next": "/wiki/rest/api/content/123456/child/attachment?expand=version%2Cmetadata%2Cextensions&start=200&limit=200"
+                "next": "/wiki/api/v2/pages/123456/attachments?cursor=two%2B%3D&status=current&limit=200"
             }
         })))
+        .expect(1)
         .mount(&api)
         .await;
     Mock::given(method("GET"))
-        .and(path("/wiki/rest/api/content/123456/child/attachment"))
-        .and(query_param("start", "200"))
+        .and(path("/wiki/api/v2/pages/123456/attachments"))
+        .and(query_param("cursor", "two+="))
         .and(query_param("limit", "200"))
+        .and(query_param("status", "current"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "results": [{
                 "id": "att123",
+                "pageId": "123456",
+                "status": "current",
                 "title": "diagram.txt",
-                "metadata": { "mediaType": "text/plain" },
-                "extensions": { "fileSize": bytes.len() as u64 }
+                "mediaType": "text/plain",
+                "fileSize": bytes.len() as u64
             }]
         })))
+        .expect(1)
         .mount(&api)
         .await;
     Mock::given(method("GET"))
@@ -6046,6 +6049,7 @@ async fn http_backend_handles_confluence_attachment_upload_download_and_paginati
     let mut config = confluence_config();
     config.allowed_upstream_hosts = vec![
         format!("{}/wiki/rest/api/**", api.uri()),
+        format!("{}/wiki/api/v2/**", api.uri()),
         format!("{}/**", media.uri()),
     ];
     let backend = HttpConfluenceBackend::new_with_api_base(
@@ -6829,7 +6833,7 @@ impl ConfluenceBackend for CommentStubConfluenceBackend {
             });
         }
 
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         let status = match page.status.as_deref() {
             Some("current") => ConfluenceContentStatus::Current,
             Some("draft") => ConfluenceContentStatus::Draft,
@@ -6862,7 +6866,7 @@ impl ConfluenceBackend for CommentStubConfluenceBackend {
             )
             .await?
             .value;
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         ok(ConfluenceRegularPage {
             node,
             title: page.title,
@@ -6930,6 +6934,7 @@ impl ConfluenceBackend for CommentStubConfluenceBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.observe("page_metadata", credential, Some(page_id.to_string()), None);
@@ -6948,9 +6953,12 @@ impl ConfluenceBackend for CommentStubConfluenceBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let page = self.page_metadata(page_id, Some(space), credential).await?;
+        Ok(fixture_page_body(page, body_format))
     }
 
     async fn blog_metadata(
@@ -7255,7 +7263,7 @@ impl ConfluenceBackend for BlogViewBackend {
             });
         }
 
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         let status = match page.status.as_deref() {
             Some("current") => ConfluenceContentStatus::Current,
             Some("draft") => ConfluenceContentStatus::Draft,
@@ -7288,7 +7296,7 @@ impl ConfluenceBackend for BlogViewBackend {
             )
             .await?
             .value;
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         ok(ConfluenceRegularPage {
             node,
             title: page.title,
@@ -7349,6 +7357,7 @@ impl ConfluenceBackend for BlogViewBackend {
     async fn page_metadata(
         &self,
         _page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         Err(ConfluenceBackendError::Protocol(
@@ -7359,6 +7368,8 @@ impl ConfluenceBackend for BlogViewBackend {
     async fn page(
         &self,
         _page_id: &str,
+        _body_format: Option<&str>,
+        _space: &ConfluenceSpace,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         Err(ConfluenceBackendError::Protocol(
@@ -7486,7 +7497,7 @@ impl ConfluenceBackend for AttachmentDownloadBackend {
             });
         }
 
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         let status = match page.status.as_deref() {
             Some("current") => ConfluenceContentStatus::Current,
             Some("draft") => ConfluenceContentStatus::Draft,
@@ -7519,7 +7530,7 @@ impl ConfluenceBackend for AttachmentDownloadBackend {
             )
             .await?
             .value;
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         ok(ConfluenceRegularPage {
             node,
             title: page.title,
@@ -7577,6 +7588,7 @@ impl ConfluenceBackend for AttachmentDownloadBackend {
     async fn page_metadata(
         &self,
         _page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         Ok(ConfluenceBackendResponse {
@@ -7603,9 +7615,12 @@ impl ConfluenceBackend for AttachmentDownloadBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let page = self.page_metadata(page_id, Some(space), credential).await?;
+        Ok(fixture_page_body(page, body_format))
     }
 
     async fn search(
@@ -7827,7 +7842,7 @@ impl ConfluenceBackend for AttachmentListBackend {
             });
         }
 
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         let status = match page.status.as_deref() {
             Some("current") => ConfluenceContentStatus::Current,
             Some("draft") => ConfluenceContentStatus::Draft,
@@ -7860,7 +7875,7 @@ impl ConfluenceBackend for AttachmentListBackend {
             )
             .await?
             .value;
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         ok(ConfluenceRegularPage {
             node,
             title: page.title,
@@ -7921,6 +7936,7 @@ impl ConfluenceBackend for AttachmentListBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.record_credential("page_metadata", credential);
@@ -7937,9 +7953,12 @@ impl ConfluenceBackend for AttachmentListBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let page = self.page_metadata(page_id, Some(space), credential).await?;
+        Ok(fixture_page_body(page, body_format))
     }
 
     async fn search(
@@ -8006,7 +8025,7 @@ impl ConfluenceBackend for AttachmentListBackend {
             return Err(ConfluenceBackendError::NotFound);
         }
         let start = next_position
-            .and_then(|position| position.strip_prefix("start="))
+            .and_then(|position| position.strip_prefix("cursor-"))
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
         let max_results = max_results as usize;
@@ -8019,7 +8038,7 @@ impl ConfluenceBackend for AttachmentListBackend {
             .collect::<Vec<_>>();
         let next_start = start + attachments.len();
         let next_position =
-            (next_start < self.attachments.len()).then(|| format!("start={next_start}"));
+            (next_start < self.attachments.len()).then(|| format!("cursor-{next_start}"));
         Ok(ConfluenceBackendResponse {
             value: ConfluenceAttachmentListPage {
                 attachments,
@@ -8103,7 +8122,7 @@ impl ConfluenceBackend for AttributionStubConfluenceBackend {
                 version: Some(1),
             });
         }
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         let status = match page.status.as_deref() {
             Some("current") => ConfluenceContentStatus::Current,
             Some("draft") => ConfluenceContentStatus::Draft,
@@ -8136,7 +8155,7 @@ impl ConfluenceBackend for AttributionStubConfluenceBackend {
             )
             .await?
             .value;
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         ok(ConfluenceRegularPage {
             node,
             title: page.title,
@@ -8221,6 +8240,7 @@ impl ConfluenceBackend for AttributionStubConfluenceBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         if page_id != self.page.id {
@@ -8289,9 +8309,12 @@ impl ConfluenceBackend for AttributionStubConfluenceBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let page = self.page_metadata(page_id, Some(space), credential).await?;
+        Ok(fixture_page_body(page, body_format))
     }
 
     async fn page_hierarchy(
@@ -8528,7 +8551,7 @@ impl ConfluenceBackend for VerifyForbiddenBackend {
             });
         }
 
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         let status = match page.status.as_deref() {
             Some("current") => ConfluenceContentStatus::Current,
             Some("draft") => ConfluenceContentStatus::Draft,
@@ -8561,7 +8584,7 @@ impl ConfluenceBackend for VerifyForbiddenBackend {
             )
             .await?
             .value;
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         ok(ConfluenceRegularPage {
             node,
             title: page.title,
@@ -8622,6 +8645,7 @@ impl ConfluenceBackend for VerifyForbiddenBackend {
     async fn page_metadata(
         &self,
         _page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         if self.page_metadata_forbidden {
@@ -8651,9 +8675,12 @@ impl ConfluenceBackend for VerifyForbiddenBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let page = self.page_metadata(page_id, Some(space), credential).await?;
+        Ok(fixture_page_body(page, body_format))
     }
 
     async fn search(
@@ -8801,6 +8828,7 @@ impl ConfluenceBackend for PageMoveTestBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         let page = self
@@ -8833,9 +8861,12 @@ impl ConfluenceBackend for PageMoveTestBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let page = self.page_metadata(page_id, Some(space), credential).await?;
+        Ok(fixture_page_body(page, body_format))
     }
 
     async fn page_hierarchy(
@@ -9109,7 +9140,7 @@ impl ConfluenceBackend for StubConfluenceBackend {
             });
         }
 
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         let status = match page.status.as_deref() {
             Some("current") => ConfluenceContentStatus::Current,
             Some("draft") => ConfluenceContentStatus::Draft,
@@ -9142,7 +9173,7 @@ impl ConfluenceBackend for StubConfluenceBackend {
             )
             .await?
             .value;
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         ok(ConfluenceRegularPage {
             node,
             title: page.title,
@@ -9214,6 +9245,7 @@ impl ConfluenceBackend for StubConfluenceBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         if page_id != self.page.id {
@@ -9229,16 +9261,13 @@ impl ConfluenceBackend for StubConfluenceBackend {
     async fn page(
         &self,
         page_id: &str,
-        _credential: &AtlassianCredential,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
+        credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        if page_id != self.page.id {
-            return Err(ConfluenceBackendError::NotFound);
-        }
-        Ok(ConfluenceBackendResponse {
-            value: self.page.clone(),
-            status: 200,
-            duration_ms: 4,
-        })
+        let mut page = self.page_metadata(page_id, Some(space), credential).await?;
+        page.duration_ms = 4;
+        Ok(fixture_page_body(page, body_format))
     }
 
     async fn search(
@@ -9438,11 +9467,11 @@ async fn http_backend_routes_page_requests_through_selected_proxy() {
     let upstream = MockServer::start().await;
     let (proxy_url, request_rx) = start_recording_proxy(
         "application/json",
-        r#"{"id":"123456","type":"page","title":"Runbook","space":{"key":"ENG"},"status":"current","version":{"number":7},"body":{"storage":{"value":"<p>via proxy</p>"}}}"#,
+        r#"{"id":"123456","title":"Runbook","spaceId":"98765","status":"current","version":{"number":7},"body":{"storage":{"representation":"storage","value":"<p>via proxy</p>"}}}"#,
     )
     .await;
     let mut config = confluence_config();
-    config.allowed_upstream_hosts = vec![format!("{}/wiki/rest/api/**", upstream.uri())];
+    config.allowed_upstream_hosts = vec![format!("{}/wiki/api/v2/**", upstream.uri())];
     config.egress_proxy = Some(crate::EgressProxyConfig {
         url: proxy_url,
         username_ref: None,
@@ -9455,19 +9484,21 @@ async fn http_backend_routes_page_requests_through_selected_proxy() {
     );
 
     let response = backend
-        .page("123456", &AtlassianCredential::from_static(credential()))
+        .page(
+            "123456",
+            Some("storage"),
+            &fixture_space("ENG"),
+            &AtlassianCredential::from_static(credential()),
+        )
         .await
         .unwrap();
 
     assert_eq!(response.value.title, "Runbook");
     let request = request_rx.await.unwrap();
-    assert!(request.starts_with(&format!(
-        "GET {}/wiki/rest/api/content/123456?",
-        upstream.uri()
-    )));
-    assert!(
-        request.contains("expand=space%2Cversion%2Chistory%2Cbody.storage%2Cbody.atlas_doc_format")
-    );
+    assert!(request.starts_with(&format!("GET {}/wiki/api/v2/pages/123456?", upstream.uri())));
+    assert!(request.contains("status=current"));
+    assert!(request.contains("body-format=storage"));
+    assert!(!request.contains("expand="));
     assert!(
         request
             .to_ascii_lowercase()
@@ -9685,6 +9716,18 @@ fn credential_with_token(token: &str) -> ExecutionCredential {
     basic_credential("user@example.com", token)
 }
 
+/// Model the one representation requested by a v2 page read.
+fn fixture_page_body(
+    mut response: ConfluenceBackendResponse<ConfluencePage>,
+    body_format: Option<&str>,
+) -> ConfluenceBackendResponse<ConfluencePage> {
+    response
+        .value
+        .bodies
+        .retain(|name, _| Some(name.as_str()) == body_format);
+    response
+}
+
 fn attachment_list_page() -> ConfluencePage {
     ConfluencePage {
         id: "123456".to_string(),
@@ -9880,7 +9923,7 @@ async fn http_backend_maps_upstream_429_to_upstream_rate_limited() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/wiki/rest/api/content/123456/child/attachment"))
+        .and(path("/wiki/api/v2/pages/123456/attachments"))
         .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "31536000"))
         .mount(&server)
         .await;
@@ -10391,15 +10434,11 @@ async fn mount_attachment_location(server: &MockServer) {
     for (route, value) in [
         (
             "/wiki/api/v2/pages/123456",
-            json!({"id":"123456","spaceId":"98765","parentId":null,"parentType":null,"status":"current","version":{"number":1}}),
+            json!({"id":"123456","title":"Page","spaceId":"98765","parentId":null,"parentType":null,"status":"current","version":{"number":1}}),
         ),
         (
             "/wiki/api/v2/spaces/98765",
             json!({"id":"98765","key":"ENG","status":"current","homepageId":"123456"}),
-        ),
-        (
-            "/wiki/rest/api/content/123456",
-            json!({"id":"123456","type":"page","title":"Page","space":{"key":"ENG"},"status":"current","version":{"number":1}}),
         ),
     ] {
         Mock::given(method("GET"))
@@ -10408,6 +10447,20 @@ async fn mount_attachment_location(server: &MockServer) {
             .mount(server)
             .await;
     }
+}
+
+/// Refuse the two retired reads on either route without matching CQL,
+/// uploads or binary downloads.
+pub(super) async fn reject_retired_reads(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(
+            r"^/(?:ex/confluence/[^/]+/)?wiki/rest/api/content/[0-9]+(?:/child/attachment)?$",
+        ))
+        .respond_with(ResponseTemplate::new(410))
+        .with_priority(1)
+        .expect(0)
+        .mount(server)
+        .await;
 }
 
 fn http_confluence_backend_for_server(server: &MockServer) -> HttpConfluenceBackend {
@@ -10654,7 +10707,7 @@ impl ConfluenceBackend for DraftThrottleBackend {
                 version: Some(1),
             });
         }
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         let status = match page.status.as_deref() {
             Some("current") => ConfluenceContentStatus::Current,
             Some("draft") => ConfluenceContentStatus::Draft,
@@ -10687,7 +10740,7 @@ impl ConfluenceBackend for DraftThrottleBackend {
             )
             .await?
             .value;
-        let page = self.page_metadata(id, credential).await?.value;
+        let page = self.page_metadata(id, None, credential).await?.value;
         ok(ConfluenceRegularPage {
             node,
             title: page.title,
@@ -10747,6 +10800,7 @@ impl ConfluenceBackend for DraftThrottleBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.after_finish()?;
@@ -10799,9 +10853,12 @@ impl ConfluenceBackend for DraftThrottleBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let page = self.page_metadata(page_id, Some(space), credential).await?;
+        Ok(fixture_page_body(page, body_format))
     }
 
     async fn space_by_id(

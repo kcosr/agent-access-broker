@@ -1352,8 +1352,10 @@ Jira issue views and body-enabled lists format only comments and worklog
 notes included under their ordinary companion permissions and pagination. Confluence
 searches and attachment lists remain body-free. An empty configured page/comment
 source list removes the body field; blog and draft reads retain their documented
-storage support. For Markdown/text conversion, Confluence chooses available ADF
-before storage and validates all fetched configured sources.
+storage support. For Markdown or text, Confluence page views request ADF when
+configured, otherwise storage. If Confluence omits that source, the command
+returns metadata without a body. To select a specific enabled source, use
+`--output-content-format adf` or `--output-content-format storage`.
 
 Where a Confluence command exposes `--body-format storage`, it chooses the
 upstream representation independently of `--output-content-format`. Write-side

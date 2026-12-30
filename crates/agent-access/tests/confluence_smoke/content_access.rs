@@ -4,7 +4,10 @@ use super::search_access::{self as access, GrantShape, Tokens};
 use super::*;
 use crate::managed_fixture::ManagedBroker;
 use serde_json::{Value, json};
-use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path_regex};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path_regex},
+};
 
 const CLOUD: &str = "11111111-2222-4333-8444-555555555555";
 const PREFIX: &str = "/ex/confluence/11111111-2222-4333-8444-555555555555/wiki";
@@ -13,6 +16,7 @@ const ACTIONS: &[&str] = &[
     "page.view",
     "page.update",
     "page.create",
+    "attachment.download",
     "attachment.list",
     "search",
 ];
@@ -143,8 +147,7 @@ fn node(id: &str, version: u64) -> Value {
         _ => panic!("unknown synthetic node"),
     };
     json!({"id":id,"type":kind,"spaceId":"1","status":"current","title":"Runbook",
-        "parentId":parent_id,"parentType":parent_type,"version":{"number":version},
-        "body":{"storage":{"value":"<p>Allowed body</p>","representation":"storage"}}})
+        "parentId":parent_id,"parentType":parent_type,"version":{"number":version}})
 }
 
 async fn mount(server: &MockServer) -> Arc<Mutex<Upstream>> {
@@ -154,6 +157,16 @@ async fn mount(server: &MockServer) -> Arc<Mutex<Upstream>> {
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode("service@example.com:confluence-token")
     );
+    // CQL search, attachment uploads and binary downloads still use v1.
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            "^{PREFIX}/rest/api/content/[0-9]+(/child/attachment)?$"
+        )))
+        .respond_with(ResponseTemplate::new(410))
+        .with_priority(1)
+        .expect(0)
+        .mount(server)
+        .await;
     Mock::given(path_regex(format!("^{PREFIX}/")))
         .respond_with(move |request: &wiremock::Request| {
             let mut state = served.lock().unwrap();
@@ -195,34 +208,44 @@ async fn mount(server: &MockServer) -> Arc<Mutex<Upstream>> {
                     let results = ["101", "102"].map(|id| {
                         let mut value = state.node(id);
                         value["space"] = json!({"id":"1","key":"ENG"});
-                        value.as_object_mut().unwrap().remove("body");
                         value
                     });
                     return ResponseTemplate::new(200).set_body_json(json!({"results":results}));
                 }
+                if path == "/rest/api/content/103/child/attachment/att202/download" {
+                    assert!(execution);
+                    return ResponseTemplate::new(302).insert_header(
+                        "Location", format!("{PREFIX}/download/attachments/103/continued.txt"),
+                    );
+                }
+                if path == "/download/attachments/103/continued.txt" {
+                    assert!(execution);
+                    return ResponseTemplate::new(200).set_body_string("linked bytes");
+                }
                 if let Some(id) = path
-                    .strip_prefix("/rest/api/content/")
-                    .and_then(|path| path.strip_suffix("/child/attachment"))
+                    .strip_prefix("/api/v2/pages/")
+                    .and_then(|path| path.strip_suffix("/attachments"))
                 {
-                    let continued = request
-                        .url
-                        .query_pairs()
-                        .any(|(key, value)| key == "start" && value == "1");
+                    let query = request.url.query_pairs().collect::<BTreeMap<_, _>>();
+                    assert_eq!(query["status"], "current");
+                    assert!(!query.contains_key("start"));
+                    assert!(!query.contains_key("expand"));
+                    let continued = query.get("cursor").is_some_and(|cursor| cursor == "next+token=");
                     state.attachment_pages.push((id.to_string(), continued));
                     let mut value = json!({"results":[{
                         "id":if continued {"att202"} else {"att201"},
                         "title":if continued {"continued.txt"} else {"first.txt"},
-                        "pageId":id,"container":{"id":id},
-                        "metadata":{"mediaType":"text/plain"},"extensions":{"fileSize":12}
+                        "pageId":id,"status":"current","mediaType":"text/plain","fileSize":12
                     }]});
                     if !continued {
                         value["_links"] = json!({"next":format!(
-                            "{PREFIX}/rest/api/content/{id}/child/attachment?start=1"
+                            "/wiki/api/v2/pages/{id}/attachments?status=current&limit={}&cursor=next%2Btoken%3D",
+                            query["limit"]
                         )});
                     }
                     return ResponseTemplate::new(200).set_body_json(value);
                 }
-                for prefix in ["/api/v2/pages/", "/api/v2/folders/", "/rest/api/content/"] {
+                for prefix in ["/api/v2/pages/", "/api/v2/folders/"] {
                     if let Some(id) = path.strip_prefix(prefix) {
                         if !["10", "20", "101", "102", "103"].contains(&id) {
                             return ResponseTemplate::new(404);
@@ -235,8 +258,22 @@ async fn mount(server: &MockServer) -> Arc<Mutex<Upstream>> {
                             value["parentId"] = json!("20");
                             value["parentType"] = json!("folder");
                         }
-                        if prefix == "/rest/api/content/" {
-                            value["space"] = json!({"id":"1","key":"ENG"});
+                        let query = request.url.query_pairs().collect::<BTreeMap<_, _>>();
+                        if let Some(format) = query.get("body-format") {
+                            assert_eq!(prefix, "/api/v2/pages/");
+                            assert_eq!(query["status"], "current");
+                            assert!(execution);
+                            let format = format.as_ref();
+                            let body = match format {
+                                "atlas_doc_format" => json!({
+                                    "type":"doc","version":1,"content":[
+                                        {"type":"paragraph","content":[{"type":"text","text":"Allowed body"}]}
+                                    ]
+                                }).to_string(),
+                                "storage" => "<p>Allowed storage body</p>".to_string(),
+                                other => panic!("unexpected page format {other}"),
+                            };
+                            value["body"] = json!({(format):{"representation":format,"value":body}});
                         }
                         return ResponseTemplate::new(200).set_body_json(value);
                     }
@@ -410,6 +447,10 @@ async fn content_folder_creation_preserves_typed_parent_across_cli_invoke_send_a
 fn allowed(value: &Value, id: &str) {
     assert_eq!(value["decision"], "allow", "{value}");
     assert_eq!(value["result"]["id"], id, "{value}");
+    assert_eq!(
+        value["result"]["body"],
+        json!({"format":"markdown","value":"Allowed body"})
+    );
 }
 
 fn allowed_search(value: &Value) {
@@ -891,6 +932,103 @@ async fn content_page_update_distinguishes_local_version_mismatch_from_upstream_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_page_view_uses_only_the_selected_v2_body_format() {
+    let server = MockServer::start().await;
+    mount(&server).await;
+    let (broker, tokens) = start(&server, true).await;
+    for (format, expected) in [
+        ("storage", json!("<p>Allowed storage body</p>")),
+        ("text", json!("Allowed body")),
+    ] {
+        let response = access::run(
+            &broker,
+            &tokens.narrowed,
+            &[
+                "confluence",
+                "page",
+                "view",
+                "103",
+                "--output-content-format",
+                format,
+            ],
+            true,
+        );
+        assert_eq!(
+            response["result"]["body"],
+            json!({"format":format,"value":expected})
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    let formats = requests
+        .iter()
+        .flat_map(|request| request.url.query_pairs())
+        .filter_map(|(name, value)| (name == "body-format").then_some(value))
+        .collect::<Vec<_>>();
+    assert_eq!(formats, ["storage", "atlas_doc_format"]);
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_download_confirms_v2_membership_before_fetching_v1_bytes() {
+    let server = MockServer::start().await;
+    let state = mount(&server).await;
+    let (broker, tokens) = start(&server, true).await;
+    let output = broker.directory().join("continued.txt");
+    let download = |id, success| {
+        access::run(
+            &broker,
+            &tokens.narrowed,
+            &[
+                "confluence",
+                "page",
+                "attachment",
+                "download",
+                "103",
+                "--attachment-id",
+                id,
+                "--output",
+                output.to_str().unwrap(),
+            ],
+            success,
+        )
+    };
+    let absent = download("att203", false);
+    assert_eq!(absent["decision"], "deny", "{absent}");
+    assert_eq!(absent["reasonCode"], "scope_unresolved", "{absent}");
+    assert!(!output.exists());
+    let found = download("att202", true);
+    assert_eq!(found["decision"], "allow", "{found}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"linked bytes");
+    assert_eq!(
+        state.lock().unwrap().attachment_pages,
+        [
+            ("103".into(), false),
+            ("103".into(), true),
+            ("103".into(), false),
+            ("103".into(), true)
+        ]
+    );
+    let requests = server.received_requests().await.unwrap();
+    let paths = requests
+        .iter()
+        .map(|request| request.url.path().strip_prefix(PREFIX).unwrap())
+        .filter(|path| path.contains("/attachment"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "/api/v2/pages/103/attachments",
+            "/api/v2/pages/103/attachments",
+            "/api/v2/pages/103/attachments",
+            "/api/v2/pages/103/attachments",
+            "/rest/api/content/103/child/attachment/att202/download",
+            "/download/attachments/103/continued.txt"
+        ]
+    );
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn content_owner_list_cursor_survives_unrelated_publication_and_authorized_movement() {
     let server = MockServer::start().await;
     let state = mount(&server).await;
@@ -907,7 +1045,7 @@ async fn content_owner_list_cursor_survives_unrelated_publication_and_authorized
     assert_eq!(first["decision"], "allow", "{first}");
     assert_eq!(first["result"]["attachments"][0]["attachmentId"], "att201");
     let cursor = first["result"]["nextPageToken"].as_str().unwrap();
-    assert!(!cursor.contains("start=1"));
+    assert!(!cursor.contains("next+token="));
     let inputs = json!({"pageId":"103","maxResults":1,"nextPageToken":cursor});
 
     // The owner remains independently bound even when another page has the

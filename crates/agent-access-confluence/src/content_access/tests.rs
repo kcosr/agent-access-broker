@@ -409,6 +409,7 @@ impl ConfluenceBackend for EvidenceBackend {
     async fn page_metadata(
         &self,
         id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.metadata_reads.fetch_add(1, Ordering::SeqCst);
@@ -420,6 +421,8 @@ impl ConfluenceBackend for EvidenceBackend {
     async fn page(
         &self,
         id: &str,
+        _body_format: Option<&str>,
+        _space: &ConfluenceSpace,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.page_reads.fetch_add(1, Ordering::SeqCst);

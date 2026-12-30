@@ -57,8 +57,10 @@ static UPDATE_CONFLICT: ProviderReasonDefinition = ProviderReasonDefinition::err
     "confluence_update_conflict",
     ProviderFailureStatus::Conflict,
 );
-const DRAFT_ATTACHMENT_LOOKUP_PAGE_SIZE: u32 = 200;
-const MAX_DRAFT_ATTACHMENT_LOOKUP_PAGES: usize = 100;
+// v2 page and blog attachment collections accept at most 250 per request.
+const MAX_ATTACHMENT_PAGE_SIZE: u32 = 250;
+const ATTACHMENT_LOOKUP_PAGE_SIZE: u32 = 200;
+const MAX_ATTACHMENT_LOOKUP_PAGES: u32 = 100;
 const MAX_PAGE_ANCESTOR_LOOKUP_PAGES: usize = 100;
 const MAX_PAGE_DIRECT_CHILD_LOOKUP_PAGES: usize = 100;
 const CONFLUENCE_ATTRIBUTION_START_MARKER: &str = "<!-- agent-access-attribution:start -->";
@@ -1975,12 +1977,14 @@ impl ConfluenceProvider {
         &self,
         container_type: ConfluenceCommentContainerType,
         container_id: &str,
+        space: Option<&ConfluenceSpace>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceResolvedCommentContainer, ProviderError> {
         match container_type {
             ConfluenceCommentContainerType::Page => {
-                let page = self.confirmed_page(container_id, None, credential).await?;
-                require_current_page(&page)?;
+                let page = self
+                    .confirmed_page(container_id, None, space, credential)
+                    .await?;
                 Ok(ConfluenceResolvedCommentContainer::Page(page))
             }
             ConfluenceCommentContainerType::Blog => {
@@ -1995,6 +1999,7 @@ impl ConfluenceProvider {
         action: ConfluenceCommentAction,
         comment_id: &str,
         target_body_format: Option<&str>,
+        space: Option<&ConfluenceSpace>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceCommentEvidence, ProviderError> {
         let mut current_id = validate_comment_id(comment_id)?;
@@ -2029,7 +2034,12 @@ impl ConfluenceProvider {
             }
             if let Some(container_id) = comment_container_id_for_action(&comment, action)? {
                 let container = self
-                    .confirmed_comment_container(action.container_type, container_id, credential)
+                    .confirmed_comment_container(
+                        action.container_type,
+                        container_id,
+                        space,
+                        credential,
+                    )
                     .await?;
                 return Ok(ConfluenceCommentEvidence {
                     target: target.expect("target comment captured"),
@@ -2232,6 +2242,7 @@ impl ConfluenceProvider {
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = credential;
+        let space = Some(ContentOperationState::admitted_space_for(&request)?);
         let inputs = parse_comment_list_inputs(action, request.inputs())?;
         let body_format =
             configured_comment_body_format(inputs.body_format.as_deref(), &self.config)?;
@@ -2241,6 +2252,7 @@ impl ConfluenceProvider {
                 self.confirmed_comment_container(
                     action.container_type,
                     &inputs.container_id,
+                    space,
                     lookup_credential,
                 ),
             )
@@ -2342,6 +2354,7 @@ impl ConfluenceProvider {
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = credential;
+        let space = Some(ContentOperationState::admitted_space_for(&request)?);
         let inputs = parse_comment_id_inputs(request.inputs())?;
         let body_format =
             configured_comment_body_format(inputs.body_format.as_deref(), &self.config)?;
@@ -2352,6 +2365,7 @@ impl ConfluenceProvider {
                     action,
                     &inputs.comment_id,
                     None,
+                    space,
                     lookup_credential,
                 ),
             )
@@ -2367,6 +2381,7 @@ impl ConfluenceProvider {
                     action,
                     &inputs.comment_id,
                     body_format.as_deref(),
+                    space,
                     credential,
                 ),
             )
@@ -2407,6 +2422,7 @@ impl ConfluenceProvider {
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = credential;
+        let space = Some(ContentOperationState::admitted_space_for(&request)?);
         let inputs = parse_comment_add_inputs(action, request.inputs())?;
         let (body, content_audit, attribution) = self.prepare_write_content(
             request.action(),
@@ -2421,6 +2437,7 @@ impl ConfluenceProvider {
                 self.confirmed_comment_container(
                     action.container_type,
                     &inputs.container_id,
+                    space,
                     lookup_credential,
                 ),
             )
@@ -2478,6 +2495,7 @@ impl ConfluenceProvider {
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = credential;
+        let space = Some(ContentOperationState::admitted_space_for(&request)?);
         let inputs = parse_comment_update_inputs(request.inputs())?;
         let next_version = next_comment_version(inputs.base_version)?;
         let (body, content_audit, _attribution) = self.prepare_write_content(
@@ -2494,6 +2512,7 @@ impl ConfluenceProvider {
                     action,
                     &inputs.comment_id,
                     None,
+                    space,
                     lookup_credential,
                 ),
             )
@@ -2512,7 +2531,13 @@ impl ConfluenceProvider {
         let execution_evidence = self
             .content_metadata(
                 &request,
-                self.comment_container_evidence(action, &inputs.comment_id, None, credential),
+                self.comment_container_evidence(
+                    action,
+                    &inputs.comment_id,
+                    None,
+                    space,
+                    credential,
+                ),
             )
             .await?;
         ensure_matching_comment_evidence(&evidence, &execution_evidence)?;
@@ -2564,7 +2589,7 @@ impl ConfluenceProvider {
             ));
         }
         let updated_evidence = self.content_metadata(&request, self
-            .comment_container_evidence(action, &inputs.comment_id, Some("storage"), credential)).await
+            .comment_container_evidence(action, &inputs.comment_id, Some("storage"), space, credential)).await
             .map_err(|error| {
                 // The update applied: throttling must not invite a second update.
                 error.unverified_after_atlassian_write(
@@ -2629,6 +2654,7 @@ impl ConfluenceProvider {
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = credential;
+        let space = Some(ContentOperationState::admitted_space_for(&request)?);
         let inputs = parse_comment_delete_inputs(request.inputs())?;
         let evidence = self
             .content_metadata(
@@ -2637,6 +2663,7 @@ impl ConfluenceProvider {
                     action,
                     &inputs.comment_id,
                     None,
+                    space,
                     lookup_credential,
                 ),
             )
@@ -2648,7 +2675,13 @@ impl ConfluenceProvider {
         let execution_evidence = self
             .content_metadata(
                 &request,
-                self.comment_container_evidence(action, &inputs.comment_id, None, credential),
+                self.comment_container_evidence(
+                    action,
+                    &inputs.comment_id,
+                    None,
+                    space,
+                    credential,
+                ),
             )
             .await?;
         ensure_matching_comment_evidence(&evidence, &execution_evidence)?;
@@ -2706,6 +2739,7 @@ impl ConfluenceProvider {
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = credential;
+        let space = Some(ContentOperationState::admitted_space_for(&request)?);
         let inputs = parse_comment_reply_list_inputs(request.inputs())?;
         let body_format =
             configured_comment_body_format(inputs.body_format.as_deref(), &self.config)?;
@@ -2716,6 +2750,7 @@ impl ConfluenceProvider {
                     action,
                     &inputs.comment_id,
                     None,
+                    space,
                     lookup_credential,
                 ),
             )
@@ -2727,7 +2762,13 @@ impl ConfluenceProvider {
         let execution_evidence = self
             .content_metadata(
                 &request,
-                self.comment_container_evidence(action, &inputs.comment_id, None, credential),
+                self.comment_container_evidence(
+                    action,
+                    &inputs.comment_id,
+                    None,
+                    space,
+                    credential,
+                ),
             )
             .await?;
         ensure_matching_comment_evidence(&evidence, &execution_evidence)?;
@@ -2836,6 +2877,7 @@ impl ConfluenceProvider {
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = credential;
+        let space = Some(ContentOperationState::admitted_space_for(&request)?);
         let inputs = parse_comment_reply_add_inputs(request.inputs())?;
         let (body, content_audit, attribution) = self.prepare_write_content(
             request.action(),
@@ -2851,6 +2893,7 @@ impl ConfluenceProvider {
                     action,
                     &inputs.comment_id,
                     None,
+                    space,
                     lookup_credential,
                 ),
             )
@@ -2862,7 +2905,13 @@ impl ConfluenceProvider {
         let execution_evidence = self
             .content_metadata(
                 &request,
-                self.comment_container_evidence(action, &inputs.comment_id, None, credential),
+                self.comment_container_evidence(
+                    action,
+                    &inputs.comment_id,
+                    None,
+                    space,
+                    credential,
+                ),
             )
             .await?;
         ensure_matching_comment_evidence(&evidence, &execution_evidence)?;
@@ -2895,7 +2944,7 @@ impl ConfluenceProvider {
             &inputs.comment_id,
         )?;
         let created_evidence = self.content_metadata(&request, self
-            .comment_container_evidence(action, &response.value.id, Some("storage"), credential)).await
+            .comment_container_evidence(action, &response.value.id, Some("storage"), space, credential)).await
             .map_err(|error| {
                 // The reply exists: throttling must not invite a second reply.
                 error.unverified_after_atlassian_write(
@@ -2957,9 +3006,12 @@ impl ConfluenceProvider {
         let locator = page_locator_from_inputs(request.inputs(), &self.config)?;
         let authorized_page = locator.page_id.as_str();
 
+        let space = ContentOperationState::admitted_space_for(&request)?;
+        let body_format =
+            present::page_body_format(&self.config.content, request.output_content_format())?;
         let response = self
             .backend
-            .page(authorized_page, credential)
+            .page(authorized_page, body_format, space, credential)
             .await
             .map_err(confluence_backend_error)?;
         let page = response.value;
@@ -2969,6 +3021,7 @@ impl ConfluenceProvider {
                 "Confluence page response no longer matches the authorized scope",
             ));
         }
+        require_current_page(&page)?;
         enforce_page_body_sizes(
             &page,
             &self.config.content.page_formats,
@@ -3078,6 +3131,7 @@ impl ConfluenceProvider {
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = credential;
+        let admitted = ContentOperationState::admitted_space_for(&request)?;
         let inputs = parse_page_move_inputs(request.inputs(), &self.config)?;
         let page_response = self
             .content_metadata(
@@ -3085,6 +3139,7 @@ impl ConfluenceProvider {
                 self.confirmed_page_response(
                     &inputs.page.page_id,
                     inputs.page.url_space.as_deref(),
+                    Some(admitted),
                     lookup_credential,
                 ),
             )
@@ -3095,6 +3150,7 @@ impl ConfluenceProvider {
                 self.confirmed_page_response(
                     &inputs.target.page_id,
                     inputs.target.url_space.as_deref(),
+                    Some(admitted),
                     lookup_credential,
                 ),
             )
@@ -3163,7 +3219,12 @@ impl ConfluenceProvider {
         let effective_parent_response = self
             .content_metadata(
                 &request,
-                self.confirmed_page_response(&effective_parent_page_id, None, lookup_credential),
+                self.confirmed_page_response(
+                    &effective_parent_page_id,
+                    None,
+                    Some(admitted),
+                    lookup_credential,
+                ),
             )
             .await?;
         if effective_parent_response.value.space != page.space {
@@ -3714,7 +3775,12 @@ impl ConfluenceProvider {
         let current_response = self
             .content_metadata(
                 &request,
-                self.confirmed_page_response(&inputs.page_id, None, lookup_credential),
+                self.confirmed_page_response(
+                    &inputs.page_id,
+                    None,
+                    Some(ContentOperationState::admitted_space_for(&request)?),
+                    lookup_credential,
+                ),
             )
             .await?;
         let current = current_response.value;
@@ -4095,6 +4161,10 @@ impl ConfluenceProvider {
                     return Err(ProviderError::error(
                         ReasonCode::UpstreamProtocolFailed,
                         "Confluence page draft attachments were not preserved through publish",
+                    )
+                    .unverified_after_atlassian_write(
+                        "post_publish_attachment_readback",
+                        json!({"pageId": published.id}),
                     ));
                 }
                 draft_ids
@@ -4200,7 +4270,11 @@ impl ConfluenceProvider {
             match self
                 .content_metadata(
                     &request,
-                    self.backend.page_metadata(&draft.id, lookup_credential),
+                    self.backend.page_metadata(
+                        &draft.id,
+                        Some(ContentOperationState::admitted_space_for(&request)?),
+                        lookup_credential,
+                    ),
                 )
                 .await
             {
@@ -4672,7 +4746,8 @@ impl ConfluenceProvider {
             )
             .await?;
         ensure_draft_content_matches_handle(&draft.value, &handle)?;
-        let max_results = capped_max_results(inputs.max_results, &self.config.search)?;
+        let max_results = capped_max_results(inputs.max_results, &self.config.search)?
+            .min(MAX_ATTACHMENT_PAGE_SIZE);
         let next_position = inputs
             .next_page_token
             .as_deref()
@@ -4852,7 +4927,12 @@ impl ConfluenceProvider {
         let metadata_response = self
             .content_metadata(
                 &request,
-                self.confirmed_page_response(&inputs.page_id, None, lookup_credential),
+                self.confirmed_page_response(
+                    &inputs.page_id,
+                    None,
+                    Some(ContentOperationState::admitted_space_for(&request)?),
+                    lookup_credential,
+                ),
             )
             .await?;
         let page = metadata_response.value;
@@ -5049,7 +5129,12 @@ impl ConfluenceProvider {
         let page = self
             .content_metadata(
                 &request,
-                self.confirmed_page(&inputs.page_id, None, lookup_credential),
+                self.confirmed_page(
+                    &inputs.page_id,
+                    None,
+                    Some(ContentOperationState::admitted_space_for(&request)?),
+                    lookup_credential,
+                ),
             )
             .await?;
         let attachment = self
@@ -5141,11 +5226,14 @@ impl ConfluenceProvider {
                 self.confirmed_page(
                     &inputs.locator.page_id,
                     inputs.locator.url_space.as_deref(),
+                    Some(ContentOperationState::admitted_space_for(&request)?),
                     lookup_credential,
                 ),
             )
             .await?;
-        let max_results = capped_max_results(inputs.max_results, &self.config.search)?;
+        let max_results = capped_max_results(inputs.max_results, &self.config.search)?
+            .min(MAX_ATTACHMENT_PAGE_SIZE);
+        let space_id = &ContentOperationState::admitted_space_for(&request)?.id;
         let next_position = inputs
             .next_page_token
             .as_deref()
@@ -5154,6 +5242,7 @@ impl ConfluenceProvider {
                     request.context(),
                     request.execution(),
                     &page,
+                    space_id,
                     max_results,
                     token,
                 )
@@ -5204,6 +5293,7 @@ impl ConfluenceProvider {
                     request.context(),
                     request.execution(),
                     &page,
+                    space_id,
                     max_results,
                     &position,
                 )
@@ -5250,7 +5340,11 @@ impl ConfluenceProvider {
         let page_response = match self
             .content_metadata(
                 &request,
-                self.backend.page_metadata(&inputs.page_id, credential),
+                self.backend.page_metadata(
+                    &inputs.page_id,
+                    Some(ContentOperationState::admitted_space_for(&request)?),
+                    credential,
+                ),
             )
             .await
         {
@@ -5265,6 +5359,7 @@ impl ConfluenceProvider {
             return Err(page_scope_requires_lookup(inputs.page_id));
         }
         require_current_page(&page)?;
+        ensure_authorized_space(admitted_space(request.admitted())?, &page.space)?;
         let mut upstream_duration_ms = page_response.duration_ms;
         let mut upstream_status = Some(page_response.status);
         let mut checked = Vec::new();
@@ -6136,6 +6231,10 @@ impl ConfluenceProvider {
                     return Err(ProviderError::error(
                         ReasonCode::UpstreamProtocolFailed,
                         "Confluence blog draft attachments were not preserved through publish",
+                    )
+                    .unverified_after_atlassian_write(
+                        "post_publish_attachment_readback",
+                        json!({"blogId": published.id}),
                     ));
                 }
                 draft_ids
@@ -6713,7 +6812,8 @@ impl ConfluenceProvider {
             )
             .await?;
         ensure_draft_content_matches_handle(&draft.value, &handle)?;
-        let max_results = capped_max_results(inputs.max_results, &self.config.search)?;
+        let max_results = capped_max_results(inputs.max_results, &self.config.search)?
+            .min(MAX_ATTACHMENT_PAGE_SIZE);
         let next_position = inputs
             .next_page_token
             .as_deref()
@@ -7198,7 +7298,8 @@ impl ConfluenceProvider {
             &inputs.locator,
             &ConfluenceSpaceUrlNames::of_blog(&blog, &self.config),
         )?;
-        let max_results = capped_max_results(inputs.max_results, &self.config.search)?;
+        let max_results = capped_max_results(inputs.max_results, &self.config.search)?
+            .min(MAX_ATTACHMENT_PAGE_SIZE);
         let next_position = inputs
             .next_page_token
             .as_deref()
@@ -7542,12 +7643,12 @@ impl ConfluenceProvider {
         let mut next_position = None;
         let mut seen_positions = BTreeSet::new();
         let mut upstream_duration_ms = 0_u64;
-        for _ in 0..MAX_DRAFT_ATTACHMENT_LOOKUP_PAGES {
+        for _ in 0..MAX_ATTACHMENT_LOOKUP_PAGES {
             let response = self
                 .backend
                 .page_draft_attachments_page(
                     page_id,
-                    DRAFT_ATTACHMENT_LOOKUP_PAGE_SIZE,
+                    ATTACHMENT_LOOKUP_PAGE_SIZE,
                     next_position.as_deref(),
                     credential,
                 )
@@ -7594,12 +7695,12 @@ impl ConfluenceProvider {
         let mut next_position = None;
         let mut seen_positions = BTreeSet::new();
         let mut upstream_duration_ms = 0_u64;
-        for _ in 0..MAX_DRAFT_ATTACHMENT_LOOKUP_PAGES {
+        for _ in 0..MAX_ATTACHMENT_LOOKUP_PAGES {
             let response = self
                 .backend
                 .blog_draft_attachments_page(
                     blog_id,
-                    DRAFT_ATTACHMENT_LOOKUP_PAGE_SIZE,
+                    ATTACHMENT_LOOKUP_PAGE_SIZE,
                     next_position.as_deref(),
                     credential,
                 )
@@ -7641,10 +7742,11 @@ impl ConfluenceProvider {
         &self,
         page_id: &str,
         url_space: Option<&str>,
+        space: Option<&ConfluenceSpace>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluencePage, ProviderError> {
         Ok(self
-            .confirmed_page_response(page_id, url_space, credential)
+            .confirmed_page_response(page_id, url_space, space, credential)
             .await?
             .value)
     }
@@ -7653,11 +7755,12 @@ impl ConfluenceProvider {
         &self,
         page_id: &str,
         url_space: Option<&str>,
+        space: Option<&ConfluenceSpace>,
         credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ProviderError> {
         let response = self
             .backend
-            .page_metadata(page_id, credential)
+            .page_metadata(page_id, space, credential)
             .await
             .map_err(confluence_backend_error)?;
         if response.value.id != page_id {
