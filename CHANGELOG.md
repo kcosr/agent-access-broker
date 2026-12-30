@@ -97,6 +97,12 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- [Admin > System](docs/portal-guide/admin-maintenance.md#check-configuration-status)
+  shows the Broker node ID and policy generation alongside the configuration
+  generation. The page waits for the current viewer's status before displaying
+  values or enabling **Reload config**.
+  ([#179](https://github.com/kcosr/agent-access-broker/pull/179))
+
 - The Broker prepares discovery schemas when it loads or changes a service.
   HTTP specs, service listings and HTTP MCP reuse them while checking current
   access. The Broker groups streamed JSON fragments and requests prompt TCP
@@ -113,6 +119,12 @@ All notable changes to this project are documented in this file.
   ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186), [#187](https://github.com/kcosr/agent-access-broker/pull/187), [#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
 
 ### Fixed
+
+- Preserve rapid consecutive filter, search, and open-record changes in the
+  portal Audit, Activity, and principal activity views, keep Clear filters
+  working while a facet field is focused, and discard pending search drafts on
+  Clear all or browser Back/Forward.
+  ([#196](https://github.com/kcosr/agent-access-broker/pull/196))
 
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
   checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).

@@ -291,9 +291,11 @@ For the full sequence, see
 ## Check configuration status
 
 1. Open **Admin > System** using the gear.
-2. Check **Node ID** in **Runtime** to see which Broker answered.
-   A grant edit can advance **Policy generation** without changing the
-   configuration **Generation**.
+2. In **Runtime**, use **Node ID** to match the Broker to its audit records.
+   **Generation** tracks configuration reloads. **Policy generation** tracks
+   managed policy changes independently and matches **Generation** for
+   file-owned policy. Check **Loaded**, **Config hash**, **Identity authority**
+   and **Policy authority** to verify the active configuration.
 3. On managed deployments, **PostgreSQL ownership** shows the lease and approved revisions.
    **PostgreSQL cache and connections** shows the last full read, ordinary
    data pool use and, for managed policy, [policy confirmation](../availability.md#policy-confirmation).

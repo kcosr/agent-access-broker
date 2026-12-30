@@ -2,6 +2,7 @@
 // and every list state. Rows come from the server newest first, a page at a
 // time, so the columns are not sortable: sorting a partial page would mislead.
 import { useMemo, type ReactNode } from "react";
+import { Link } from "react-router";
 import { auditResourcePresentation } from "../../lib/audit-resources";
 import { useResourceTypes, type ResourceTypes } from "../../lib/resource-types";
 import { AuditEntityName } from "./audit-resources";
@@ -17,6 +18,8 @@ import {
   errorMessage,
   ErrorState,
   Icon,
+  LinkProvider,
+  type LinkProps,
   List,
   ListFooter,
   ListPager,
@@ -34,6 +37,36 @@ import { PrincipalName, RelatedService, TokenName, decisionMeta, relatedServiceO
 
 /** Admin views name the principal; Activity and the user tab name the token. */
 export type AuditWho = "principal" | "token";
+
+/**
+ * Pairs with DataTable's `wb-row-link` class and `onRowOpen`: keeps real
+ * `href`s for modified/context clicks while preventing react-router's `<Link>`
+ * from navigating to a stale rendered `href` after `onRowOpen` handles plain
+ * left-clicks against live router state.
+ */
+function AuditRowLink({ href, onClick, className, ...rest }: LinkProps) {
+  return (
+    <Link
+      to={href}
+      className={className}
+      {...rest}
+      onClick={(event) => {
+        onClick?.(event);
+        if (
+          className === "wb-row-link" &&
+          !event.defaultPrevented &&
+          event.button === 0 &&
+          !event.metaKey &&
+          !event.altKey &&
+          !event.ctrlKey &&
+          !event.shiftKey
+        ) {
+          event.preventDefault();
+        }
+      }}
+    />
+  );
+}
 
 export type AuditTableProps = {
   /** Accessible name of the table. */
@@ -214,7 +247,7 @@ export function AuditTable({ label, model, url, who, principalNames, tokenNames,
       title="No matching records"
       actions={
         filtered ? (
-          <Button icon="x" onClick={url.clearFilters}>
+          <Button icon="x" onMouseDown={(event) => event.preventDefault()} onClick={url.clearFilters}>
             Clear filters
           </Button>
         ) : null
@@ -231,34 +264,37 @@ export function AuditTable({ label, model, url, who, principalNames, tokenNames,
 
   return (
     <List full>
-      <DataTable
-        label={label}
-        rows={records}
-        rowId={(record) => record.auditId}
-        columns={columns}
-        fill="end"
-        groupBy={(record) => days.byRecord.get(record.auditId) ?? "unknown"}
-        groupHeader={({ key, rows }) => {
-          const day = days.titles.get(key);
-          // The last day may continue on the next page.
-          const partial = model.hasMore && rows[rows.length - 1] === last;
-          return (
-            <TableGroupHeader
-              title={day?.title ?? "Unknown time"}
-              sub={day?.sub}
-              count={partial ? `${rows.length}+ records` : `${rows.length} ${plural(rows.length, "record")}`}
-            />
-          );
-        }}
-        activeId={url.open.record || null}
-        rowHref={(record) => url.recordHref(record)}
-        onRowFollow={(record) => url.setOpen({ request: record.brokerRequestId, record: record.auditId }, "replace")}
-        cursorResetKey={url.filtersKey}
-        loading={loading}
-        error={error}
-        empty={empty}
-        bleed
-      />
+      <LinkProvider component={AuditRowLink}>
+        <DataTable
+          label={label}
+          rows={records}
+          rowId={(record) => record.auditId}
+          columns={columns}
+          fill="end"
+          groupBy={(record) => days.byRecord.get(record.auditId) ?? "unknown"}
+          groupHeader={({ key, rows }) => {
+            const day = days.titles.get(key);
+            // The last day may continue on the next page.
+            const partial = model.hasMore && rows[rows.length - 1] === last;
+            return (
+              <TableGroupHeader
+                title={day?.title ?? "Unknown time"}
+                sub={day?.sub}
+                count={partial ? `${rows.length}+ records` : `${rows.length} ${plural(rows.length, "record")}`}
+              />
+            );
+          }}
+          activeId={url.open.record || null}
+          rowHref={(record) => url.recordHref(record)}
+          onRowOpen={(record) => url.toggleOpen(record)}
+          onRowFollow={(record) => url.setOpen({ request: record.brokerRequestId, record: record.auditId }, "replace")}
+          cursorResetKey={url.filtersKey}
+          loading={loading}
+          error={error}
+          empty={empty}
+          bleed
+        />
+      </LinkProvider>
       {records.length > 0 ? (
         <>
           <ListPager

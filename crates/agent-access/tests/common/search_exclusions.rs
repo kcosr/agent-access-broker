@@ -172,7 +172,20 @@ pub fn cli(broker: &RunningBroker, token: &str) -> Command {
             command.env_remove(key);
         }
     }
-    command.args(["--url", &broker.public_url(), "--token-value", token]);
+    command.env(
+        "XDG_CONFIG_HOME",
+        broker.directory().path().join("cli-config-home"),
+    );
+    command.args([
+        "--url",
+        &broker.public_url(),
+        "--identity-header",
+        "Authorization",
+        "--identity-scheme",
+        "Bearer",
+        "--token-value",
+        token,
+    ]);
     command
 }
 

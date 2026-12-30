@@ -94,7 +94,7 @@ test("grant action columns fit beside the editor's section sidebar and preview",
   await page.setViewportSize({ width: 1200, height: 900 });
   await fixture(page);
   await page.getByRole("main", { name: "Policies", exact: true }).getByRole("link", { name: "Create grant", exact: true }).first().click();
-  await page.getByLabel("Service", { exact: true }).selectOption("jira");
+  await page.getByRole("combobox", { name: "Service", exact: true }).selectOption("jira");
   const columns = page.getByRole("group", { name: /^(Read-only|Write-capable)$/ });
   await expect(columns).toHaveCount(2);
   for (const column of await columns.all()) {
