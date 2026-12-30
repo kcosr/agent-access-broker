@@ -154,10 +154,7 @@ impl List {
     }
 
     fn position(self) -> &'static str {
-        match self {
-            Self::Comment => "cursor-2",
-            _ => "cursor=next-2",
-        }
+        "cursor-2"
     }
 
     fn seal(
@@ -172,6 +169,7 @@ impl List {
                 context,
                 access,
                 &page(),
+                "98765",
                 PAGE_SIZE,
                 self.position(),
             ),
@@ -217,9 +215,14 @@ impl List {
     ) -> Result<String, ProviderError> {
         let context = request.context();
         match self {
-            Self::Attachment => {
-                continuations.open_attachment_page(context, access, &page(), max_results, token)
-            }
+            Self::Attachment => continuations.open_attachment_page(
+                context,
+                access,
+                &page(),
+                "98765",
+                max_results,
+                token,
+            ),
             Self::BlogAttachment => continuations.open_blog_attachment_page(
                 context,
                 access,
@@ -239,26 +242,6 @@ impl List {
                 max_results,
                 token,
             ),
-        }
-    }
-
-    /// A binding for this list's resource under `family`, for forging tokens
-    /// of other versions and lifetimes.
-    fn binding(
-        self,
-        continuations: &ConfluenceContinuations,
-        family: &ContinuationFamily,
-        request: &ProviderInvocation,
-    ) -> ContinuationBinding {
-        let binding = continuations
-            .route_binding(family, request.context(), &access())
-            .unwrap();
-        match self {
-            Self::Attachment => binding
-                .text("pageId", "123456")
-                .text("space", "ENG")
-                .number("maxResults", u64::from(PAGE_SIZE)),
-            _ => unreachable!("only attachment lists are forged"),
         }
     }
 }
@@ -428,34 +411,66 @@ fn list_tokens_bind_the_effective_page_size() {
 
 #[test]
 fn list_tokens_reject_obsolete_versions_and_formats() {
-    let continuations = signers(None);
+    let key = test_signing_key(5);
+    let continuations = signers(Some(key.clone()));
+    let mut previous = signers(Some(key));
+    let obsolete = |name, version| {
+        within_response_limit(
+            ContinuationFamily::new(
+                "confluence",
+                name,
+                version,
+                ContinuationLifetime::StableWhenConfigured,
+                0,
+            )
+            .expires_after(PAGE_TOKEN_TTL)
+            .clock_skew(PAGE_TOKEN_CLOCK_SKEW),
+            &ProviderLimits::default(),
+        )
+    };
+    // A process restart with the same signing key must still invalidate
+    // attachment query positions from all three old token families.
+    previous.attachment_pages = obsolete("attachment-list-page", 3);
+    previous.blog_attachment_pages = obsolete("blog-attachment-list-page", 3);
+    previous.draft_attachment_pages =
+        obsolete("draft-attachment-list-page", 5).owner(ContinuationOwner::PerUserCaller);
+    for list in [
+        List::Attachment,
+        List::BlogAttachment,
+        List::DraftAttachment,
+    ] {
+        let request = invocation(list.action());
+        let context = request.context();
+        let binding = match list {
+            List::Attachment => previous
+                .route_binding(&previous.attachment_pages, context, &access())
+                .unwrap()
+                .text("pageId", "123456")
+                .text("space", "ENG")
+                .number("maxResults", u64::from(PAGE_SIZE)),
+            List::BlogAttachment => previous
+                .blog_attachment_binding(context, &access(), &blog(), PAGE_SIZE)
+                .unwrap(),
+            List::DraftAttachment => previous
+                .draft_attachment_binding(
+                    context,
+                    &access(),
+                    &draft_handle(ConfluenceDraftContentType::Page),
+                    PAGE_SIZE,
+                )
+                .unwrap(),
+            List::Comment => unreachable!(),
+        };
+        for position in ["start=1", "cursor=next"] {
+            let token = previous
+                .signer
+                .seal_relayed(&binding, None, position)
+                .unwrap();
+            assert_list_rejection(list.open(&continuations, &request, &access(), &token), list);
+        }
+    }
     let request = invocation("attachment.list");
     let list = List::Attachment;
-    // The previous version, which did not bind maxResults.
-    let obsolete = within_response_limit(
-        ContinuationFamily::new(
-            "confluence",
-            "attachment-list-page",
-            2,
-            ContinuationLifetime::StableWhenConfigured,
-            0,
-        )
-        .expires_after(PAGE_TOKEN_TTL)
-        .clock_skew(PAGE_TOKEN_CLOCK_SKEW),
-        &ProviderLimits::default(),
-    );
-    let forged = continuations
-        .signer
-        .seal_relayed(
-            &list.binding(&continuations, &obsolete, &request),
-            None,
-            "start=1",
-        )
-        .unwrap();
-    assert_list_rejection(
-        list.open(&continuations, &request, &access(), &forged),
-        list,
-    );
     // The previous `base64url(json).hmac` format never decodes.
     let previous = format!(
         "{}.{}",
@@ -472,18 +487,20 @@ fn list_tokens_expire_after_fifteen_minutes_with_a_minute_of_skew() {
     let continuations = signers(Some(test_signing_key(5)));
     let request = invocation("attachment.list");
     let list = List::Attachment;
-    let binding = list.binding(&continuations, &continuations.attachment_pages, &request);
+    let binding = continuations
+        .attachment_binding(request.context(), &access(), &page(), "98765", PAGE_SIZE)
+        .unwrap();
     let now = SystemTime::now();
     let seal_at = |at: SystemTime| {
         continuations
             .signer
-            .seal_relayed_at(&binding, None, "start=1", at)
+            .seal_relayed_at(&binding, None, "opaque-cursor", at)
             .unwrap()
     };
     let open = |token: &str| list.open(&continuations, &request, &access(), token);
     assert_eq!(
         open(&seal_at(now - Duration::from_secs(14 * 60))).unwrap(),
-        "start=1"
+        "opaque-cursor"
     );
     let error = open(&seal_at(now - Duration::from_secs(15 * 60 + 1))).unwrap_err();
     assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
@@ -494,7 +511,7 @@ fn list_tokens_expire_after_fifteen_minutes_with_a_minute_of_skew() {
     // A token from an instance whose clock runs up to a minute ahead.
     assert_eq!(
         open(&seal_at(now + Duration::from_secs(50))).unwrap(),
-        "start=1"
+        "opaque-cursor"
     );
     assert_list_rejection(open(&seal_at(now + Duration::from_secs(120))), list);
 }
@@ -525,13 +542,27 @@ fn relayed_cursors_are_bounded_by_the_response_limit_and_never_truncated() {
     let generous = signers(None);
     let access = access();
     let request = invocation("attachment.list");
-    let long = format!("cursor={}", "c".repeat(100 * 1024));
+    let long = "c".repeat(100 * 1024);
     let token = generous
-        .seal_attachment_page(request.context(), &access, &page(), PAGE_SIZE, &long)
+        .seal_attachment_page(
+            request.context(),
+            &access,
+            &page(),
+            "98765",
+            PAGE_SIZE,
+            &long,
+        )
         .unwrap();
     assert_eq!(
         generous
-            .open_attachment_page(request.context(), &access, &page(), PAGE_SIZE, &token)
+            .open_attachment_page(
+                request.context(),
+                &access,
+                &page(),
+                "98765",
+                PAGE_SIZE,
+                &token
+            )
             .unwrap(),
         long
     );
@@ -539,12 +570,16 @@ fn relayed_cursors_are_bounded_by_the_response_limit_and_never_truncated() {
     let limits = ProviderLimits::default().with_max_upstream_response_bytes(512);
     let bounded = ConfluenceContinuations::new(&config(), &limits, None);
     assert!(bounded.attachment_pages.max_token_bytes() <= 512);
-    let fits = format!(
-        "cursor={}",
-        "c".repeat(bounded.attachment_pages.max_payload_bytes() - "cursor=".len())
-    );
+    let fits = "c".repeat(bounded.attachment_pages.max_payload_bytes());
     let token = bounded
-        .seal_attachment_page(request.context(), &access, &page(), PAGE_SIZE, &fits)
+        .seal_attachment_page(
+            request.context(),
+            &access,
+            &page(),
+            "98765",
+            PAGE_SIZE,
+            &fits,
+        )
         .unwrap();
     assert_eq!(token.len(), bounded.attachment_pages.max_token_bytes());
     let error = bounded
@@ -552,6 +587,7 @@ fn relayed_cursors_are_bounded_by_the_response_limit_and_never_truncated() {
             request.context(),
             &access,
             &page(),
+            "98765",
             PAGE_SIZE,
             &format!("{fits}c"),
         )
@@ -564,6 +600,7 @@ fn relayed_cursors_are_bounded_by_the_response_limit_and_never_truncated() {
             request.context(),
             &access,
             &page(),
+            "98765",
             PAGE_SIZE,
             &format!("{token}A"),
         )
@@ -822,6 +859,7 @@ impl ConfluenceBackend for LocalScopeBackend {
     async fn page_metadata(
         &self,
         _page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         Err(ConfluenceBackendError::NotFound)
@@ -830,6 +868,8 @@ impl ConfluenceBackend for LocalScopeBackend {
     async fn page(
         &self,
         _page_id: &str,
+        _body_format: Option<&str>,
+        _space: &ConfluenceSpace,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         Err(ConfluenceBackendError::NotFound)

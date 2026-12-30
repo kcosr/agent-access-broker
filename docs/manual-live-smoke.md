@@ -717,12 +717,14 @@ Before mutation, exercise one exact body conversion and one body-free search:
   > "$SMOKE_DIR/confluence-page-search.out.json"
 ```
 
-Confirm page view has one tagged `body` and no representation map or companion.
-For Markdown/text, available ADF takes precedence over storage. Repeat with each
-configured native output format and check the matching value type. Search stays
-body-free and must not cause an extra request. In an isolated configuration,
-confirm disabled page/comment sources omit `body`, and that blog/draft storage
-reads remain usable when blog writes are disabled.
+Repeat on the site and gateway routes with authorized pages, including a page
+under a folder and a legacy page where available. Check one tagged `body` for
+each configured native output format and compare metadata and browser URLs.
+Expect account IDs with nullable display names. Markdown and text request
+ADF when enabled, otherwise storage. If a requested source is absent, check for
+metadata without `body` and no second body request. Search stays body-free.
+In an isolated configuration, confirm disabled page/comment sources omit `body`
+and that blog/draft storage reads remain usable when blog writes are disabled.
 
 Create a page and verify attribution:
 
@@ -851,9 +853,14 @@ Draft attachments are supported for new drafts only:
   --draft-handle <draft-handle>
 ```
 
-For staged drafts from existing content, validate create/view/update/publish or
-discard separately. Staged-draft attachments fail closed unless and until they
-are explicitly supported.
+On a new throwaway page draft and blog draft, check that listing and download
+work before publication and that the published attachment IDs are immediately
+visible afterward. List published attachments with a small `maxResults` so a
+second page is needed. Continue with the returned token and download a file from
+that page. Compare the bytes with the upload. Check discard on a separate new
+draft. For an `applied_unverified` receipt, inspect the current state before
+any further write. Staged drafts support view, update and publish. Attachment
+operations and discard are restricted to new drafts.
 
 ## Confluence Comment Mutation Smoke
 

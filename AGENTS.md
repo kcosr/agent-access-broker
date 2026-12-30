@@ -1616,6 +1616,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   route at a stub origin, for host tests of OAuth connections.
 - `crates/agent-access-confluence`: the Confluence backend (`space_list.rs` live space collection, `backend.rs` wire
   seam and HTTP client, `hierarchy_backend.rs` strict current metadata,
+  `attachment_backend.rs` typed v2 attachment collections and membership checks,
   `content_access.rs` offline URL entry and current location proofs,
   `content_search.rs` bounded result-filtered search, `cql.rs` caller CQL parser
   and `cql/containment.rs` trusted authority composition, `continuation.rs`

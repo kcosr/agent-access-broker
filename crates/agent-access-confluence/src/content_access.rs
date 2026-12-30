@@ -706,9 +706,9 @@ impl ConfluenceProvider {
             } => {
                 let owner = if let Some(comment_id) = comment_id {
                     let evidence = budget
-                        .scope(
-                            self.comment_container_evidence(*action, comment_id, None, credential),
-                        )
+                        .scope(self.comment_container_evidence(
+                            *action, comment_id, None, None, credential,
+                        ))
                         .await
                         .map_err(location_provider_error)?;
                     comment_chain = evidence.chain;
@@ -1187,6 +1187,13 @@ pub(crate) fn admitted_space(request: &AdmittedRequest) -> Result<&str, Provider
 }
 
 impl ContentOperationState {
+    pub(crate) fn admitted_space_for(
+        request: &ProviderInvocation,
+    ) -> Result<&ConfluenceSpace, ProviderError> {
+        let state = ProviderState::require::<Self>(request.state())?;
+        Ok(&state.initial.space)
+    }
+
     pub(crate) fn matches_admitted_space(&self, id: &str, key: &str) -> bool {
         self.initial.space.id == id && self.initial.space.key == key
     }

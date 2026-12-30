@@ -10,8 +10,7 @@ const ALIASED_PAGE_LINK: &str = "/spaces/VECTOR/pages/70000000046/Deployment+Not
 const ALIASED_BLOG_LINK: &str = "/spaces/VECTOR/blog/2026/10/01/70000000100/Release+notes";
 const SITE: &str = "https://example.atlassian.net/wiki";
 
-/// The v1 content shape `content/search` and `content/{id}` return with
-/// `expand=space,version,history`.
+/// The v1 content shape returned by CQL `content/search`.
 fn v1_content(kind: &str, id: &str, title: &str, link: &str, space: (&str, &str)) -> Value {
     json!({
         "id": id,
@@ -47,7 +46,9 @@ fn v2_space(link: Option<&str>) -> Value {
     space
 }
 async fn mount_page_location(server: &MockServer, id: &str) {
-    mount_json(server, format!("/wiki/api/v2/pages/{id}"), v2_page(id, 3)).await;
+    let mut page = v2_page(id, 3);
+    page["_links"] = json!({"webui": ALIASED_PAGE_LINK});
+    mount_json(server, format!("/wiki/api/v2/pages/{id}"), page).await;
     mount_json(
         server,
         format!("/wiki/api/v2/spaces/{SPACE_ID}"),
@@ -312,18 +313,48 @@ async fn blog_search_returns_aliased_links_and_replaces_a_foreign_one_without_fa
     );
 }
 
+/// Comment owner discovery runs before admission has supplied a space.
+/// Resolving the space does not require a complete parent chain.
+#[tokio::test]
+async fn page_metadata_before_admission_resolves_the_returned_space_and_alias() {
+    let server = MockServer::start().await;
+    let mut page = v2_page(PAGE_ID, 3);
+    page["parentId"] = json!("42");
+    page["parentType"] = json!("unknown");
+    Mock::given(method("GET"))
+        .and(path(format!("/wiki/api/v2/pages/{PAGE_ID}")))
+        .and(query_param("status", "current"))
+        .and(query_param_is_missing("body-format"))
+        .and(query_param_is_missing("expand"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_json(
+        &server,
+        format!("/wiki/api/v2/spaces/{SPACE_ID}"),
+        v2_space(Some("/spaces/VECTOR")),
+    )
+    .await;
+    let credential = AtlassianCredential::from_static(credential());
+    let page = http_confluence_v2_backend_for_server(&server)
+        .page_metadata(PAGE_ID, None, &credential)
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(page.space, "ROCKET");
+    assert_eq!(page.space_alias.as_deref(), Some("VECTOR"));
+    assert_eq!(page.space_web_url.as_deref(), Some("/spaces/VECTOR"));
+    assert!(page.bodies.is_empty());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 /// A page URL naming the space's alias resolves to the page's space key; the
 /// alias is never a scope.
 #[tokio::test]
 async fn page_url_locators_with_an_alias_scope_the_space_key() {
     let server = MockServer::start().await;
     mount_page_location(&server, PAGE_ID).await;
-    mount_json(
-        &server,
-        format!("/wiki/rest/api/content/{PAGE_ID}"),
-        rails_page(ALIASED_PAGE_LINK),
-    )
-    .await;
     mount_json(
         &server,
         "/wiki/api/v2/spaces".to_string(),

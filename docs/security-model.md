@@ -848,11 +848,11 @@ Agent Access Broker applies these controls in the request path:
   renderer uses safe fallbacks for valid unsupported ADF/storage/Markdown
   constructs and
   fails closed without truncation or native-content fallback for malformed or
-  over-limit content. When both Confluence representations are present, ADF is
-  selected before storage; malformed selected ADF fails instead of falling back
-  to storage. Jira issue summary edits are length- and newline-bounded; Jira issue
-  view is a body-read action after body-free project containment lookup, and
-  returned descriptions are structurally validated and bounded without writing
+  over-limit content. For Markdown and text, Confluence page views request ADF
+  if enabled, otherwise storage. No additional source is fetched if that source
+  is absent or malformed. Jira issue summary edits have length and newline
+  limits. Jira issue view reads a body after a body-free project containment
+  lookup. Returned descriptions are structurally validated and bounded without writing
   description content to audit; Jira comment property keys are limited
   to broker-owned prefixes and prove issue membership before ID-only upstream
   property calls; Confluence page create/update accepts configured `storage` or
