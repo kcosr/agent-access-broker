@@ -1249,7 +1249,10 @@ before allowing starts. Reconcile changes since the backup, including
 revocations, consumed one-time codes, retired credentials and rotations at
 upstream services. Starting an old SQLite database after PostgreSQL has
 accepted writes can restore access that an operator revoked. Recover from
-the current authoritative state. Never edit ledger rows or force a lease
+the current authoritative state. Use the [SQLite recovery utility](../tools/sqlite-rollback/README.md)
+to compare a protected policy export with an isolated copy and review changes
+before applying them. Keep the copy fenced until credential, identity and
+revocation checks are complete. Never edit ledger rows or force a lease
 to make a restored deployment eligible.
 
 Back up the [audit store](#audit-database) separately. A backup of the
