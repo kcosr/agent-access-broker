@@ -303,9 +303,11 @@ async fn accepted_metadata_is_written_with_acceptance_and_its_credential_is_fixe
         .await
         .unwrap();
     let mut metadata = command_metadata(Some(ImportedCredentialKind::Token));
-    accept_command(&store, Some(metadata.clone()))
+    let accepted = accept_command(&store, Some(metadata.clone()))
         .await
         .unwrap();
+    let first = accepted.service("ticketing").unwrap();
+    assert_eq!(first.execution_version, first.version);
     let stored: String = {
         let row = store
             .pg_client()
@@ -331,6 +333,21 @@ async fn accepted_metadata_is_written_with_acceptance_and_its_credential_is_fixe
         catalog.service("ticketing").unwrap().accepted_metadata,
         Some(metadata.clone())
     );
+    assert_eq!(
+        catalog.service("ticketing").unwrap().execution_version,
+        first.execution_version
+    );
+
+    // A verification contract can change twice without a selected action.
+    for verify in [false, true] {
+        metadata.verify = verify;
+        let catalog = accept_command(&store, Some(metadata.clone()))
+            .await
+            .unwrap();
+        let record = catalog.service("ticketing").unwrap();
+        assert_eq!(record.execution_version, record.version);
+        assert_eq!(record.actions, first.actions);
+    }
     for credential in [None, Some(ImportedCredentialKind::UsernameToken)] {
         let changed = ImportedServiceMetadata {
             credential: command_metadata(credential).credential,

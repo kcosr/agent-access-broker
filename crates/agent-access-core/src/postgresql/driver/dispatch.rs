@@ -169,7 +169,7 @@ async fn dispatch_authority(
     };
     static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-        "SELECT auth.*, s.definition_json, s.status AS service_status, s.version AS service_version,
+        "SELECT auth.*, s.definition_json, s.status AS service_status, s.version AS service_version, s.execution_version,
                 s.accepted_metadata_json, a.status AS action_status, a.version AS action_version,
                 a.definition_hash, r.generation AS route_generation, r.content_hash,
                 e.material_version AS execution_slot, t.material_version AS transport_slot

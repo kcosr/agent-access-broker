@@ -56,6 +56,10 @@ fn selected(
         .transpose()?;
     let route = record.gateway_routes.as_ref();
     if version < record.version as i64
+        || row
+            .try_get::<_, i64>("execution_version")
+            .map_err(invalid)?
+            > record.version as i64
         || !record.same_execution_contract(&definition, metadata.as_ref())
         || row
             .try_get::<_, Option<i64>>("route_generation")
@@ -98,3 +102,6 @@ fn selected(
             .map_err(invalid)?
             == Some(entry.definition_hash.as_str()))
 }
+
+#[cfg(test)]
+mod tests;

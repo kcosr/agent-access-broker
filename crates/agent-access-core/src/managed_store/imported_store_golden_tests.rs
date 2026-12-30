@@ -368,8 +368,8 @@ async fn baseline_imported_rows_remain_readable() {
             } else {
                 "draft"
             };
-            conn.execute("INSERT INTO imported_services(service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
-                 VALUES($1,$2,$3,1,'2026-10-13T00:00:00Z','admin','2026-10-13T00:00:00Z','admin')",&[&service, &json, &status]).await
+            conn.execute("INSERT INTO imported_services(service,definition_json,status,version,execution_version,created_at,created_by,updated_at,updated_by)
+                 VALUES($1,$2,$3,1,1,'2026-10-13T00:00:00Z','admin','2026-10-13T00:00:00Z','admin')",&[&service, &json, &status]).await
             .unwrap();
         }
         for (action, source, definition, hash, status, version) in GOLDEN_ACTION_ROWS {

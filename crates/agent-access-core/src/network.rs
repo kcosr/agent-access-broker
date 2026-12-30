@@ -99,15 +99,15 @@ impl HostNetwork {
         limits: ProviderLimits,
         outbound_tls: PreparedOutboundTls,
         environment: Arc<EgressProxyEnvironment>,
-        global_proxy: Option<EgressProxyConfig>,
-    ) -> Self {
-        Self {
+        global_proxy: Option<&EgressProxyConfig>,
+    ) -> Result<Self, HostConfigError> {
+        Ok(Self {
             generation: Arc::new(()),
             limits,
             outbound_tls,
-            egress: EgressProxyResolver::new(environment, global_proxy),
+            egress: EgressProxyResolver::new(environment, global_proxy)?,
             store: None,
-        }
+        })
     }
 
     pub(crate) fn with_managed_store(mut self, store: Option<crate::ManagedStore>) -> Self {
@@ -139,12 +139,12 @@ impl HostNetwork {
     pub(crate) fn export_inherited_network(
         &self,
         outbound_tls: &OutboundTlsConfig,
-    ) -> Result<InheritedNetwork, HostConfigError> {
-        Ok(InheritedNetwork::new(
-            self.egress.command_proxy()?,
+    ) -> InheritedNetwork {
+        InheritedNetwork::new(
+            self.egress.command_proxy(),
             self.environment().no_proxy_entries().to_vec(),
             outbound_tls,
-        ))
+        )
     }
 
     /// The client factory serving `caller`.
@@ -384,8 +384,9 @@ mod tests {
             ProviderLimits::default(),
             crate::tests::test_outbound_tls(),
             Arc::new(environment),
-            global_proxy,
+            global_proxy.as_ref(),
         )
+        .unwrap()
     }
 
     fn proxied_environment(proxy: &str) -> HostNetwork {

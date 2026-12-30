@@ -1969,8 +1969,10 @@ Check Jira's own versus all permissions, particularly for deletion.
    only for an explicitly tested pair with unchanged settings and keys.
 4. For an existing PostgreSQL deployment, follow the
    [migration and approval instructions](postgresql-commands.md#migrate-or-approve-a-stopped-installation).
-   Startup and reload require `001_managed_postgresql`. Stop all candidates
-   before running `store migrate` or approving the next configuration revision.
+   Startup and reload require `002_import_execution_version`. For
+   `001_managed_postgresql`, stop all candidates, run `store migrate` as
+   the schema owner and approve the next configuration revision. Keep
+   starts inhibited until verification succeeds.
    For a SQLite installation,
    follow the [one-way import procedure](postgresql-commands.md#import-a-stopped-sqlite-copy),
    including the pinned SQLite build for source upgrades through

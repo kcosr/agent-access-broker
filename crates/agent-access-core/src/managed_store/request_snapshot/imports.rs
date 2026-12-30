@@ -11,6 +11,7 @@ pub(super) struct Imports(BTreeMap<String, Arc<Service>>);
 struct Service {
     definition: ImportedServiceDefinition,
     version: u64,
+    execution_version: u64,
     enabled: bool,
     transport: Option<String>,
     execution: Option<Arc<SecretRow>>,
@@ -20,6 +21,7 @@ impl Service {
     fn matches(&self, record: &ImportedServiceRecord) -> bool {
         self.enabled
             && record.status == ImportedServiceStatus::Enabled
+            && self.execution_version <= record.version
             && self.definition.same_execution(&record.definition)
             && self.transport.as_ref()
                 == record
@@ -37,7 +39,7 @@ impl Service {
 // imports, even for a draft without any credentials.
 pub(super) const SQL: &str =
     "SELECT e.service,e.purpose,e.credential_kind,e.material_version,e.key_id,e.nonce,e.ciphertext,
-            s.service,s.definition_json,s.version,s.status='enabled',t.material_version
+            s.service,s.definition_json,s.version,s.status='enabled',t.material_version,s.execution_version
        FROM main.imported_services s
   LEFT JOIN main.imported_secret_material e
          ON e.service=s.service AND e.purpose='execution' AND s.status='enabled'
@@ -71,6 +73,7 @@ impl Builder {
         let entry = Service {
             definition,
             version: row.get(9)?,
+            execution_version: row.get(12)?,
             enabled,
             transport: row.get(11)?,
             execution,
@@ -112,7 +115,9 @@ impl ManagedStore {
     pub(crate) fn snapshot_import_current(&self, record: &ImportedServiceRecord) -> Option<bool> {
         self.snapshot_import(record).map(|result| {
             result.is_ok_and(|entry| {
-                entry.version == record.version && entry.definition == record.definition
+                entry.execution_version == record.execution_version
+                    && entry.version == record.version
+                    && entry.definition == record.definition
             })
         })
     }

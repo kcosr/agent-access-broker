@@ -168,14 +168,28 @@ impl ManagedStore {
         tx.finish(result).await
     }
 
-    /// Startup and reload must check grants against the principals and
-    /// groups from the same repeatable-read snapshot as those grants.
-    pub(crate) async fn load_policy_for_activation(
+    /// The catalog, accepted types, transport material and policy form one
+    /// generation. Close the snapshot before compiling or validating it.
+    pub(crate) async fn load_for_activation(
         &self,
-    ) -> Result<(ManagedPolicyState, ManagedPolicySubjectCatalog), ManagedStoreError> {
-        let tx = self.begin(Class::Snapshot).await?;
-        let result =
-            async { Ok((policy_state(&tx).await?, policy_subject_catalog(&tx).await?)) }.await;
+        managed_policy: bool,
+    ) -> Result<
+        (
+            CatalogInputs,
+            Option<(ManagedPolicyState, ManagedPolicySubjectCatalog)>,
+        ),
+        ManagedStoreError,
+    > {
+        let tx = self.begin(Class::Preload).await?;
+        let result = async {
+            let policy = if managed_policy {
+                Some((policy_state(&tx).await?, policy_subject_catalog(&tx).await?))
+            } else {
+                None
+            };
+            Ok((CatalogInputs::read(&tx).await?, policy))
+        }
+        .await;
         tx.finish(result).await
     }
 

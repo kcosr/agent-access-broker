@@ -1,10 +1,135 @@
 use super::*;
 
 #[test]
-fn baseline_version_and_checksum_are_well_formed() {
-    assert_eq!(VERSION, "001_managed_postgresql");
+fn execution_version_preserves_the_baseline_checksum() {
+    assert_eq!(BASELINE, "001_managed_postgresql");
+    assert_eq!(
+        baseline_checksum(),
+        "5f379b2f56ec382f23c91b77fa8d12a50a06dbb69b87a24c4021d6b5ce9b54eb"
+    );
+    assert_eq!(VERSION, "002_import_execution_version");
+    assert_ne!(checksum(), baseline_checksum());
     assert_eq!(checksum().len(), 64);
     assert!(checksum().bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[tokio::test]
+async fn stopped_upgrade_stamps_existing_services_and_preserves_snapshot_history() {
+    let (_db, driver, approval) = empty().await;
+    let tx = driver.begin(Class::Offline).await.unwrap();
+    let digest = initialize_baseline(&tx, &approval).await.unwrap();
+    let baseline = Record::install_baseline(&tx, digest).await.unwrap();
+    tx.batch_execute(
+        "INSERT INTO main.imported_services
+            (service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
+         VALUES ('first','{}','enabled',21,'t','admin','u','admin'),
+                ('second','{}','retired',42,'t','admin','u','admin');
+         UPDATE main.policy_revisions SET generation=13;
+         UPDATE main.imported_catalog_revision SET revision=9",
+    )
+    .await
+    .unwrap();
+    let stamp = revision::stamp(&tx).await;
+    let before = current_revision(&tx).await.unwrap();
+    assert_eq!(before.1.imports, 1);
+    tx.commit().await.unwrap();
+
+    // Every serving and verification path requires the complete ledger.
+    assert!(matches!(
+        verify(&driver).await,
+        Err(SchemaError::Incompatible)
+    ));
+    let tx = driver.begin(Class::Offline).await.unwrap();
+    assert!(matches!(
+        check_ledger(&tx).await,
+        Err(SchemaError::Incompatible)
+    ));
+    for full in [false, true] {
+        assert!(matches!(
+            admit_snapshot_header(&tx, full).await,
+            Err(SchemaError::Incompatible)
+        ));
+    }
+    install_execution_version(&tx, &baseline).await.unwrap();
+    admit(&tx).await.unwrap();
+    tx.rollback().await.unwrap();
+
+    // An interruption leaves the old ledger and shape intact. Only a stopped
+    // owner of the expected deployment can install the new shape.
+    let tx = driver.begin(Class::Offline).await.unwrap();
+    let rolled_back = Ledger::read(&tx).await.unwrap();
+    assert!(rolled_back.current.is_none());
+    rolled_back.check_catalog(&tx).await.unwrap();
+    ownership::claim(&tx, Uuid::new_v4(), "running")
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        migrate(&driver, approval.deployment_id).await,
+        Err(SchemaError::Active)
+    ));
+    let tx = driver.begin(Class::Offline).await.unwrap();
+    tx.batch_execute(
+        "UPDATE main.broker_ownership SET lease_until=clock_timestamp()-interval '1 hour'",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        migrate(&driver, Uuid::new_v4()).await,
+        Err(SchemaError::Deployment)
+    ));
+
+    let current = migrate(&driver, approval.deployment_id).await.unwrap();
+    assert_eq!(current.version, VERSION);
+    assert_ne!(current.operation_id, baseline.info.operation_id);
+    assert_eq!(verify(&driver).await.unwrap(), current);
+    assert_eq!(
+        migrate(&driver, approval.deployment_id).await.unwrap(),
+        current
+    );
+    let tx = driver.begin(Class::Offline).await.unwrap();
+    let ledger = Ledger::read(&tx).await.unwrap();
+    assert_eq!(ledger.baseline.info, baseline.info);
+    assert_eq!(revision::stamp(&tx).await, stamp);
+    assert_eq!(current_revision(&tx).await.unwrap(), before);
+    for full in [false, true] {
+        let (deployment, revision, tag, domains, pair) =
+            admit_snapshot_header(&tx, full).await.unwrap();
+        assert_eq!(deployment, approval);
+        assert_eq!((revision, tag), stamp);
+        assert_eq!(domains, before.1);
+        assert_eq!((pair.generation, pair.catalog), (13, 9));
+    }
+    let valid = tx
+        .query_typed_one(
+            "SELECT array_agg(execution_version ORDER BY service) = ARRAY[21,42]::bigint[]
+            AND bool_and(execution_version=version) FROM main.imported_services",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(valid.get::<_, bool>(0));
+    rejected(
+        &tx,
+        "UPDATE main.imported_services SET execution_version=0",
+        "23514",
+    )
+    .await;
+    rejected(
+        &tx,
+        "UPDATE main.imported_services SET execution_version=version+1",
+        "23514",
+    )
+    .await;
+    rejected(
+        &tx,
+        "UPDATE main.imported_services SET execution_version=NULL",
+        "23502",
+    )
+    .await;
+    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
@@ -19,7 +144,7 @@ async fn pending_unsealed_drifted_and_incompatible_installations_cannot_be_migra
     ));
 
     let tx = driver.begin(Class::Offline).await.unwrap();
-    let installed = Record::install(&tx, digest).await.unwrap();
+    let installed = seal(&tx, digest).await.unwrap();
     tx.batch_execute("UPDATE main.deployment_approval SET pending=true")
         .await
         .unwrap();

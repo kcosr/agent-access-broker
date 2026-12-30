@@ -43,10 +43,11 @@ provider credentials stored here.
 
 ## Schema Model
 
-The current PostgreSQL schema is `001_managed_postgresql`. The
+The current PostgreSQL schema is `002_import_execution_version`. The
 [business tables](../crates/agent-access-core/src/postgresql/schema/business.sql),
 [business triggers](../crates/agent-access-core/src/postgresql/schema/triggers.sql),
 [request-snapshot revision control and triggers](../crates/agent-access-core/src/postgresql/schema/request_snapshot.sql),
+[import execution version migration](../crates/agent-access-core/src/postgresql/schema/import_execution_version.sql)
 and control objects in `main` share a checksummed ledger. Each completed
 change has a unique operation ID, a catalog fingerprint and a database
 timestamp. Missing or unexpected entries, a changed SQL checksum or an
@@ -55,10 +56,17 @@ altered catalog prevent admission.
 [Import](postgresql-commands.md#import-a-stopped-sqlite-copy) reads only a
 complete managed SQLite backup through `046_microsoft_membership_lifetime`.
 The source's migration history remains with the backup. Initialization and
-import install the same `001_managed_postgresql` ledger entry in the final
-commit. The request revision and its per-domain counters start at zero after
-the business data is in place. Upgrade an older SQLite installation with its
+import install `001_managed_postgresql` and `002_import_execution_version`
+together in the final commit. The request revision and its per-domain
+counters start at zero after the business data is in place. Upgrade an older SQLite installation with its
 matching release before taking the final copy.
+
+An imported service's `execution_version` records its version at creation,
+migration or import. Leaving the enabled state or changing the execution
+contract advances the stamp in the same update. This lets a reader detect
+a disable followed by re-enabling even after both edits have committed.
+Label, rate and discovery-only edits leave the stamp intact. Actions, routes
+and credential slots retain their own version checks.
 
 The 54 business tables preserve existing IDs, counters, timestamps, key
 identifiers and encrypted material. Binary data uses `bytea`, including the
@@ -274,7 +282,7 @@ participate. One transaction can advance the counter several times.
 | `principal_service_limits` | Complete override rows, including their actor and timestamp fields. |
 | `credentials`, `credential_secret_material` | Credential identity, owner, selection fields, status, metadata, secret references, material version and encrypted material, including rewrap. |
 | `oauth_registrations`, `oauth_slots` | Registration fingerprint, owner, generation, configuration and encrypted slot payload. |
-| `imported_services`, `imported_secret_material` | Definition, accepted metadata, status, version and purpose-specific material. |
+| `imported_services`, `imported_secret_material` | Definition, accepted metadata, status, service and execution versions, and purpose-specific material. |
 | `resources`, `resource_secret_material` | Resource selection, contexts, enablement, version and encrypted attributes. |
 
 The triggers compare the relevant old and new rows. Empty writes,
@@ -313,12 +321,12 @@ and private verification reports with the operators.
 For a stopped maintenance check or restart-only managed change, back up the
 database, configuration and keys, stop every candidate and inhibit restarts.
 Run [the stopped migration and approval procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
-with the same deployment UUID. The schema owner runs `store migrate` to verify
-an intact, stopped `001_managed_postgresql` installation; it checks the catalog,
-ledger, deployment, ownership and data, refuses a live lease or pending
-approval, and leaves existing data and the snapshot revision unchanged. Approve
-the target settings or incompatible build with the next `configuration_revision`
-and verify the target before enabling starts.
+with the same deployment UUID. The schema owner runs `store migrate` to
+upgrade an intact `001_managed_postgresql` installation or verify a current
+one. The command checks the catalog, ledger, deployment, ownership and data,
+refuses a live lease or pending approval, and preserves snapshot revisions.
+Approve the target settings or incompatible build with the next
+`configuration_revision` and verify the target before enabling starts.
 
 For the control row the runtime role needs `SELECT` on
 `main.request_snapshot_revision` (including `singleton`) and `UPDATE` on its

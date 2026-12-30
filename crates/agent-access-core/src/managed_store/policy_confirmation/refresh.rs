@@ -2,7 +2,7 @@
 //! publication lock. Finish the transaction before validation and never
 //! pass a lease permit into a CPU worker.
 use super::*;
-use crate::runtime::PolicySnapshot;
+use crate::runtime::{CatalogBuildError, PolicySnapshot};
 use tokio::task::JoinSet;
 
 #[derive(Clone, Copy)]
@@ -17,8 +17,8 @@ struct Ticket {
 enum Payload {
     Match,
     Regression,
-    CatalogChanged,
-    Invalid,
+    Catalog(Box<BrokerRuntime>),
+    Invalid(&'static str, Option<String>),
     Policy(Arc<PolicySnapshot>),
 }
 
@@ -29,7 +29,7 @@ struct Candidate {
 
 enum Outcome {
     Continue,
-    Failed,
+    Failed(&'static str),
     Invalid,
     Retire,
 }
@@ -88,6 +88,7 @@ impl ManagedStore {
         &self,
         publication: &PublicationLock<()>,
         current: impl Fn() -> BrokerRuntime,
+        install_catalog: impl Fn(BrokerRuntime, CatalogEvidence<'_>) -> bool,
     ) {
         let policy = &self.binding.policy;
         let mut retry = Span::from_millis(100);
@@ -133,9 +134,13 @@ impl ManagedStore {
                     rejected = None;
                     continue;
                 }
-                self.finish_refresh(&base, ticket, candidate, &mut rejected)
+                self.finish_refresh(&base, ticket, candidate, &mut rejected, &install_catalog)
             } else {
-                Outcome::Failed
+                Outcome::Failed(match result {
+                    Some(Ok(Err(error))) => error.reason_code().as_str(),
+                    Some(Err(error)) if error.is_panic() => "worker_panicked",
+                    _ => "worker_cancelled",
+                })
             };
             match outcome {
                 Outcome::Continue => {
@@ -149,9 +154,10 @@ impl ManagedStore {
                     return;
                 }
                 Outcome::Invalid => retry = Span::from_secs(30),
-                Outcome::Failed => {
+                Outcome::Failed(reason) => {
                     tracing::warn!(
                         event = "broker_policy_refresh_failed",
+                        reason,
                         generation = ticket.installed.0.generation,
                         catalog = ticket.installed.0.catalog,
                         retry_ms = retry.as_millis() as u64,
@@ -181,10 +187,6 @@ impl ManagedStore {
         cache.reconcile_revision(expected, revision);
         let early = if !covers(versions, ticket.floor) || !covers(versions, ticket.installed.0) {
             Some(Payload::Regression)
-        } else if versions.catalog != ticket.installed.0.catalog {
-            // Until catalog assembly is supported, keep the existing
-            // reactivation path on confirmed external catalog changes.
-            Some(Payload::CatalogChanged)
         } else if versions == ticket.installed.0 && ticket.invalid.is_none() {
             Some(Payload::Match)
         } else {
@@ -196,10 +198,15 @@ impl ManagedStore {
         let result = async {
             let graph = resources::policy_state(&tx).await?;
             let subjects = policy_subject_catalog(&tx).await?;
-            Ok((graph, subjects))
+            let inputs = if versions.catalog != ticket.installed.0.catalog {
+                Some(CatalogInputs::read(&tx).await?)
+            } else {
+                None
+            };
+            Ok((graph, subjects, inputs))
         }
         .await;
-        let (graph, subjects) = match tx.finish(result).await {
+        let (graph, subjects, inputs) = match tx.finish(result).await {
             Ok(input) => input,
             Err(
                 ManagedStoreError::InputInvalid(_)
@@ -209,22 +216,52 @@ impl ManagedStore {
             ) => {
                 return Ok(Candidate {
                     versions,
-                    payload: Payload::Invalid,
+                    payload: Payload::Invalid("managed_records", None),
                 });
             }
             Err(error) => return Err(error),
         };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _on_abort = stop.clone().drop_guard();
+        let store = self.clone();
         let payload = tokio::task::spawn_blocking(move || {
             if graph.revision.generation != versions.generation {
-                return Payload::Invalid;
+                return Ok(Payload::Invalid("policy_revision", None));
             }
-            match base.prepare_policy_refresh(graph, &subjects) {
+            if let Some(inputs) = inputs {
+                if inputs.catalog.revision != versions.catalog {
+                    return Ok(Payload::Invalid("catalog_revision", None));
+                }
+                let cancelled = || {
+                    stop.is_cancelled()
+                        || !store.term().accepts_work()
+                        || !ticket.sample.current(&store)
+                };
+                return match base.prepare_catalog_refresh(inputs, graph, subjects, cancelled) {
+                    Ok(runtime) => Ok(Payload::Catalog(Box::new(runtime))),
+                    Err(CatalogBuildError::Invalid(info)) => {
+                        Ok(Payload::Invalid(info.reason, info.service))
+                    }
+                    Err(CatalogBuildError::Failed(error)) => Err(error),
+                };
+            }
+            // This validator only checks the graph against immutable inputs.
+            Ok(match base.prepare_policy_refresh(graph, &subjects) {
                 Ok(policy) => Payload::Policy(policy),
-                Err(_) => Payload::Invalid,
-            }
+                Err(_) => Payload::Invalid("policy_validation", None),
+            })
         })
         .await
-        .map_err(|_| ManagedStoreError::StorageFailure)?;
+        .map_err(|error| {
+            if error.is_panic() {
+                tracing::error!(
+                    event = "broker_policy_refresh_validation_panicked",
+                    generation = versions.generation,
+                    catalog = versions.catalog
+                );
+            }
+            ManagedStoreError::StorageFailure
+        })??;
         Ok(Candidate { versions, payload })
     }
 
@@ -234,14 +271,12 @@ impl ManagedStore {
         ticket: Ticket,
         candidate: Candidate,
         rejected: &mut Option<(PolicyVersions, Option<u64>)>,
+        install_catalog: &impl Fn(BrokerRuntime, CatalogEvidence<'_>) -> bool,
     ) -> Outcome {
         let policy = &self.binding.policy;
         let mut state = policy.state.lock().unwrap();
         let read = ticket.sample;
-        if state.published != Some(ticket.installed)
-            || !self.term().accepts_work()
-            || !read.current(self)
-        {
+        if !ticket.current(self, &state) {
             *rejected = None;
             return Outcome::Continue;
         }
@@ -253,25 +288,39 @@ impl ManagedStore {
             state.recheck = Some(Elapsed::now());
             return Outcome::Continue;
         }
-        if ticket.recheck == state.recheck {
-            state.recheck = None;
+        // A catalog install rechecks the ticket under the scheduler lock.
+        // Leave observations and outstanding wakes intact until that point.
+        if !matches!(candidate.payload, Payload::Catalog(_)) {
+            ticket.record(&mut state, versions);
         }
-        // A writer or crossed sample may have requested another pass
-        // while the checked read was in flight.
-        if state.requested.is_some_and(|at| at <= read.at) {
-            state.requested = None;
-        }
-        state.note(versions, read.at);
         let prior = match candidate.payload {
             Payload::Regression => unreachable!(),
-            Payload::CatalogChanged => {
-                return if ticket.floor.catalog > ticket.installed.0.catalog {
-                    Outcome::Retire
+            Payload::Catalog(runtime) => {
+                // Preserve host -> scheduler -> confirmation lock order.
+                // The callback rechecks the ticket at the actual pointer swap.
+                drop(state);
+                let evidence = CatalogEvidence {
+                    store: self,
+                    ticket,
+                    versions,
+                };
+                *rejected = None;
+                if install_catalog(*runtime, evidence) {
+                    return Outcome::Continue;
+                }
+                let state = policy.state.lock().unwrap();
+                return if ticket.current(self, &state) {
+                    Outcome::Failed(if ticket.fresh(self) {
+                        "publication_refused"
+                    } else {
+                        "candidate_expired"
+                    })
                 } else {
+                    // A newer publication or confirmation superseded this read.
                     Outcome::Continue
                 };
             }
-            Payload::Invalid => {
+            Payload::Invalid(reason, service) => {
                 // One stale or transiently incomplete graph is not evidence
                 // against the incumbent. Confirm on a second checked read.
                 let key = (versions, base.config_generation());
@@ -284,6 +333,8 @@ impl ManagedStore {
                     state.invalid = Some(versions);
                     tracing::error!(
                         event = "broker_policy_refresh_invalid",
+                        reason,
+                        service = service.as_deref(),
                         generation = versions.generation,
                         catalog = versions.catalog,
                     );
@@ -299,15 +350,8 @@ impl ManagedStore {
                 None
             }
             Payload::Policy(snapshot) => {
-                if self
-                    .driver()
-                    .policy_max_age()
-                    .is_some_and(|max| read.at.elapsed() >= max)
-                {
-                    return Outcome::Failed;
-                }
-                if state.confirmed.is_some_and(|s| s.at > read.at) {
-                    return Outcome::Continue;
+                if !ticket.fresh(self) {
+                    return Outcome::Failed("candidate_expired");
                 }
                 // A later completed observation may already be ahead of
                 // this read. Install this coherent intermediate generation
@@ -331,5 +375,85 @@ impl ManagedStore {
         policy.changed.notify_one();
         policy.installed.notify_waiters();
         Outcome::Continue
+    }
+}
+
+impl Ticket {
+    fn record(self, state: &mut State, versions: PolicyVersions) {
+        if self.recheck == state.recheck {
+            state.recheck = None;
+        }
+        // A writer or crossed sample may have requested another pass
+        // while the checked read was in flight.
+        if state.requested.is_some_and(|at| at <= self.sample.at) {
+            state.requested = None;
+        }
+        state.note(versions, self.sample.at);
+    }
+
+    fn current(&self, store: &ManagedStore, state: &State) -> bool {
+        state.published == Some(self.installed)
+            && store.term().accepts_work()
+            && self.sample.current(store)
+            && state.confirmed.is_none_or(|s| s.at <= self.sample.at)
+    }
+
+    fn fresh(&self, store: &ManagedStore) -> bool {
+        store
+            .driver()
+            .policy_max_age()
+            .is_none_or(|max| self.sample.at.elapsed() < max)
+    }
+}
+
+/// Evidence for this exact candidate. The observer owns the host publication
+/// lock. The host takes its scheduler lock, then calls this once to install
+/// the matching settings and active runtime in the same decision boundary.
+pub struct CatalogEvidence<'a> {
+    store: &'a ManagedStore,
+    ticket: Ticket,
+    versions: PolicyVersions,
+}
+
+impl CatalogEvidence<'_> {
+    pub fn try_publish(self, runtime: &BrokerRuntime, swap: impl FnOnce()) -> bool {
+        let policy = &self.store.binding.policy;
+        let mut state = policy.state.lock().unwrap();
+        if !self.ticket.current(self.store, &state)
+            || !self.ticket.fresh(self.store)
+            || runtime.policy_generation() != self.versions.generation
+            || runtime.import_catalog_revision() != self.versions.catalog
+            || !runtime
+                .managed_store()
+                .is_some_and(|other| Arc::ptr_eq(&other.binding, &self.store.binding))
+        {
+            return false;
+        }
+        // A panic after either publication pointer escaped makes the
+        // in-memory state uncertain, even without a local database write.
+        struct Publishing<'a>(Option<&'a Term>);
+        impl Drop for Publishing<'_> {
+            fn drop(&mut self) {
+                if let Some(term) = self.0 {
+                    term.poison();
+                }
+            }
+        }
+        self.ticket.record(&mut state, self.versions);
+        let mut pending = Publishing(Some(self.store.term()));
+        swap();
+        state.publish(self.versions);
+        state.invalid = None;
+        state.confirm(self.ticket.sample);
+        pending.0 = None;
+        drop(state);
+        tracing::info!(
+            event = "broker_policy_refresh_installed",
+            generation = self.versions.generation,
+            catalog = self.versions.catalog,
+        );
+        policy.changed.notify_one();
+        policy.installed.notify_waiters();
+        true
     }
 }

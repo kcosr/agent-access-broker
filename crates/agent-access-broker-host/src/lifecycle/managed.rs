@@ -569,7 +569,19 @@ impl Lifecycle for Service {
                     tokio::select! {
                         _ = shutdown.wait() => Ok(()),
                         _ = store.maintain_request_snapshots() => Ok(()),
-                        _ = store.monitor_policy(&current.policy_mutation_lock, || current.current().runtime.clone()) => Ok(()),
+                        _ = store.monitor_policy(
+                            &current.policy_mutation_lock,
+                            || current.current().runtime.clone(),
+                            |runtime, evidence| {
+                                let Some(next) = current.publish_managed_catalog(
+                                    &current.current(), runtime, Some(evidence),
+                                ) else {
+                                    return false;
+                                };
+                                next.runtime.warn_aggregate_mcp_names();
+                                true
+                            },
+                        ) => Ok(()),
                     }
                 }
                 .with_current_subscriber(),

@@ -2676,6 +2676,9 @@ scope -> global -> direct) is described in `docs/design.md`. The Broker selects
 every upstream route itself; providers and import adapters only declare their
 configured service proxy. Startup resolves every configured proxy, including its
 credential references, even when an environment proxy would take precedence.
+A managed import refresh uses the global proxy credentials loaded with the
+current configuration. Reload the configuration to pick up a changed proxy
+secret.
 Delegated OAuth requests have no service scope. Each approved OAuth destination
 origin uses the global resolution independently, except that a literal IPv4 or
 IPv6 loopback address, such as `127.0.0.1` or `[::1]`, connects directly. Host

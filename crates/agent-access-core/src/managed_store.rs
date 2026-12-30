@@ -24,8 +24,10 @@ pub use identity_resolution::{
 mod principal_access;
 pub use principal_access::*;
 use principal_access::{require_self_service, validate_principal_access};
+mod catalog_inputs;
 #[path = "imported_store.rs"]
 mod imported_store;
+pub(crate) use catalog_inputs::CatalogInputs;
 pub use imported_store::*;
 mod import_dispatch;
 mod imported_documents;
@@ -98,6 +100,7 @@ pub use resources::*;
 pub(crate) mod commit_fault;
 mod credential_rewrap;
 mod policy_confirmation;
+pub use policy_confirmation::CatalogEvidence;
 mod query;
 mod request_snapshot;
 pub(super) mod rewrap;

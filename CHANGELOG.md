@@ -14,12 +14,19 @@ All notable changes to this project are documented in this file.
   settings with the PostgreSQL connection and deployment settings. Upgrade
   Broker, CLI and portal together. Existing audit files stay on their
   original hosts. Static configurations can still run without a managed
-  database. Deployments running the PostgreSQL preview need
+  database. For an existing PostgreSQL preview, stop every candidate,
+  back up the database and keys, and run `agent-access-broker store migrate`
+  as the schema owner. Verify `002_import_execution_version` and complete
   [stopped approval](docs/postgresql-commands.md#migrate-or-approve-a-stopped-installation)
-  at the next configuration revision to include audit policy and store
-  identity. See
+  for audit policy and store identity before restarting. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
-  ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#170](https://github.com/kcosr/agent-access-broker/pull/170))
+  ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#170](https://github.com/kcosr/agent-access-broker/pull/170), [#184](https://github.com/kcosr/agent-access-broker/pull/184))
+
+- **Update Rust host test fixtures.** With `test-support`, an
+  `ImportedServiceRecord` literal needs `execution_version`. Set it to
+  the service version for a new fixture. The field is internal dispatch
+  evidence and stays out of the HTTP and CLI JSON.
+  ([#184](https://github.com/kcosr/agent-access-broker/pull/184))
 
 - **Update provider SDK implementations.** Implement `deployment_settings`
   on backend and gateway configurations and make `DelegatedLease::mark_rejected`
@@ -49,8 +56,9 @@ All notable changes to this project are documented in this file.
   and credentials remain valid. Token and credential usage times
   for these requests are approximate. Tune [snapshot checks, refresh and
   expiry](docs/configuration.md#request-snapshot-checks) per instance.
-  The owner refreshes grants and resources in place. Compatible calls
-  continue while the next validated policy is prepared.
+  The owner refreshes grants, resources and imported services in place.
+  Compatible calls continue while it validates a replacement. A service
+  disabled and enabled again cannot revive an older prepared operation.
   Set `[postgresql].policy_max_age` to refuse new work requiring managed
   policy when confirmation expires. Inspect cache age, policy confirmation
   and ordinary data pool use in **Admin → System** or `admin config status`.
@@ -62,7 +70,7 @@ All notable changes to this project are documented in this file.
   the Broker stops serving until a fresh activation. Reconcile uncertain
   writes before retrying. See
   [availability and recovery](docs/availability.md).
-  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178), [#180](https://github.com/kcosr/agent-access-broker/pull/180), [#183](https://github.com/kcosr/agent-access-broker/pull/183))
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178), [#180](https://github.com/kcosr/agent-access-broker/pull/180), [#183](https://github.com/kcosr/agent-access-broker/pull/183), [#184](https://github.com/kcosr/agent-access-broker/pull/184))
 
 ### Changed
 

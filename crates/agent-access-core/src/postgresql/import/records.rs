@@ -118,11 +118,13 @@ fn catalog(db: &Connection) -> Result<()> {
         } else {
             None
         };
+        let version = u64::try_from(row.get::<_, i64>(3)?).map_err(invalid)?;
         let mut record = ImportedServiceRecord {
             status: serde_json::from_value(Value::String(row.get(2)?)).map_err(invalid)?,
             definition,
             accepted_metadata,
-            version: u64::try_from(row.get::<_, i64>(3)?).map_err(invalid)?,
+            version,
+            execution_version: version,
             created_at: row.get(4)?,
             created_by: row.get(5)?,
             updated_at: row.get(6)?,

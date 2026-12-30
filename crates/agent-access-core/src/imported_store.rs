@@ -63,6 +63,10 @@ pub struct ImportedServiceRecord {
     pub definition: ImportedServiceDefinition,
     pub status: ImportedServiceStatus,
     pub version: u64,
+    /// Service version at the last service-wide execution change. Internal
+    /// dispatch evidence, including across skipped disable/enable updates.
+    #[serde(skip)]
+    pub execution_version: u64,
     pub actions: Vec<ImportedActionRecord>,
     pub slot_versions: BTreeMap<ImportedCredentialPurpose, String>,
     /// The service-level metadata stored with the last accepted actions
@@ -81,6 +85,7 @@ pub struct ImportedServiceRecord {
     pub updated_at: String,
     pub updated_by: String,
 }
+
 impl ImportedServiceRecord {
     pub(crate) fn same_execution_contract(
         &self,
@@ -278,9 +283,9 @@ impl ManagedStore {
             }
             let now = normalized_now_string();
             tx.execute(
-                "INSERT INTO imported_services(service, definition_json, status, version,
+                "INSERT INTO imported_services(service, definition_json, status, version, execution_version,
                      created_at, created_by, updated_at, updated_by)
-                 VALUES($1, $2, 'draft', 1, $3, $4, $3, $4)",
+                 VALUES($1, $2, 'draft', 1, 1, $3, $4, $3, $4)",
                 bind![definition.service, json, now, actor,],
             )
             .await?;
@@ -496,10 +501,15 @@ impl ManagedStore {
                 ).await?;
             }
             let json = bounded_json(&request.definition, 32768)?;
+            // Action, route and credential changes have their own scoped versions.
+            // Service-wide changes must also invalidate action-less operations.
+            let invalidate = (old.status == ImportedServiceStatus::Enabled
+                && request.status != ImportedServiceStatus::Enabled)
+                || !old.same_execution_contract(&request.definition, metadata);
             tx.execute(
                 "UPDATE imported_services
                  SET definition_json=$2, status=$3, version=version+1, updated_at=$4,
-                     updated_by=$5
+                     updated_by=$5, execution_version=CASE WHEN $6=1 THEN version+1 ELSE execution_version END
                  WHERE service=$1",
                 bind![
                     request.definition.service,
@@ -507,6 +517,7 @@ impl ManagedStore {
                     request.status.as_str(),
                     normalized_now_string(),
                     request.actor,
+                    invalidate,
                 ],
             ).await?;
             let accepted_metadata = request
@@ -1081,7 +1092,7 @@ async fn preview(
     })
     .transpose()
 }
-async fn catalog(conn: &Session) -> Result<ImportedCatalog, ManagedStoreError> {
+pub(super) async fn catalog(conn: &Session) -> Result<ImportedCatalog, ManagedStoreError> {
     let services = load_records(conn, None).await?.into_values().collect();
     let result = ImportedCatalog {
         revision: revision(conn).await?,
@@ -1116,7 +1127,7 @@ async fn load_records(
         .records(
             "SELECT s.service, s.definition_json, s.status, s.version,
                 s.created_at, s.created_by, s.updated_at, s.updated_by, s.accepted_metadata_json,
-                d.filename, d.byte_length, d.sha256
+                d.filename, d.byte_length, d.sha256, s.execution_version
            FROM imported_services s
            LEFT JOIN imported_source_documents d ON d.service = s.service
           WHERE ($1 IS NULL OR s.service = $1) ORDER BY s.service",
@@ -1222,6 +1233,7 @@ fn decode_service(row: &Record, service: &str) -> Result<ImportedServiceRecord, 
         definition,
         status: serde_json::from_value(Value::String(row.get(2)?)).map_err(|_| invalid_data())?,
         version: row_version(row, 3)?,
+        execution_version: row_version(row, 12)?,
         created_at: row.get(4)?,
         created_by: row.get(5)?,
         updated_at: row.get(6)?,
@@ -1497,7 +1509,7 @@ impl ManagedStore {
         conn.finish(result).await
     }
 }
-fn imported_execution_credential(
+pub(super) fn imported_execution_credential(
     kind: &str,
     plaintext: String,
     requirement: &crate::imports::ImportedCredentialRequirement,
@@ -2097,8 +2109,8 @@ mod tests {
         let now = normalized_now_string();
         tx.execute(
             "INSERT INTO imported_services
-                    (service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
-             SELECT name,replace($1,'observability',name),'disabled',1,$2,'admin',$2,'admin'
+                    (service,definition_json,status,version,execution_version,created_at,created_by,updated_at,updated_by)
+             SELECT name,replace($1,'observability',name),'disabled',1,1,$2,'admin',$2,'admin'
                FROM (SELECT 'meter-' || lpad(i::text,3,'0') AS name FROM generate_series(1,$3) i) s",
             bind![service,now,IMPORT_MAX_SERVICES],
         ).await.unwrap();
@@ -2411,6 +2423,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execution_version_distinguishes_skipped_edits_and_rolls_back_with_the_service() {
+        let (_temp, _config, store, _) = fixture().await;
+        let draft = store
+            .create_imported_service(definition(), "admin", accept)
+            .await
+            .unwrap()
+            .catalog;
+        assert_eq!(draft.services[0].execution_version, 1);
+        let mut request = update(&draft);
+        request.status = ImportedServiceStatus::Enabled;
+        request.actions.push(action());
+        let mut catalog = store
+            .update_imported_service(request, accept)
+            .await
+            .unwrap()
+            .catalog;
+        let original = catalog.services[0].clone();
+        assert!(
+            serde_json::to_value(&original)
+                .unwrap()
+                .get("executionVersion")
+                .is_none()
+        );
+
+        for restore in [false, true] {
+            let mut request = update(&catalog);
+            request.status = ImportedServiceStatus::Enabled;
+            if restore {
+                request.definition = original.definition.clone();
+            } else {
+                request.definition.display_name.push_str(" renamed");
+                request.definition.discovery = ImportedDiscoveryCredential::Anonymous;
+                request.definition.invocation_limit =
+                    Some(crate::imports::ImportedInvocationLimit {
+                        requests: 12,
+                        window_seconds: 60,
+                    });
+            }
+            catalog = store
+                .update_imported_service(request, accept)
+                .await
+                .unwrap()
+                .catalog;
+            assert_eq!(
+                catalog.services[0].execution_version,
+                original.execution_version
+            );
+        }
+        let prepared_version = catalog.services[0].version;
+        assert!(
+            store
+                .update_imported_service(update(&catalog), reject)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.imported_catalog().await.unwrap(), catalog);
+        let disabled = store
+            .update_imported_service(update(&catalog), accept)
+            .await
+            .unwrap()
+            .catalog;
+        assert_eq!(disabled.services[0].execution_version, prepared_version + 1);
+        let mut request = update(&disabled);
+        request.status = ImportedServiceStatus::Enabled;
+        catalog = store
+            .update_imported_service(request, accept)
+            .await
+            .unwrap()
+            .catalog;
+        let restored = &catalog.services[0];
+        assert_eq!(restored.definition, original.definition);
+        assert_eq!(restored.actions, original.actions);
+        assert_eq!(restored.status, original.status);
+        assert_eq!(restored.execution_version, disabled.services[0].version);
+        assert!(restored.execution_version > prepared_version);
+
+        // Binding changes can also return to the same values without any
+        // action revision. Both edges retire the prior execution proof.
+        for profile in [Some("changed".to_owned()), None] {
+            let mut request = update(&catalog);
+            request.status = ImportedServiceStatus::Enabled;
+            request.definition.execution_bindings[0].profile = profile;
+            catalog = store
+                .update_imported_service(request, accept)
+                .await
+                .unwrap()
+                .catalog;
+            assert_eq!(
+                catalog.services[0].execution_version,
+                catalog.services[0].version
+            );
+        }
+        assert_eq!(catalog.services[0].definition, original.definition);
+        assert_eq!(catalog.services[0].actions, original.actions);
+        assert_eq!(store.imported_catalog().await.unwrap(), catalog);
+    }
+
+    #[tokio::test]
     async fn definitions_enforce_retention_destination_and_optimistic_versions() {
         let (_temp, _config, store, _) = fixture().await;
         let draft = store
@@ -2650,12 +2760,38 @@ mod tests {
     }
     #[tokio::test]
     async fn complete_observation_quarantines_atomically_and_preview_acceptance_is_bound() {
+        // Actions, previews and routes are covered through the enclosing
+        // service version. Every supported catalog write must also advance
+        // the import domain and global request revision in the same commit.
+        async fn revisions(store: &ManagedStore) -> (i64, i64, i64, i64) {
+            let row = store
+                .pg_client()
+                .await
+                .query_one(
+                    "SELECT c.revision, coalesce(s.version,0), r.imports_revision, r.revision
+                   FROM imported_catalog_revision c CROSS JOIN request_snapshot_revision r
+                   LEFT JOIN imported_services s ON s.service='observability'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (row.get(0), row.get(1), row.get(2), row.get(3))
+        }
         let (_temp, _config, store, ring) = fixture().await;
+        let mut prior = revisions(&store).await;
+        let mut advanced = |next: (i64, i64, i64, i64)| {
+            assert_eq!(next.0, prior.0 + 1);
+            assert_eq!(next.1, prior.1 + 1);
+            assert!(next.2 > prior.2);
+            assert!(next.3 > prior.3);
+            prior = next;
+        };
         let draft = store
             .create_imported_service(definition(), "admin", accept)
             .await
             .unwrap()
             .catalog;
+        advanced(revisions(&store).await);
         let draft = store
             .write_imported_secret_for_test(slot(&draft, "discovery-token"), &ring, |catalog, _| {
                 accept(catalog)
@@ -2663,6 +2799,7 @@ mod tests {
             .await
             .unwrap()
             .catalog;
+        advanced(revisions(&store).await);
         let mut request = update(&draft);
         request.actions.push(action());
         let accepted = store
@@ -2670,6 +2807,7 @@ mod tests {
             .await
             .unwrap()
             .catalog;
+        advanced(revisions(&store).await);
         let mut request = pending(&accepted);
         request.quarantine_actions.push("query".into());
         assert!(
@@ -2691,6 +2829,7 @@ mod tests {
             .await
             .unwrap()
             .catalog;
+        advanced(revisions(&store).await);
         assert_eq!(
             observed.services[0].actions[0].status,
             ImportedActionStatus::Quarantined
@@ -2719,6 +2858,7 @@ mod tests {
             .await
             .unwrap()
             .catalog;
+        advanced(revisions(&store).await);
         assert_eq!(
             accepted.services[0].actions[0].status,
             ImportedActionStatus::Enabled
@@ -2851,6 +2991,9 @@ mod tests {
         assert_eq!(store.snapshot_import_current(&stale), Some(false));
         let mut stale = record.clone();
         stale.status = ImportedServiceStatus::Disabled;
+        assert_eq!(store.snapshot_import_current(&stale), Some(false));
+        let mut stale = record.clone();
+        stale.execution_version += 1;
         assert_eq!(store.snapshot_import_current(&stale), Some(false));
 
         let rotated = store

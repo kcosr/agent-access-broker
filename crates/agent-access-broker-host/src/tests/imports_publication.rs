@@ -273,7 +273,9 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
     .expect("transport publication must complete without a recursive transaction")
     .unwrap()
     .value;
-    owner.publish_managed_catalog(&owner.current(), rotated.clone());
+    owner
+        .publish_managed_catalog(&owner.current(), rotated.clone(), None)
+        .unwrap();
     assert!(!reloaded.imported_action_available("transported", "inspect"));
     assert!(reloaded.imported_action_available("observability", "inspect"));
     let (status, body) = invoke(&reloaded, &token, "observability").await;
@@ -311,7 +313,9 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
         .await
         .unwrap()
         .value;
-    owner.publish_managed_catalog(&owner.current(), deleted.clone());
+    owner
+        .publish_managed_catalog(&owner.current(), deleted.clone(), None)
+        .unwrap();
     assert!(!deleted.imported_action_available("transported", "inspect"));
     assert!(deleted.imported_action_available("observability", "inspect"));
     let (status, body) = invoke(&deleted, &token, "transported").await;

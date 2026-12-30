@@ -794,6 +794,7 @@ async fn change(
                         let gateway_routes =
                             runtime.initial_imported_gateway_routes(&definition)?;
                         let record = ImportedServiceRecord {
+                            execution_version: 1,
                             gateway_routes: gateway_routes
                                 .as_ref()
                                 .map(|routes| {
@@ -1794,6 +1795,7 @@ mod tests {
             definition
         };
         let mut record = ImportedServiceRecord {
+            execution_version: 1,
             gateway_routes: None,
             definition: ImportedServiceDefinition {
                 service: "fixture".into(),

@@ -1242,6 +1242,7 @@ pub agent_access_core::managed_store::imported_store::ImportedServiceRecord::cre
 pub agent_access_core::managed_store::imported_store::ImportedServiceRecord::created_by: alloc::string::String
 pub agent_access_core::managed_store::imported_store::ImportedServiceRecord::definition: agent_access_core::imports::definition::ImportedServiceDefinition
 pub agent_access_core::managed_store::imported_store::ImportedServiceRecord::document: core::option::Option<agent_access_core::managed_store::imported_documents::ImportedDocumentMetadata>
+pub agent_access_core::managed_store::imported_store::ImportedServiceRecord::execution_version: u64
 pub agent_access_core::managed_store::imported_store::ImportedServiceRecord::gateway_routes: core::option::Option<agent_access_core::imports::gateway::ImportedGatewayRouteRecord>
 pub agent_access_core::managed_store::imported_store::ImportedServiceRecord::slot_versions: alloc::collections::btree::map::BTreeMap<agent_access_core::imports::definition::ImportedCredentialPurpose, alloc::string::String>
 pub agent_access_core::managed_store::imported_store::ImportedServiceRecord::status: agent_access_core::managed_store::imported_store::ImportedServiceStatus

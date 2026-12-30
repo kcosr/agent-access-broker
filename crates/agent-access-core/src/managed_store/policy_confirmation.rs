@@ -7,6 +7,7 @@ use std::time::Duration as Span;
 use tokio::sync::{Mutex as PublicationLock, Notify};
 
 mod refresh;
+pub use refresh::CatalogEvidence;
 
 #[derive(Default)]
 pub(super) struct Confirmation {
@@ -310,10 +311,11 @@ impl ManagedStore {
         &self,
         publication: &PublicationLock<()>,
         current: impl Fn() -> BrokerRuntime,
+        install_catalog: impl Fn(BrokerRuntime, CatalogEvidence<'_>) -> bool,
     ) {
         tokio::select! {
             _ = self.confirm_policy() => {},
-            _ = self.refresh_policy(publication, current) => {},
+            _ = self.refresh_policy(publication, current, install_catalog) => {},
         }
     }
 

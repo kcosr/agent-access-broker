@@ -127,10 +127,11 @@ async fn imported_contract_material_and_private_resource_edits() {
     let (_db, tx) = fixture().await;
     for sql in [
         "INSERT INTO main.imported_services
-            (service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
-         VALUES ('tools','{}','enabled',1,'t','admin','t','admin')",
+            (service,definition_json,status,version,execution_version,created_at,created_by,updated_at,updated_by)
+         VALUES ('tools','{}','enabled',1,1,'t','admin','t','admin')",
         "UPDATE main.imported_services SET status='disabled'",
         "UPDATE main.imported_services SET version=version+1",
+        "UPDATE main.imported_services SET execution_version=version",
         "UPDATE main.imported_services SET definition_json='[]'",
         "UPDATE main.imported_services SET accepted_metadata_json='{}'",
         "INSERT INTO main.imported_secret_material

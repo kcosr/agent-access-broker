@@ -30,6 +30,8 @@ pub use command_authority::{
     CommandAuthorization, CommandGrantAuthority, CommandResourceType, CommandSearchScope,
     ResourcesCheckedBy,
 };
+mod catalog;
+pub(crate) use catalog::CatalogBuildError;
 mod command_dispatch;
 mod containment;
 use containment::{candidate_is_universe, containment_contract_error};
@@ -2417,8 +2419,8 @@ impl BrokerRuntime {
                         ProviderLimits::from(&config.limits),
                         inputs.outbound_tls.clone(),
                         Arc::new(inputs.proxies.clone()),
-                        config.network.egress_proxy.clone(),
-                    )
+                        config.network.egress_proxy.as_ref(),
+                    )?
                     .with_managed_store(store.clone());
                     let broker_token_hasher = config
                         .broker_tokens
@@ -2508,8 +2510,8 @@ impl BrokerRuntime {
             ProviderLimits::from(&config.limits),
             inputs.outbound_tls.clone(),
             Arc::new(inputs.proxies.clone()),
-            config.network.egress_proxy.clone(),
-        )
+            config.network.egress_proxy.as_ref(),
+        )?
         .with_managed_store(store.clone());
         let broker_token_hasher = config
             .broker_tokens
@@ -2557,7 +2559,7 @@ impl BrokerRuntime {
             preflight_configured_egress_proxies(&config)?;
             prepare_upload_spool(&config.limits)?;
             let inherited_network =
-                Arc::new(network.export_inherited_network(&config.network.outbound_tls)?);
+                Arc::new(network.export_inherited_network(&config.network.outbound_tls));
             let mut provider_map = BTreeMap::new();
             for provider in providers {
                 register_service_provider(&mut provider_map, &config, provider)?;
@@ -2664,48 +2666,6 @@ impl BrokerRuntime {
             )
             .await?;
             validate_managed_policy_subjects(&config, managed_store.as_ref()).await?;
-            let imported_catalog = match &managed_store {
-                Some(store) => store
-                    .imported_catalog()
-                    .await
-                    .map_err(runtime_managed_store_error)?,
-                None => Default::default(),
-            };
-            // Stored imported types join the registry before anything validates
-            // the stored resources and descriptors that use them.
-            let resource_types = EffectiveResourceTypes::composition(config.providers.registry())
-                .with_imported(
-                    &imported_catalog,
-                    previous.map(|previous| &*previous.resource_types),
-                )
-                .map_err(|message| RuntimeError::ManagedStore { message })?;
-            let imported_credential_contracts =
-                imports::resolve_credential_contracts(&config, &imported_catalog);
-            let mut services = build_service_descriptors(&config, &provider_map, &resource_types)?;
-            for record in &imported_catalog.services {
-                let name = &record.definition.service;
-                if let Some(owner) = imported_service_collision(&config, &services, name) {
-                    return Err(RuntimeError::ManagedStore {
-                        message: format!("retained imported service {name} collides with {owner}"),
-                    });
-                }
-                let descriptor = imports::descriptor_with_contract(
-                    record,
-                    &config,
-                    resource_types.registry(),
-                    imported_credential_contracts.get(name),
-                );
-                // Retained metadata survives an adapter becoming unavailable. The
-                // provider builder fails that service closed on semantic validation.
-                services.insert(name.clone(), Arc::new(descriptor));
-            }
-            let mut invocation_limit_errors = Vec::new();
-            crate::invocation_limits::validate_invocation_limit_service_references(
-                &config,
-                &services,
-                &mut invocation_limit_errors,
-            );
-            crate::finish_validation(invocation_limit_errors)?;
             if let Some(store) = &managed_store
                 && (previous.is_some() || (config.imports.enabled && credential_key_ring.is_some()))
             {
@@ -2717,72 +2677,33 @@ impl BrokerRuntime {
                     .await
                     .map_err(runtime_managed_store_error)?;
             }
-            let imports::BuiltImportedProviders {
-                providers: imported_providers,
-                gateway_diagnostics: imported_gateway_diagnostics,
-            } = imports::build_providers(
-                &config,
-                &imported_catalog,
-                &imported_credential_contracts,
-                resource_types.registry(),
-                managed_store.as_ref(),
+            let (catalog_inputs, policy) = match &managed_store {
+                Some(store) => store
+                    .load_for_activation(config.policy.authority != "toml")
+                    .await
+                    .map_err(runtime_managed_store_error)?,
+                None => Default::default(),
+            };
+            let source_config = config.clone();
+            let catalog::Assembly {
+                resource_types,
+                imported_credential_contracts,
+                imported_catalog,
+                services,
+                providers,
+                command_providers,
+                imported_gateways,
+                imported_gateway_diagnostics,
+                policy_snapshot,
+            } = catalog::assemble(
+                &mut config,
+                provider_map,
+                catalog_inputs,
+                policy,
                 credential_key_ring.as_ref(),
                 &network,
-            )
-            .await?;
-            let mut command_providers = BTreeMap::new();
-            let mut imported_gateways = BTreeMap::new();
-            for (service, provider) in imported_providers {
-                if let Some(command) = provider.command() {
-                    command_providers.insert(service.clone(), command.clone());
-                }
-                if let Some(gateway) = provider.gateway() {
-                    imported_gateways.insert(service.clone(), gateway.clone());
-                }
-                if let Some(provider) = provider.provider() {
-                    provider_map.insert(
-                        service.clone(),
-                        ServiceProvider::new(
-                            (**services.get(&service).expect("retained import descriptor")).clone(),
-                            provider,
-                        ),
-                    );
-                }
-            }
-            let source_config = config.clone();
-            imports::effective_credentials_with_contracts(
-                &mut config,
-                &imported_catalog,
-                &imported_credential_contracts,
-            );
-            // Imports add connections offline validation cannot see. The
-            // published connections hold their implicit types.
-            let connection_errors = crate::connections::resolve_effective_connections(
-                &mut config.credentials,
-                &services,
-                &config.gateways,
-                &config.oauth,
-                config.providers.registry(),
-            );
-            if !connection_errors.is_empty() {
-                return Err(RuntimeError::Config(ConfigError::Invalid {
-                    errors: connection_errors,
-                }));
-            }
-            let policy_snapshot = Arc::new(ArcSwap::from_pointee(
-                load_policy_snapshot(
-                    &imports::retention_config_with_contracts(
-                        &config,
-                        &imported_catalog,
-                        &imported_credential_contracts,
-                    ),
-                    managed_store.as_ref(),
-                    &services,
-                    &imported_catalog,
-                    resource_types.registry(),
-                )
-                .await?,
-            ));
+                catalog::Source::Activation(previous),
+            )?;
             let audit = AuditSink::new(
                 config.audit.as_ref(),
                 &config.limits,
@@ -2837,12 +2758,7 @@ impl BrokerRuntime {
                 effective_credentials: Arc::new(config.credentials.clone()),
                 config: Arc::new(source_config),
                 execution_context_registry,
-                providers: Arc::new(
-                    provider_map
-                        .into_iter()
-                        .map(|(service, provider)| (service, provider.provider))
-                        .collect(),
-                ),
+                providers: Arc::new(providers),
                 command_providers: Arc::new(command_providers),
                 services: Arc::new(services),
                 imported_catalog: Arc::new(imported_catalog),
@@ -2878,11 +2794,7 @@ impl BrokerRuntime {
                 resource_cursor_key: Arc::new(discovery::DiscoveryCursorKey::new()),
                 provider_fixtures,
             };
-            runtime.initialize_import_dispatch(previous);
-            runtime.initialize_scoped_mcp_readiness(None);
-            runtime
-                .check_import_catalog_budgets()
-                .map_err(runtime_managed_store_error)?;
+            runtime.finish_catalog(previous)?;
             if previous.is_none() {
                 runtime.activate_oauth_inner(None).await?;
                 runtime.warn_aggregate_mcp_names();
@@ -8021,29 +7933,6 @@ async fn validate_managed_policy_subjects(
     }
 }
 
-async fn load_policy_snapshot(
-    config: &BrokerConfig,
-    store: Option<&ManagedStore>,
-    services: &BTreeMap<String, Arc<ServiceDescriptor>>,
-    imported: &crate::ImportedCatalog,
-    resource_types: &ResourceTypeRegistry,
-) -> Result<PolicySnapshot, RuntimeError> {
-    if config.policy.authority == "toml" {
-        return Ok(PolicySnapshot::from_config(config, 0));
-    }
-
-    let Some(store) = store else {
-        return Err(RuntimeError::ManagedStore {
-            message: "managed policy authority requires managed store".to_string(),
-        });
-    };
-    let (state, subjects) = store
-        .load_policy_for_activation()
-        .await
-        .map_err(runtime_managed_store_error)?;
-    validated_policy_snapshot(config, services, imported, resource_types, state, &subjects)
-}
-
 fn validated_policy_snapshot(
     config: &BrokerConfig,
     services: &BTreeMap<String, Arc<ServiceDescriptor>>,
@@ -8732,7 +8621,7 @@ fn load_identity_sources(
 pub(crate) fn preflight_configured_egress_proxies(
     config: &crate::BrokerConfig,
 ) -> Result<(), RuntimeError> {
-    preflight_egress_proxy("network.egress_proxy", config.network.egress_proxy.as_ref())?;
+    // HostNetwork::new resolves and retains the global route, even when hidden.
     for backend in config.providers.iter() {
         for (label, proxy) in backend.egress_proxies() {
             preflight_egress_proxy(&label, Some(proxy))?;

@@ -115,6 +115,7 @@ async fn verified_import_preserves_exact_rows_across_pages_and_surviving_high_wa
     let copy = Backup::new();
     copy.change(ALICE);
     copy.change(JIRA);
+    imported_service(&copy);
     copy.change(r#"
         UPDATE principal_identity_access SET incarnation='existing-incarnation',paused=1,version=31;
         UPDATE principal_identity_tokens SET revision=19,enabled=0;
@@ -153,7 +154,7 @@ async fn verified_import_preserves_exact_rows_across_pages_and_surviving_high_wa
             request: 9007199254740994
         }
     );
-    assert_eq!(expected.rows, 527);
+    assert_eq!(expected.rows, 531);
     let (_db, driver, approval) = empty().await;
     for wrong in [None, Some(ring(8))] {
         let error = import_sqlite(&driver, &approval, copy.path.clone(), wrong)
@@ -177,7 +178,9 @@ async fn verified_import_preserves_exact_rows_across_pages_and_surviving_high_wa
     let tx = driver.begin(Class::Snapshot).await.unwrap();
     let valid = tx.query_typed_one(
         "SELECT (SELECT holder_id IS NULL AND generation=1 FROM main.broker_ownership)
-              AND (SELECT count(*)=1 FROM main.schema_migrations)
+              AND (SELECT count(*)=2 FROM main.schema_migrations)
+              AND (SELECT version=8 AND execution_version=8 FROM main.imported_services WHERE service='inventory')
+              AND (SELECT revision=39 FROM main.imported_catalog_revision)
               AND (SELECT revision=0 AND tag IS NOT NULL
                       AND identities_revision=0 AND attested_revision=0 AND oauth_revision=0
                       AND imports_revision=0 AND resources_revision=0

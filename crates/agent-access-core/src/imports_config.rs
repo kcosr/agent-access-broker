@@ -856,6 +856,7 @@ mod tests {
         gateway: bool,
     ) -> crate::ImportedServiceRecord {
         crate::ImportedServiceRecord {
+            execution_version: 1,
             definition: ImportedServiceDefinition {
                 service: "inventory".into(),
                 display_name: "Inventory".into(),

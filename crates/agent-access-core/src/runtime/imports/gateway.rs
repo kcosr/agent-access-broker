@@ -386,6 +386,7 @@ mod tests {
 
     fn gateway_record() -> ImportedServiceRecord {
         let mut record = ImportedServiceRecord {
+            execution_version: 1,
             definition: ImportedServiceDefinition {
                 service: "inventory".into(),
                 display_name: "Inventory".into(),
@@ -534,7 +535,27 @@ mod tests {
             "diagnostic_gateway",
             |_| unreachable!("managed fixture never parses static configuration"),
         )
-        .with_managed_builder(|_, _| Err(ProviderBuildError::invalid(PRIVATE_BUILD_ERROR)));
+        .with_managed_builder(|_, input| {
+            if input.manifest.data["paths"].get("/items").is_none() {
+                return Err(ProviderBuildError::invalid(PRIVATE_BUILD_ERROR));
+            }
+            // A preview can quarantine the action while retaining its route.
+            assert_eq!(input.actions.len(), 1);
+            assert_eq!(
+                input.actions[0].dispatchable,
+                input.manifest_generation == 1
+            );
+            Ok(Arc::new(DiagnosticAdapter))
+        });
+
+    impl GatewayProtocol for DiagnosticAdapter {
+        fn classify(
+            &self,
+            _: agent_access_provider::GatewayRequestHead<'_>,
+        ) -> Result<agent_access_provider::GatewayClassification, ProviderError> {
+            unreachable!("catalog assembly never classifies a request")
+        }
+    }
 
     #[async_trait::async_trait]
     impl ImportedAdapter for DiagnosticAdapter {
@@ -627,6 +648,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_refresh_compiles_gateway_routes_and_keeps_quarantine() {
+        use crate::imports::{ImportedDiscoverySource, ImportedGatewayRouteCandidate};
+        use crate::{
+            ImportedActionWrite, ImportedPreviewWriteRequest, ImportedServiceUpdateRequest,
+        };
+
+        // Keep two unavailable imports alongside a new dispatchable gateway.
+        let fixture = super::super::invocation_limit_tests::fixture().await;
+        let mut config = fixture.config.clone();
+        let backends = Arc::try_unwrap(crate::tests::test_backend_registry())
+            .unwrap()
+            .with_imported_adapters([crate::imports::imported_adapter_registration(
+                agent_access_provider::module_metadata!(),
+                &DIAGNOSTIC_ADAPTER,
+                None,
+            )])
+            .unwrap()
+            .with_gateways([&DIAGNOSTIC_GATEWAY])
+            .unwrap();
+        config.providers = crate::ProvidersConfig::new(Arc::new(backends))
+            .with(agent_access_fake::FakeProviderConfig::default());
+        config.management.enabled = true;
+        config.imports.enabled = true;
+        config.imports.allowed_kinds = vec!["diagnostic_gateway".into()];
+        config.imports.allowed_endpoints = vec!["https://api.example/**".into()];
+        config.imports.gateway_bindings.insert("inventory".into(), toml::from_str(
+            "endpoint = \"https://api.example/api\"\nbroker_hosts = [\"inventory.gateway.example\"]\nauth_modes = [\"bearer_broker_token\"]\n"
+        ).unwrap());
+        let base = BrokerRuntime::new(config.clone()).await.unwrap();
+        let store = base.managed_store().unwrap();
+        let mut record = gateway_record();
+        record.definition.adapter_kind = "diagnostic_gateway".into();
+        let routes = ImportedGatewayRouteCandidate::new(json!({"paths":{"/items":{}}})).unwrap();
+        let draft = store
+            .create_imported_service_with_routes(
+                record.definition.clone(),
+                Some(routes.clone()),
+                "admin",
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .catalog;
+        let enabled = store
+            .update_imported_service(
+                ImportedServiceUpdateRequest {
+                    discovery_source: ImportedDiscoverySource::Remote,
+                    definition: record.definition,
+                    status: ImportedServiceStatus::Enabled,
+                    actions: record
+                        .actions
+                        .into_iter()
+                        .map(|action| ImportedActionWrite {
+                            definition: action.definition,
+                            status: action.status,
+                        })
+                        .collect(),
+                    expected_version: draft.service("inventory").unwrap().version,
+                    expected_catalog_revision: draft.revision,
+                    accepted_preview: None,
+                    actor: "admin".into(),
+                },
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .catalog;
+        let compare = async |runtime: &BrokerRuntime, dispatchable: bool| {
+            let (inputs, policy) = store.load_for_activation(true).await.unwrap();
+            let (state, subjects) = policy.unwrap();
+            let candidate = runtime
+                .prepare_catalog_refresh(inputs, state, subjects, || false)
+                .unwrap();
+            let cold = BrokerRuntime::new(config.clone()).await.unwrap();
+            assert!(Arc::ptr_eq(&candidate.config, &runtime.config));
+            assert_eq!(candidate.imported_catalog, cold.imported_catalog);
+            assert_eq!(candidate.services, cold.services);
+            assert_eq!(candidate.invocation_limits, cold.invocation_limits);
+            assert_eq!(
+                candidate.imported_credential_contracts,
+                cold.imported_credential_contracts
+            );
+            assert_eq!(
+                candidate.effective_credentials.connections,
+                cold.effective_credentials.connections
+            );
+            let observed = &candidate.gateway_configs["inventory"];
+            let initial = &cold.gateway_configs["inventory"];
+            assert_eq!(observed.broker_hosts, initial.broker_hosts);
+            assert_eq!(observed.auth_modes, initial.auth_modes);
+            assert_eq!(observed.upstream_base_url, initial.upstream_base_url);
+            for active in [&candidate, &cold] {
+                assert!(active.imported_gateway_diagnostics.is_empty());
+                assert!(active.gateways.contains_key("inventory"));
+                assert!(!active.imported_service_dispatchable("records"));
+                assert_eq!(
+                    active
+                        .imported_gateway_dispatch_fence("inventory", "read_item")
+                        .is_ok(),
+                    dispatchable
+                );
+            }
+            candidate
+        };
+        let active = compare(&base, true).await;
+        store
+            .write_imported_preview(
+                ImportedPreviewWriteRequest {
+                    gateway_routes: Some(routes),
+                    service: "inventory".into(),
+                    expected_version: enabled.service("inventory").unwrap().version,
+                    expected_catalog_revision: enabled.revision,
+                    config_revision: "test".into(),
+                    credential_versions: BTreeMap::new(),
+                    manifest: json!({"tools":[]}),
+                    quarantine_actions: vec!["read_item".into()],
+                    actor: "admin".into(),
+                },
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        let updated = compare(&active, false).await;
+        assert!(!Arc::ptr_eq(
+            &active.gateways["inventory"],
+            &updated.gateways["inventory"]
+        ));
+    }
+
+    #[tokio::test]
     async fn retained_gateway_diagnostics_are_specific_without_exposing_adapter_errors() {
         use crate::runtime::tests::{CapturedEvents, EventCaptureLayer};
         use tracing_subscriber::prelude::*;
@@ -703,21 +854,17 @@ mod tests {
             let subscriber = tracing_subscriber::registry().with(EventCaptureLayer {
                 events: events.clone(),
             });
-            use tracing::instrument::WithSubscriber;
-            let built = async {
+            let built = tracing::subscriber::with_default(subscriber, || {
                 build_providers(
                     &config,
-                    &catalog,
+                    &crate::managed_store::CatalogInputs::fixture(catalog.clone()),
                     &contracts,
                     config.providers.registry().resource_types(),
-                    None,
+                    catalog::Source::Activation(None),
                     None,
                     &runtime.network,
                 )
-                .await
-            }
-            .with_subscriber(subscriber)
-            .await
+            })
             .unwrap();
             assert!(built.providers.is_empty(), "{stage}");
             assert_eq!(
@@ -735,6 +882,18 @@ mod tests {
             assert!(!rendered.contains("private.invalid"));
             assert!(!rendered.contains("api.example"));
             assert!(!rendered.contains("fixture-identity"));
+            let observed = build_providers(
+                &config,
+                &crate::managed_store::CatalogInputs::fixture(catalog.clone()),
+                &contracts,
+                config.providers.registry().resource_types(),
+                catalog::Source::Refresh(&runtime, &|| false),
+                None,
+                &runtime.network,
+            )
+            .unwrap();
+            assert!(observed.providers.is_empty(), "{stage}");
+            assert_eq!(observed.gateway_diagnostics, built.gateway_diagnostics);
             runtime.config = Arc::new(config);
             runtime.imported_catalog = Arc::new(catalog);
             runtime.imported_gateway_diagnostics = Arc::new(built.gateway_diagnostics);
