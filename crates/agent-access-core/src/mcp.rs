@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 mod prepared;
 mod registry;
+pub mod stdio;
 pub use prepared::*;
 pub use registry::*;
+pub use stdio::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectionMode {
@@ -297,7 +299,20 @@ pub fn validate_catalog_action(
             "runtime catalog contains an invalid action identifier",
         ));
     }
-    let formats = &action.output_content_formats;
+    validate_presentation(
+        &action.output_content_formats,
+        action.native_output_content_format,
+        action.default_output_content_format,
+        &action.body_fields,
+    )
+}
+
+fn validate_presentation(
+    formats: &[OutputContentFormat],
+    native: Option<OutputContentFormat>,
+    default: Option<OutputContentFormat>,
+    fields: &[agent_access_provider::presentation::BodyField],
+) -> Result<(), ProjectionError> {
     let known = |format: &OutputContentFormat| {
         matches!(
             format,
@@ -311,9 +326,7 @@ pub fn validate_catalog_action(
         format.is_some_and(|format| formats.contains(&format))
     };
     let valid = if formats.is_empty() {
-        action.native_output_content_format.is_none()
-            && action.default_output_content_format.is_none()
-            && action.body_fields.is_empty()
+        native.is_none() && default.is_none() && fields.is_empty()
     } else {
         formats.len() <= 4
             && formats.iter().all(known)
@@ -321,10 +334,10 @@ pub fn validate_catalog_action(
                 .iter()
                 .enumerate()
                 .all(|(index, format)| !formats[..index].contains(format))
-            && valid_format(action.native_output_content_format)
-            && valid_format(action.default_output_content_format)
-            && !action.body_fields.is_empty()
-            && validate_body_fields(&action.body_fields).is_ok()
+            && valid_format(native)
+            && valid_format(default)
+            && !fields.is_empty()
+            && validate_body_fields(fields).is_ok()
     };
     if !valid {
         return Err(ProjectionError(
@@ -399,9 +412,10 @@ pub fn input_schema(action: &ApiActionSpec, mode: ProjectionMode) -> Value {
     crate::api::relocate_local_schema_refs(&mut inputs, "#/properties/inputs");
     describe_local_inputs(&mut inputs);
     let mut properties = json!({
-        "inputs": inputs,
+        "inputs": null,
         "requestFile": {"type":"string", "description":"Absolute local path to a JSON object containing action inputs (not an invoke envelope); use instead of inputs. Maximum 16 MiB."}
     });
+    properties["inputs"] = inputs;
     if !action.sensitive_input_pointers.is_empty() {
         properties["secretSources"] = json!({"type":"array","description":"Inject catalog-declared sensitive fields from local environment variables or files; pointers address /inputs/... . stdin is unavailable.", "items": {
             "type":"object","additionalProperties":false,"required":["pointer","source"],"properties":{
@@ -447,8 +461,10 @@ pub fn input_schema(action: &ApiActionSpec, mode: ProjectionMode) -> Value {
     // type declarations replace one with a top-level oneOf/anyOf/allOf by an
     // untyped map, hiding every argument. `not` forbids sending both inputs
     // and requestFile; the adapter requires exactly one at call time.
-    json!({"type":"object","additionalProperties":false,"properties":properties,"required":required,
-        "not":{"required":["inputs","requestFile"]}})
+    let mut schema = json!({"type":"object","additionalProperties":false,"properties":null,"required":required,
+        "not":{"required":["inputs","requestFile"]}});
+    schema["properties"] = properties;
+    schema
 }
 
 /// State the stdio `inputs`/`requestFile` choice where clients display it,

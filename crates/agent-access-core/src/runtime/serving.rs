@@ -18,7 +18,7 @@ struct Capability {
 
 struct Invoke {
     api: PreparedApiAction,
-    detail: Option<detail::Detail>,
+    detail: detail::Detail,
 }
 
 struct Action {
@@ -37,24 +37,18 @@ impl Action {
                     &mut spec,
                     descriptor.preferred_output_content_format,
                 );
-                let tool = mcp::PreparedAction::new(
+                let schema = to_raw_value(&spec.input_schema)
+                    .expect("serializable input schema")
+                    .into();
+                let tool = mcp::PreparedAction::prepare(
                     &descriptor.service,
                     &descriptor.display_name,
                     &spec,
                     http,
+                    &schema,
                 );
-                // MCP can relocate local references. Share its allocation
-                // when identical, otherwise catalog and capabilities can
-                // still share the unmodified input.
-                let original = to_raw_value(&spec.input_schema).expect("serializable input schema");
-                let schema = tool
-                    .encoded_inputs()
-                    .filter(|mcp| mcp.get() == original.get())
-                    .cloned()
-                    .unwrap_or_else(|| original.into());
                 let api = PreparedApiAction::prepare(&descriptor.service, &spec, &schema);
-                let detail =
-                    http.then(|| detail::Detail::new(api.catalog_json(), &spec, &capability));
+                let detail = detail::Detail::new(api.catalog_json(), &spec, &capability);
                 input = Some(schema);
                 (Arc::new(Invoke { api, detail }), tool)
             })
@@ -335,7 +329,7 @@ impl ServingCatalog {
         }
         mcp::check_prepared_catalog(&self.aggregate, tools.into_iter(), limit).map_err(
             |error| {
-                ManagedStoreError::InputInvalid(if error.0 == "catalog exceeds work limit" {
+                ManagedStoreError::InputInvalid(if error.0 == mcp::CATALOG_WORK_LIMIT {
                     "import would exceed the complete MCP catalog budget".into()
                 } else {
                     format!("import catalog cannot be projected: {error}")
@@ -398,11 +392,11 @@ impl BrokerRuntime {
         preference: Option<OutputContentFormat>,
     ) -> Option<PreparedActionDetail<'_>> {
         let invoke = &self.prepared_action(service, action)?.invoke.as_ref()?.0;
-        Some(invoke.detail.as_ref()?.select(
-            invoke.api.catalog_json(),
-            keep_result_schemas,
-            preference,
-        ))
+        Some(
+            invoke
+                .detail
+                .select(invoke.api.catalog_json(), keep_result_schemas, preference),
+        )
     }
     pub fn prepared_api_service(&self, service: &str) -> Option<&PreparedApiService> {
         Some(&self.serving.services.get(service)?.api)
@@ -469,6 +463,11 @@ mod tests {
                 }
             }
         }
+        assert!(!config.mcp.enabled);
+        let detail = reloaded
+            .prepared_action_detail("fake", "echo", false, None)
+            .unwrap();
+        assert!(detail.capability_matches());
         let previous = &reloaded.serving.services["fake"].actions["echo"];
         assert!(
             previous
@@ -554,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_large_input_has_one_allocation_across_five_prepared_shapes() {
+    fn identical_large_input_has_one_allocation_across_six_prepared_shapes() {
         let action = ActionDescriptor::new(
             "inspect",
             "Inspect",
@@ -567,7 +566,7 @@ mod tests {
         let encoded = Action::new(&service, action, true);
         let (invoke, tool) = encoded.invoke.as_ref().unwrap();
         let input = tool.encoded_inputs().unwrap();
-        assert_eq!(Arc::strong_count(input), 5);
+        assert_eq!(Arc::strong_count(input), 6);
         let raw = &encoded.capability.raw;
         let expected = serde_json::to_vec(&action.capabilities()).unwrap();
         assert_eq!(raw.encoded_len(), expected.len());

@@ -435,7 +435,7 @@ impl ProjectionBudget {
         Ok(Self {
             remaining: max_bytes
                 .checked_sub(2)
-                .ok_or(ProjectionError("catalog exceeds work limit"))?,
+                .ok_or(ProjectionError(super::CATALOG_WORK_LIMIT))?,
             count: 0,
         })
     }
@@ -444,7 +444,7 @@ impl ProjectionBudget {
             .remaining
             .checked_sub(usize::from(self.count > 0))
             .and_then(|remaining| remaining.checked_sub(bytes))
-            .ok_or(ProjectionError("catalog exceeds work limit"))?;
+            .ok_or(ProjectionError(super::CATALOG_WORK_LIMIT))?;
         self.count += 1;
         Ok(())
     }
@@ -452,7 +452,7 @@ impl ProjectionBudget {
     fn add(&mut self, definition: &Value) -> Result<(), ProjectionError> {
         self.charge(0)?;
         serde_json::to_writer(&mut *self, definition)
-            .map_err(|_| ProjectionError("catalog exceeds work limit"))
+            .map_err(|_| ProjectionError(super::CATALOG_WORK_LIMIT))
     }
 }
 impl std::io::Write for ProjectionBudget {

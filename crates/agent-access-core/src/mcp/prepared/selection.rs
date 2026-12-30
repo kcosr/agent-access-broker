@@ -31,8 +31,8 @@ pub struct SelectedTool {
 }
 
 impl SelectedTool {
-    pub(super) fn helper(definition: Value, output: Arc<Payload>) -> Self {
-        let (body, name, description) = Body::helper(definition, output);
+    pub(super) fn helper(definition: Value, output: Arc<Payload>, mode: ProjectionMode) -> Self {
+        let (body, name, description) = Body::helper(definition, output, mode);
         Self {
             body,
             name,
@@ -47,6 +47,10 @@ impl SelectedTool {
     }
     pub fn target(&self) -> &ToolTarget {
         &self.body.target
+    }
+    /// Metadata needed by the local adapter. Helpers and HTTP tools have none.
+    pub fn stdio_action(&self) -> Option<&StdioAction> {
+        self.body.stdio.as_deref()
     }
     pub fn output_content_formats(&self) -> &[OutputContentFormat] {
         &self.body.formats
@@ -78,7 +82,7 @@ impl SelectedTool {
 
 impl PreparedRegistry {
     /// Build one visibility index after fresh caller and credential checks.
-    /// All HTTP consumers, including helper calls, use these same name rules.
+    /// Both transports, including helper calls, use these same name rules.
     pub fn select<'a>(
         helpers: &PreparedHelpers,
         view: &McpView,
@@ -88,10 +92,13 @@ impl PreparedRegistry {
         preference: Option<OutputContentFormat>,
         max_bytes: usize,
     ) -> Result<Self, ProjectionError> {
-        if mode != ProjectionMode::Http || *view != helpers.0.view {
+        if *view != helpers.0.view {
             return Err(VIEW_ERROR);
         }
-        let helper_tools = helpers.0.published.as_ref().ok_or(VIEW_ERROR)?;
+        let helper_tools = match mode {
+            ProjectionMode::Http => helpers.0.http.as_ref().ok_or(VIEW_ERROR)?,
+            ProjectionMode::Stdio => &helpers.0.stdio,
+        };
         let services = services
             .filter(|s| view.service().is_none_or(|name| name == s.service))
             .collect::<Vec<_>>();
@@ -154,15 +161,21 @@ impl PreparedRegistry {
                     return Err(VIEW_ERROR);
                 }
                 action.validate()?;
-                if data.http.is_none() {
+                let body = match mode {
+                    ProjectionMode::Http if data.http_bytes.is_some() => {
+                        Some(data.http.as_ref().ok_or(VIEW_ERROR)?)
+                    }
+                    ProjectionMode::Http => None,
+                    ProjectionMode::Stdio => data.stdio.as_ref(),
+                };
+                let Some(body) = body else {
                     // An ineligible action participates in the collision but
                     // never advertises a naming diagnostic on this transport.
                     if !unavailable.is_empty() {
                         unavailable.remove(&(data.service.clone(), data.action.clone()));
                     }
                     continue;
-                }
-                let body = data.body.as_ref().ok_or(VIEW_ERROR)?;
+                };
                 let name = action.name(view)?;
                 budget.charge(
                     body.raw_bytes(output_schemas, preference)

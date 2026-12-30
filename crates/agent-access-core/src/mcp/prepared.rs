@@ -1,5 +1,5 @@
 //! Immutable pieces for MCP discovery. Both transports are charged on
-//! publication. Only a serving HTTP listener needs the encoded tool payloads.
+//! publication. Stdio is available independently of the HTTP MCP listener.
 use super::registry::{
     ProjectionBudget, action_definition, check_scoped_names, classify_names, description_suffix,
 };
@@ -14,7 +14,7 @@ use wire::{Body, Payload, Text};
 mod selection;
 pub use selection::{PreparedRegistry, PreparedService, SelectedTool};
 
-/// One action's transport costs and, when enabled, HTTP schemas. The
+/// One action's transport costs and prepared schemas. The
 /// declaration and its label have separate lifetimes across metadata edits.
 #[derive(Clone, Debug)]
 pub struct PreparedAction {
@@ -31,14 +31,15 @@ struct ActionData {
     scoped: Option<Arc<str>>,
     validation_error: Option<&'static str>,
     // Lengths with empty name and description, including both string delimiters.
-    http: Option<usize>,
-    stdio: Option<usize>,
-    body: Option<Arc<Body>>,
+    http_bytes: Option<usize>,
+    http: Option<Arc<Body>>,
+    stdio: Option<Arc<Body>>,
 }
 
 impl PreparedAction {
+    #[cfg(test)]
     pub(crate) fn encoded_inputs(&self) -> Option<&Arc<serde_json::value::RawValue>> {
-        self.data.body.as_deref()?.encoded_inputs()
+        self.data.http.as_deref()?.encoded_inputs()
     }
 
     /// Build from the canonical spec with its service-resolved content default.
@@ -48,26 +49,56 @@ impl PreparedAction {
         action: &ApiActionSpec,
         http_enabled: bool,
     ) -> Self {
+        let original = serde_json::value::to_raw_value(&action.input_schema)
+            .expect("serializable input schema");
+        Self::prepare(
+            service,
+            display_name,
+            action,
+            http_enabled,
+            &original.into(),
+        )
+    }
+
+    pub(crate) fn prepare(
+        service: &str,
+        display_name: &str,
+        action: &ApiActionSpec,
+        http_enabled: bool,
+        original: &Arc<serde_json::value::RawValue>,
+    ) -> Self {
         let suffix = description_suffix(service, action);
         let description = Arc::new(Text::new(format!("{display_name}{suffix}")));
         let validation_error = validate_catalog_action(service, action).err().map(|e| e.0);
-        let mut body = None;
-        let mut measure = |mode| {
-            if validation_error.is_some() || !action_eligible(action, mode) {
-                return None;
-            }
-            let definition = action_definition(service, action, "", "", mode, OutputSchemas::On);
-            if mode == ProjectionMode::Http && http_enabled {
-                let prepared = Body::action(definition, service, action);
-                let bytes = prepared.raw_bytes(OutputSchemas::On, None);
-                body = Some(Arc::new(prepared));
-                Some(bytes)
-            } else {
-                Some(wire::encoded_size(&definition))
-            }
+        let definition = |mode| {
+            (validation_error.is_none() && action_eligible(action, mode))
+                .then(|| action_definition(service, action, "", "", mode, OutputSchemas::On))
         };
-        let http = measure(ProjectionMode::Http);
-        let stdio = measure(ProjectionMode::Stdio);
+        // Even with the HTTP listener disabled, retain its exact admission charge.
+        let mut http = None;
+        let http_bytes = definition(ProjectionMode::Http).map(|definition| {
+            if !http_enabled {
+                return wire::encoded_size(&definition);
+            }
+            let body = Body::action(definition, service, action, ProjectionMode::Http, original);
+            let size = body.raw_bytes(OutputSchemas::On, None);
+            http = Some(Arc::new(body));
+            size
+        });
+        let stdio = definition(ProjectionMode::Stdio).map(|definition| {
+            // Both modes relocate local references to the same path.
+            let shared = http
+                .as_deref()
+                .and_then(Body::encoded_inputs)
+                .unwrap_or(original);
+            Arc::new(Body::action(
+                definition,
+                service,
+                action,
+                ProjectionMode::Stdio,
+                shared,
+            ))
+        });
         Self {
             description,
             label_bytes: display_name.len(),
@@ -77,9 +108,9 @@ impl PreparedAction {
                 aggregate: tool_name(service, &action.action).into(),
                 scoped: action.scoped_mcp_name.as_deref().map(Arc::from),
                 validation_error,
+                http_bytes,
                 http,
                 stdio,
-                body,
             }),
         }
     }
@@ -115,7 +146,7 @@ impl PreparedAction {
     }
 }
 
-const VIEW_ERROR: ProjectionError = ProjectionError("service view is unavailable");
+const VIEW_ERROR: ProjectionError = ProjectionError(super::STDIO_VIEW_ERROR);
 
 /// Helper metadata specific to one view. The five constant output contracts
 /// are independent of service names and do not retain any runtime state.
@@ -125,9 +156,9 @@ pub struct PreparedHelpers(Arc<HelperSet>);
 #[derive(Debug)]
 struct HelperSet {
     view: McpView,
-    http: Vec<usize>,
-    stdio: Vec<usize>,
-    published: Option<Vec<SelectedTool>>,
+    http_bytes: Vec<usize>,
+    http: Option<Vec<SelectedTool>>,
+    stdio: Vec<SelectedTool>,
 }
 
 fn helper_outputs(mode: ProjectionMode) -> [Arc<Payload>; 5] {
@@ -139,54 +170,54 @@ fn helper_outputs(mode: ProjectionMode) -> [Arc<Payload>; 5] {
     })
 }
 
-fn output_lengths(mode: ProjectionMode) -> [usize; 5] {
-    NAMES.map(|name| {
-        let kind = HelperKind::from_name(name).expect("static helper name");
-        wire::encoded_size(&crate::output_schema::helper_output_schema(kind, mode))
-    })
-}
-
 impl PreparedHelpers {
-    /// Prepare one set for the aggregate and one per scoped service. Keep
-    /// only sizes for transports whose definitions are built by the client.
+    /// Share each transport's helper outputs across all service views.
     pub fn new(view: &McpView, http_enabled: bool) -> Self {
         static HTTP: LazyLock<[Arc<Payload>; 5]> =
             LazyLock::new(|| helper_outputs(ProjectionMode::Http));
-        static HTTP_LENGTHS: LazyLock<[usize; 5]> =
-            LazyLock::new(|| output_lengths(ProjectionMode::Http));
-        static STDIO_LENGTHS: LazyLock<[usize; 5]> =
-            LazyLock::new(|| output_lengths(ProjectionMode::Stdio));
-        let mut published = http_enabled.then(Vec::new);
-        let mut measure = |mode| {
+        static STDIO: LazyLock<[Arc<Payload>; 5]> =
+            LazyLock::new(|| helper_outputs(ProjectionMode::Stdio));
+        let prepare = |mode, outputs: &[Arc<Payload>; 5]| {
             helper_definitions_for_view(mode, view, OutputSchemas::Off)
                 .into_iter()
                 .map(|definition| {
                     let name = definition["name"].as_str().expect("helper name");
                     let index = NAMES.iter().position(|n| *n == name).expect("known helper");
-                    if mode == ProjectionMode::Http
-                        && let Some(tools) = &mut published
-                    {
-                        let tool = SelectedTool::helper(definition, HTTP[index].clone());
-                        let bytes = tool.raw_bytes();
-                        tools.push(tool);
-                        bytes
-                    } else {
-                        let output_len = match mode {
-                            ProjectionMode::Http => HTTP_LENGTHS[index],
-                            ProjectionMode::Stdio => STDIO_LENGTHS[index],
-                        };
-                        wire::encoded_size(&definition) + wire::OUTPUT_FIELD.len() + output_len
-                    }
+                    SelectedTool::helper(definition, outputs[index].clone(), mode)
                 })
                 .collect::<Vec<_>>()
         };
-        let http = measure(ProjectionMode::Http);
-        let stdio = measure(ProjectionMode::Stdio);
+        let http = http_enabled.then(|| prepare(ProjectionMode::Http, &HTTP));
+        let http_bytes = match &http {
+            Some(tools) => tools.iter().map(SelectedTool::raw_bytes).collect(),
+            None => {
+                // Count the HTTP helpers but retain no HTTP payloads.
+                static OUTPUT_LENGTHS: LazyLock<[usize; 5]> = LazyLock::new(|| {
+                    NAMES.map(|name| {
+                        let kind = HelperKind::from_name(name).expect("static helper");
+                        wire::encoded_size(&crate::output_schema::helper_output_schema(
+                            kind,
+                            ProjectionMode::Http,
+                        ))
+                    })
+                });
+                helper_definitions_for_view(ProjectionMode::Http, view, OutputSchemas::Off)
+                    .iter()
+                    .map(|definition| {
+                        let name = definition["name"].as_str().expect("helper name");
+                        let index = NAMES.iter().position(|n| *n == name).expect("known helper");
+                        wire::encoded_size(definition)
+                            + wire::OUTPUT_FIELD.len()
+                            + OUTPUT_LENGTHS[index]
+                    })
+                    .collect()
+            }
+        };
         Self(Arc::new(HelperSet {
             view: view.clone(),
+            http_bytes,
             http,
-            stdio,
-            published,
+            stdio: prepare(ProjectionMode::Stdio, &STDIO),
         }))
     }
 
@@ -202,18 +233,27 @@ impl PreparedHelpers {
         }
         for mode in [ProjectionMode::Http, ProjectionMode::Stdio] {
             let mut budget = ProjectionBudget::new(max_bytes)?;
-            let costs = match mode {
-                ProjectionMode::Http => &self.0.http,
-                ProjectionMode::Stdio => &self.0.stdio,
-            };
-            for &cost in costs {
-                budget.charge(cost)?;
+            match mode {
+                ProjectionMode::Http => {
+                    for &cost in &self.0.http_bytes {
+                        budget.charge(cost)?;
+                    }
+                }
+                ProjectionMode::Stdio => {
+                    for tool in &self.0.stdio {
+                        budget.charge(tool.raw_bytes())?;
+                    }
+                }
             }
             for action in actions {
                 action.validate()?;
                 let cost = match mode {
-                    ProjectionMode::Http => action.data.http,
-                    ProjectionMode::Stdio => action.data.stdio,
+                    ProjectionMode::Http => action.data.http_bytes,
+                    ProjectionMode::Stdio => action
+                        .data
+                        .stdio
+                        .as_ref()
+                        .map(|b| b.raw_bytes(OutputSchemas::On, None)),
                 };
                 if let Some(cost) = cost {
                     let name = action.name(&self.0.view)?;
