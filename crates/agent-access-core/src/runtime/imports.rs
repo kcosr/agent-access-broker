@@ -8,6 +8,8 @@ use crate::{ImportedActionStatus, ImportedCatalog, ImportedServiceRecord, Import
 #[cfg(test)]
 mod authentication_tests;
 mod authority;
+mod continuity;
+pub(super) use continuity::ActionFences;
 mod credentials;
 mod documents;
 mod gateway;
@@ -24,11 +26,17 @@ mod command_tests;
 #[cfg(test)]
 mod invocation_limit_tests;
 mod mcp_names;
+mod projection_budget;
 mod retained_grants;
 
 /// Opaque provider preparation. Its provenance must match the committed catalog;
 /// callers cannot substitute arbitrary providers or attest their own token writes.
 pub struct PreparedImportedProviders {
+    compiled: CompiledImport,
+    projection: projection_budget::CheckedProjection,
+}
+
+struct CompiledImport {
     base_catalog: Arc<ImportedCatalog>,
     providers: BTreeMap<String, ImportedExecutable>,
     service: String,
@@ -60,19 +68,22 @@ impl PreparedImportedProviders {
         proof: &crate::ImportedSecretWriteProof,
     ) -> Result<Self, ManagedStoreError> {
         let (service, purpose) = proof.target();
-        if service != self.service {
+        if service != self.compiled.service {
             return Err(preparation_mismatch());
         }
         if purpose == ImportedCredentialPurpose::Transport {
-            let PreparedTransport::ReplacementPending(digest) = &self.transport else {
+            let PreparedTransport::ReplacementPending(digest) = &self.compiled.transport else {
                 return Err(preparation_mismatch());
             };
-            self.transport =
-                PreparedTransport::ReplacementBound(proof.bind_transport(&self.service, digest)?);
+            self.compiled.transport = PreparedTransport::ReplacementBound(
+                proof.bind_transport(&self.compiled.service, digest)?,
+            );
         }
         Ok(self)
     }
+}
 
+impl CompiledImport {
     fn validate(
         self,
         runtime: &BrokerRuntime,
@@ -860,13 +871,9 @@ impl BrokerRuntime {
     }
 
     pub fn imported_action_available(&self, service: &str, action: &str) -> bool {
-        let Some(record) = self.imported_catalog.service(service) else {
-            return true;
-        };
-        self.imported_service_dispatchable(service)
-            && record.actions.iter().any(|entry| {
-                entry.definition.action == action && entry.status == ImportedActionStatus::Enabled
-            })
+        self.compiled_action_current(service, action)
+            && (!self.import_dispatch.contains_key(service)
+                || self.imported_service_dispatchable(service))
     }
 
     /// Whether the imported `service` still dispatches under this
@@ -908,9 +915,14 @@ impl BrokerRuntime {
                     let name = &record.definition.service;
                     let prior = previous
                         .filter(|old| {
-                            old.imported_catalog.service(name) == Some(record)
-                                && old.managed_store.as_ref().map(|store| store.term().id())
-                                    == self.managed_store.as_ref().map(|store| store.term().id())
+                            old.imported_catalog.service(name).is_some_and(|prior| {
+                                if Arc::ptr_eq(&old.config, &self.config) {
+                                    prior.same_service_execution(record)
+                                } else {
+                                    prior == record
+                                }
+                            }) && old.managed_store.as_ref().map(|store| store.term().id())
+                                == self.managed_store.as_ref().map(|store| store.term().id())
                                 && old
                                     .config
                                     .identity
@@ -943,8 +955,9 @@ impl BrokerRuntime {
                                     }
                                     _ => false,
                                 }
-                                && destination_allowed(&old.config, &record.definition)
-                                    == destination_allowed(&self.config, &record.definition)
+                                && (Arc::ptr_eq(&old.config, &self.config)
+                                    || destination_allowed(&old.config, &record.definition)
+                                        == destination_allowed(&self.config, &record.definition))
                                 && adapter_context(&old.config, record).command
                                     == adapter_context(&self.config, record).command
                                 && old.imported_executable_available(name)
@@ -973,24 +986,63 @@ impl BrokerRuntime {
                 })
                 .collect(),
         );
+        self.import_actions = Arc::new(self.prepare_action_fences(previous));
     }
 
     pub fn retire_import_dispatch(&self) {
+        for actions in self.import_actions.values() {
+            for flag in actions.values() {
+                flag.store(false, Ordering::Release);
+            }
+        }
         for flag in self.import_dispatch.values() {
             flag.store(false, Ordering::Release);
         }
     }
 
     pub fn retire_superseded_import_dispatch(&self, replacement: &Self) {
+        let (_, retire) = self.prepare_dispatch_retirement(replacement);
+        retire();
+    }
+
+    /// Compare catalogs outside the admission critical section. The closure
+    /// touches only superseded flags, never the whole catalog or any I/O.
+    pub fn prepare_dispatch_retirement(
+        &self,
+        replacement: &Self,
+    ) -> (Vec<String>, impl FnOnce() + use<>) {
+        let mut changed = Vec::new();
+        let mut retired = Vec::new();
         for (service, old) in self.import_dispatch.iter() {
+            let start = retired.len();
             if replacement
                 .import_dispatch
                 .get(service)
                 .is_none_or(|new| !Arc::ptr_eq(old, new))
             {
-                old.store(false, Ordering::Release);
+                retired.push(old.clone());
+            }
+            let next = replacement.import_actions.get(service);
+            for (action, flag) in &self.import_actions[service] {
+                if next
+                    .and_then(|actions| actions.get(action))
+                    .is_none_or(|new| !Arc::ptr_eq(flag, new))
+                {
+                    retired.push(flag.clone());
+                }
+            }
+            if start != retired.len()
+                || self.invocation_limits.service_limit(service)
+                    != replacement.invocation_limits.service_limit(service)
+            {
+                changed.push(service.clone());
             }
         }
+        (changed, move || {
+            for flag in retired {
+                flag.store(false, Ordering::Release);
+            }
+        })
     }
 
     /// Prepare a new coherent runtime without restarting any host subsystem.
@@ -1004,6 +1056,10 @@ impl BrokerRuntime {
         crate::imports_config::validate_imported_gateway_bindings(&self.config, &catalog)
             .map_err(ManagedStoreError::InputInvalid)?;
         self.validate_import_mcp_names(&catalog)?;
+        let PreparedImportedProviders {
+            compiled: prepared,
+            projection,
+        } = prepared;
         let changed_service = prepared.service.clone();
         let contracts = prepared.credential_contracts.clone();
         let imported_providers = prepared.validate(self, &catalog)?;
@@ -1029,6 +1085,15 @@ impl BrokerRuntime {
                 return Err(ManagedStoreError::InputInvalid(format!(
                     "imported service {name} collides with {owner}"
                 )));
+            }
+            if *name != changed_service {
+                // Preparation proved the record and executable
+                // unchanged under this configuration. An imported descriptor
+                // can only bind types declared by its own service. Reuse it
+                // instead of compiling every other action schema in the writer.
+                let descriptor = self.services.get(name).ok_or_else(preparation_mismatch)?;
+                services.insert(name.clone(), descriptor.clone());
+                continue;
             }
             let old = self.imported_catalog.service(name);
             let newly_enabled = record.status == ImportedServiceStatus::Enabled
@@ -1095,7 +1160,7 @@ impl BrokerRuntime {
                 )
             })?;
             if record.status != ImportedServiceStatus::Enabled
-                || !destination_allowed(&config, &record.definition)
+                || (*name == changed_service && !destination_allowed(&config, &record.definition))
             {
                 return Err(ManagedStoreError::InputInvalid(
                     "prepared provider is not an enabled permitted import".into(),
@@ -1151,7 +1216,7 @@ impl BrokerRuntime {
         next.initialize_import_dispatch(Some(self));
         next.initialize_scoped_mcp_readiness(Some(&changed_service));
         next.policy_snapshot = Arc::new(ArcSwap::from(self.policy_snapshot()));
-        next.check_import_catalog_budgets()?;
+        projection.verify(&next)?;
         next.check_retained_import_grants(&changed_service)?;
         Ok(next)
     }
@@ -1160,76 +1225,7 @@ impl BrokerRuntime {
         if self.imported_catalog.services.is_empty() {
             return Ok(());
         }
-        let mut catalog = crate::empty_catalog(json!({}));
-        catalog.resource_types = self.resource_type_metadata();
-        catalog.services = self
-            .services
-            .values()
-            .filter_map(|service| {
-                let mut descriptor = (**service).clone();
-                descriptor.actions.retain(|action| {
-                    self.imported_action_available(&descriptor.service, &action.action)
-                });
-                (!descriptor.actions.is_empty())
-                    .then(|| {
-                        api_service_spec(&descriptor, self.scoped_mcp_ready(&descriptor.service))
-                    })
-                    .flatten()
-            })
-            .collect();
-        // Publication bounds the schema-bearing projection of both transports,
-        // independently of any connection's output-schema selection.
-        for mode in [
-            crate::mcp::ProjectionMode::Http,
-            crate::mcp::ProjectionMode::Stdio,
-        ] {
-            crate::mcp::project_catalog_bounded(
-                &catalog,
-                mode,
-                crate::mcp::OutputSchemas::On,
-                self.config.mcp.max_catalog_bytes,
-            )
-            .map_err(|error| {
-                ManagedStoreError::InputInvalid(if error.0 == "catalog exceeds work limit" {
-                    "import would exceed the complete MCP catalog budget".into()
-                } else {
-                    format!("import catalog cannot be projected: {error}")
-                })
-            })?;
-        }
-        struct BoundedWriter(usize);
-        impl std::io::Write for BoundedWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_sub(bytes.len())
-                    .ok_or_else(|| std::io::Error::other("catalog budget"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let openapi = crate::openapi_from_catalog(
-            &catalog,
-            crate::RenderAuthMode::Omit,
-            &[],
-            "broker_session",
-        );
-        let send = crate::send_schema_from_catalog(&catalog);
-        for value in [
-            serde_json::to_value(&catalog)
-                .map_err(|_| ManagedStoreError::InputInvalid("catalog cannot be encoded".into()))?,
-            openapi,
-            send,
-        ] {
-            serde_json::to_writer(BoundedWriter(64 * 1024 * 1024), &value).map_err(|_| {
-                ManagedStoreError::InputInvalid(
-                    "import would exceed a runtime projection budget".into(),
-                )
-            })?;
-        }
-        Ok(())
+        projection_budget::check(&self.budget_inputs(), self.config.mcp.max_catalog_bytes)
     }
 
     pub(super) fn validate_new_imported_grants(
@@ -1562,6 +1558,15 @@ impl BrokerRuntime {
         record: &ImportedServiceRecord,
         transport_override: Option<Option<String>>,
     ) -> Result<PreparedImportedProviders, ManagedStoreError> {
+        let compiled = Box::pin(self.compile_import_change(record, transport_override)).await?;
+        self.prepare_projection(record, compiled).await
+    }
+
+    async fn compile_import_change(
+        &self,
+        record: &ImportedServiceRecord,
+        transport_override: Option<Option<String>>,
+    ) -> Result<CompiledImport, ManagedStoreError> {
         // Gateway builders consume exact durable action revisions. Predict only
         // the store's documented change rule and verify the committed parity.
         let mut normalized = record.clone();
@@ -1633,7 +1638,7 @@ impl BrokerRuntime {
                 contracts.remove(&definition.service);
             }
         }
-        let mut prepared = PreparedImportedProviders {
+        let mut prepared = CompiledImport {
             base_catalog: self.imported_catalog.clone(),
             providers,
             service: definition.service.clone(),

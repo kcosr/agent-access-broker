@@ -27,7 +27,8 @@ pub(crate) const SERVICE_LIMIT_SQL: &str =
 // The same primary observation is used on promotion, during routine polls
 // and when a long preload would delay a policy check.
 pub(crate) const REVISION_SQL: &str =
-    "SELECT r.revision, r.tag, p.generation AS policy_generation, i.revision AS catalog_revision
+    "SELECT r.revision, r.tag, p.generation AS policy_generation, i.revision AS catalog_revision,
+            r.imports_revision, r.resources_revision, r.oauth_revision
        FROM main.request_snapshot_revision AS r
        JOIN main.policy_revisions AS p ON p.id = 1
        JOIN main.imported_catalog_revision AS i ON i.singleton = 1
@@ -137,8 +138,8 @@ impl Transaction {
     ) -> Result<Option<Row>, DriverError> {
         static WRITER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             format!(
-                "SELECT a.*, r.revision, r.tag FROM ({AUTHORITY}) a
-                     LEFT JOIN main.request_snapshot_revision r ON r.singleton"
+                "SELECT a.*, r.* FROM ({AUTHORITY}) a
+                     LEFT JOIN ({REVISION_SQL}) r ON true"
             )
         });
         let row = self
@@ -155,11 +156,50 @@ impl Transaction {
     }
 }
 
+/// Match a single selection at the same statement snapshot as ownership.
+/// A missing service or action cannot hide a lost lease. Do not fetch secrets.
+async fn dispatch_authority(
+    client: &Client,
+    holder: Uuid,
+    generation: i64,
+    selection: Option<(&str, Option<&str>)>,
+) -> Result<Option<Row>, tokio_postgres::Error> {
+    let Some((service, action)) = selection else {
+        return authority(client, holder, generation).await;
+    };
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+        "SELECT auth.*, s.definition_json, s.status AS service_status, s.version AS service_version,
+                s.accepted_metadata_json, a.status AS action_status, a.version AS action_version,
+                a.definition_hash, r.generation AS route_generation, r.content_hash,
+                e.material_version AS execution_slot, t.material_version AS transport_slot
+           FROM ({AUTHORITY}) AS auth
+      LEFT JOIN main.imported_services s ON s.service=$3
+      LEFT JOIN main.imported_actions a ON a.service=s.service AND a.action=$4
+      LEFT JOIN main.imported_gateway_routes r ON r.service=s.service
+      LEFT JOIN main.imported_secret_material e ON e.service=s.service AND e.purpose='execution'
+      LEFT JOIN main.imported_secret_material t ON t.service=s.service AND t.purpose='transport'"
+    )
+    });
+    client
+        .query_typed_opt(
+            SQL.as_str(),
+            &[
+                (&holder, Type::UUID),
+                (&generation, Type::INT8),
+                (&service, Type::TEXT),
+                (&action, Type::TEXT),
+            ],
+        )
+        .await
+}
+
 impl Driver {
     pub(in crate::postgresql) async fn dispatch_snapshot(
         &self,
         holder: Uuid,
         generation: i64,
+        selection: Option<(&str, Option<&str>)>,
     ) -> Result<Option<Row>, DriverError> {
         let deadline = Instant::now() + Class::Read.budget();
         let lease = self.pools.checkout(Class::Read, deadline).await?;
@@ -173,7 +213,7 @@ impl Driver {
             let (_, row, _) = tokio::try_join!(
                 biased;
                 client.batch_execute(&begin),
-                authority(client, holder, generation),
+                dispatch_authority(client, holder, generation, selection),
                 client.batch_execute("ROLLBACK"),
             )
             .map_err(|error| DriverError::sql(error, false))?;

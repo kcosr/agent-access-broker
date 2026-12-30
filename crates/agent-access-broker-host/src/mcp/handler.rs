@@ -512,14 +512,25 @@ impl Handler {
         }
         let args = params.arguments.unwrap_or_default();
         let limit = request.snapshot.runtime.config().mcp.max_response_bytes;
-        let owned = request.clone();
+        let mut owned = request.clone();
+        let owner = self.endpoint.0.state.clone();
         let name = params.name.clone();
-        let (catalog, _registry, target) = tokio::time::timeout(
+        let (catalog, target, selected) = tokio::time::timeout(
             Duration::from_millis(request.snapshot.runtime.config().mcp.protocol_timeout_ms),
             crate::state::spawn_with_permit(async move {
+                // Resolve on current grants, but a tool that was a write
+                // at ingress cannot become a read while identity is pending.
+                // Keep the original execution contract through the rate wait.
+                let original = owned.snapshot.clone();
+                owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
                 let catalog = Self::catalog(&owned).await;
                 let registry = Self::registry(&owned, &catalog)?;
-                let target = registry.resolve(&name).cloned().ok_or_else(|| {
+                let target = registry.resolve(&name).filter(|target| match target {
+                    ToolTarget::Action {service, action} => original.runtime.selection_current(
+                        &owned.snapshot.runtime, service, action,
+                    ),
+                    ToolTarget::Helper(_) => true,
+                }).cloned().ok_or_else(|| {
                     ErrorData::invalid_params(
                         "Unknown or unavailable HTTP MCP tool; refresh your client's tool list and inspect service availability and setup requirements through its available discovery tools",
                         None,
@@ -533,7 +544,7 @@ impl Handler {
                         None,
                     ));
                 }
-                Ok::<_, ErrorData>((catalog, registry, target))
+                Ok::<_, ErrorData>((catalog, target, owned.snapshot))
             }),
         )
         .await
@@ -638,7 +649,8 @@ impl Handler {
             );
         let admission_state = state.clone();
         let waiter_lifetime = lifetime.clone();
-        let admission_request = request.clone();
+        let mut admission_request = request.clone();
+        admission_request.snapshot = selected;
         let admission_service = service.clone();
         let admission_action = action.action.clone();
         let Some(registration) = state.reloadable.admission_owners.register() else {

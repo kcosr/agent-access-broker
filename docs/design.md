@@ -1020,9 +1020,11 @@ actions.
   declares execution and dedicated-slot material requirements; core uses it for
   encrypted persistence, personal profiles, local availability and management
   input descriptions. Basic uses existing username/token storage and SDK
-  placement. Prepared credential writes check the exact import record in the
-  store and retain the admitted snapshot under the host publication lock,
-  including personal and administered writes.
+  placement. Prepared credential writes check the exact import record in
+  the store. Personal and administrator-managed personal credentials can be
+  saved across unrelated catalog edits within one configuration. The host
+  checks the selected service under its publication lock. Writes to shared
+  import slots also retain their catalog revision precondition.
 
   URL and uploaded JSON sources enter that same compiler. The generic adapter
   source contract selects retained document input without core interpreting
@@ -3226,10 +3228,13 @@ records only admitted requests, and keeps memory per key independent of
 capacity that could reject other principals. History survives reloads and
 count-only changes; a window change resets that history. Removing a shared cap
 discards its history, enabling it starts empty, and restart clears all histories.
-Aggregate policy is installed and reconciled under the runtime publication epoch
-fence. Managed override changes reforecast pending requests without extending
-deadlines. Actual runtime publication cancels
-pending admission; already-admitted operations keep their snapshot semantics.
+The scheduler installs aggregate policy at configuration reload. Managed
+imports preserve these caps and the original waiting budget. The scheduler
+retains a principal override or its verified absence. It applies the current
+service default under the admission lock when forecasting and charging. A
+managed rate change wakes the affected queues. A different window starts an
+empty history on its first charge. A compatible catalog replacement preserves
+pending tickets and already-admitted work.
 Global administrators manage managed-store overrides through
 `/v1/admin/principals/{principal}/service-limits`, which reports each configured
 service's effective limit and its `source` (`principal`, `service`, or
@@ -3255,7 +3260,7 @@ one absolute operation deadline across waiting and execution.
 
 Waiters retain existing global/per-principal request and MCP response slots.
 There is no separate queue-count setting or cross-service concurrency isolation.
-Observed pending cancellation, abandonment, runtime publication or shutdown removes the ticket
+Observed pending cancellation, abandonment, configuration reload or shutdown removes the ticket
 without a charge or dispatch; admission that wins the race keeps its charge.
 The original identity is revalidated after admission without remapping it.
 Detected connection loss affects pending admission only; unread bodies or proxies

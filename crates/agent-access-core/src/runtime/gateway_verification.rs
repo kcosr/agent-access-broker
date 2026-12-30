@@ -133,7 +133,7 @@ impl BrokerRuntime {
         }
         let probe = self.gateway_verification_probe(service, input.repository.as_deref())?;
         let request = probe.request();
-        let policy_snapshot = self.admitted_policy_snapshot()?;
+        let policy_snapshot = self.decision_policy(Some((service, &request.action)))?;
         let permitted = self
             .policy_candidates_for_action_across_contexts(
                 &policy_snapshot,

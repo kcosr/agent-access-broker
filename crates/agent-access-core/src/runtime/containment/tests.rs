@@ -101,6 +101,7 @@ struct Fixture {
 }
 #[derive(Debug, Default)]
 struct FixtureState {
+    pause_scope: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     evidence: Option<ContainmentEvidence>,
     candidates: Vec<ContentLocation>,
     invalid_locator: bool,
@@ -254,6 +255,11 @@ impl Provider for Fixture {
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
         self.scope_calls.fetch_add(1, Ordering::SeqCst);
+        let pause = self.state.lock().unwrap().pause_scope.take();
+        if let Some(gate) = pause {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         let mut state = self.state.lock().unwrap();
         state.requested_level = Some(request.containment_evidence_level());
         state.roots = request.containment_roots().len();
@@ -960,6 +966,62 @@ async fn content_exclusions_follow_relocated_roots_and_token_exclusions_remain_i
         let ceiling = token(selection(&[], &["filtered"]), "view");
         assert!(admit(&restored, "view", point_in(1, 10, "OTHER"), None).is_ok());
         assert!(admit(&restored, "view", point_in(1, 10, "OTHER"), Some(&ceiling)).is_err());
+    }
+}
+
+#[tokio::test]
+async fn held_containment_uses_only_evidence_sufficient_for_the_current_grant() {
+    for (target, complete, expected) in [
+        ("folder-a", true, 200),
+        ("folder-a", false, 409),
+        ("document-two", true, 403),
+    ] {
+        let (mut config, fixture) = fixture();
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.pause_scope = Some(gate.clone());
+            if !complete {
+                state.evidence = Some(ContainmentEvidence::new(
+                    "document",
+                    ORIGIN,
+                    vec![ContainmentObligation::Content(ContentLocation::new(
+                        content("document", 1),
+                        vec![ResourceContainer::new(area_type(), "ENG")],
+                        ContainmentEvidenceLevel::ContainerOnly,
+                    ))],
+                ));
+            }
+        }
+        let allow = |id| grant("group:agents", "view", "per_user", 0, &[id]);
+        config.policy.grants = vec![allow("document-one")];
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
+        config.policy.grants = vec![allow(target)];
+        let publish = async {
+            gate.0.notified().await;
+            runtime
+                .policy_snapshot
+                .store(Arc::new(PolicySnapshot::from_config(&config, 9)));
+            gate.1.notify_one();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                runtime.invoke(operation("view"), InvokeRequest::new(json!({}))),
+                publish
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status, expected,
+            "{target} complete={complete}: {:?}",
+            response.envelope
+        );
+        assert_eq!(fixture.scope_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.invoke_calls.load(Ordering::SeqCst),
+            usize::from(expected == 200)
+        );
     }
 }
 

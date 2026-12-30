@@ -98,7 +98,9 @@ fn action(read_only: bool) -> ImportedActionDefinition {
         output_schema: Some(
             json!({"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}),
         ),
-        annotations: json!({}),
+        // Seed the accepted adapter shape before activation. Later discovery
+        // must be able to compare an unchanged tool without quarantining it.
+        annotations: json!({"toolAnnotations":{},"execution":null}),
         read_only,
     }
 }

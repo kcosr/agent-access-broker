@@ -58,11 +58,11 @@ impl InvocationLimiter {
                 }
                 continue;
             }
-            if let Some(limit) = cached
+            if let Some(setting) = cached
                 && purpose == ResolutionPurpose::QueueWake
             {
                 return Ok(Resolved {
-                    limit,
+                    setting,
                     revision,
                     lease,
                 });
@@ -90,17 +90,21 @@ impl InvocationLimiter {
             {
                 continue;
             }
-            let limit = result.map_err(|error| InvocationAdmissionError::Resolution {
+            if purpose == ResolutionPurpose::QueueWake {
+                settings.refresh_failed = result.is_err();
+            }
+            let setting = result.map_err(|error| InvocationAdmissionError::Resolution {
                 error,
                 waited: false,
                 waited_milliseconds: 0,
             })?;
             if purpose != ResolutionPurpose::Observation {
+                settings.refresh_failed = false;
                 // New requests retain the existing fresh-read/fail-closed
                 // contract. A changed pair discovered without a host mutation
                 // notification must also fence older concurrent reads.
                 if settings.cached.is_some_and(|(cached_epoch, cached_limit)| {
-                    cached_epoch == epoch && cached_limit != limit
+                    cached_epoch == epoch && cached_limit != setting
                 }) {
                     settings.revision = settings
                         .revision
@@ -108,14 +112,14 @@ impl InvocationLimiter {
                         .expect("settings revision exhausted");
                     settings.notify.notify_waiters();
                 }
-                settings.cached = Some((epoch, limit));
+                settings.cached = Some((epoch, setting));
             }
             let revision = settings.revision;
             if purpose != ResolutionPurpose::Observation {
                 notify_service(&state.scheduler, &key.1);
             }
             return Ok(Resolved {
-                limit,
+                setting,
                 revision,
                 lease,
             });
@@ -172,6 +176,8 @@ impl InvocationLimiter {
         notify: Arc<Notify>,
         driver_id: u64,
     ) {
+        const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+        let mut backoff = INITIAL_BACKOFF;
         loop {
             let changed = notify.notified();
             tokio::pin!(changed);
@@ -215,6 +221,13 @@ impl InvocationLimiter {
                 )
                 .await;
             drop(resolver);
+            // An accepted ticket keeps its own deadline and place through a
+            // transient settings read failure. Only retry the read. Admission
+            // and observation callers still fail their own failed lookups.
+            let retry = matches!(&outcome,
+                Err(InvocationAdmissionError::Resolution { error, .. })
+                    if error.reason_code() == ReasonCode::ManagedStoreUnavailable
+            );
             let current = {
                 let mut state = self.state.lock().unwrap();
                 if let Some(settings) = state.scheduler.settings.get_mut(&key)
@@ -222,6 +235,12 @@ impl InvocationLimiter {
                 {
                     settings.refreshing = None;
                     settings.notify.notify_waiters();
+                    if retry {
+                        // Arm under the lock, after our own notification. A
+                        // settings update can wake the key during backoff.
+                        changed.set(notify.notified());
+                        changed.as_mut().enable();
+                    }
                 }
                 let current = state
                     .scheduler
@@ -229,7 +248,9 @@ impl InvocationLimiter {
                     .get(&key)
                     .is_some_and(|queue| queue.driver_id == driver_id);
                 if current {
-                    if let Err(error) = &outcome {
+                    if let Err(error) = &outcome
+                        && !retry
+                    {
                         while state.scheduler.queues.contains_key(&key) {
                             let ticket = driver::take_ticket(&mut state, &key, 0, false);
                             let error = match error {
@@ -277,6 +298,16 @@ impl InvocationLimiter {
                 }
                 return;
             }
+            if retry {
+                tokio::select! {
+                    _ = stopped.cancelled() => return,
+                    _ = &mut changed => {},
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+            } else {
+                backoff = INITIAL_BACKOFF;
+            }
         }
     }
 }
@@ -308,6 +339,7 @@ impl InvocationLimitUpdate {
                 .checked_add(1)
                 .expect("settings revision exhausted");
             settings.cached = None;
+            settings.refresh_failed = false;
         }
         settings.notify.notify_waiters();
         notify_service(&state.scheduler, &self.key.1);

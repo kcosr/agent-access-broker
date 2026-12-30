@@ -425,20 +425,37 @@ impl CommandPermit {
     /// A registration for an old request cannot acquire a newer term, even
     /// when the caller resumes the permit outside its original task.
     pub async fn authorize_launch(
+        self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, ProviderError> {
+        self.authorize_selection(deadline, None).await
+    }
+
+    pub(crate) async fn authorize_selection(
         mut self,
         deadline: tokio::time::Instant,
+        selection: Option<(&crate::ImportedServiceRecord, Option<&str>)>,
     ) -> Result<Self, ProviderError> {
         if let Some(store) = &self.unit.registry.store {
             let owner = self.owner.as_ref().ok_or_else(Self::owner_unavailable)?;
-            let launch = tokio::time::timeout_at(deadline, owner.scope(store.start_transfer()))
-                .await
-                .map_err(|_| {
-                    ProviderError::error(
-                        ReasonCode::UpstreamTimeout,
-                        "The tool did not start in time.",
-                    )
-                })?
-                .map_err(|error| Self::authority_failure(error.reason_code()))?;
+            let launch = tokio::time::timeout_at(
+                deadline,
+                owner.scope(store.start_selected_transfer(selection)),
+            )
+            .await
+            .map_err(|_| {
+                ProviderError::error(
+                    ReasonCode::UpstreamTimeout,
+                    "The tool did not start in time.",
+                )
+            })?
+            .map_err(|error| match error {
+                crate::ManagedStoreError::VersionConflict => ProviderError::deny(
+                    ReasonCode::ServiceActionDenied,
+                    "imported service changed or is unavailable; repeat discovery",
+                ),
+                _ => Self::authority_failure(error.reason_code()),
+            })?;
             self.launch = Some(launch);
         }
         Ok(self)

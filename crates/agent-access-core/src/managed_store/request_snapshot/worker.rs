@@ -837,7 +837,9 @@ impl ManagedStore {
                         && state.epoch == token.epoch
                         && state.narrow_seq == token.narrow_seq
                         && state.hard_epoch == token.hard_epoch;
-                    self.binding.requests.oauth_dispatch.changing(&Change::All);
+                    self.binding
+                        .requests
+                        .fence_unknown_oauth(state.latest, records.revision);
                     if can_adopt_lower
                         || state.latest.is_none_or(|latest| {
                             records.revision.number > latest.number
@@ -916,7 +918,9 @@ impl ManagedStore {
         // access checked on the live path before the snapshot was ready.
         // Known local edits already invalidated their specific bindings.
         if plan.unexplained {
-            self.binding.requests.oauth_dispatch.changing(&Change::All);
+            self.binding
+                .requests
+                .fence_unknown_oauth(state.latest, records.revision);
         }
         if plan.advance_latest || state.latest.is_none() {
             state.latest = Some(records.revision);
@@ -1308,7 +1312,7 @@ impl Cache {
             && state.epoch == token.epoch
             && state.narrow_seq == token.narrow_seq
             && state.hard_epoch == token.hard_epoch;
-        self.oauth_dispatch.changing(&Change::All);
+        self.fence_unknown_oauth(state.latest, observed);
         if can_advance_token
             || observed.number > latest.number
             || (observed.number == latest.number && observed.tag != latest.tag)
@@ -1353,7 +1357,7 @@ impl Cache {
         {
             return false;
         }
-        self.oauth_dispatch.changing(&Change::All);
+        self.fence_unknown_oauth(state.latest, observed);
         state.latest = Some(observed);
         state.epoch += 1;
         state.bump_hard_epoch();

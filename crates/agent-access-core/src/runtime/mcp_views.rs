@@ -42,7 +42,7 @@ impl BrokerRuntime {
         let mut descriptor = (**descriptor).clone();
         descriptor
             .actions
-            .retain(|action| self.imported_action_available(service, &action.action));
+            .retain(|action| self.compiled_action_current(service, &action.action));
         if descriptor.actions.is_empty() {
             return ScopedMcpReadiness::unavailable();
         }

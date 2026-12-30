@@ -800,7 +800,7 @@ async fn git_revocation_during_rate_wait(exhaust_auth_budget: bool) {
                 runtime
                     .effective_invocation_limit("gateway-user", "gitlab_git")
                     .await
-                    .map(|effective| effective.limit())
+                    .map(Into::into)
             })
         });
     tokio::time::timeout(WAIT_BOUND, async {
@@ -928,7 +928,7 @@ async fn git_queue_count(fixture: &GatewayRouterFixture, expected: u64) {
                 runtime
                     .effective_invocation_limit("gateway-user", "gitlab_git")
                     .await
-                    .map(|effective| effective.limit())
+                    .map(Into::into)
             })
         });
     tokio::time::timeout(WAIT_BOUND, async {

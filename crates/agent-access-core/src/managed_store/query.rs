@@ -10,6 +10,7 @@ use super::{
 use crate::postgresql::{
     driver::{Class, Driver, DriverError, Outcome, Transaction, UsageLookup},
     ownership::{OwnershipError, Permit, TermId},
+    schema::PolicyVersions,
 };
 use std::sync::{
     Arc, Mutex,
@@ -355,7 +356,8 @@ impl PendingMutation {
                  RETURNING singleton
              )
              SELECT r.revision, r.tag, prior.singleton IS TRUE AS had_prior,
-                    prior.holder_id, prior.generation, prior.operation_id
+                    prior.holder_id, prior.generation, prior.operation_id,
+                    r.imports_revision, r.resources_revision, r.oauth_revision
              FROM written JOIN main.request_snapshot_revision r USING (singleton)
              LEFT JOIN main.broker_mutation prior USING (singleton)";
         let term = permit.term().id();
@@ -395,6 +397,39 @@ impl PendingMutation {
 #[cfg(test)]
 mod receipt_tests;
 
+/// A policy writer reloads the full policy under the exclusive guard, but
+/// validates against installed providers. Catalog preparation uses both.
+#[derive(Clone, Copy)]
+pub(super) enum PublicationBasis {
+    Policy,
+    Catalog,
+}
+
+impl PublicationBasis {
+    fn check(self, store: &ManagedStore, locked: PolicyVersions) -> Result<(), ManagedStoreError> {
+        // The host already serializes publication. The exclusive database
+        // guard keeps both revisions stable through this transaction.
+        let Some(installed) = store.installed_policy_versions() else {
+            // No managed policy is installed (e.g. offline store tools).
+            return Ok(());
+        };
+        if locked.generation < installed.generation || locked.catalog < installed.catalog {
+            // A regression is never a reason to repeat an intent. Leave
+            // classification to the coordinated policy monitor.
+            return Err(ManagedStoreError::VersionConflict);
+        }
+        if locked.catalog != installed.catalog
+            || matches!(self, Self::Catalog) && locked.generation != installed.generation
+        {
+            return Err(ManagedStoreError::PublicationBehind {
+                generation: locked.generation,
+                catalog: locked.catalog,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// The owned transaction never leaves this module except by immutable borrow.
 /// Only the caller that acquired it may commit. Domain helpers take &Session.
 pub(crate) struct Session {
@@ -415,6 +450,15 @@ impl ManagedStore {
         let permit = self.term().admit()?;
         let tx = Box::pin(self.driver().begin(class)).await?;
         self.attach(tx, permit).await
+    }
+
+    pub(super) async fn begin_publication(
+        &self,
+        publication: PublicationBasis,
+    ) -> Result<Session, ManagedStoreError> {
+        let permit = self.term().admit()?;
+        let tx = Box::pin(self.driver().begin(Class::Exclusive)).await?;
+        self.attach_checked(tx, permit, Some(publication)).await
     }
 
     /// Wait for a confirmed shared guard, then combine the authority and
@@ -467,16 +511,26 @@ impl ManagedStore {
         tx: Transaction,
         permit: Permit,
     ) -> Result<Session, ManagedStoreError> {
+        self.attach_checked(tx, permit, None).await
+    }
+
+    async fn attach_checked(
+        &self,
+        tx: Transaction,
+        permit: Permit,
+        publication: Option<PublicationBasis>,
+    ) -> Result<Session, ManagedStoreError> {
         let checked = async {
             if !Arc::ptr_eq(self.term(), permit.term()) {
                 return Err(ManagedStoreError::StaleOwner);
             }
             if tx.class() == Class::Exclusive {
-                let (number, tag) = permit.checked_writer(&tx).await?;
+                let (revision, locked) = permit.checked_writer(&tx).await?;
                 self.binding.pending.resolve(&tx, &permit).await?;
-                self.binding
-                    .requests
-                    .observe_writer(Revision { number, tag });
+                self.binding.requests.observe_writer(revision);
+                if let Some(publication) = publication {
+                    publication.check(self, locked)?;
+                }
             } else {
                 permit.check(&tx).await?;
             }

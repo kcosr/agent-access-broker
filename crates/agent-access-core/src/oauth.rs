@@ -3562,6 +3562,18 @@ pub(crate) mod tests {
         assert_eq!(requests, server.received_requests().await.unwrap().len());
     }
 
+    pub(crate) async fn connected_dispatch_fixture() -> (
+        tempfile::TempDir,
+        crate::BrokerRuntime,
+        OAuthManager,
+        MockServer,
+    ) {
+        let (dir, _, _, manager, server) = fixture().await;
+        connected(&manager, &server).await;
+        let resolve = runtime(&manager).await;
+        (dir, (*resolve()).clone(), manager, server)
+    }
+
     async fn fixture() -> (
         tempfile::TempDir,
         ManagedStore,

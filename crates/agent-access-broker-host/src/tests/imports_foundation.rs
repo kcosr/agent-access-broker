@@ -21,6 +21,20 @@ pub(super) struct Fixture {
     pub(super) runtime: BrokerRuntime,
     pub(super) tokens: BTreeMap<String, String>,
 }
+
+impl Fixture {
+    pub(super) async fn restart(&self) -> BrokerRuntime {
+        install(BrokerRuntime::new(self.config.clone()).await.unwrap())
+    }
+}
+
+/// Direct restart and edit fixtures bypass the host's publication step.
+/// Install the versions only when the test adopts a successful candidate.
+fn install(runtime: BrokerRuntime) -> BrokerRuntime {
+    runtime.publish_policy_versions();
+    runtime
+}
+
 pub(super) fn definition() -> ImportedServiceDefinition {
     ImportedServiceDefinition {
         service: "observability".into(),
@@ -389,7 +403,7 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
         )
         .await
         .unwrap();
-    let disabled = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    let disabled = fixture.restart().await;
     assert!(!disabled.imported_action_available("observability", "inspect"));
     assert!(
         disabled
@@ -427,7 +441,7 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
         )
         .await
         .unwrap();
-    let retired = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    let retired = fixture.restart().await;
     assert_eq!(
         retired.imported_catalog().services[0].status,
         ImportedServiceStatus::Retired
@@ -528,6 +542,16 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
         !old.runtime
             .imported_action_available("observability", "inspect")
     );
+    // An ordinary management operation admitted before this publication
+    // uses the installed runtime. It must not mutate the detached handle.
+    let revision = state
+        .managed_policy_mutation_from_snapshot(old.clone(), |runtime| async move {
+            Ok(runtime.imported_catalog().revision)
+        })
+        .await
+        .unwrap();
+    assert_eq!(revision, current.runtime.imported_catalog().revision);
+    assert_ne!(revision, old.runtime.imported_catalog().revision);
     let stale = state
         .imported_service_mutation::<(), _, _>(old, |_| async move {
             panic!("stale snapshot must fail before invoking the mutation")
@@ -611,6 +635,91 @@ async fn ordinary_policy_edits_preserve_token_store_snapshot_identity() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_file_reload_cannot_revive_a_detached_pre_revocation_policy() {
+    use agent_access_core::{
+        ExecutionContext, GovernedOperationContext, InvokeRequest, ManagedPolicyGrantStatusRequest,
+        OperationContext,
+    };
+
+    let fixture = fixture().await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let first = state.current();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", fixture.tokens["alice"])
+            .parse()
+            .unwrap(),
+    );
+    let identity = first.runtime.resolve_identity(&headers).await.unwrap();
+    let held = || {
+        first.runtime.invoke(
+            GovernedOperationContext {
+                admission: None,
+                operation: OperationContext {
+                    agent_request_id: "held".into(),
+                    broker_request_id: "held".into(),
+                    identity: identity.clone(),
+                    service: "observability".into(),
+                    action: "inspect".into(),
+                    source: SourceContext::unknown(),
+                },
+                execution_context: ExecutionContext::new("default").unwrap(),
+            },
+            InvokeRequest::new(json!({"message":"synthetic input"})),
+        )
+    };
+    state
+        .imported_service_mutation(first.clone(), |runtime| async move {
+            let mut request = update(runtime.imported_catalog(), ImportedServiceStatus::Enabled);
+            request.definition.display_name = "Renamed observations".into();
+            let mut candidate = runtime.imported_catalog().services[0].clone();
+            candidate.definition = request.definition.clone();
+            let prepared = runtime
+                .prepare_imported_service_change(&candidate, None)
+                .await?;
+            let changed = runtime
+                .managed_store()
+                .unwrap()
+                .update_imported_service(request, |catalog| {
+                    runtime.with_imported_catalog(catalog.clone(), prepared)
+                })
+                .await?;
+            Ok((changed.value, ()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(held().await.status, 200);
+    let second = state.current();
+    state
+        .managed_policy_mutation_from_snapshot(second.clone(), |runtime| async move {
+            runtime
+                .disable_managed_policy_grant(ManagedPolicyGrantStatusRequest {
+                    grant_id: "import-alice".into(),
+                    expected_version: 1,
+                    updated_by: "admin".into(),
+                })
+                .await
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+    assert!(second.runtime.policy_generation() > first.runtime.policy_generation());
+    assert_eq!(held().await.status, 403);
+
+    let mut config = fixture.config.clone();
+    config.limits.max_concurrent_requests += 1;
+    broker.reload_config(&config).await;
+    assert!(state.current().generation > second.generation);
+    // It still gets the ordinary grant denial from the final policy
+    // of the prior configuration, even though its own pointer is stale.
+    assert_eq!(held().await.status, 403);
+    drop((first, second, state));
+    broker.stop().await;
 }
 
 #[tokio::test]
@@ -703,7 +812,7 @@ async fn disabled_grants_can_narrow_retained_references_but_cannot_be_reactivate
         )
         .await
         .unwrap();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
+    let runtime = fixture.restart().await;
     runtime
         .patch_managed_policy_grant(agent_access_core::ManagedPolicyGrantPatchRequest {
             grant_id: "retained-disabled".into(),
@@ -930,6 +1039,15 @@ fn tools_import(service: &str, profile: &str) -> ImportedServiceDefinition {
 
 /// Publishes a new draft import through `runtime`.
 pub(super) async fn publish_draft(
+    runtime: &BrokerRuntime,
+    definition: ImportedServiceDefinition,
+) -> Result<BrokerRuntime, ManagedStoreError> {
+    commit_draft(runtime, definition).await.map(install)
+}
+
+/// Commit and prepare the replacement without publishing it. Drift tests
+/// hold this gap open to let a management writer observe the committed row.
+pub(super) async fn commit_draft(
     runtime: &BrokerRuntime,
     definition: ImportedServiceDefinition,
 ) -> Result<BrokerRuntime, ManagedStoreError> {

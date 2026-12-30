@@ -400,21 +400,26 @@ pub(crate) async fn capabilities(
     .await
     {
         Ok(context) => {
-            discovery_response(request_id.clone(), async move {
-                let _permits = context._permits;
-                let body = context
-                    .snapshot
-                    .runtime
-                    .capabilities(
-                        &context.identity,
-                        context
-                            .execution_context
-                            .as_ref()
-                            .expect("governed discovery resolves an execution context"),
-                    )
-                    .await;
-                (StatusCode::OK, Json(body)).into_response()
-            })
+            discovery_response(
+                &state,
+                context,
+                request_id.clone(),
+                move |context| async move {
+                    let _permits = context._permits;
+                    let body = context
+                        .snapshot
+                        .runtime
+                        .capabilities(
+                            &context.identity,
+                            context
+                                .execution_context
+                                .as_ref()
+                                .expect("governed discovery resolves an execution context"),
+                        )
+                        .await;
+                    (StatusCode::OK, Json(body)).into_response()
+                },
+            )
             .await
         }
         Err(response) => *response,
@@ -444,26 +449,31 @@ pub(crate) async fn services(
     .await
     {
         Ok(context) => {
-            discovery_response(request_id.clone(), async move {
-                let _permits = context._permits;
-                (
-                    StatusCode::OK,
-                    Json(
-                        context
-                            .snapshot
-                            .runtime
-                            .visible_services(
-                                &context.identity,
-                                context
-                                    .execution_context
-                                    .as_ref()
-                                    .expect("governed discovery resolves an execution context"),
-                            )
-                            .await,
-                    ),
-                )
-                    .into_response()
-            })
+            discovery_response(
+                &state,
+                context,
+                request_id.clone(),
+                move |context| async move {
+                    let _permits = context._permits;
+                    (
+                        StatusCode::OK,
+                        Json(
+                            context
+                                .snapshot
+                                .runtime
+                                .visible_services(
+                                    &context.identity,
+                                    context
+                                        .execution_context
+                                        .as_ref()
+                                        .expect("governed discovery resolves an execution context"),
+                                )
+                                .await,
+                        ),
+                    )
+                        .into_response()
+                },
+            )
             .await
         }
         Err(response) => *response,
@@ -601,7 +611,10 @@ async fn service_detail_response(
     // The worker owns a permit reference even when the deadline or request
     // cancels its JoinHandle. It returns the admitted context with static data.
     let permits = context._permits.clone();
+    let owner = state.reloadable.clone();
     let static_detail = crate::state::spawn_with_permit(async move {
+        let mut context = context;
+        context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
         let capabilities = context
             .snapshot
             .runtime
@@ -758,96 +771,101 @@ async fn service_discovery_response(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    discovery_response(request_id.clone(), async move {
-        let _permits = context._permits;
-        let invalid = |message: &str| {
-            envelope_response(input_error_envelope(
-                request_id.clone(),
-                new_broker_request_id(),
-                message,
-            ))
-            .into_response()
-        };
-        let runtime = &context.snapshot.runtime;
-        let execution_context = context
-            .execution_context
-            .as_ref()
-            .expect("discovery context");
-        let discovery = if resource_access {
-            runtime
-                .service_discovery(&context.identity, execution_context, &service)
-                .await
-        } else {
-            runtime
-                .agent_service_discovery(&context.identity, execution_context, &service)
-                .await
-        };
-        let Some(discovery) = discovery else {
-            return envelope_response(not_found_envelope(
-                request_id,
-                new_broker_request_id(),
-                service,
-            ))
-            .into_response();
-        };
-        let fields = match discovery_query_fields(query.as_deref(), resource_access) {
-            Ok(fields) => fields,
-            Err(message) => return invalid(message),
-        };
-        let resource_type = match fields
-            .get("resourceType")
-            .map(|value| agent_access_provider::ResourceType::new(value.clone()))
-            .transpose()
-        {
-            Ok(resource_type) => resource_type,
-            Err(_) => return invalid("resourceType is invalid"),
-        };
-        let result = if resource_access {
-            let limit = match fields
-                .get("limit")
-                .map(|value| value.parse::<usize>())
+    discovery_response(
+        &state,
+        context,
+        request_id.clone(),
+        move |context| async move {
+            let _permits = context._permits;
+            let invalid = |message: &str| {
+                envelope_response(input_error_envelope(
+                    request_id.clone(),
+                    new_broker_request_id(),
+                    message,
+                ))
+                .into_response()
+            };
+            let runtime = &context.snapshot.runtime;
+            let execution_context = context
+                .execution_context
+                .as_ref()
+                .expect("discovery context");
+            let discovery = if resource_access {
+                runtime
+                    .service_discovery(&context.identity, execution_context, &service)
+                    .await
+            } else {
+                runtime
+                    .agent_service_discovery(&context.identity, execution_context, &service)
+                    .await
+            };
+            let Some(discovery) = discovery else {
+                return envelope_response(not_found_envelope(
+                    request_id,
+                    new_broker_request_id(),
+                    service,
+                ))
+                .into_response();
+            };
+            let fields = match discovery_query_fields(query.as_deref(), resource_access) {
+                Ok(fields) => fields,
+                Err(message) => return invalid(message),
+            };
+            let resource_type = match fields
+                .get("resourceType")
+                .map(|value| agent_access_provider::ResourceType::new(value.clone()))
                 .transpose()
             {
-                Ok(limit) => limit,
-                Err(_) => return invalid("limit must be an integer between 1 and 100"),
+                Ok(resource_type) => resource_type,
+                Err(_) => return invalid("resourceType is invalid"),
             };
-            discovery
-                .resource_access(&ResourceAccessQuery {
-                    action: fields.get("action").cloned(),
-                    resource_type,
-                    prefix: fields.get("prefix").cloned(),
-                    limit,
-                    cursor: fields.get("cursor").cloned(),
-                })
-                .map(|result| {
-                    bounded_resource_access_response(
-                        &result,
-                        &request_id,
-                        &service,
-                        agent_access_core::RESOURCE_ACCESS_MAX_RESPONSE_BYTES,
+            let result = if resource_access {
+                let limit = match fields
+                    .get("limit")
+                    .map(|value| value.parse::<usize>())
+                    .transpose()
+                {
+                    Ok(limit) => limit,
+                    Err(_) => return invalid("limit must be an integer between 1 and 100"),
+                };
+                discovery
+                    .resource_access(&ResourceAccessQuery {
+                        action: fields.get("action").cloned(),
+                        resource_type,
+                        prefix: fields.get("prefix").cloned(),
+                        limit,
+                        cursor: fields.get("cursor").cloned(),
+                    })
+                    .map(|result| {
+                        bounded_resource_access_response(
+                            &result,
+                            &request_id,
+                            &service,
+                            agent_access_core::RESOURCE_ACCESS_MAX_RESPONSE_BYTES,
+                        )
+                    })
+            } else {
+                discovery
+                    .actions(
+                        fields.get("resource").map(String::as_str),
+                        resource_type.as_ref(),
+                        fields.get("prefix").map(String::as_str),
                     )
-                })
-        } else {
-            discovery
-                .actions(
-                    fields.get("resource").map(String::as_str),
-                    resource_type.as_ref(),
-                    fields.get("prefix").map(String::as_str),
+                    .map(|result| Json(result).into_response())
+            };
+            match result {
+                Ok(response) => response,
+                Err("resource_access_too_complex") if resource_access => envelope_response(
+                    crate::handlers::common::resource_access_too_complex_envelope(
+                        request_id.clone(),
+                        service.clone(),
+                    ),
                 )
-                .map(|result| Json(result).into_response())
-        };
-        match result {
-            Ok(response) => response,
-            Err("resource_access_too_complex") if resource_access => envelope_response(
-                crate::handlers::common::resource_access_too_complex_envelope(
-                    request_id.clone(),
-                    service.clone(),
-                ),
-            )
-            .into_response(),
-            Err(message) => invalid(message),
-        }
-    })
+                .into_response(),
+                Err(message) => invalid(message),
+            }
+        },
+    )
     .await
 }
 
@@ -880,15 +898,21 @@ fn bounded_resource_access_response(
 }
 
 /// Keep the request permits until the admitted discovery work finishes.
-async fn discovery_response(
+async fn discovery_response<F: Future<Output = axum::response::Response> + Send + 'static>(
+    state: &AppState,
+    mut context: DiscoveryContext,
     request_id: String,
-    work: impl Future<Output = axum::response::Response> + Send + 'static,
+    work: impl FnOnce(DiscoveryContext) -> F + Send + 'static,
 ) -> axum::response::Response {
-    crate::state::spawn_with_permit(work)
-        .await
-        .unwrap_or_else(|_| {
-            envelope_response(discovery_unavailable_envelope(request_id)).into_response()
-        })
+    let owner = state.reloadable.clone();
+    crate::state::spawn_with_permit(async move {
+        context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
+        work(context).await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        envelope_response(discovery_unavailable_envelope(request_id)).into_response()
+    })
 }
 
 fn discovery_query_fields(
@@ -1140,6 +1164,7 @@ async fn discovery_context_with_capacity(
             ));
         }
     };
+    let snapshot = crate::admission::after_wait(&state.reloadable, snapshot, None);
     observability::record_principal(&identity.principal);
     if let Some(execution_context) = execution_context.as_ref()
         && let Err(error) = snapshot
@@ -1375,6 +1400,11 @@ async fn admit_invoke_with_identity(
             Ok(admitted) => admitted,
             Err(response) => return Err(Box::new(envelope_response(*response).into_response())),
         };
+    let snapshot = crate::admission::after_wait(
+        &state.reloadable,
+        snapshot,
+        Some((&context.operation.service, &context.operation.action)),
+    );
     Ok(AdmittedInvocation {
         snapshot,
         context,

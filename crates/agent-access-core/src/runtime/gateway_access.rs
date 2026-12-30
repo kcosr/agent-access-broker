@@ -166,7 +166,7 @@ impl BrokerRuntime {
             let delivery = match binding {
                 super::GatewayExecutionBinding::Anonymous => {
                     return Ok(GatewayAccess::None(
-                        self.anonymous_dispatch(service, identity),
+                        self.anonymous_dispatch(service, action, identity),
                     ));
                 }
                 super::GatewayExecutionBinding::Static(delivery) => delivery,
@@ -214,6 +214,7 @@ impl BrokerRuntime {
             return Ok(GatewayAccess::ImportedStatic {
                 dispatch: self.selected_dispatch(
                     service,
+                    action,
                     identity,
                     credential_mode,
                     personal_fence.as_ref().map(|m| m.1.clone()),
@@ -261,14 +262,14 @@ impl BrokerRuntime {
                 if descriptor.is_some_and(|descriptor| !descriptor.execution_required) =>
             {
                 Ok(GatewayAccess::None(
-                    self.anonymous_dispatch(service, identity),
+                    self.anonymous_dispatch(service, action, identity),
                 ))
             }
             (ExecutionAccess::Static(credential), _) => {
                 self.check_gateway_presentable(&credential)?;
                 Ok(GatewayAccess::Static(
                     credential,
-                    self.selected_dispatch(service, identity, credential_mode, material),
+                    self.selected_dispatch(service, action, identity, credential_mode, material),
                 ))
             }
             (ExecutionAccess::Delegated(credential), Some((oauth, connection))) => {
@@ -286,7 +287,7 @@ impl BrokerRuntime {
                         )
                     })?;
                 Ok(GatewayAccess::Delegated(GatewayDelegatedAccess {
-                    dispatch: self.delegated_dispatch(service, identity, &credential),
+                    dispatch: self.delegated_dispatch(service, action, identity, &credential),
                     credential,
                     audience,
                     connection,

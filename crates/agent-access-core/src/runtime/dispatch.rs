@@ -267,11 +267,13 @@ enum Target {
 }
 
 struct Publication {
+    action: String,
     catalog: Arc<crate::ImportedCatalog>,
     current: Arc<AtomicBool>,
 }
 
 struct Delegated {
+    principal: String,
     manager: crate::OAuthManager,
     binding: crate::oauth::OAuthBinding,
     credential: agent_access_provider::DelegatedCredential,
@@ -376,19 +378,20 @@ impl BrokerRuntime {
     pub(super) fn lookup_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         lookup: &PreScopeLookup,
         material: Option<&CredentialMaterialFence>,
     ) -> Option<Arc<RequestDispatch>> {
         match lookup {
             PreScopeLookup::PerUser(LookupAccess::Static(_)) => {
-                self.selected_dispatch(service, identity, "per_user", material.cloned())
+                self.selected_dispatch(service, action, identity, "per_user", material.cloned())
             }
             PreScopeLookup::Shared(LookupAccess::Static(_)) => {
-                self.selected_dispatch(service, identity, "service", None)
+                self.selected_dispatch(service, action, identity, "service", None)
             }
             PreScopeLookup::PerUser(LookupAccess::Delegated(credential)) => {
-                self.delegated_dispatch(service, identity, credential)
+                self.delegated_dispatch(service, action, identity, credential)
             }
             _ => None,
         }
@@ -397,17 +400,20 @@ impl BrokerRuntime {
     pub(super) fn execution_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         mode: &str,
         access: &ExecutionAccess,
         material: Option<CredentialMaterialFence>,
     ) -> Option<Arc<RequestDispatch>> {
         match access {
-            ExecutionAccess::Static(_) => self.selected_dispatch(service, identity, mode, material),
-            ExecutionAccess::Delegated(credential) if mode == "per_user" => {
-                self.delegated_dispatch(service, identity, credential)
+            ExecutionAccess::Static(_) => {
+                self.selected_dispatch(service, action, identity, mode, material)
             }
-            ExecutionAccess::None => self.operation_dispatch(service, identity, None, None),
+            ExecutionAccess::Delegated(credential) if mode == "per_user" => {
+                self.delegated_dispatch(service, action, identity, credential)
+            }
+            ExecutionAccess::None => self.operation_dispatch(service, action, identity, None, None),
             _ => None,
         }
     }
@@ -415,6 +421,7 @@ impl BrokerRuntime {
     pub(super) fn selected_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         mode: &str,
         material: Option<CredentialMaterialFence>,
@@ -430,14 +437,19 @@ impl BrokerRuntime {
                         .per_user
                         .get(service)
                         .is_some_and(|entry| entry.kind != "connection") => {}
+            // Without snapshot admission, preserve the live authorization path.
+            ("per_user", None)
+                if self.request_agent(identity).is_none()
+                    && self.imported_catalog.service(service).is_some() => {}
             _ => return None,
         }
-        self.operation_dispatch(service, identity, material, None)
+        self.operation_dispatch(service, action, identity, material, None)
     }
 
     pub(super) fn delegated_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         credential: &agent_access_provider::DelegatedCredential,
     ) -> Option<Arc<RequestDispatch>> {
@@ -446,37 +458,50 @@ impl BrokerRuntime {
             return None;
         };
         let access = Delegated {
+            principal: identity.principal.clone(),
             manager: self.oauth.clone()?,
             binding: selected.binding(),
             credential: credential.clone(),
         };
-        self.operation_dispatch(service, identity, None, Some(access))
+        self.operation_dispatch(service, action, identity, None, Some(access))
     }
 
     pub(super) fn anonymous_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
     ) -> Option<Arc<RequestDispatch>> {
-        self.operation_dispatch(service, identity, None, None)
+        self.operation_dispatch(service, action, identity, None, None)
     }
 
     fn operation_dispatch(
         &self,
         service: &str,
+        action: &str,
         identity: &IdentityContext,
         material: Option<CredentialMaterialFence>,
         delegated: Option<Delegated>,
     ) -> Option<Arc<RequestDispatch>> {
-        let agent = self.request_agent(identity)?;
+        let agent = self.request_agent(identity);
         let target = self.request_target(service)?;
         let publication = if self.imported_catalog.service(service).is_some() {
             Some(Publication {
                 catalog: self.imported_catalog.clone(),
-                current: self.import_dispatch.get(service)?.clone(),
+                action: action.to_owned(),
+                // An absent import flag must deny dispatch, never select
+                // the generic lease-only transfer path.
+                current: self
+                    .import_actions
+                    .get(service)
+                    .and_then(|a| a.get(action))
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             })
-        } else {
+        } else if agent.is_some() {
             None
+        } else {
+            return None;
         };
         Some(Arc::new(RequestDispatch {
             store: self.managed_store()?.clone(),
@@ -648,7 +673,7 @@ pub(crate) struct RequestDispatch {
     publication: Option<Publication>,
     delegated: Option<Delegated>,
     network: Arc<()>,
-    agent: Arc<RequestAgent>,
+    agent: Option<Arc<RequestAgent>>,
     material: Option<CredentialMaterialFence>,
 }
 
@@ -721,29 +746,33 @@ impl RequestDispatch {
         presented: Option<&str>,
     ) -> Result<DispatchTransfer, ProviderError> {
         let store = &self.store;
-        let permit = Permit::current().ok_or_else(unavailable)?;
-        if !store
-            .current_request_agent()
-            .is_some_and(|agent| Arc::ptr_eq(&agent, &self.agent))
+        // Live and snapshot admissions share presentation, credential and
+        // selection checks. A live admission never borrows a snapshot proof.
+        let permit = store.term().admit().map_err(|_| unavailable())?;
+        if !permit.can_dispatch()
+            || self.agent.as_ref().is_some_and(|agent| {
+                !store
+                    .current_request_agent()
+                    .is_some_and(|current| Arc::ptr_eq(&current, agent))
+            })
         {
             return Err(unavailable());
         }
         self.check_selected()?;
+        let mut checked_owner = false;
         if let Some(publication) = &self.publication {
             let record = publication
                 .catalog
                 .service(&self.service)
                 .ok_or_else(unavailable)?;
-            match store.snapshot_import_current(record) {
-                Some(true) => {}
-                Some(false) => return Err(import_changed()),
-                // A missing view retains the normal live owner check and
-                // the operation's own catalog fence, including transport.
-                None => permit
-                    .authorize_dispatch(store.driver())
+            if self.agent.is_none() || store.snapshot_import_current(record) != Some(true) {
+                Box::pin(store.check_import_dispatch(&permit, record, Some(&publication.action)))
                     .await
-                    .map_err(|_| unavailable())?,
+                    .map_err(import_dispatch_error)?;
+                checked_owner = true;
             }
+        } else if self.agent.is_none() {
+            return Err(unavailable());
         }
         let access = if let Some(access) = &self.delegated {
             // A redirect can intentionally omit authorization. It still
@@ -754,7 +783,7 @@ impl RequestDispatch {
                 access
                     .manager
                     .check_dispatch_access(
-                        &self.agent.identity.principal,
+                        &access.principal,
                         &self.service,
                         &access.binding,
                         &access.credential,
@@ -777,46 +806,49 @@ impl RequestDispatch {
                 .validate_credential_material_fence(material)
                 .await
                 .map_err(dispatch_error)?;
-            permit
-                .authorize_dispatch(store.driver())
-                .await
-                .map_err(|_| unavailable())?;
-        }
-        // Identity is last, after any contended metadata or owner reads.
-        // A miss does the ordered live lookup, including its own
-        // transaction guard and owner check. No subsequent database waits.
-        match &self.agent.authority {
-            RequestAuthority::Token(token) => {
-                let matched = store
-                    .recheck_admitted_broker_token(
-                        token.view_generation,
-                        &token.hash,
-                        &token.original,
-                        token.expires,
-                        token.membership_until,
-                    )
+            if !checked_owner {
+                permit
+                    .authorize_dispatch(store.driver())
                     .await
-                    .map_err(dispatch_error)?;
-                if !matched {
-                    return Err(IdentityFailure::Invalid.provider_error());
-                }
+                    .map_err(|_| unavailable())?;
             }
-            RequestAuthority::Attested(attested) => {
-                let matched = store
-                    .recheck_admitted_attested_identity(
-                        attested.view_generation,
-                        &attested.proof,
-                        &attested.original,
-                        attested.expires,
-                        attested.membership_until,
-                        attested.username_policy.as_ref(),
-                        &|id| attested.applications.registration(id),
-                        &attested.access_key_types,
-                    )
-                    .await
-                    .map_err(|error| attested_dispatch_error(&attested.proof, error))?;
-                if !matched {
-                    return Err(attested_denied(&attested.proof));
+        }
+        // Identity is last. No database wait after this point can carry a
+        // snapshot-admitted identity across a later observed revocation.
+        if let Some(agent) = &self.agent {
+            match &agent.authority {
+                RequestAuthority::Token(token) => {
+                    let matched = store
+                        .recheck_admitted_broker_token(
+                            token.view_generation,
+                            &token.hash,
+                            &token.original,
+                            token.expires,
+                            token.membership_until,
+                        )
+                        .await
+                        .map_err(dispatch_error)?;
+                    if !matched {
+                        return Err(IdentityFailure::Invalid.provider_error());
+                    }
+                }
+                RequestAuthority::Attested(attested) => {
+                    let matched = store
+                        .recheck_admitted_attested_identity(
+                            attested.view_generation,
+                            &attested.proof,
+                            &attested.original,
+                            attested.expires,
+                            attested.membership_until,
+                            attested.username_policy.as_ref(),
+                            &|id| attested.applications.registration(id),
+                            &attested.access_key_types,
+                        )
+                        .await
+                        .map_err(|error| attested_dispatch_error(&attested.proof, error))?;
+                    if !matched {
+                        return Err(attested_denied(&attested.proof));
+                    }
                 }
             }
         }
@@ -830,8 +862,15 @@ impl RequestDispatch {
         Ok(attempt)
     }
 
+    fn check_time(&self) -> Result<chrono::DateTime<Utc>, ProviderError> {
+        match &self.agent {
+            Some(agent) => agent.authority.check_time(),
+            None => Ok(Utc::now()),
+        }
+    }
+
     fn check_access_time(&self, expires_at: i64) -> Result<(), ProviderError> {
-        let now = self.agent.authority.check_time()?;
+        let now = self.check_time()?;
         if now.timestamp() >= expires_at {
             return Err(ProviderError::deny(
                 ReasonCode::CredentialExpired,
@@ -849,11 +888,18 @@ impl RequestDispatch {
         {
             return Err(import_changed());
         }
-        let now = self.agent.authority.check_time()?;
+        let now = self.check_time()?;
         if let Some(material) = &self.material {
             material.validate_current_at(now).map_err(dispatch_error)?;
         }
         Ok(())
+    }
+}
+
+fn import_dispatch_error(error: ManagedStoreError) -> ProviderError {
+    match error {
+        ManagedStoreError::VersionConflict => import_changed(),
+        _ => unavailable(),
     }
 }
 

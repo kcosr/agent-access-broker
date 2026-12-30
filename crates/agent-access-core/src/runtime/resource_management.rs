@@ -7,6 +7,21 @@ use crate::{
 };
 
 impl BrokerRuntime {
+    fn resource_validator(
+        &self,
+    ) -> impl Fn(
+        &[ManagedPolicyGrantRecord],
+        &crate::ManagedPolicyRevision,
+        &ManagedPolicySubjectCatalog,
+        &ManagedResourceCatalog,
+    ) -> Result<(), ManagedStoreError> {
+        // A resource edit never changes a grant. All of its transaction's active
+        // references are retained, even if a newer policy preceded this edit.
+        |grants, _, subjects, catalog| {
+            self.validate_managed_policy_candidate_for_store(grants, grants, subjects, catalog)
+        }
+    }
+
     pub(super) fn validate_resource_attributes(
         &self,
         resource_type: &ResourceType,
@@ -31,7 +46,6 @@ impl BrokerRuntime {
     ) -> Result<ManagedCatalogMutationResult<ManagedResourceRecord>, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         self.resource_types
             .require_new_resources(&request.resource_type)
             .map_err(ManagedStoreError::InputInvalid)?;
@@ -42,11 +56,7 @@ impl BrokerRuntime {
             true,
         )?;
         let result = store
-            .create_resource(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .create_resource(request, self.resource_validator())
             .await?;
         self.publish_managed_catalog_result(result)
     }
@@ -57,7 +67,6 @@ impl BrokerRuntime {
     ) -> Result<ManagedCatalogMutationResult<ManagedResourceRecord>, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let existing = store.resource(&request.id).await?;
         if existing.version != request.expected_version {
             return Err(ManagedStoreError::VersionConflict);
@@ -85,11 +94,7 @@ impl BrokerRuntime {
             false,
         )?;
         let result = store
-            .patch_resource(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .patch_resource(request, self.resource_validator())
             .await?;
         self.publish_managed_catalog_result(result)
     }
@@ -100,13 +105,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedCatalogMutationResult<()>, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .delete_resource(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .delete_resource(request, self.resource_validator())
             .await?;
         self.publish_managed_catalog_result(result)
     }
@@ -117,13 +117,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedCatalogMutationResult<ManagedResourceGroupRecord>, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .create_resource_group(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .create_resource_group(request, self.resource_validator())
             .await?;
         self.publish_managed_catalog_result(result)
     }
@@ -134,13 +129,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedCatalogMutationResult<ManagedResourceGroupRecord>, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .patch_resource_group(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .patch_resource_group(request, self.resource_validator())
             .await?;
         self.publish_managed_catalog_result(result)
     }
@@ -151,13 +141,8 @@ impl BrokerRuntime {
     ) -> Result<ManagedCatalogMutationResult<()>, ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline().await?;
         let result = store
-            .delete_resource_group(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })
+            .delete_resource_group(request, self.resource_validator())
             .await?;
         self.publish_managed_catalog_result(result)
     }
@@ -234,6 +219,7 @@ mod tests {
     use tokio::sync::Notify;
 
     struct HoldingProvider {
+        invoked: AtomicBool,
         hold_once: AtomicBool,
         entered: Notify,
         resume: Notify,
@@ -262,6 +248,7 @@ mod tests {
             &self,
             request: ProviderInvocation,
         ) -> Result<ProviderResult, ProviderError> {
+            self.invoked.store(true, Ordering::SeqCst);
             agent_access_fake::FakeProvider.invoke(request).await
         }
     }
@@ -603,7 +590,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_group_updates_preserve_inflight_snapshot_and_restrict_existing_tokens() {
+    async fn live_group_updates_govern_pending_decisions_and_restrict_existing_tokens() {
         let directory = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
@@ -611,6 +598,7 @@ mod tests {
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let provider = Arc::new(HoldingProvider {
+            invoked: AtomicBool::new(false),
             hold_once: AtomicBool::new(true),
             entered: Notify::new(),
             resume: Notify::new(),
@@ -664,12 +652,13 @@ mod tests {
             .unwrap();
         assert!(runtime.policy_generation() > old_generation);
         provider.resume.notify_one();
-        let old_response = pending.await.unwrap();
+        let response = pending.await.unwrap();
         assert_eq!(
-            old_response.envelope.decision,
-            Decision::Allow,
-            "in-flight authorization must retain the entire old graph"
+            response.envelope.decision,
+            Decision::Deny,
+            "scope resolution had not yet reached the grant decision"
         );
+        assert!(!provider.invoked.load(Ordering::SeqCst));
         assert_eq!(
             invoke_project(&runtime, identity.clone(), "FIRST")
                 .await

@@ -99,13 +99,24 @@ impl ManagedStore {
     pub async fn start_transfer(
         &self,
     ) -> Result<crate::postgresql::ownership::Transfer, ManagedStoreError> {
+        self.start_selected_transfer(None).await
+    }
+
+    pub(crate) async fn start_selected_transfer(
+        &self,
+        selection: Option<(&ImportedServiceRecord, Option<&str>)>,
+    ) -> Result<crate::postgresql::ownership::Transfer, ManagedStoreError> {
         let permit = self.term().admit()?;
         if !permit.can_dispatch() {
             return Err(ManagedStoreError::StaleOwner);
         }
         // Always sample PostgreSQL for this physical send, including
         // redirects and retries. No database lock spans external I/O.
-        permit.authorize_dispatch(self.driver()).await?;
+        if let Some((record, action)) = selection {
+            self.check_import_dispatch(&permit, record, action).await?;
+        } else {
+            permit.authorize_dispatch(self.driver()).await?;
+        }
         permit.start_transfer().map_err(Into::into)
     }
 

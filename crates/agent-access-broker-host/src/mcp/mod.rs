@@ -1186,13 +1186,16 @@ pub(crate) async fn handle(
             .revalidate(owner.clone(), owned.snapshot.clone(), owned.headers.clone())
             .await
             .map_err(PreProtocolFailure::Identity)?;
-        // Leave session control available. Tool calls also pass through
-        // ordinary invocation admission after any service rate wait.
+        // Check current freshness without replacing the native tool's original
+        // execution fence. Leave session control available. Tool calls also
+        // pass through ordinary admission after any service rate wait.
         if (matches!(
             discovery_message["method"].as_str(),
             Some("tools/list" | "tools/call")
         ) || (initialize && owned.view.service().is_some()))
-            && !owned.snapshot.runtime.policy_available()
+            && !crate::admission::after_wait(&owner, owned.snapshot.clone(), None)
+                .runtime
+                .policy_available()
         {
             return Err(PreProtocolFailure::Policy);
         }
@@ -1202,6 +1205,7 @@ pub(crate) async fn handle(
             owner
                 .wait_mcp_preprotocol_barrier(PreProtocolPhase::View)
                 .await;
+            owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
             handler::Handler::validate_view(&owned)
                 .await
                 .map_err(|_| PreProtocolFailure::View)?;
@@ -1214,11 +1218,14 @@ pub(crate) async fn handle(
         owner
             .wait_mcp_preprotocol_barrier(PreProtocolPhase::Discovery)
             .await;
+        if !native && !initialize {
+            owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
+        }
         owned.prepared_discovery = handler::Handler::new(discovery_endpoint, owned.view.clone())
             .prepare_discovery(&owned, &discovery_message)
             .await
             .map(Arc::new);
-        Ok::<_, PreProtocolFailure>((owned.identity, owned.prepared_discovery))
+        Ok::<_, PreProtocolFailure>(owned)
     });
     #[cfg(test)]
     let discovery_deadline = {
@@ -1243,10 +1250,7 @@ pub(crate) async fn handle(
     };
     let final_check = tokio::time::timeout_at(discovery_deadline, final_check).await;
     match final_check {
-        Ok(Ok(Ok((identity, discovery)))) => {
-            admitted.identity = identity;
-            admitted.prepared_discovery = discovery;
-        }
+        Ok(Ok(Ok(checked))) => admitted = checked,
         Ok(Ok(Err(PreProtocolFailure::Identity(error)))) => {
             return identity_failure_response(
                 &state,

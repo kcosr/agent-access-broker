@@ -3,47 +3,19 @@ use super::*;
 use crate::tests::mcp;
 use axum::http::HeaderValue;
 
+#[path = "rate_continuity.rs"]
+mod rate_continuity;
+
 async fn fixture_http() -> Fixture {
+    fixture_http_with(|_| {}).await
+}
+
+async fn fixture_http_with(configure: impl FnOnce(&mut BrokerConfig)) -> Fixture {
     let mut fixture = fixture(None).await;
-    // The parent fixture seeds synthetic accepted records directly. Match the
-    // real adapter's accepted annotation shape so a later refresh can isolate a
-    // changed read schema without spuriously quarantining the unchanged write.
-    let store = fixture.runtime.managed_store().unwrap();
-    for service in ["one", "two"] {
-        let catalog = store.imported_catalog().await.unwrap();
-        let record = catalog.service(service).unwrap();
-        let actions = record
-            .actions
-            .iter()
-            .map(|action| {
-                let mut definition = action.definition.clone();
-                definition.annotations = json!({"toolAnnotations":{},"execution":null});
-                ImportedActionWrite {
-                    definition,
-                    status: action.status,
-                }
-            })
-            .collect();
-        store
-            .update_imported_service(
-                ImportedServiceUpdateRequest {
-                    discovery_source: agent_access_core::imports::ImportedDiscoverySource::Remote,
-                    definition: record.definition.clone(),
-                    status: record.status,
-                    actions,
-                    expected_version: record.version,
-                    expected_catalog_revision: catalog.revision,
-                    accepted_preview: None,
-                    actor: "admin".into(),
-                },
-                |_| Ok(()),
-            )
-            .await
-            .unwrap();
-    }
     let mut config = fixture.runtime.config().clone();
     config.mcp.enabled = true;
     config.mcp.public_url = Some("https://broker.example.test/mcp".into());
+    configure(&mut config);
     fixture.broker.reload_config(&config).await;
     fixture.runtime = fixture.broker.runtime();
     fixture
