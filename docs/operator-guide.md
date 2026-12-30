@@ -554,6 +554,8 @@ serving any of them.
 
 HTTPS supports TLS 1.2 and TLS 1.3 with HTTP/1.1 or HTTP/2 selected through ALPN.
 A TLS client without ALPN uses HTTP/1.1. Plain HTTP listeners use HTTP/1.1.
+For HTTP/2 the Broker requests `TCP_NODELAY` so that short writes can reach
+the client promptly when it needs to update its receive window.
 The main listener serves the same API,
 MCP endpoint, browser routes, portal and health checks over either transport;
 the gateway retains its own host-matched routes. TLS does not change
@@ -1726,8 +1728,9 @@ A client timeout may leave the request queued or executing until the Broker
 observes the disconnect; reconcile a mutation before resubmitting it.
 
 Managed override changes reforecast pending requests without extending deadlines.
-Runtime publication, including reload or imported-catalog replacement, cancels
-pending admission without dispatch; failed reloads change nothing. Already
+Managed import edits preserve compatible queued requests. A successful
+configuration reload cancels pending admission without dispatch. Failed
+reloads leave the queues unchanged. Already
 admitted operations keep their existing ownership. Personal and shared histories
 survive reloads and count-only changes. Lowering a count below current usage holds
 new admission until enough history expires. A window change resets that history;
@@ -1762,8 +1765,9 @@ callers receive this shape too; they have no catalog/send version field that can
 shield an old response parser. Refresh MCP discovery and update callers to parse
 the tagged body. There is no compatibility output or automatic migration.
 
-Every CLI provider invocation now fetches the authenticated runtime catalog
-before dispatch, including ordinary stdout output and body-free actions. Configure
+Typed commands and `invoke` fetch the authenticated runtime catalog before
+dispatch, including ordinary stdout output and body-free actions. Stdio
+provider calls resolve one exact tool name on the same catalog route. Configure
 a Broker identity token or authenticated ingress for CLI and local stdio provider
 calls. An anonymous catalog request fails with HTTP 401 (CLI exit 6) before any
 invocation, even if `identity.mode = "optional"` or `"anonymous"` permits anonymous
@@ -1807,6 +1811,16 @@ Treat upgrades as a coordinated change to the broker, CLI/MCP clients, portal
 assets, configuration, and persisted schema. Use matching clients that consume
 `agent-access.catalog.v3`, including its required `scopedMcpName` and
 `scopedMcpReady` metadata.
+
+**Upgrade Broker discovery endpoints before the CLI.** Update every Broker
+serving a client to support [prepared stdio discovery](http-api.md#prepared-stdio-discovery)
+and [service summaries](http-api.md#compact-service-summaries). Preserve query
+parameters at ingress and route continuation pages to the issuing Broker.
+Then update the CLI and restart local MCP processes. Check `services list`,
+`actions describe` for an authorized action and `tools/list` through a client.
+Local initialization alone makes no Broker request. The CLI does not retry
+with a full catalog. For rollback, restore the compatible CLI and restart
+local MCP processes before reverting the Broker.
 
 **Review audit delivery before upgrading.** Ordinary operations now continue
 even when audit storage fails. Deployments based on the production sample

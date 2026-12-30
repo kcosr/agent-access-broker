@@ -1,21 +1,27 @@
 # CLI reference (`agent-access`)
 
-Runtime catalogs use `agent-access.catalog.v3`. Every service includes
+Ordinary runtime catalogs use `agent-access.catalog.v3`. Every service includes
 `scopedMcpReady`; every action includes `scopedMcpName` as an exact name or null.
 These fields describe service-specific MCP projection only; canonical action IDs,
 grants, invoke routes, and send envelopes are independent of that projection.
 Catalog-dependent clients must support `agent-access.catalog.v3`. Missing required
-metadata is a contract error. Upgrade the CLI and Broker together: resource-access
-discovery requires the current route and response contract and has no compatibility
-aliases.
+metadata is a contract error.
+
+**Upgrade every Broker before updating the CLI.** Local MCP, `actions describe`
+and the default `services list` use [prepared discovery](http-api.md#prepared-stdio-discovery)
+and [compact summaries](http-api.md#compact-service-summaries). The CLI
+requires these contracts and never retries with the full catalog or service
+list. Restart local MCP processes after updating. For rollback, restore the
+previous CLI and restart those processes before rolling back the Broker.
 
 `agent-access` is the broker client binary. It resolves a broker URL, an identity
 token, and transport settings, then calls the broker's HTTP API. The CLI never
 receives upstream credentials: it sends an identity token, and the broker
 resolves and holds all upstream secret material on its side.
 
-Every provider invocation fetches the current runtime catalog before dispatch,
-including ordinary stdout output and actions without rich-text bodies. The
+Typed provider commands and `invoke` fetch the current runtime catalog before
+dispatch, including ordinary stdout output and actions without rich-text bodies.
+Local MCP resolves just the requested tool through the same catalog route. The
 catalog requires an authenticated caller. Configure a Broker identity token or
 authenticated ingress using the [client identity settings](#config-env-and-default-precedence).
 An anonymous catalog request returns HTTP 401 (CLI exit 6) without invoking the
@@ -33,8 +39,10 @@ MCP output-schema metadata. The resolved selection is immutable for the
 subprocess, including after configuration/token rotation. One service is accepted; repeated values, wildcards,
 comma-separated lists and display names are rejected. Initialization does not
 probe the broker; listing and calls require current visibility and readiness.
-The full caller catalog must fit the existing 16 MiB decode limit, even for a
-small selected service; the complete tool projection is bounded at 64 MiB.
+The Broker returns [prepared stdio tools](mcp.md#discovery-and-permissions)
+in pages of up to 100. Each discovery response must fit 16 MiB. Larger
+catalogs can span pages, subject to the 64 MiB limit for all tools in the
+selected view. A call resolves the exact tool name without listing first.
 
 Add `--include-text-copy=false` for clients that read `structuredContent`:
 all tool results then return `content: []` with the complete structured result,
@@ -305,8 +313,10 @@ metadata; it does not replace health or readiness checks.
 
 ### `services`
 
-- `services list [--prefix <prefix>] [--verbose]` fetches caller-visible service
-  capabilities and projects a sorted compact object:
+By default, `services list [--prefix <prefix>]` requests a sorted
+[service summary](http-api.md#compact-service-summaries) from the Broker.
+The Broker filters by service ID prefix and returns action names and
+availability without the action schemas.
 
 ```json
 {"services":[{"service":"jira","displayName":"Jira","surface":"invoke","actions":["issue.view","search"],"availability":{"state":"available","requirements":[],"message":"Required credentials are locally available; upstream access has not been verified."}}]}
@@ -315,8 +325,8 @@ metadata; it does not replace health or readiness checks.
 Ordinary discovery includes only `surface: "invoke"` services. Gateway services,
 including Git, are omitted from service/action lists and describes; direct
 lookups receive the same unavailable response as a missing service. Obtain the
-gateway address and authentication setup from the administrator. Action names
-replace counts. `--verbose` returns an unwrapped array of
+gateway address and authentication setup from the administrator.
+`services list --verbose` fetches full capabilities and returns an unwrapped array of
 complete service objects, including action schemas. `services describe SERVICE`
 returns one complete service object, including authenticated callers' effective
 `limits`, personal FIFO queue/rate observations and shared request occupancy in
@@ -426,8 +436,9 @@ same filters. It fetches selected names first, then service details, and only
 keeps their intersection. A second-fetch failure fails the command.
 
 `actions describe --service SERVICE ACTION` returns one full invoke-action definition
-with `service` added. A fresh caller-visible runtime catalog
-supplies IO, presentation, and sensitive-field metadata. Actions with an available
+with `service` added. A single `stdio-v1` request asks the Broker to check
+both service and catalog visibility and return the selected action's I/O,
+presentation and sensitive-field metadata. Actions with an available
 aggregate MCP name also include `mcpTool` containing the exact name and argument
 schema, plus the stdio [`outputSchema`](mcp.md#output-schemas) in place of the
 catalog's `resultSchemas` when the action declares result schemas, independently
@@ -1336,8 +1347,10 @@ Jira issue views and body-enabled lists format only comments and worklog
 notes included under their ordinary companion permissions and pagination. Confluence
 searches and attachment lists remain body-free. An empty configured page/comment
 source list removes the body field; blog and draft reads retain their documented
-storage support. For Markdown/text conversion, Confluence chooses available ADF
-before storage and validates all fetched configured sources.
+storage support. For Markdown or text, Confluence page views request ADF when
+configured, otherwise storage. If Confluence omits that source, the command
+returns metadata without a body. To select a specific enabled source, use
+`--output-content-format adf` or `--output-content-format storage`.
 
 Where a Confluence command exposes `--body-format storage`, it chooses the
 upstream representation independently of `--output-content-format`. Write-side
@@ -1506,9 +1519,10 @@ request's `preferredOutputContentFormat` overrides the ambient client preference
 The client passes preferences to the Broker for authoritative selection and
 native fallback; body-free actions ignore valid preferences.
 
-Every invocation, including default-format, multipart and download calls, checks
-one fresh caller catalog. `actions describe` shows the client-effective default;
-raw `spec catalog` remains the canonical service-default document.
+Typed commands and `invoke` check a fresh caller catalog, including default-format,
+multipart and download calls. Stdio provider calls request fresh metadata for
+one tool. `actions describe` shows the client-effective default. Raw `spec catalog`
+remains the canonical service-default document.
 
 Invalid output settings fail locally. Operational commands reject retired
 format settings at startup with exit 3 on stderr, before network or protocol

@@ -5,7 +5,9 @@ use super::common::{
     management_provider_error_response, management_store_call, management_store_error_response,
     management_success_response, management_write_audit_preflight,
 };
-use crate::state::AppState;
+mod publication;
+use crate::state::{AppState, CatalogBasis};
+use agent_access_core::UnconfirmedImportChange as Unconfirmed;
 use agent_access_core::imports::{
     ImportedActionDefinition, ImportedCredentialMode, ImportedCredentialPurpose, ImportedDiscovery,
     ImportedDiscoveryCredential, ImportedDiscoverySource, ImportedServiceDefinition,
@@ -143,16 +145,15 @@ fn document_query(query: Option<&str>) -> Result<(Versions, Option<String>), Man
         filename,
     ))
 }
-fn current_record(
-    context: &ManagementContext,
+fn current_record<'a>(
+    context: &'a ManagementContext,
     service: &str,
-) -> Result<ImportedServiceRecord, ManagedStoreError> {
+) -> Result<&'a ImportedServiceRecord, ManagedStoreError> {
     context
         .snapshot
         .runtime
         .imported_catalog()
         .service(service)
-        .cloned()
         .ok_or_else(|| invalid("imported service was not found"))
 }
 fn check_versions(
@@ -367,44 +368,6 @@ fn behavioral_annotations(annotations: &Value) -> Value {
     }
     annotations
 }
-fn affected_grants(
-    store: &ManagedStore,
-    service: &str,
-    actions: Option<&BTreeSet<String>>,
-) -> Result<Vec<String>, ManagedStoreError> {
-    Ok(store
-        .policy_grants()?
-        .into_iter()
-        .filter(|grant| {
-            grant.status != "deleted"
-                && grant.service == service
-                && actions.is_none_or(|actions| {
-                    grant.actions.iter().any(|action| actions.contains(action))
-                })
-        })
-        .map(|grant| grant.grant_id)
-        .collect())
-}
-fn grants_by_action(
-    store: &ManagedStore,
-    service: &str,
-) -> Result<BTreeMap<String, Vec<String>>, ManagedStoreError> {
-    let mut result = BTreeMap::<String, Vec<String>>::new();
-    for grant in store
-        .policy_grants()?
-        .into_iter()
-        .filter(|grant| grant.status != "deleted" && grant.service == service)
-    {
-        for action in grant.actions {
-            result
-                .entry(action)
-                .or_default()
-                .push(grant.grant_id.clone());
-        }
-    }
-    Ok(result)
-}
-
 pub(crate) async fn list(
     State(state): State<AppState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
@@ -489,42 +452,29 @@ pub(crate) async fn preview(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    preview_response(&context, operation, &service, false).await
-}
-async fn preview_response(
-    context: &ManagementContext,
-    operation: &str,
-    service: &str,
-    preaudited: bool,
-) -> Response {
     let target = Some(json!({"service":service}));
-    let service_owned = service.to_string();
     let config_revision = format!(
         "{}:{}",
         context.snapshot.generation, context.snapshot.config_hash
     );
     let runtime = context.snapshot.runtime.clone();
-    let result = management_store_call(context, move |store| {
-        let catalog = store.imported_catalog()?;
-        let record = catalog.service(&service_owned).ok_or_else(|| invalid("imported service was not found"))?;
-        let preview = store.imported_preview(&service_owned)?.filter(|preview| preview.config_revision == config_revision);
-        let affected = affected_grants(&store, &service_owned, None)?;
-        let by_action = grants_by_action(&store, &service_owned)?;
-        let unavailable = runtime.imported_service_unavailable_reason(&service_owned);
+    let result = management_store_call(&context, move |store| {
+        let catalog = runtime.imported_catalog();
+        let record = catalog.service(&service).ok_or_else(|| invalid("imported service was not found"))?;
+        let preview = store.imported_preview_for(catalog, &service)?.filter(|preview| preview.config_revision == config_revision);
+        let affected = store.imported_grant_summary(&service)?;
+        let unavailable = runtime.imported_service_unavailable_reason(&service);
         let warnings = preview_scoped_mcp_warnings(&runtime, record, preview.as_ref())?;
         let type_changes = super::import_types::type_changes(&store, &runtime, record, preview.as_ref())?;
-        let mut result = json!({"catalogRevision":catalog.revision,"service":service_view(&runtime, record),"preview":preview,"resourceTypeChanges":type_changes,"affectedGrants":affected,"affectedGrantsByAction":by_action,"operatorAllowed":operator_allowed(&runtime,&record.definition),"available":unavailable.is_none(),"unavailableReason":unavailable,"importAuthentication":runtime.import_authentication(),"scopedMcp":import_scoped_mcp(&runtime, &service_owned),"scopedMcpWarnings":warnings});
+        let mut result = json!({"catalogRevision":catalog.revision,"service":service_view(&runtime, record),"preview":preview,"resourceTypeChanges":type_changes,"affectedGrants":affected.all,"affectedGrantsByAction":affected.by_action,"operatorAllowed":operator_allowed(&runtime,&record.definition),"available":unavailable.is_none(),"unavailableReason":unavailable,"importAuthentication":runtime.import_authentication(),"scopedMcp":import_scoped_mcp(&runtime, &service),"scopedMcpWarnings":warnings});
         if let Some(version) = command_version(record) {
             result["commandVersion"] = json!(version);
         }
         Ok(result)
     }).await;
     match result {
-        Ok(result) if preaudited => {
-            management_pre_audited_success_response(context, operation, target, result)
-        }
-        Ok(result) => management_success_response(context, operation, target, result).await,
-        Err(e) => management_store_error_response(context, operation, target, e).await,
+        Ok(result) => management_success_response(&context, operation, target, result).await,
+        Err(e) => management_store_error_response(&context, operation, target, e).await,
     }
 }
 
@@ -769,189 +719,15 @@ async fn change(
         let context = owner_context;
         let operation = owner_operation.as_str();
         let target = owner_target;
-        let result = owner_state
-            .reloadable
-            .imported_service_mutation(context.snapshot.clone(), move |runtime| {
-                let store = runtime
-                    .managed_store()
-                    .ok_or_else(|| invalid("imported services require managed storage"))?;
-                match change {
-                    Change::Create => {
-                        let definition: ImportedServiceDefinition = parse(body)?;
-                        runtime.require_import_destination(&definition)?;
-                        runtime.require_import_bindings(&definition, None)?;
-                        validate_discovery_owner(&definition, &actor)?;
-                        let service = definition.service.clone();
-                        let gateway_routes =
-                            runtime.initial_imported_gateway_routes(&definition)?;
-                        let record = ImportedServiceRecord {
-                            gateway_routes: gateway_routes
-                                .as_ref()
-                                .map(|routes| {
-                                    imports::ImportedGatewayRouteRecord::next(None, routes.clone())
-                                })
-                                .transpose()
-                                .map_err(|_| invalid("initial gateway routes are invalid"))?,
-                            definition: definition.clone(),
-                            status: ImportedServiceStatus::Draft,
-                            version: 1,
-                            actions: vec![],
-                            slot_versions: Default::default(),
-                            accepted_metadata: None,
-                            document: None,
-                            created_at: String::new(),
-                            created_by: actor.clone(),
-                            updated_at: String::new(),
-                            updated_by: actor.clone(),
-                        };
-                        let providers = runtime.prepare_imported_service_change(&record, None)?;
-                        let mutation = store.create_imported_service_with_routes(
-                            definition,
-                            gateway_routes,
-                            &actor,
-                            |catalog| runtime.with_imported_catalog(catalog.clone(), providers),
-                        )?;
-                        let response = record_result(&mutation.value, &mutation.catalog, &service);
-                        Ok((mutation.value, Ok((response, None))))
-                    }
-                    Change::SecretPut(purpose) => {
-                        let service = service.ok_or_else(|| invalid("service is required"))?;
-                        let body: SecretBody = parse(body)?;
-                        let mut record = checked_record(&runtime, &service, &body.versions)?;
-                        runtime.require_import_destination(&record.definition)?;
-                        if record.status == ImportedServiceStatus::Retired {
-                            return Err(invalid("retired imports cannot receive credentials"));
-                        }
-                        let contract =
-                            runtime.prepare_imported_secret_contract(&service, purpose)?;
-                        // The placeholder only signals presence; the store assigns the material version.
-                        record.slot_versions.insert(purpose, "pending".into());
-                        let override_token = (purpose == ImportedCredentialPurpose::Transport)
-                            .then(|| Some(body.token.clone()));
-                        let providers =
-                            runtime.prepare_imported_service_change(&record, override_token)?;
-                        let request = ImportedSecretWriteRequest {
-                            service: service.clone(),
-                            purpose,
-                            expected_version: body.versions.expected_version,
-                            expected_catalog_revision: body.versions.expected_catalog_revision,
-                            token: body.token,
-                            username: body.username,
-                            actor,
-                        };
-                        let mutation = store.write_imported_secret(
-                            request,
-                            runtime
-                                .credential_key_ring()
-                                .ok_or_else(|| invalid("import encryption is unavailable"))?,
-                            &contract,
-                            |catalog, proof| {
-                                runtime.with_imported_catalog(
-                                    catalog.clone(),
-                                    providers.bind_secret_write(proof)?,
-                                )
-                            },
-                        )?;
-                        let response = record_result(&mutation.value, &mutation.catalog, &service);
-                        Ok((mutation.value, Ok((response, None))))
-                    }
-                    Change::SecretDelete(purpose) => {
-                        let service = service.ok_or_else(|| invalid("service is required"))?;
-                        let versions = parse_versions(body)?;
-                        let mut record = checked_record(&runtime, &service, &versions)?;
-                        record.slot_versions.remove(&purpose);
-                        let providers = runtime.prepare_imported_service_change(
-                            &record,
-                            (purpose == ImportedCredentialPurpose::Transport).then_some(None),
-                        )?;
-                        let request = ImportedSecretDeleteRequest {
-                            service: service.clone(),
-                            purpose,
-                            expected_version: versions.expected_version,
-                            expected_catalog_revision: versions.expected_catalog_revision,
-                            actor,
-                        };
-                        let mutation = store.delete_imported_secret(request, |catalog| {
-                            runtime.with_imported_catalog(catalog.clone(), providers)
-                        })?;
-                        let response = record_result(&mutation.value, &mutation.catalog, &service);
-                        Ok((mutation.value, Ok((response, None))))
-                    }
-                    kind => {
-                        let service = service.ok_or_else(|| invalid("service is required"))?;
-                        let record = runtime
-                            .imported_catalog()
-                            .service(&service)
-                            .cloned()
-                            .ok_or_else(|| invalid("imported service was not found"))?;
-                        let (request, classification_changes) = match prepare_update(
-                            &runtime,
-                            store,
-                            &record,
-                            actor,
-                            &config_revision,
-                            body,
-                            kind,
-                        )? {
-                            Prepared::Update(request, changes) => (*request, changes),
-                            // A refusal publishes nothing: the unchanged
-                            // runtime keeps its import catalog.
-                            Prepared::ConfirmationRequired(changes) => {
-                                return Ok((runtime, Err(changes)));
-                            }
-                        };
-                        let mut candidate = record.clone();
-                        candidate.definition = request.definition.clone();
-                        candidate.status = request.status;
-                        if record.status == ImportedServiceStatus::Draft
-                            && record.actions.is_empty()
-                            && request.actions.is_empty()
-                            && request.accepted_preview.is_none()
-                            && !record.definition.same_destination(&request.definition)
-                            && request.discovery_source == ImportedDiscoverySource::Remote
-                        {
-                            candidate.document = None;
-                        }
-                        candidate.actions = request
-                            .actions
-                            .iter()
-                            .map(|a| ImportedActionRecord {
-                                definition: a.definition.clone(),
-                                status: a.status,
-                                version: 0,
-                                definition_hash: String::new(),
-                            })
-                            .collect();
-                        // An acceptance stores the preview's metadata; build the
-                        // provider from what will be committed, never the old one.
-                        if let Some(acceptance) = &request.accepted_preview {
-                            candidate.accepted_metadata = acceptance.accepted_metadata.clone();
-                        }
-                        let providers =
-                            runtime.prepare_imported_service_change(&candidate, None)?;
-                        let accepted_metadata = request
-                            .accepted_preview
-                            .as_ref()
-                            .and_then(|acceptance| acceptance.accepted_metadata.clone());
-                        let (mutation, effects) =
-                            runtime.commit_imported_service_update(request, providers)?;
-                        let mut response =
-                            record_result(&mutation.value, &mutation.catalog, &service);
-                        if !effects.is_empty() {
-                            response["resourceTypeEffects"] = json!(effects);
-                        }
-                        if let Some(changes) = classification_changes {
-                            response["classificationChanges"] = json!(changes);
-                        }
-                        let completion = super::import_types::acceptance_audit(
-                            &service,
-                            record.accepted_metadata.as_ref(),
-                            accepted_metadata.as_ref(),
-                            &effects,
-                        );
-                        Ok((mutation.value, Ok((response, completion))))
-                    }
-                }
+        // A create has no previously resolved catalog inputs.
+        let basis = if matches!(change, Change::Create) {
+            CatalogBasis::Current
+        } else {
+            CatalogBasis::Prepared
+        };
+        let result = context
+            .publish_import(&owner_state.reloadable, basis, move |runtime| {
+                publication::prepare_change(runtime, change, body, service, actor, config_revision)
             })
             .await;
         match result {
@@ -966,16 +742,11 @@ async fn change(
                 }
                 management_pre_audited_success_response(&context, operation, target, result)
             }
-            Ok(Err(changes)) => {
+            Ok(Err((message, changes))) => {
                 let mut target = target.unwrap_or_else(|| json!({}));
                 target["classificationChanges"] = json!(changes);
-                management_store_error_response(
-                    &context,
-                    operation,
-                    Some(target),
-                    invalid(ACCEPT_CONFIRMATION_REQUIRED),
-                )
-                .await
+                management_store_error_response(&context, operation, Some(target), invalid(message))
+                    .await
             }
             Err(error) => management_store_error_response(&context, operation, target, error).await,
         }
@@ -994,15 +765,14 @@ async fn change(
     }
 }
 
-fn checked_record(
-    runtime: &BrokerRuntime,
+fn checked_record<'a>(
+    runtime: &'a BrokerRuntime,
     service: &str,
     versions: &Versions,
-) -> Result<ImportedServiceRecord, ManagedStoreError> {
+) -> Result<&'a ImportedServiceRecord, ManagedStoreError> {
     let record = runtime
         .imported_catalog()
         .service(service)
-        .cloned()
         .ok_or_else(|| invalid("imported service was not found"))?;
     if record.version != versions.expected_version
         || runtime.import_catalog_revision() != versions.expected_catalog_revision
@@ -1082,21 +852,11 @@ struct ClassificationChange {
     to: Classification,
 }
 
-/// What a service update, status change or acceptance prepared.
-enum Prepared {
-    /// The update to commit, with an acceptance's classification changes.
-    Update(
-        Box<ImportedServiceUpdateRequest>,
-        Option<Vec<ClassificationChange>>,
-    ),
-    /// An acceptance changing actions that retained grants name, sent
-    /// without `confirmAffectedGrants`. Its refusal reports the
-    /// classification changes it would have made.
-    ConfirmationRequired(Vec<ClassificationChange>),
+struct Prepared {
+    request: ImportedServiceUpdateRequest,
+    classification_changes: Option<Vec<ClassificationChange>>,
+    unconfirmed: Option<Unconfirmed>,
 }
-
-const ACCEPT_CONFIRMATION_REQUIRED: &str =
-    "accepted changes affect existing grants; confirmAffectedGrants is required";
 
 fn prepare_update(
     runtime: &BrokerRuntime,
@@ -1120,14 +880,10 @@ fn prepare_update(
             if body.definition.discovery != record.definition.discovery {
                 validate_discovery_owner(&body.definition, &actor)?;
             }
-            if record.definition.execution_bindings != body.definition.execution_bindings
-                && !body.confirm_affected_grants
-                && !affected_grants(store, service, None)?.is_empty()
-            {
-                return Err(invalid(
-                    "credential binding changes affect existing grants; confirmAffectedGrants is required",
-                ));
-            }
+            let unconfirmed = (record.definition.execution_bindings
+                != body.definition.execution_bindings
+                && !body.confirm_affected_grants)
+                .then_some(Unconfirmed::Bindings);
             let mut request = mutation_request(
                 record,
                 body.versions,
@@ -1135,7 +891,11 @@ fn prepare_update(
                 runtime.imported_discovery_source(&body.definition)?,
             );
             request.definition = body.definition;
-            Ok(Prepared::Update(Box::new(request), None))
+            Ok(Prepared {
+                request,
+                classification_changes: None,
+                unconfirmed,
+            })
         }
         Change::Status => {
             let body: StatusBody = parse(body)?;
@@ -1149,15 +909,11 @@ fn prepare_update(
             if status == ImportedServiceStatus::Enabled {
                 runtime.require_import_destination(&record.definition)?;
                 require_enabled_credentials(runtime, record)?;
-                if record.status != ImportedServiceStatus::Enabled
-                    && !body.confirm
-                    && !affected_grants(store, service, None)?.is_empty()
-                {
-                    return Err(invalid(
-                        "enabling this service restores existing grants; confirm is required",
-                    ));
-                }
             }
+            let unconfirmed = (status == ImportedServiceStatus::Enabled
+                && record.status != ImportedServiceStatus::Enabled
+                && !body.confirm)
+                .then_some(Unconfirmed::Service);
             if status == ImportedServiceStatus::Retired && !body.confirm {
                 return Err(invalid("retirement requires confirm"));
             }
@@ -1168,7 +924,11 @@ fn prepare_update(
                 ImportedDiscoverySource::Remote,
             );
             request.status = status;
-            Ok(Prepared::Update(Box::new(request), None))
+            Ok(Prepared {
+                request,
+                classification_changes: None,
+                unconfirmed,
+            })
         }
         Change::ActionStatus(action) => {
             let body: StatusBody = parse(body)?;
@@ -1196,16 +956,11 @@ fn prepare_update(
             }
             if status == ImportedActionStatus::Enabled {
                 runtime.require_import_destination(&record.definition)?;
-                if old.status != ImportedActionStatus::Enabled
-                    && !body.confirm
-                    && !affected_grants(store, service, Some(&BTreeSet::from([action.clone()])))?
-                        .is_empty()
-                {
-                    return Err(invalid(
-                        "enabling this action restores existing grants; confirm is required",
-                    ));
-                }
             }
+            let unconfirmed = (status == ImportedActionStatus::Enabled
+                && old.status != ImportedActionStatus::Enabled
+                && !body.confirm)
+                .then(|| Unconfirmed::Action(action.clone()));
             if status == ImportedActionStatus::Retired && !body.confirm {
                 return Err(invalid("retirement requires confirm"));
             }
@@ -1221,14 +976,18 @@ fn prepare_update(
                 .find(|a| a.definition.action == action)
                 .expect("checked action")
                 .status = status;
-            Ok(Prepared::Update(Box::new(request), None))
+            Ok(Prepared {
+                request,
+                classification_changes: None,
+                unconfirmed,
+            })
         }
         Change::Accept => {
             let body: AcceptBody = parse(body)?;
             checked_record(runtime, service, &body.versions)?;
             runtime.require_import_destination(&record.definition)?;
             let preview = store
-                .imported_preview(service)?
+                .imported_preview_for(runtime.imported_catalog(), service)?
                 .ok_or(ManagedStoreError::VersionConflict)?;
             if preview.config_revision != config_revision
                 || preview.manifest_hash != body.manifest_hash
@@ -1384,11 +1143,8 @@ fn prepare_update(
                 }
             }
             classification_changes.sort_by(|a, b| a.action.cmp(&b.action));
-            if !body.confirm_affected_grants
-                && !affected_grants(store, service, Some(&changed))?.is_empty()
-            {
-                return Ok(Prepared::ConfirmationRequired(classification_changes));
-            }
+            let unconfirmed = (!body.confirm_affected_grants && !changed.is_empty())
+                .then_some(Unconfirmed::Acceptance(changed));
             if request.status == ImportedServiceStatus::Draft {
                 request.status = ImportedServiceStatus::Disabled;
             }
@@ -1398,10 +1154,11 @@ fn prepare_update(
                 credential_versions: preview.credential_versions,
                 accepted_metadata,
             });
-            Ok(Prepared::Update(
-                Box::new(request),
-                Some(classification_changes),
-            ))
+            Ok(Prepared {
+                request,
+                classification_changes: Some(classification_changes),
+                unconfirmed,
+            })
         }
         _ => unreachable!("separate import mutation branch"),
     }
@@ -1431,8 +1188,8 @@ pub(crate) async fn discover(
     let prepared = (|| {
         let versions = parse_versions(body)?;
         let record = current_record(&context, &service)?;
-        check_versions(&context, &record, &versions)?;
-        Ok::<_, ManagedStoreError>((record, versions))
+        check_versions(&context, record, &versions)?;
+        Ok::<_, ManagedStoreError>((record.clone(), versions))
     })();
     let (record, versions) = match prepared {
         Ok(v) => v,
@@ -1511,13 +1268,13 @@ pub(crate) async fn document_put(
             ));
         }
         let record = current_record(&context, &service)?;
-        check_versions(&context, &record, &versions)?;
+        check_versions(&context, record, &versions)?;
         let document = context.snapshot.runtime.prepare_imported_document_upload(
             &service,
             filename,
             body.to_vec(),
         )?;
-        Ok::<_, ManagedStoreError>((record, versions, document))
+        Ok::<_, ManagedStoreError>((record.clone(), versions, document))
     })();
     let (record, versions, document) = match prepared {
         Ok(prepared) => prepared,
@@ -1599,16 +1356,15 @@ async fn publish_discovery(
     let owner = tokio::spawn(async move {
         let context = owner_context;
         let target = owner_target;
-        let result = state
-            .reloadable
-            .imported_service_mutation(context.snapshot.clone(), move |runtime| {
+        let result = context
+            .publish_import(&state.reloadable, CatalogBasis::Prepared, move |runtime| {
                 let store = runtime
                     .managed_store()
                     .ok_or_else(|| invalid("import storage unavailable"))?;
                 let mut discovery = discovery;
                 // Type changes can make actions unsupported, so they are
                 // planned before the quarantine is computed.
-                super::import_types::plan_discovery(store, &record, &mut discovery)?;
+                let usage = super::import_types::plan_discovery(store, &record, &mut discovery)?;
                 let quarantine = quarantined_actions(&record, &discovery);
                 let gateway_routes = discovery.gateway_routes.clone();
                 let mut candidate = record;
@@ -1629,7 +1385,7 @@ async fn publish_discovery(
                         action.status = ImportedActionStatus::Quarantined;
                     }
                 }
-                let providers = runtime.prepare_imported_service_change(&candidate, None)?;
+                let providers = runtime.prepare_imported_service_change(candidate, None)?;
                 let manifest = serde_json::to_value(discovery)
                     .map_err(|_| invalid("invalid discovery response"))?;
                 let manifest_bytes = serde_json::to_vec(&manifest)
@@ -1648,43 +1404,47 @@ async fn publish_discovery(
                     quarantine_actions: quarantine,
                     actor,
                 };
-                let validate = |catalog: &ImportedCatalog| {
-                    runtime.with_imported_catalog(catalog.clone(), providers)
-                };
-                let mutation = match document {
-                    Some(document) => {
-                        store.write_imported_document_preview(request, &document, validate)
-                    }
-                    None => store.write_imported_preview(request, validate),
-                }?;
-                // Always publish the committed catalog even if a subsequent metadata read fails.
-                let response = (|| {
-                    let preview = store.imported_preview(&service_for_store)?;
-                    let affected = affected_grants(store, &service_for_store, None)?;
-                    let by_action = grants_by_action(store, &service_for_store)?;
-                    let mut response =
-                        record_result(&mutation.value, &mutation.catalog, &service_for_store);
-                    let record = mutation
-                        .catalog
-                        .service(&service_for_store)
-                        .ok_or_else(|| invalid("imported service was not found"))?;
-                    response["scopedMcpWarnings"] = json!(preview_scoped_mcp_warnings(
-                        &mutation.value,
-                        record,
-                        preview.as_ref(),
-                    )?);
-                    response["resourceTypeChanges"] = super::import_types::type_changes(
-                        store,
-                        &mutation.value,
-                        record,
-                        preview.as_ref(),
-                    )?;
-                    response["preview"] = json!(preview);
-                    response["affectedGrants"] = json!(affected);
-                    response["affectedGrantsByAction"] = json!(by_action);
-                    Ok::<_, ManagedStoreError>(response)
-                })();
-                Ok((mutation.value, (response, completion)))
+                Ok(Box::new(move |runtime, mut writer| {
+                    writer.discovery_usage = usage;
+                    let store = &runtime.import_writer(writer)?;
+                    let validate = |catalog: &Arc<ImportedCatalog>| {
+                        runtime.with_imported_catalog(catalog.clone(), providers)
+                    };
+                    let mutation = match document {
+                        Some(document) => {
+                            store.write_imported_document_preview(request, &document, validate)
+                        }
+                        None => store.write_imported_preview(request, validate),
+                    }?;
+                    // Always publish the committed catalog even if a subsequent metadata read fails.
+                    let response = (|| {
+                        let preview =
+                            store.imported_preview_for(&mutation.catalog, &service_for_store)?;
+                        let affected = store.imported_grant_summary(&service_for_store)?;
+                        let mut response =
+                            record_result(&mutation.value, &mutation.catalog, &service_for_store);
+                        let record = mutation
+                            .catalog
+                            .service(&service_for_store)
+                            .ok_or_else(|| invalid("imported service was not found"))?;
+                        response["scopedMcpWarnings"] = json!(preview_scoped_mcp_warnings(
+                            &mutation.value,
+                            record,
+                            preview.as_ref(),
+                        )?);
+                        response["resourceTypeChanges"] = super::import_types::type_changes(
+                            store,
+                            &mutation.value,
+                            record,
+                            preview.as_ref(),
+                        )?;
+                        response["preview"] = json!(preview);
+                        response["affectedGrants"] = json!(affected.all);
+                        response["affectedGrantsByAction"] = json!(affected.by_action);
+                        Ok::<_, ManagedStoreError>(response)
+                    })();
+                    Ok((mutation.value, (response, completion)))
+                }))
             })
             .await;
         match result {

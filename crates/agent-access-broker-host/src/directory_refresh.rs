@@ -129,7 +129,7 @@ async fn run(state: Weak<ReloadableState>, wake: Arc<Notify>, stop: Cancellation
                 };
                 last = match outcome {
                     RefreshOutcome::SnapshotChanged
-                        if !Arc::ptr_eq(&active.current(), &snapshot) =>
+                        if !active.current().same_lifecycle(&snapshot) =>
                     {
                         None
                     }
@@ -538,7 +538,7 @@ async fn refresh_accounts_inner(
     let mut account_answered = false;
     let mut account_unavailable = false;
     while let Some((account, listed, lookup)) = reads.next().await {
-        if !Arc::ptr_eq(&state.current(), snapshot) {
+        if !state.current().same_lifecycle(snapshot) {
             return RefreshOutcome::SnapshotChanged;
         }
         let (user, by_id) = match lookup {

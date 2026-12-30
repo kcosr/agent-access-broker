@@ -31,7 +31,7 @@ fn gateway_route_candidate(path: &str) -> crate::imports::ImportedGatewayRouteCa
 fn gateway_routes_are_durable_beyond_previews_and_private_to_runtime() {
     let (_temp, config, store, _) = fixture();
     let initial = gateway_route_candidate("/reserved-initial");
-    let created = store
+    let created = prepared_store(&store, &Arc::default())
         .create_imported_service_with_routes(
             gateway_definition(),
             Some(initial.clone()),
@@ -51,7 +51,7 @@ fn gateway_routes_are_durable_beyond_previews_and_private_to_runtime() {
     assert!(!format!("{created:?}").contains("reserved-initial"));
     let mut refresh = gateway_pending(&created);
     refresh.gateway_routes = Some(gateway_route_candidate("/reserved-refresh"));
-    let saved = store
+    let saved = prepared_store(&store, &created)
         .write_imported_preview(refresh, accept)
         .unwrap()
         .catalog;
@@ -77,7 +77,7 @@ fn gateway_routes_are_durable_beyond_previews_and_private_to_runtime() {
         ManagedStoreOpenMode::Startup,
     )
     .unwrap();
-    assert_eq!(reopened.imported_catalog().unwrap(), saved);
+    assert_eq!(reopened.imported_catalog().unwrap(), *saved);
     assert!(
         reopened
             .imported_preview("observability")
@@ -101,7 +101,7 @@ fn gateway_routes_failed_publication_preserves_prior_generation_and_preview() {
     let mut refresh = gateway_pending(&created);
     refresh.gateway_routes = Some(gateway_route_candidate("/new"));
     assert!(store.write_imported_preview(refresh, reject).is_err());
-    assert_eq!(store.imported_catalog().unwrap(), created);
+    assert_eq!(store.imported_catalog().unwrap(), *created);
     assert!(store.imported_preview("observability").unwrap().is_none());
     let mut refresh = gateway_pending(&created);
     refresh.gateway_routes = Some(gateway_route_candidate("/new"));
@@ -115,7 +115,7 @@ fn gateway_routes_failed_publication_preserves_prior_generation_and_preview() {
         store.write_imported_preview(stale, accept),
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert_eq!(store.imported_catalog().unwrap(), saved);
+    assert_eq!(store.imported_catalog().unwrap(), *saved);
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn gateway_routes_hash_corruption_is_rejected_and_unknown_envelope_is_retained_u
         ManagedStoreOpenMode::Startup,
     )
     .unwrap();
-    assert_eq!(reopened.imported_catalog().unwrap(), created);
+    assert_eq!(reopened.imported_catalog().unwrap(), *created);
     reopened
         .connection
         .lock()

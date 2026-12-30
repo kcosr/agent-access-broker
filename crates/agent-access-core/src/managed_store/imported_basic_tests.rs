@@ -273,7 +273,7 @@ fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_and_re
         .unwrap()
         .catalog;
     let proof = crate::PreparedImportedCredentialContract::for_test(
-        catalog.clone(),
+        (*catalog).clone(),
         "observability",
         ImportedCredentialPurpose::Execution,
         false,
@@ -317,7 +317,7 @@ fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_and_re
         ),
         Err(ManagedStoreError::VersionConflict)
     ));
-    let mut altered = record.clone();
+    let mut altered = ImportedServiceRecord::clone(record);
     altered.definition.execution_bindings[0].delivery = ImportedCredentialDelivery::Bearer;
     assert!(matches!(
         proof.validate(
@@ -328,7 +328,7 @@ fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_and_re
         ),
         Err(ManagedStoreError::VersionConflict)
     ));
-    altered = record.clone();
+    altered = ImportedServiceRecord::clone(record);
     altered.accepted_metadata = Some(command_metadata(Some(ImportedCredentialKind::Token)));
     assert!(matches!(
         proof.validate(

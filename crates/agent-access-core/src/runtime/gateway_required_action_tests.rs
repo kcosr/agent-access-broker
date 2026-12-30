@@ -376,7 +376,7 @@ async fn gateway_required_action_audit_survives_started_terminal_and_policy_publ
     // A later policy publication does not change this already-admitted request.
     let mut withdrawn = (*runtime.policy_snapshot()).clone();
     withdrawn.generation = 18;
-    withdrawn.grants.clear();
+    withdrawn.grants = Arc::from([]);
     runtime.policy_snapshot.store(Arc::new(withdrawn));
     runtime.start_prepared_gateway_operation(
         &mut prepared,

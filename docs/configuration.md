@@ -1802,10 +1802,10 @@ max_scan_bytes = 16777216            # default
 - `[providers.confluence.content].page_formats` is a native-representation
   allowlist containing only `atlas_doc_format` and/or `storage`. Current page
   create/update advertise their enabled native formats and advertise
-  `markdown`/`plain_text` only when `storage` is enabled. Returned current page
-  bodies use one selected representation; Markdown/text selection uses present
-  ADF first, otherwise present storage. An empty list omits the current page
-  body and its output-body capability. The list defaults to empty.
+  `markdown`/`plain_text` only when `storage` is enabled. For Markdown or text,
+  `page.view` requests `atlas_doc_format` whenever enabled, otherwise `storage`.
+  A missing requested source omits `body` without a second request. The default
+  empty list enables metadata only and removes the output-format capability.
 - `[providers.confluence.content].blog_formats` and `comment_formats` are native
   allowlists containing only `storage`. Current blog writes, blog drafts, and
   comment writes advertise `storage`, `markdown`, and `plain_text` when storage
@@ -2608,14 +2608,15 @@ bodies, proxies or network loss; a client timeout does not prove cancellation.
 Reconcile a mutation's outcome before resubmitting it. Once admitted, its charge
 remains and existing operation ownership applies.
 
-Managed override updates reforecast affected pending requests without extending
-their deadlines. Runtime publication, including reload and imported-catalog
-replacement, cancels pending admission; already-admitted operations retain their
-existing snapshot behavior. Failed reloads leave requests unchanged. Personal and
+Managed overrides and imported service rates reforecast affected pending
+requests without extending deadlines. A managed catalog edit preserves
+compatible queued work. A successful configuration reload still cancels pending
+admission. Failed reloads leave requests unchanged. Personal and
 shared history is held in memory per broker process and survives reloads. When
 only `requests` changes, existing history is evaluated against the new value;
 lowering it below current usage prevents admission until enough history expires.
-Changing a window resets that history. Removing a shared cap discards its
+The next charge with a different window starts a new history. Changing
+and reverting the window before another charge preserves the original history. Removing a shared cap discards its
 history, and enabling one starts empty; traffic while disabled is not reconstructed.
 Restart clears all rate history. A cap does not coordinate other Broker processes
 or persist a vendor quota across these reset boundaries.
@@ -2754,6 +2755,14 @@ gateway idle setting and byte-limit reason codes. Control-plane receive timeouts
 return HTTP 408 with an explicit deadline message. Invoke timeouts retain HTTP 400
 `body_malformed` with a distinct deadline message; Git retains its timeout reasons.
 Downstream HTTP MCP uses its own configured intake limits.
+
+`streaming_idle_timeout_ms` (default 30000) also bounds idle delivery of the
+three HTTP specs, the service list, single-service detail and capabilities.
+The interval starts when the document is ready for HTTP and restarts each
+time the transport takes a nonempty chunk. A transfer can take longer overall
+while it makes progress. On expiry the Broker drops the unread document and
+releases both concurrency slots. An incomplete response ends with a stream
+error when the transport next requests data.
 
 Identity resolution precedes caller-specific checks. Consequently, rate rejections do not avoid the
 identity lookup itself. Local login retains rate checks before password hashing.

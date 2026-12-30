@@ -6,7 +6,25 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- Upgrade the Broker before the CLI. For rollback, revert the CLI first.
+  Stdio MCP and `actions describe` use the Broker's new
+  [`stdio-v1` catalog format](docs/http-api.md). Tool lists are paged so
+  clients can use catalogs larger than 16 MiB. Each response must still
+  fit in 16 MiB. Nonverbose `services list` uses `/v1/services?summary=true`.
+  Restart listings without a cursor after upgrading.
+  ([#191](https://github.com/kcosr/agent-access-broker/pull/191))
+
+- In Broker host tests, `ImportedCatalog.services` now holds
+  `Arc<StoredImport>` entries. To replace a test record, wrap the edited value
+  with `Arc::new(StoredImport::new(record)?)`. The serialized format is unchanged.
+  ([#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189))
+
 ### Added
+
+- [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
+  `ProviderInvocation::output_content_format()` to choose an upstream source
+  for the format selected by the host.
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
 
 ### Changed
 
@@ -16,7 +34,34 @@ All notable changes to this project are documented in this file.
   values or enabling **Reload config**.
   ([#179](https://github.com/kcosr/agent-access-broker/pull/179))
 
+- The Broker prepares discovery schemas when it loads or changes a service.
+  HTTP specs, service listings and HTTP MCP reuse them while checking current
+  access. The Broker groups streamed JSON fragments and requests prompt TCP
+  delivery on HTTP/2 connections. Stalled discovery responses release their
+  request slots after the configured streaming idle timeout. Editing one import
+  reuses the other [service records](docs/database.md) and their exact JSON
+  lengths to reduce temporary memory and time spent checking the size limit.
+  Grant changes can proceed during
+  [import preparation](docs/imported-services.md#limits-and-admission).
+  Restart paged discovery without a cursor after upgrading. JSON decimal
+  parsing now preserves round trips. Rediscovery may show a change for a
+  number that was previously rounded differently.
+  ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186), [#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189))
+
 ### Fixed
+
+- Restore [Confluence](docs/providers-confluence.md) page reads and attachment
+  checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).
+  Restart in-progress attachment listings without a token. Each response
+  lists at most 250 attachments. Page views can return null author display
+  names. Markdown and text request ADF when enabled, otherwise storage.
+  A missing source leaves the body absent.
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
+
+- Preserve compatible queued invocations through managed import edits. Recheck
+  current grants after waits and recalculate affected service rates without
+  resetting unrelated queues or shared caps. See [imported services](docs/imported-services.md).
+  ([#181](https://github.com/kcosr/agent-access-broker/pull/181))
 
 ### Removed
 

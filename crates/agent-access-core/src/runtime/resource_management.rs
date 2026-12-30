@@ -225,6 +225,7 @@ mod tests {
     use tokio::sync::Notify;
 
     struct HoldingProvider {
+        invoked: AtomicBool,
         hold_once: AtomicBool,
         entered: Notify,
         resume: Notify,
@@ -253,6 +254,7 @@ mod tests {
             &self,
             request: ProviderInvocation,
         ) -> Result<ProviderResult, ProviderError> {
+            self.invoked.store(true, Ordering::SeqCst);
             agent_access_fake::FakeProvider.invoke(request).await
         }
     }
@@ -585,7 +587,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_group_updates_preserve_inflight_snapshot_and_restrict_existing_tokens() {
+    async fn live_group_updates_govern_pending_decisions_and_restrict_existing_tokens() {
         let directory = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
@@ -593,6 +595,7 @@ mod tests {
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let provider = Arc::new(HoldingProvider {
+            invoked: AtomicBool::new(false),
             hold_once: AtomicBool::new(true),
             entered: Notify::new(),
             resume: Notify::new(),
@@ -642,12 +645,13 @@ mod tests {
             .unwrap();
         assert!(runtime.policy_generation() > old_generation);
         provider.resume.notify_one();
-        let old_response = pending.await.unwrap();
+        let response = pending.await.unwrap();
         assert_eq!(
-            old_response.envelope.decision,
-            Decision::Allow,
-            "in-flight authorization must retain the entire old graph"
+            response.envelope.decision,
+            Decision::Deny,
+            "scope resolution had not yet reached the grant decision"
         );
+        assert!(!provider.invoked.load(Ordering::SeqCst));
         assert_eq!(
             invoke_project(&runtime, identity.clone(), "FIRST")
                 .await

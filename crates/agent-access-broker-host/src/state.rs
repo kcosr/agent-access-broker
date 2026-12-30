@@ -26,6 +26,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 
+mod import_publication;
+pub(crate) use import_publication::CatalogBasis;
+
 const READINESS_CACHE_TTL: Duration = Duration::from_secs(1);
 const MICROSOFT_METADATA_MAX_AGE_SECONDS: i64 = 3600;
 const MICROSOFT_REFRESH_THROTTLE_SECONDS: i64 = 30;
@@ -47,7 +50,7 @@ pub(crate) struct ReloadableState {
     /// The linking assembly's build status, served at `/v1/broker/status`.
     /// It never changes across reloads.
     pub(crate) build_status: Arc<BrokerBuildStatus>,
-    pub(crate) active: ArcSwap<RuntimeSnapshot>,
+    pub(crate) active: Arc<ArcSwap<RuntimeSnapshot>>,
     /// Serializes caller-security publication against final attested admission.
     /// Never hold this synchronous lock across an await.
     pub(crate) caller_security_publication: RwLock<()>,
@@ -56,6 +59,8 @@ pub(crate) struct ReloadableState {
     /// Shared so that a reload can hand its guard to the owner that finishes
     /// a published generation after the reload's waiter is gone.
     pub(crate) policy_mutation_lock: Arc<TokioMutex<()>>,
+    /// Only portal imports wait here. Grant edits and reload never take it.
+    portal_import_publishers: TokioMutex<()>,
     pub(crate) reload_lock: TokioMutex<()>,
     pub(crate) reload_in_progress: AtomicBool,
     pub(crate) shared_ingress: Arc<IngressGuards>,
@@ -101,6 +106,8 @@ pub(crate) struct ReloadableState {
     pub(crate) sign_in_completion_barrier: Mutex<Option<Arc<McpBlockingBarrier>>>,
     #[cfg(test)]
     pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
+    #[cfg(test)]
+    pub(crate) before_import_commit: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     /// Blocks an access key resolution's store lookup inside its blocking
     /// task, and reports when that task has released the route's capacity.
     #[cfg(test)]
@@ -202,6 +209,10 @@ pub(crate) type MicrosoftOidcTestComponents =
 
 #[derive(Clone)]
 pub(crate) struct RuntimeSnapshot {
+    pub(crate) prepared_spec: Arc<crate::handlers::spec::PreparedSpecConfig>,
+    /// Cloned only for a managed edit. Every configuration publication,
+    /// even a same-settings refresh, supersedes directory and writer reads.
+    pub(crate) lifecycle: Arc<()>,
     pub(crate) generation: u64,
     pub(crate) caller_security_epoch: u64,
     pub(crate) loaded_at: String,
@@ -602,7 +613,33 @@ impl ReadinessCache {
     }
 }
 
+impl AsRef<BrokerRuntime> for RuntimeSnapshot {
+    fn as_ref(&self) -> &BrokerRuntime {
+        &self.runtime
+    }
+}
+
 impl RuntimeSnapshot {
+    pub(crate) fn same_lifecycle(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.caller_security_epoch == other.caller_security_epoch
+            && Arc::ptr_eq(&self.lifecycle, &other.lifecycle)
+    }
+
+    fn bind_decisions(&self, active: &Arc<ArcSwap<Self>>) {
+        let active = Arc::downgrade(active);
+        let lifecycle = Arc::downgrade(&self.lifecycle);
+        let epoch = self.caller_security_epoch;
+        let generation = self.generation;
+        self.runtime.bind_managed_decisions(move || {
+            let current = active.upgrade()?.load_full();
+            (generation == current.generation
+                && epoch == current.caller_security_epoch
+                && lifecycle.ptr_eq(&Arc::downgrade(&current.lifecycle)))
+            .then_some(current)
+        });
+    }
+
     pub(crate) fn resolve_execution_context(
         &self,
         headers: &axum::http::HeaderMap,
@@ -628,7 +665,11 @@ impl RuntimeSnapshot {
     ) -> Arc<Self> {
         runtime.retain_audit_lock(&state_locks);
         Arc::new(Self {
+            prepared_spec: Arc::new(crate::handlers::spec::PreparedSpecConfig::new(
+                runtime.config(),
+            )),
             generation,
+            lifecycle: Arc::new(()),
             caller_security_epoch: 1,
             loaded_at: Utc::now().to_rfc3339(),
             config_hash,
@@ -852,28 +893,28 @@ impl ReloadableState {
         shutdown_timeout: Duration,
         audit_registry: Arc<AuditRuntimeRegistry>,
     ) -> Self {
+        let active = Arc::new(ArcSwap::from(Arc::clone(&snapshot)));
+        snapshot.bind_decisions(&active);
         Self {
             config_path,
             listener_tls_files: ListenerTlsFiles::default(),
             local_socket_override: None,
             backends,
             build_status: Arc::new(build_status),
-            active: ArcSwap::from(Arc::clone(&snapshot)),
+            active,
             caller_security_publication: RwLock::new(()),
             active_lock_set: ArcSwap::from(Arc::clone(&snapshot.state_locks)),
             state_lock_history: Mutex::new(vec![Arc::downgrade(&snapshot.state_locks)]),
             policy_mutation_lock: Arc::new(TokioMutex::new(())),
+            portal_import_publishers: TokioMutex::new(()),
             reload_lock: TokioMutex::new(()),
             reload_in_progress: AtomicBool::new(false),
             shared_ingress: Arc::new(IngressGuards::new()),
             service_detail_ingress: Arc::new(IngressGuards::new()),
             access_key_resolution_ingress: Arc::new(IngressGuards::new()),
             access_key_snapshot_ingress: Arc::new(IngressGuards::new()),
-            shared_invocations: Arc::new(InvocationLimiter::new(
-                snapshot
-                    .runtime
-                    .configured_invocation_limits()
-                    .aggregate_limits(),
+            shared_invocations: Arc::new(InvocationLimiter::for_runtime(
+                snapshot.runtime.shared_invocation_limits(),
             )),
             admission_owners: Arc::new(crate::admission::AdmissionRegistry::default()),
             application_owners: Arc::new(crate::owner_drain::OwnerDrain::default()),
@@ -899,6 +940,8 @@ impl ReloadableState {
             sign_in_completion_barrier: Mutex::new(None),
             #[cfg(test)]
             before_token_store_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_import_commit: Mutex::new(None),
             #[cfg(test)]
             access_key_resolution_store_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -943,12 +986,7 @@ impl ReloadableState {
     /// Replaces the invocation limiter, for tests that control its clock.
     #[cfg(test)]
     pub(crate) fn with_invocation_limiter(mut self, mut limiter: InvocationLimiter) -> Self {
-        limiter.initialize_aggregate_limits(
-            self.current()
-                .runtime
-                .configured_invocation_limits()
-                .aggregate_limits(),
-        );
+        limiter.initialize_runtime(self.current().runtime.shared_invocation_limits());
         self.shared_invocations = Arc::new(limiter);
         self
     }
@@ -1058,6 +1096,7 @@ impl ReloadableState {
         let previous = self.current();
         let changed =
             previous.runtime.caller_security_binding() != next.runtime.caller_security_binding();
+        Arc::make_mut(&mut next).lifecycle = Arc::new(());
         Arc::make_mut(&mut next).caller_security_epoch = if changed {
             previous
                 .caller_security_epoch
@@ -1066,14 +1105,14 @@ impl ReloadableState {
         } else {
             previous.caller_security_epoch
         };
-        self.shared_invocations.publish_runtime(
-            next.runtime
-                .configured_invocation_limits()
-                .aggregate_limits(),
-            |_| {
+        Arc::make_mut(&mut next)
+            .runtime
+            .replace_configured_decisions(&previous.runtime);
+        next.bind_decisions(&self.active);
+        self.shared_invocations
+            .publish_configured(next.runtime.shared_invocation_limits(), |_| {
                 self.active.store(next.clone());
-            },
-        );
+            });
         next
     }
 
@@ -1148,11 +1187,10 @@ impl ReloadableState {
         T: Send + 'static,
         F: FnOnce(BrokerRuntime) -> Result<T, ManagedStoreError> + Send + 'static,
     {
-        self.imported_service_mutation(snapshot, move |runtime| {
-            let result = operation(runtime.clone())?;
-            Ok((runtime, result))
-        })
-        .await
+        // Policy and resource writers rebuild and validate against the
+        // serialized runtime. Only prepared imports pin the exact catalog.
+        self.token_store_call_from_snapshot(snapshot, operation)
+            .await
     }
 
     pub(crate) async fn token_store_call_from_snapshot<T, F>(
@@ -1177,10 +1215,13 @@ impl ReloadableState {
                 }
             }
             let _guard = state.policy_mutation_lock.lock().await;
-            if !Arc::ptr_eq(&state.current(), &snapshot) {
+            let current = state.current();
+            if !current.same_lifecycle(&snapshot) {
                 return Err(ManagedStoreError::VersionConflict);
             }
-            snapshot
+            // Recompute the operation's environment from the serialized runtime.
+            // Prepared credential writes still verify their exact contract in the store.
+            current
                 .spawn_store_write(operation)
                 .await
                 .map_err(|error| {
@@ -1195,46 +1236,31 @@ impl ReloadableState {
         })?
     }
 
-    /// Own the complete DB commit and runtime publication even when the HTTP
-    /// waiter disappears. Adapter discovery and preparation happen before this.
-    pub(crate) async fn imported_service_mutation<T, F>(
-        self: &Arc<Self>,
-        snapshot: Arc<RuntimeSnapshot>,
-        operation: F,
-    ) -> Result<T, ManagedStoreError>
-    where
-        T: Send + 'static,
-        F: FnOnce(BrokerRuntime) -> Result<(BrokerRuntime, T), ManagedStoreError> + Send + 'static,
-    {
-        let state = self.clone();
-        tokio::spawn(async move {
-            let _guard = state.policy_mutation_lock.lock().await;
-            if !Arc::ptr_eq(&state.current(), &snapshot) {
-                return Err(ManagedStoreError::VersionConflict);
-            }
-            let (runtime, result) =
-                snapshot.spawn_store_write(operation).await.map_err(|_| {
-                    ManagedStoreError::Unavailable("import mutation owner failed".into())
-                })??;
-            if snapshot.runtime.shares_import_catalog(&runtime) {
-                // Ordinary policy mutations publish through their shared ArcSwap.
-                // Keep snapshot identity stable for admitted OIDC/token operations.
-                return Ok(result);
-            }
-            let next = RuntimeSnapshot {
-                runtime,
-                ..(*snapshot).clone()
-            };
-            let publication = state.caller_security_publication.write().await;
-            snapshot
-                .runtime
-                .retire_superseded_import_dispatch(&next.runtime);
-            let next = state.publish_snapshot_locked(Arc::new(next), publication);
-            next.runtime.warn_aggregate_mcp_names();
-            Ok(result)
-        })
-        .await
-        .map_err(|_| ManagedStoreError::Unavailable("import publication owner failed".into()))?
+    /// The mutation owner has validated the whole catalog and still holds
+    /// policy_mutation_lock. The listener and caller contract are unchanged.
+    pub(crate) fn publish_managed_catalog(
+        &self,
+        snapshot: &Arc<RuntimeSnapshot>,
+        runtime: BrokerRuntime,
+    ) -> Arc<RuntimeSnapshot> {
+        assert!(
+            runtime.caller_security_binding() == snapshot.runtime.caller_security_binding(),
+            "managed changes cannot replace the caller security binding"
+        );
+        let next = Arc::new(RuntimeSnapshot {
+            runtime,
+            ..(**snapshot).clone()
+        });
+        let (changed, retire) = snapshot.runtime.prepare_dispatch_retirement(&next.runtime);
+        self.shared_invocations.publish_managed(
+            next.runtime.shared_invocation_limits(),
+            &changed,
+            || {
+                self.active.store(next.clone());
+                retire();
+            },
+        );
+        next
     }
 
     pub(crate) fn last_reload_attempt(&self) -> Option<ReloadAttemptSummary> {

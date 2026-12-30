@@ -33,14 +33,11 @@ fn assert_copy(result: &Value, include_text_copy: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_copy_mode_preserves_results_errors_files_and_discovery_in_each_view() {
     let broker = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/v1/spec/catalog"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(catalog()))
-        .mount(&broker)
-        .await;
+    super::stdio_broker::mount(&broker, catalog()).await;
     Mock::given(method("GET"))
         .and(path("/v1/services"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .and(wiremock::matchers::query_param("summary", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"services":[]})))
         .mount(&broker)
         .await;
     let success = json!({
@@ -198,11 +195,7 @@ async fn save_failure_without_text_copy_preserves_completed_mutation_receipt_wit
         let mut catalog = catalog();
         catalog["services"][0]["actions"][0]["readOnly"] = json!(false);
         catalog["services"][0]["actions"][0]["sensitiveOutputPointers"] = json!(["/result/secret"]);
-        Mock::given(method("GET"))
-            .and(path("/v1/spec/catalog"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(catalog))
-            .mount(&broker)
-            .await;
+        super::stdio_broker::mount(&broker, catalog).await;
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("client.toml");
         std::fs::write(
@@ -289,11 +282,7 @@ async fn save_failure_without_text_copy_preserves_completed_mutation_receipt_wit
 async fn invocation_timeout_matches_advertised_schema_in_both_copy_modes_without_retry() {
     for include_text_copy in [true, false] {
         let broker = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/v1/spec/catalog"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(catalog()))
-            .mount(&broker)
-            .await;
+        super::stdio_broker::mount(&broker, catalog()).await;
         Mock::given(method("POST"))
             .and(path("/v1/invoke/example/read"))
             .respond_with(

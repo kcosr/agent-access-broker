@@ -477,25 +477,25 @@ async fn shared_policy_publication_preserves_counts_and_has_explicit_reset_bound
             .await
             .unwrap();
     }
-    limiter.publish_runtime(&BTreeMap::from([("jira".into(), limit(3, 10))]), |_| {});
+    limiter.publish_configured(limits(None, Some(limit(3, 10))), |_| {});
     assert_eq!(shared_count(&limiter), 2);
     limiter
         .admit(named(&limiter, "alice", rate, 0))
         .await
         .unwrap();
-    limiter.publish_runtime(&BTreeMap::from([("jira".into(), limit(1, 10))]), |_| {});
+    limiter.publish_configured(limits(None, Some(limit(1, 10))), |_| {});
     assert_eq!(shared_count(&limiter), 3);
     assert!(matches!(
         limiter.admit(named(&limiter, "bob", rate, 0)).await,
         Err(InvocationAdmissionError::RateLimited(_))
     ));
-    limiter.publish_runtime(&BTreeMap::from([("jira".into(), limit(1, 5))]), |_| {});
+    limiter.publish_configured(limits(None, Some(limit(1, 5))), |_| {});
     assert_eq!(shared_count(&limiter), 0);
     limiter
         .admit(named(&limiter, "alice", rate, 0))
         .await
         .unwrap();
-    limiter.publish_runtime(&BTreeMap::new(), |_| {});
+    limiter.publish_configured(Arc::default(), |_| {});
     assert_eq!(shared_count(&limiter), 0);
     for _ in 0..3 {
         limiter
@@ -503,7 +503,7 @@ async fn shared_policy_publication_preserves_counts_and_has_explicit_reset_bound
             .await
             .unwrap();
     }
-    limiter.publish_runtime(&BTreeMap::from([("jira".into(), limit(1, 5))]), |_| {});
+    limiter.publish_configured(limits(None, Some(limit(1, 5))), |_| {});
     limiter
         .admit(named(&limiter, "bob", rate, 0))
         .await
@@ -511,7 +511,7 @@ async fn shared_policy_publication_preserves_counts_and_has_explicit_reset_bound
     assert_eq!(shared_count(&limiter), 1);
     let pending = spawn(&limiter, named(&limiter, "carol", rate, 10));
     queued(&limiter, 1).await;
-    limiter.publish_runtime(&BTreeMap::from([("jira".into(), limit(1, 5))]), |_| {});
+    limiter.publish_configured(limits(None, Some(limit(1, 5))), |_| {});
     assert!(matches!(
         pending.await.unwrap(),
         Err(InvocationAdmissionError::Cancelled(_))
@@ -543,7 +543,7 @@ async fn an_unresolved_person_does_not_block_peer_grants_or_hard_deadlines() {
                     started.notify_one();
                     release.notified().await;
                 }
-                Ok(rate)
+                Ok(PrincipalSetting::Override(rate))
             })
         })
     };
@@ -605,7 +605,7 @@ async fn queued_settings_failure_is_local_to_one_principal() {
                     "synthetic failed refresh",
                 ))
             } else {
-                Ok(rate)
+                Ok(PrincipalSetting::Override(rate))
             }
         })
     });
@@ -614,13 +614,21 @@ async fn queued_settings_failure_is_local_to_one_principal() {
     let b = spawn(&limiter, named(&limiter, "bob", rate, 30));
     queued(&limiter, 2).await;
     limiter.begin_update("alice", "jira").finish(true);
-    assert!(matches!(
-        a.await.unwrap(),
-        Err(InvocationAdmissionError::Resolution { waited: true, .. })
-    ));
+    settle_tasks().await;
+    assert!(!a.is_finished());
     assert!(!b.is_finished());
     tokio::time::advance(Duration::from_secs(10)).await;
     assert!(b.await.unwrap().is_ok());
+    assert!(!a.is_finished());
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert!(matches!(
+        a.await.unwrap(),
+        Err(InvocationAdmissionError::Resolution {
+            waited: true,
+            waited_milliseconds: 30_000,
+            ..
+        })
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -790,7 +798,7 @@ async fn an_old_refresh_cannot_act_on_a_recreated_personal_or_service_queue() {
                     started.notify_one();
                     release.notified().await;
                 }
-                Ok(rate)
+                Ok(PrincipalSetting::Override(rate))
             })
         })
     };
@@ -817,7 +825,7 @@ async fn an_old_refresh_cannot_act_on_a_recreated_personal_or_service_queue() {
         let reads = new_reads.clone();
         Arc::new(move || {
             reads.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move { Ok(rate) })
+            Box::pin(async move { Ok(PrincipalSetting::Override(rate)) })
         })
     };
     let new = spawn(&limiter, new);

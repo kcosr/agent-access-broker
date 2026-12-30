@@ -162,7 +162,11 @@ actions and exposes typed wrappers for supported services.
   restart. No server-default lookup or environment override. Off composes no schema and omits
   `outputSchema`, `mcpTool.outputSchema` and `resultSchemas` from MCP
   projections; results, the caller catalog, OpenAPI and non-MCP CLI details
-  never depend on it. Both describe paths share `ToolRegistry::describe_action`.
+  never depend on it. Both transports use `PreparedRegistry::describe_action`.
+  Stdio discovery uses the Broker's `stdio-v1` catalog format even when HTTP
+  MCP is disabled. Keep file handling and secret sources in the CLI. Resolve
+  each tool with current authority and authorize its single invocation again.
+  List pages must fit the 16 MiB response limit including the continuation.
   Readiness and publication budgets measure the schema-bearing projection. MCP
   delivery tests state their selection explicitly and never skip validation or
   borrow another selection's schema.
@@ -336,8 +340,8 @@ reset it, removing a cap discards it and enabling starts empty. Forecasts share
 actual arbitration rules, reserve no capacity and never extend deadlines;
 new contention can make an accepted request infeasible. Revalidate the
 original identity after a wait, never remap it, and preserve absolute request
-and operation deadlines. Observed pending cancellation and runtime publication
-remove tickets without dispatch; delivery loss after admission does not cancel
+and operation deadlines. Managed catalog changes preserve compatible tickets. Observed pending
+cancellation and configuration reload remove tickets without dispatch; delivery loss after admission does not cancel
 owned operations. Client timeout alone cannot prove nonapplication.
 
 Expose live limits only in the caller-filtered single-service detail response
@@ -1612,6 +1616,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   route at a stub origin, for host tests of OAuth connections.
 - `crates/agent-access-confluence`: the Confluence backend (`space_list.rs` live space collection, `backend.rs` wire
   seam and HTTP client, `hierarchy_backend.rs` strict current metadata,
+  `attachment_backend.rs` typed v2 attachment collections and membership checks,
   `content_access.rs` offline URL entry and current location proofs,
   `content_search.rs` bounded result-filtered search, `cql.rs` caller CQL parser
   and `cql/containment.rs` trusted authority composition, `continuation.rs`

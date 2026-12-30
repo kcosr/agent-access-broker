@@ -4,7 +4,8 @@ use crate::imports::{
 };
 
 /// Core-issued preparation for one imported slot or personal connection write.
-/// The host also fences the exact admitted runtime snapshot around its transaction.
+/// The host serializes the save with publication and checks the relevant
+/// admitted service. Only a shared slot mutation pins the whole catalog.
 #[derive(Debug)]
 pub struct PreparedImportedCredentialContract {
     catalog: Arc<ImportedCatalog>,
@@ -51,13 +52,21 @@ impl PreparedImportedCredentialContract {
         let Some(admitted) = self.catalog.service(&self.service) else {
             return Err(ManagedStoreError::VersionConflict);
         };
-        if catalog_revision != self.catalog.revision
+        // A personal save has no caller-supplied catalog precondition. It
+        // can cross an unrelated publication only with the exact record
+        // still present. A shared slot write pins the caller's whole basis.
+        let current = if personal {
+            catalog_revision >= self.catalog.revision && admitted == record
+        } else {
+            catalog_revision == self.catalog.revision
+                && admitted.version == record.version
+                && admitted.definition == record.definition
+                && admitted.accepted_metadata == record.accepted_metadata
+        };
+        if !current
             || record.definition.service != self.service
             || purpose != self.purpose
             || personal != self.personal
-            || admitted.version != record.version
-            || admitted.definition != record.definition
-            || admitted.accepted_metadata != record.accepted_metadata
         {
             return Err(ManagedStoreError::VersionConflict);
         }
@@ -388,15 +397,15 @@ mod tests {
         };
         let before = CONTRACT_CALLS.load(Ordering::SeqCst);
         let prepared = runtime
-            .prepare_imported_service_change(&record, None)
+            .prepare_imported_service_change(record.clone(), None)
             .unwrap();
         assert_eq!(CONTRACT_CALLS.load(Ordering::SeqCst), before + 1);
         let runtime = runtime
             .with_imported_catalog(
-                ImportedCatalog {
+                Arc::new(ImportedCatalog {
                     revision: 1,
-                    services: vec![record.clone()],
-                },
+                    services: vec![record.clone().stored()],
+                }),
                 prepared,
             )
             .unwrap();

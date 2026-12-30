@@ -11,7 +11,7 @@ fn space(status: &str) -> Value {
 fn page(id: &str) -> Value {
     json!({"id":id,"type":"page","status":"current","spaceId":"10",
         "title":"Fixture","parentId":null,"parentType":null,
-        "version":{"number":7},"body":{"storage":{"value":"<p>body</p>"}}})
+        "version":{"number":7}})
 }
 
 fn invocation(action: &str, inputs: Value) -> ProviderInvocation {
@@ -33,6 +33,7 @@ async fn get(server: &MockServer, route: &str, value: Value) {
 
 async fn fixture(status: &str) -> (MockServer, ConfluenceProvider) {
     let server = MockServer::start().await;
+    reject_retired_reads(&server).await;
     get(&server, "/wiki/api/v2/spaces/10", space(status)).await;
     get(
         &server,
@@ -41,7 +42,13 @@ async fn fixture(status: &str) -> (MockServer, ConfluenceProvider) {
     )
     .await;
     for id in ["123", "200", "300"] {
-        get(&server, &format!("/wiki/api/v2/pages/{id}"), page(id)).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/wiki/api/v2/pages/{id}")))
+            .and(query_param_is_missing("body-format"))
+            .and(query_param_is_missing("expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(id)))
+            .mount(&server)
+            .await;
     }
     get(
         &server,
@@ -50,19 +57,30 @@ async fn fixture(status: &str) -> (MockServer, ConfluenceProvider) {
     )
     .await;
     let mut body = page("123");
-    body["space"] = json!({"key":"ENG","_links":{"webui":"/spaces/ALIAS"}});
+    body["body"] = json!({"atlas_doc_format":{
+        "representation":"atlas_doc_format","value":adf_body("Page content").to_string()
+    }});
     body["_links"] = json!({"webui":"/spaces/ALIAS/pages/123/Fixture"});
-    get(&server, "/wiki/rest/api/content/123", body).await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/pages/123"))
+        .and(query_param("status", "current"))
+        .and(query_param("body-format", "atlas_doc_format"))
+        .and(query_param_is_missing("expand"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
     let mut blog = page("700");
+    blog["body"] = json!({"storage":{"representation":"storage","value":"<p>body</p>"}});
     blog["type"] = json!("blogpost");
     blog["_links"] = json!({"webui":"/spaces/ALIAS/blog/700/Fixture"});
     get(&server, "/wiki/api/v2/blogposts/700", blog).await;
-    get(
-        &server,
-        "/wiki/rest/api/content/123/child/attachment",
-        json!({"results":[]}),
-    )
-    .await;
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/pages/123/attachments"))
+        .and(query_param("status", "current"))
+        .and(query_param_is_missing("expand"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results":[]})))
+        .mount(&server)
+        .await;
     let provider = ConfluenceProvider::with_backend(
         confluence_config(),
         ProviderLimits::default(),
@@ -154,6 +172,88 @@ async fn current_content_in_archived_spaces_keeps_existing_read_and_update_acces
         .await
         .unwrap();
     assert_eq!(result.result["version"], 8);
+}
+
+/// A comment mutation may succeed before the v2 owner check is throttled.
+/// Keep its safe locators and never invite a retry of the applied write.
+#[tokio::test]
+async fn page_owner_lookup_failure_after_comment_mutation_keeps_receipts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = "/wiki/api/v2/footer-comments/5001";
+    let replies = "/wiki/api/v2/footer-comments";
+    for (action, verb, route, readback, stage, locators) in [
+        (
+            "page.footer_comment.update",
+            "PUT",
+            root,
+            root,
+            "post_update_readback",
+            json!({"commentId":"5001", "version":2}),
+        ),
+        (
+            "page.footer_comment.reply.add",
+            "POST",
+            replies,
+            "/wiki/api/v2/footer-comments/5002",
+            "post_create_readback",
+            json!({"commentId":"5002", "parentCommentId":"5001"}),
+        ),
+    ] {
+        let (server, provider) = fixture("current").await;
+        let mut inputs =
+            json!({"commentId":"5001","contentFormat":"storage","content":"<p>new</p>"});
+        let mut comment =
+            json!({"id":"5001","pageId":"123","status":"current","version":{"number":1}});
+        Mock::given(method("GET"))
+            .and(path(root))
+            .and(query_param_is_missing("body-format"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment.clone()))
+            .mount(&server)
+            .await;
+        if verb == "PUT" {
+            inputs["baseVersion"] = json!(1);
+            comment["version"]["number"] = json!(2);
+        } else {
+            comment["id"] = json!("5002");
+            comment["parentCommentId"] = json!("5001");
+        }
+        comment["body"] = json!({"storage":{"representation":"storage","value":"<p>new</p>"}});
+        Mock::given(method("GET"))
+            .and(path(readback))
+            .and(query_param("body-format", "storage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let applied = Arc::new(AtomicBool::new(false));
+        let write = applied.clone();
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(move |_: &wiremock::Request| {
+                write.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(&comment)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/123"))
+            .and(query_param("status", "current"))
+            .and(query_param_is_missing("body-format"))
+            .and(move |_: &wiremock::Request| applied.load(Ordering::SeqCst))
+            .respond_with(ResponseTemplate::new(429))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = provider
+            .invoke_fixture(invocation(action, inputs))
+            .await
+            .unwrap_err();
+        assert_unverified_after_throttling(&error, stage, locators);
+    }
 }
 
 #[tokio::test]
@@ -258,6 +358,17 @@ async fn webui_only_space_alias_is_consistent_in_real_locator_resolution_and_rea
                 &result.result["space"]
             };
             assert_eq!(space, "ENG");
+            if action == "page.view" {
+                assert_eq!(result.result["webUrl"], format!("{alias_page}/Fixture"));
+                assert_eq!(
+                    result.result["spaceUrl"],
+                    "https://example.atlassian.net/wiki/spaces/ALIAS"
+                );
+                assert_eq!(
+                    result.result["body"]["atlas_doc_format"]["value"],
+                    adf_body("Page content").to_string()
+                );
+            }
         }
     }
     for alias in ["alias", "OTHER"] {

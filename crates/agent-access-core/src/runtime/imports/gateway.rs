@@ -194,8 +194,9 @@ impl BrokerRuntime {
         }
         Ok(ImportedGatewayDispatchFence {
             current: self
-                .import_dispatch
+                .import_actions
                 .get(service)
+                .and_then(|actions| actions.get(action))
                 .ok_or_else(gateway_generation_unavailable)?
                 .clone(),
         })
@@ -214,48 +215,57 @@ pub(in crate::runtime) fn managed_gateway_configs(
         .gateway_bindings
         .iter()
         .map(|(service, binding)| {
-            let record = catalog.service(service);
-            let kind = record
-                .and_then(|record| {
-                    config
-                        .providers
-                        .registry()
-                        .imported_adapter(&record.definition.adapter_kind)
-                })
-                .and_then(|adapter| adapter.gateway_kind())
-                .unwrap_or("unavailable");
-            let mut gateway = GatewayConfig::new(
-                kind,
-                record.map_or(service.as_str(), |r| &r.definition.display_name),
-                &binding.endpoint,
-            );
-            gateway.broker_hosts = binding.broker_hosts.clone();
-            gateway.allow_forwarded_identity = binding.allow_forwarded_identity;
-            gateway.auth_modes = binding.auth_modes.clone();
-            gateway.basic_broker_token_username = binding.basic_broker_token_username.clone();
-            gateway.credential_modes = record
-                .map(|record| {
-                    declared_modes(&record.definition)
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            gateway.egress_proxy = binding.egress_proxy.clone();
-            gateway.redirect_policy = binding.redirect_policy.clone();
-            gateway.request_body_max_bytes = binding.request_body_max_bytes;
-            gateway.response_body_max_bytes = binding.response_body_max_bytes;
-            gateway.streaming_idle_timeout_ms = binding.streaming_idle_timeout_ms;
-            gateway.correlation_headers = binding.correlation_headers;
-            if let Ok(mut url) = crate::imports_config::managed_gateway_endpoint(&binding.endpoint)
-            {
-                let base = url.path().trim_end_matches('/');
-                url.set_path(&format!("{base}/**"));
-                gateway.allowed_upstream_hosts = vec![url.into()];
-            }
+            let gateway =
+                managed_gateway_config(config, service, binding, catalog.service(service));
             (service.clone(), gateway)
         })
         .collect()
+}
+
+fn managed_gateway_config(
+    config: &BrokerConfig,
+    service: &str,
+    binding: &crate::imports_config::ImportedGatewayBinding,
+    record: Option<&ImportedServiceRecord>,
+) -> GatewayConfig {
+    let kind = record
+        .and_then(|record| {
+            config
+                .providers
+                .registry()
+                .imported_adapter(&record.definition.adapter_kind)
+        })
+        .and_then(|adapter| adapter.gateway_kind())
+        .unwrap_or("unavailable");
+    let mut gateway = GatewayConfig::new(
+        kind,
+        record.map_or(service, |r| &r.definition.display_name),
+        &binding.endpoint,
+    );
+    gateway.broker_hosts = binding.broker_hosts.clone();
+    gateway.allow_forwarded_identity = binding.allow_forwarded_identity;
+    gateway.auth_modes = binding.auth_modes.clone();
+    gateway.basic_broker_token_username = binding.basic_broker_token_username.clone();
+    gateway.credential_modes = record
+        .map(|record| {
+            declared_modes(&record.definition)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    gateway.egress_proxy = binding.egress_proxy.clone();
+    gateway.redirect_policy = binding.redirect_policy.clone();
+    gateway.request_body_max_bytes = binding.request_body_max_bytes;
+    gateway.response_body_max_bytes = binding.response_body_max_bytes;
+    gateway.streaming_idle_timeout_ms = binding.streaming_idle_timeout_ms;
+    gateway.correlation_headers = binding.correlation_headers;
+    if let Ok(mut url) = crate::imports_config::managed_gateway_endpoint(&binding.endpoint) {
+        let base = url.path().trim_end_matches('/');
+        url.set_path(&format!("{base}/**"));
+        gateway.allowed_upstream_hosts = vec![url.into()];
+    }
+    gateway
 }
 
 pub(in crate::runtime) fn compile_executable(
@@ -337,15 +347,13 @@ pub(in crate::runtime) fn compile_executable(
                 actions,
             )
             .with_manifest_revision(routes.generation, &routes.content_hash);
-            let gateway = managed_gateway_configs(
-                config,
-                &ImportedCatalog {
-                    revision: 0,
-                    services: vec![record.clone()],
-                },
-            )
-            .remove(&record.definition.service)
-            .ok_or(Diagnostic::BindingUnavailable)?;
+            let service = &record.definition.service;
+            let binding = config
+                .imports
+                .gateway_bindings
+                .get(service)
+                .ok_or(Diagnostic::BindingUnavailable)?;
+            let gateway = managed_gateway_config(config, service, binding, Some(record));
             let endpoint =
                 crate::imports_config::managed_gateway_endpoint(&gateway.upstream_base_url)
                     .map_err(|_| Diagnostic::BindingInvalid)?;
@@ -694,7 +702,7 @@ mod tests {
             }
             let catalog = ImportedCatalog {
                 revision: 1,
-                services: vec![record],
+                services: vec![record.stored()],
             };
             let contracts = resolve_credential_contracts(&config, &catalog);
             let events = CapturedEvents::default();
@@ -706,7 +714,14 @@ mod tests {
                     &config,
                     &catalog,
                     &contracts,
-                    config.providers.registry().resource_types(),
+                    &BTreeMap::from([(
+                        "inventory".to_owned(),
+                        Arc::new(descriptor(
+                            &catalog.services[0],
+                            &config,
+                            config.providers.registry().resource_types(),
+                        )),
+                    )]),
                     None,
                     None,
                     &runtime.network,

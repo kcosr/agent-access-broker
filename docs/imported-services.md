@@ -251,6 +251,18 @@ request fails with a version conflict. Refresh the record and review again. A pr
 also expires after configuration changes or selected discovery-credential rotation.
 A canceled HTTP response waiter does not abandon a committed catalog publication.
 
+A label change keeps compatible operations running, including calls already
+waiting for admission. A change to the imported rate recalculates eligibility
+within each original deadline. Calls can still receive a rate refusal if the
+new limit leaves no eligible turn in that time.
+
+The Broker checks current grants at the final authorization decision and
+keeps an admitted transfer under its original grant. It checks the selected
+action, routing and credentials independently before dispatch. Disabling a
+service or quarantining an action prevents affected pending work from using
+the old selection. The Broker never redirects a prepared call to a new account
+or endpoint. A configuration reload and shutdown still cancel pending admission.
+
 ### Classification and read-only identity access
 
 The Read-only / Write-capable classification is the administrator's reviewed
@@ -329,15 +341,26 @@ Publication also checks the complete executable catalog, including built-ins
 and all available imported actions, before caller filtering. Both HTTP and
 stdio MCP projections must fit `mcp.max_catalog_bytes`. The generated runtime
 catalog, OpenAPI document and JSON-send schema must each fit a separate 64 MiB
-projection ceiling. These checks include serialized schemas, helpers and metadata,
-so a retained catalog that fits its storage limit can still exceed a projection
-limit.
+projection ceiling. The three projections cover service and action metadata,
+schemas and registered types. The final HTTP responses may be larger because
+they also include caller information, HTTP routes or authentication details.
+Check client limits separately. The [stdio adapter](mcp.md#discovery-and-permissions)
+requests one page or tool at a time. Each reply must fit 16 MiB and the
+caller's selected stdio registry must fit 64 MiB.
 
 The broker checks candidate import mutations before committing and checks runtime
 construction at startup and reload. An over-budget mutation or reload is rejected
 without replacing the active catalog. It does not trim tools or weaken schemas to
 fit. Reduce the accepted catalog or the size of its definitions; increasing the
 MCP budget does not change the fixed storage and runtime-spec ceilings.
+
+The Broker prepares one portal import edit at a time. Grant edits and file
+reloads can proceed during preparation. For discovery and source uploads the
+publication wait starts after discovery finishes. The wait uses the reload
+timeout, separately from the request-body and upstream discovery deadlines.
+If it expires before the write, the Broker returns HTTP 503 without committing.
+An intervening catalog or configuration change can invalidate a prepared edit
+with HTTP 409. Reload the current record and review it before resubmitting.
 
 ## Credentials and identity
 
@@ -820,7 +843,7 @@ hide tools; call a tool using the name your client exposes.
 Refresh client discovery after accepted definition changes. Raw names can resolve
 to a replacement canonical action only under current grants; retiring the old
 action never transfers its grant. See [connection setup](mcp.md#service-specific-connections)
-for naming limits, shared HTTP quotas and stdio whole-catalog limits.
+for naming limits, shared HTTP quotas and stdio registry and page limits.
 
 ## Service-specific MCP readiness
 

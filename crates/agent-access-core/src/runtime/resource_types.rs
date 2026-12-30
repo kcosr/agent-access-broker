@@ -298,38 +298,32 @@ impl super::BrokerRuntime {
     pub fn commit_imported_service_update(
         &self,
         request: crate::ImportedServiceUpdateRequest,
-        prepared: super::imports::PreparedImportedProviders,
-    ) -> Result<
-        (
-            crate::ImportedMutationResult<super::BrokerRuntime>,
-            crate::ImportedTypeEffects,
-        ),
-        crate::ManagedStoreError,
-    > {
+        prepared: Result<super::imports::PreparedImportedProviders, crate::ManagedStoreError>,
+        writer: crate::PreparedImportWriter,
+    ) -> Result<crate::PreparedImportOutcome<super::BrokerRuntime>, crate::ManagedStoreError> {
         let _guard = self.managed_policy_mutation_guard()?;
-        let store = self.managed_store.as_ref().ok_or_else(|| {
-            crate::ManagedStoreError::InputInvalid(
-                "imported services require managed storage".into(),
-            )
-        })?;
         let service = request.definition.service.clone();
-        store.update_imported_service_with_policy(request, |catalog, transaction| {
-            let next = self.with_imported_catalog(catalog.clone(), prepared)?;
-            let Some(transaction) = transaction else {
-                return Ok(next);
-            };
-            next.check_stored_resources(transaction.catalog)?;
-            match transaction.policy {
-                Some(policy) => {
-                    // The retained grants are rechecked against the policy
-                    // this acceptance publishes.
-                    let next = next.with_managed_policy_state(policy)?;
-                    next.check_retained_import_grants(&service)?;
-                    Ok(next)
+        self.import_writer(writer)?.update_prepared_import(
+            request,
+            prepared,
+            |catalog, transaction, prepared| {
+                let next = self.with_imported_catalog(catalog.clone(), prepared)?;
+                let Some(transaction) = transaction else {
+                    return Ok(next);
+                };
+                next.check_stored_resources(transaction.catalog)?;
+                match transaction.policy {
+                    Some(policy) => {
+                        // The retained grants are rechecked against the policy
+                        // this acceptance publishes.
+                        let next = next.with_managed_policy_state(policy)?;
+                        next.check_retained_import_grants(&service)?;
+                        Ok(next)
+                    }
+                    None => Ok(next),
                 }
-                None => Ok(next),
-            }
-        })
+            },
+        )
     }
 
     /// Checks a managed resource catalog against this generation's registry:
@@ -463,7 +457,10 @@ mod tests {
     fn catalog(records: Vec<ImportedServiceRecord>) -> ImportedCatalog {
         ImportedCatalog {
             revision: 1,
-            services: records,
+            services: records
+                .into_iter()
+                .map(ImportedServiceRecord::stored)
+                .collect(),
         }
     }
 

@@ -317,9 +317,7 @@ fn expected_location_requests(prefix: &str, id: &str, authorization: &str) -> Ve
 }
 fn expected_page_read_requests(prefix: &str, id: &str, authorization: &str) -> Vec<String> {
     let mut expected = expected_location_requests(prefix, id, authorization);
-    expected.push(format!(
-        "GET {prefix}/rest/api/content/{id} {authorization}"
-    ));
+    expected.push(format!("GET {prefix}/api/v2/pages/{id} {authorization}"));
     expected.extend(expected_location_requests(prefix, id, authorization));
     expected
 }
@@ -332,16 +330,15 @@ async fn mount_page_location(
     key: &str,
     alias: Option<&str>,
 ) {
-    answer(
-        server,
-        "GET",
-        &format!("{prefix}/api/v2/pages/{id}"),
-        authorization,
-        200,
-        json!({"id":id,"spaceId":"98765","type":"page","status":"current",
-            "parentId":null,"parentType":null,"version":{"number":7}}),
-    )
-    .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/api/v2/pages/{id}")))
+        .and(header("authorization", authorization))
+        .and(query_param_is_missing("status"))
+        .and(query_param_is_missing("body-format"))
+        .and(query_param_is_missing("expand"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(v2_page(id)))
+        .mount(server)
+        .await;
     let mut space = json!({"id":"98765","key":key,"status":"current","homepageId":"55555"});
     if let Some(alias) = alias {
         space["currentActiveAlias"] = json!(alias);
@@ -358,12 +355,55 @@ async fn mount_page_location(
     .await;
 }
 
-/// A current page in space `key`, with its storage body.
-fn page(key: &str) -> Value {
+fn v2_page(id: &str) -> Value {
+    json!({
+        "id":id, "spaceId":"98765", "title":"Notes", "status":"current",
+        "parentId":null, "parentType":null, "version":{"number":7}
+    })
+}
+
+/// Execution requests a single body on the same page route as the location checks.
+async fn mount_page_view(
+    server: &MockServer,
+    prefix: &str,
+    authorization: &str,
+    key: &str,
+    status: u16,
+) {
+    mount_page_location(server, prefix, authorization, "123456", key, None).await;
+    let mut page = v2_page("123456");
+    page["authorId"] = json!("creator-id");
+    page["createdAt"] = json!("2026-09-10T12:34:00.000Z");
+    page["version"]["authorId"] = json!("editor-id");
+    page["version"]["createdAt"] = json!("2026-09-11T12:34:00.000Z");
+    page["body"] = json!({"storage":{"representation":"storage","value":"<p>notes</p>"}});
+    mount_page_body(server, prefix, authorization, "123456", status, page).await;
+}
+
+async fn mount_page_body(
+    server: &MockServer,
+    prefix: &str,
+    authorization: &str,
+    id: &str,
+    status: u16,
+    page: Value,
+) {
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/api/v2/pages/{id}")))
+        .and(header("authorization", authorization))
+        .and(query_param("body-format", "storage"))
+        .and(query_param("status", "current"))
+        .and(query_param_is_missing("expand"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(page))
+        .mount(server)
+        .await;
+}
+
+/// CQL still returns a v1 content item with its expanded space key.
+fn search_page(key: &str) -> Value {
     json!({
         "id": "123456", "type": "page", "status": "current", "title": "Notes",
-        "space": {"key": key}, "version": {"number": 7},
-        "body": {"storage": {"value": "<p>notes</p>"}}
+        "space": {"key": key}, "version": {"number": 7}
     })
 }
 
@@ -376,26 +416,6 @@ async fn answer(
     status: u16,
     body: Value,
 ) {
-    if verb == "GET"
-        && status == 200
-        && body.get("type").and_then(Value::as_str) == Some("page")
-        && let Some((prefix, id)) = route.split_once("/rest/api/content/")
-        && let Some(key) = body.pointer("/space/key").and_then(Value::as_str)
-    {
-        let alias = body
-            .pointer("/space/_links/webui")
-            .and_then(Value::as_str)
-            .and_then(|value| value.strip_prefix("/spaces/"));
-        Box::pin(mount_page_location(
-            server,
-            prefix,
-            authorization,
-            id,
-            key,
-            alias,
-        ))
-        .await;
-    }
     Mock::given(method(verb))
         .and(path(route))
         .and(header("authorization", authorization))
@@ -467,16 +487,7 @@ fn confluence_declares_delegated_access_beside_its_token_profiles() {
 #[tokio::test]
 async fn oauth_reads_a_personal_space_page_through_the_gateway() {
     let server = MockServer::start().await;
-    let route = format!("{GATEWAY}/rest/api/content/123456");
-    answer(
-        &server,
-        "GET",
-        &route,
-        "Bearer oauth-1",
-        200,
-        page("~alice"),
-    )
-    .await;
+    mount_page_view(&server, GATEWAY, "Bearer oauth-1", "~alice", 200).await;
     let lease = Lease::new(CLOUD_ID);
     let credential = delegated_credential(lease.clone());
     let provider = provider(&server);
@@ -493,6 +504,17 @@ async fn oauth_reads_a_personal_space_page_through_the_gateway() {
     .await
     .unwrap();
     assert_eq!(result.result["space"], "~alice", "{}", result.result);
+    assert_eq!(result.result["body"]["storage"]["value"], "<p>notes</p>");
+    assert_eq!(
+        result.result["createdBy"],
+        json!({"accountId":"creator-id", "displayName":null})
+    );
+    assert_eq!(result.result["createdAt"], "2026-09-10T12:34:00.000Z");
+    assert_eq!(
+        result.result["updatedBy"],
+        json!({"accountId":"editor-id", "displayName":null})
+    );
+    assert_eq!(result.result["updatedAt"], "2026-09-11T12:34:00.000Z");
     assert_eq!(
         result.result["spaceUrl"],
         "https://example.atlassian.net/wiki/spaces/~alice"
@@ -530,7 +552,7 @@ async fn oauth_searches_a_personal_space_through_the_gateway() {
         ))
         .and(header("authorization", "Bearer oauth-1"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "results": [page("~alice")] })),
+            ResponseTemplate::new(200).set_body_json(json!({ "results": [search_page("~alice")] })),
         )
         .expect(1)
         .mount(&server)
@@ -676,14 +698,13 @@ async fn account_view_reports_profile_failures_without_content_or_version_errors
 async fn static_tokens_route_by_token_type() {
     let server = MockServer::start().await;
     let basic = "Basic YWxpY2VAZXhhbXBsZS5jb206dG9rZW4=";
-    let site = format!("{SITE}/rest/api/content/123456");
-    let gateway = format!("{GATEWAY}/rest/api/content/123456");
-    for (route, authorization) in [
-        (&site, basic),
-        (&gateway, basic),
-        (&gateway, "Bearer service-token"),
+    crate::tests::reject_retired_reads(&server).await;
+    for (prefix, authorization) in [
+        (SITE, basic),
+        (GATEWAY, basic),
+        (GATEWAY, "Bearer service-token"),
     ] {
-        answer(&server, "GET", route, authorization, 200, page("ENG")).await;
+        mount_page_view(&server, prefix, authorization, "ENG", 200).await;
     }
     for authorization in [basic, "Bearer service-token"] {
         for route in [
@@ -710,25 +731,25 @@ async fn static_tokens_route_by_token_type() {
     let basic_token = || basic_credential("alice@example.com", "token");
     let bearer_token = || bearer_credential("service-token");
     let cases = [
-        (basic_token(), &site, basic),
+        (basic_token(), SITE, basic),
         (
             credential_with_profile(basic_token(), "atlassian-api-token"),
-            &site,
+            SITE,
             basic,
         ),
-        (bearer_token(), &gateway, "Bearer service-token"),
+        (bearer_token(), GATEWAY, "Bearer service-token"),
         (
             credential_with_profile(bearer_token(), "atlassian-bearer-token"),
-            &gateway,
+            GATEWAY,
             "Bearer service-token",
         ),
         (
             credential_with_profile(basic_token(), "atlassian-scoped-api-token"),
-            &gateway,
+            GATEWAY,
             basic,
         ),
     ];
-    for (credential, route, authorization) in cases {
+    for (credential, prefix, authorization) in cases {
         let before = requests(&server).await.len();
         invoke(
             &provider,
@@ -767,11 +788,10 @@ async fn static_tokens_route_by_token_type() {
         for private in ["5b10ac8d82e05b22cc7d4ef5", "Alice Example", "private"] {
             assert!(!audit.contains(private));
         }
-        let probe = route.replace("content/123456", "user/current");
+        let probe = format!("{prefix}/rest/api/user/current");
         assert_eq!(
             requests(&server).await[before..],
             {
-                let prefix = route.split_once("/rest/api/").unwrap().0;
                 let mut expected = expected_page_read_requests(prefix, "123456", authorization);
                 expected.push(format!("GET {probe} {authorization}"));
                 expected.push(format!("GET {probe} {authorization}"));
@@ -849,18 +869,8 @@ async fn static_tokens_route_by_token_type() {
 async fn static_tokens_keep_routing_by_kind() {
     let server = MockServer::start().await;
     let basic = "Basic YWxpY2VAZXhhbXBsZS5jb206dG9rZW4=";
-    let site = format!("{SITE}/rest/api/content/123456");
-    let gateway = format!("{GATEWAY}/rest/api/content/123456");
-    answer(&server, "GET", &site, basic, 200, page("ENG")).await;
-    answer(
-        &server,
-        "GET",
-        &gateway,
-        "Bearer service-token",
-        200,
-        page("ENG"),
-    )
-    .await;
+    mount_page_view(&server, SITE, basic, "ENG", 200).await;
+    mount_page_view(&server, GATEWAY, "Bearer service-token", "ENG", 200).await;
     let provider = provider(&server);
     for credential in [
         basic_credential("alice@example.com", "token"),
@@ -889,6 +899,68 @@ async fn static_tokens_keep_routing_by_kind() {
     });
 }
 
+/// Location reads before and after the body GET always return the admitted
+/// page. A conflicting body response must itself cause denial on either route.
+#[tokio::test]
+async fn page_body_must_match_the_admitted_space_id_and_current_status() {
+    for (prefix, authorization, credential) in [
+        (
+            SITE,
+            "Basic YWxpY2VAZXhhbXBsZS5jb206dG9rZW4=",
+            basic_credential("alice@example.com", "token"),
+        ),
+        (
+            GATEWAY,
+            "Bearer service-token",
+            bearer_credential("service-token"),
+        ),
+    ] {
+        for (field, value) in [
+            ("spaceId", "98766"),
+            ("status", "archived"),
+            ("status", "draft"),
+            ("status", "trashed"),
+        ] {
+            let server = MockServer::start().await;
+            crate::tests::reject_retired_reads(&server).await;
+            mount_page_location(&server, prefix, authorization, "123456", "ENG", None).await;
+            let mut page = v2_page("123456");
+            page[field] = json!(value);
+            page["body"] =
+                json!({"storage":{"representation":"storage","value":"<p>inadmissible-body</p>"}});
+            mount_page_body(&server, prefix, authorization, "123456", 200, page).await;
+            let error = invoke(
+                &provider(&server),
+                InvocationBuilder::new("confluence", "page.view")
+                    .inputs(json!({"pageId":"123456"}))
+                    .resources(space_scopes("ENG"))
+                    .credential(credential.clone())
+                    .lookup_credential(credential.clone())
+                    .build(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.decision(), Decision::Deny, "{prefix} {field}={value}");
+            assert_eq!(
+                error.reason_code(),
+                ReasonCode::ScopeUnresolved,
+                "{prefix} {field}={value}"
+            );
+            assert!(!format!("{error:?}").contains("inadmissible-body"));
+            assert_eq!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.url.query_pairs().any(|(name, _)| name == "body-format"))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
 /// A lookup's 401 spends the operation's one recovery, and execution
 /// presents the renewed access; a later 401 in the same operation fails with
 /// the lease's own refusal. A request rejected before and after the
@@ -896,18 +968,15 @@ async fn static_tokens_keep_routing_by_kind() {
 #[tokio::test]
 async fn one_recovery_spans_the_lookup_and_execution() {
     let route = format!("{GATEWAY}/api/v2/pages/123456");
-    let content = format!("{GATEWAY}/rest/api/content/123456");
     for reject_execution in [false, true] {
         let server = MockServer::start().await;
         answer(&server, "GET", &route, "Bearer oauth-1", 401, json!({})).await;
-        mount_page_location(&server, GATEWAY, "Bearer oauth-2", "123456", "ENG", None).await;
-        answer(
+        mount_page_view(
             &server,
-            "GET",
-            &content,
+            GATEWAY,
             "Bearer oauth-2",
+            "ENG",
             if reject_execution { 401 } else { 200 },
-            page("ENG"),
         )
         .await;
         let lease = Lease::new(CLOUD_ID);
@@ -923,7 +992,7 @@ async fn one_recovery_spans_the_lookup_and_execution() {
             "123456",
             "Bearer oauth-2",
         ));
-        expected.push(format!("GET {content} Bearer oauth-2"));
+        expected.push(format!("GET {route} Bearer oauth-2"));
         if reject_execution {
             assert_eq!(
                 result.unwrap_err().reason_code(),
@@ -1625,16 +1694,18 @@ fn footer_comment(id: &str) -> Value {
 #[tokio::test]
 async fn oauth_comment_list_pages_through_the_gateway() {
     let server = MockServer::start().await;
-    let page_route = format!("{GATEWAY}/rest/api/content/123456");
-    answer(
-        &server,
-        "GET",
-        &page_route,
-        "Bearer oauth-1",
-        200,
-        page("ENG"),
-    )
-    .await;
+    let page_route = format!("{GATEWAY}/api/v2/pages/123456");
+    mount_page_location(&server, GATEWAY, "Bearer oauth-1", "123456", "ENG", None).await;
+    Mock::given(method("GET"))
+        .and(path(page_route.as_str()))
+        .and(header("authorization", "Bearer oauth-1"))
+        .and(query_param("status", "current"))
+        .and(query_param_is_missing("body-format"))
+        .and(query_param_is_missing("expand"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(v2_page("123456")))
+        .expect(2)
+        .mount(&server)
+        .await;
     let route = format!("{GATEWAY}/api/v2/pages/123456/footer-comments");
     let next =
         "/wiki/api/v2/pages/123456/footer-comments?cursor=page-2&limit=1&body-format=storage";
@@ -1735,14 +1806,29 @@ fn aliased_page(id: &str, title: &str, link: &str) -> Value {
 #[tokio::test]
 async fn oauth_reads_a_page_by_its_space_alias_through_the_gateway() {
     let server = MockServer::start().await;
-    let route = format!("{GATEWAY}/rest/api/content/{ALIASED_PAGE_ID}");
-    answer(
+    mount_page_location(
         &server,
-        "GET",
-        &route,
+        GATEWAY,
         "Bearer oauth-1",
+        ALIASED_PAGE_ID,
+        "ROCKET",
+        Some("VECTOR"),
+    )
+    .await;
+    let mut page = v2_page(ALIASED_PAGE_ID);
+    page["title"] = json!("Deployment Notes");
+    page["body"] = json!({"storage":{"representation":"storage","value":"<p>body</p>"}});
+    page["_links"] = json!({
+        "webui": ALIASED_PAGE_LINK,
+        "self": format!("https://api.atlassian.com{GATEWAY}/api/v2/pages/{ALIASED_PAGE_ID}"),
+    });
+    mount_page_body(
+        &server,
+        GATEWAY,
+        "Bearer oauth-1",
+        ALIASED_PAGE_ID,
         200,
-        aliased_page(ALIASED_PAGE_ID, "Deployment Notes", ALIASED_PAGE_LINK),
+        page,
     )
     .await;
     let credential = delegated_credential(Lease::new(CLOUD_ID));

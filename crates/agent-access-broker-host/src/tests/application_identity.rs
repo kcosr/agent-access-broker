@@ -194,7 +194,7 @@ pub(super) async fn wait_for_queue(state: &Arc<ReloadableState>, service: &'stat
             runtime
                 .effective_invocation_limit("alice", service)
                 .await
-                .map(|value| value.limit())
+                .map(Into::into)
         })
     });
     tokio::time::timeout(Duration::from_secs(10), async {

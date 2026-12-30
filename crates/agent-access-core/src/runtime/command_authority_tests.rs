@@ -58,6 +58,10 @@ fn declared_authority(action: &ImportedActionDefinition) -> ImportedActionAuthor
 struct PlannedCommand;
 static PLANNED_COMMAND: PlannedCommand = PlannedCommand;
 
+thread_local! {
+    static DEFINITION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[async_trait::async_trait]
 impl ImportedAdapter for PlannedCommand {
     fn credential_contract(
@@ -80,6 +84,7 @@ impl ImportedAdapter for PlannedCommand {
         ImportEndpointForm::Command
     }
     fn validate_definition(&self, definition: &ImportedServiceDefinition) -> Result<(), String> {
+        DEFINITION_CHECKS.set(DEFINITION_CHECKS.get() + 1);
         definition.validate()
     }
     fn sensitive_output_pointers(&self) -> &'static [&'static str] {
@@ -142,6 +147,7 @@ impl ImportedAdapter for PlannedCommand {
         _: &BuildContext<'_>,
     ) -> Result<ImportedProvider, ProviderBuildError> {
         Ok(ImportedProvider::Command(Arc::new(PlannedProvider {
+            pause_scope: None,
             actions: actions
                 .iter()
                 .map(|action| (action.action.clone(), declared_authority(action)))
@@ -161,6 +167,7 @@ impl ImportedAdapter for PlannedCommand {
 }
 
 struct PlannedProvider {
+    pause_scope: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     actions: BTreeMap<String, ImportedActionAuthority>,
 }
 
@@ -170,6 +177,10 @@ impl Provider for PlannedProvider {
         &self,
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
+        if let Some(gate) = &self.pause_scope {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         // Like the adapter, only enabled actions are built.
         let authority = self.actions.get(request.action()).ok_or_else(|| {
             ProviderError::deny(ReasonCode::InputInvalid, "unknown command import action")
@@ -416,13 +427,22 @@ fn record(
     }
 }
 
+// The fixture supplies the transaction result directly. Match SQLite's
+// ORDER BY action, even for proposals supplied in a different order.
+fn stored(mut record: ImportedServiceRecord) -> ImportedServiceRecord {
+    record
+        .actions
+        .sort_by(|a, b| a.definition.action.cmp(&b.definition.action));
+    record
+}
+
 /// The registry a generation publishing `record` holds.
 fn published_types(record: &ImportedServiceRecord) -> ResourceTypeRegistry {
     EffectiveResourceTypes::composition(&registry())
         .with_imported(
             &ImportedCatalog {
                 revision: 1,
-                services: vec![record.clone()],
+                services: vec![record.clone().stored()],
             },
             None,
         )
@@ -508,8 +528,9 @@ fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_
     );
     let mut base = BrokerRuntime::new(config()).unwrap();
     base.config = Arc::new(import_config());
-    let Some(ManagedStoreError::InputInvalid(message)) =
-        base.prepare_imported_service_change(&unstated, None).err()
+    let Some(ManagedStoreError::InputInvalid(message)) = base
+        .prepare_imported_service_change(unstated.clone(), None)
+        .err()
     else {
         panic!("an import with unstated result schemas must not be prepared");
     };
@@ -518,14 +539,21 @@ fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_
     for (record, available) in [(stated, true), (unstated, false)] {
         let catalog = ImportedCatalog {
             revision: 1,
-            services: vec![record],
+            services: vec![record.stored()],
         };
         let contracts = imports::resolve_credential_contracts(&config, &catalog);
         let built = imports::build_providers(
             &config,
             &catalog,
             &contracts,
-            &published_types(&catalog.services[0]),
+            &BTreeMap::from([(
+                SERVICE.to_owned(),
+                Arc::new(imports::descriptor(
+                    &catalog.services[0],
+                    &config,
+                    &published_types(&catalog.services[0]),
+                )),
+            )]),
             None,
             None,
             &base.network,
@@ -764,13 +792,15 @@ fn publish_actions(
     } else {
         record(&[], actions)
     };
-    let prepared = base.prepare_imported_service_change(&record, None).unwrap();
+    let prepared = base
+        .prepare_imported_service_change(record.clone(), None)
+        .unwrap();
     let mut runtime = base
         .with_imported_catalog(
-            ImportedCatalog {
+            Arc::new(ImportedCatalog {
                 revision: 1,
-                services: vec![record],
-            },
+                services: vec![stored(record).stored()],
+            }),
             prepared,
         )
         .unwrap();
@@ -1031,7 +1061,7 @@ fn descriptors_map_declarations_to_scopes_who_checks_them_and_action_modes() {
     );
     let imported = ImportedCatalog {
         revision: 1,
-        services: vec![declaring],
+        services: vec![declaring.stored()],
     };
     let services = BTreeMap::from([(SERVICE.into(), Arc::new(descriptor))]);
     for (name, command_enforced) in [
@@ -1057,7 +1087,7 @@ fn descriptors_map_declarations_to_scopes_who_checks_them_and_action_modes() {
     );
     let unlinked_imported = ImportedCatalog {
         revision: 1,
-        services: vec![unlinked_record],
+        services: vec![unlinked_record.stored()],
     };
     let unlinked_services = BTreeMap::from([(SERVICE.into(), Arc::new(unlinked))]);
     let unlinked = &unlinked_services[SERVICE];
@@ -1131,6 +1161,165 @@ async fn unreadable_command_authority_retains_mixed_mode_grants_without_admittin
         ReasonCode::ServiceActionDenied
     );
     assert_eq!(discovered(&runtime, &caller, "issue.corrupt"), None);
+}
+
+#[tokio::test]
+async fn catalog_projections_use_compiled_actions_without_revalidating_each_destination() {
+    let mut runtime = runtime(vec![], true);
+    let action = "issue.search";
+    let before = DEFINITION_CHECKS.get();
+    assert!(runtime.imported_action_available(SERVICE, action));
+    let checked = DEFINITION_CHECKS.get();
+    assert!(checked > before, "dispatch still checks the destination");
+    assert!(runtime.compiled_action_current(SERVICE, action));
+    assert!(!runtime.compiled_action_current(SERVICE, "unknown"));
+    runtime.serving = Arc::new(serving::ServingCatalog::new(
+        &runtime.config,
+        &runtime.resource_types,
+        &runtime.services,
+        &runtime.imported_catalog,
+        None,
+        |name| runtime.providers.contains_key(name),
+    ));
+    runtime.check_import_catalog_budgets().unwrap();
+    runtime.warn_aggregate_mcp_names();
+    assert_eq!(DEFINITION_CHECKS.get(), checked);
+    runtime.retire_import_dispatch();
+    assert!(!runtime.compiled_action_current(SERVICE, action));
+}
+
+#[tokio::test]
+async fn selected_discovery_is_stable_when_the_action_retires_but_dispatch_is_not() {
+    let action = "issue.search";
+    let runtime = runtime(
+        vec![grant(
+            "group:support",
+            action,
+            "service",
+            10,
+            &["p-ops"],
+            &[],
+        )],
+        true,
+    );
+    let caller = identity(None);
+    let context = context();
+    let selection = runtime.discovery_selection().unwrap();
+    let selected = || {
+        selection
+            .services(&caller, &context, Some(SERVICE))
+            .iter()
+            .any(|s| s.action(action).is_some())
+    };
+    let checked = DEFINITION_CHECKS.get();
+    assert!(selected());
+    runtime.retire_import_dispatch();
+    assert!(selected());
+    assert!(
+        selection
+            .all_services()
+            .iter()
+            .any(|s| s.action(action).is_some())
+    );
+    assert_eq!(DEFINITION_CHECKS.get(), checked);
+    assert!(
+        runtime
+            .policy_candidates_for_action(
+                &runtime.policy_snapshot(),
+                &caller,
+                &context,
+                SERVICE,
+                action
+            )
+            .is_empty()
+    );
+    assert!(!runtime.imported_action_available(SERVICE, action));
+}
+
+#[tokio::test]
+async fn a_changed_imported_resource_contract_cannot_reuse_the_old_action() {
+    let old = runtime(vec![], true);
+    let mut next = old.clone();
+    let catalog = Arc::make_mut(&mut next.imported_catalog);
+    let mut record = (**catalog.services[0]).clone();
+    record.accepted_metadata.as_mut().unwrap().resource_types[0].max_length += 1;
+    catalog.services[0] = record.stored();
+    next.initialize_import_dispatch(Some(&old));
+    assert!(old.selection_current(&old, SERVICE, "issue.search"));
+    assert!(!old.selection_current(&next, SERVICE, "issue.search"));
+    let live = Arc::new(next);
+    let host = Arc::downgrade(&live);
+    old.bind_managed_decisions(move || host.upgrade());
+    let error = old
+        .decision_policy(Some((SERVICE, "issue.search")))
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
+    assert_eq!(error.message, "policy denied command action");
+}
+
+#[tokio::test]
+async fn held_command_scope_uses_the_current_band_and_reports_its_generation() {
+    let action = "issue.search";
+    let mut prepared_on = runtime(
+        vec![grant(
+            "group:support",
+            action,
+            "service",
+            10,
+            &["p-ops"],
+            &[],
+        )],
+        true,
+    );
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let provider = PlannedProvider {
+        pause_scope: Some(gate.clone()),
+        actions: actions()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.definition.action.clone(),
+                    declared_authority(&entry.definition),
+                )
+            })
+            .collect(),
+    };
+    Arc::make_mut(&mut prepared_on.providers).insert(SERVICE.into(), Arc::new(provider));
+
+    let mut current = prepared_on.clone();
+    current.policy_snapshot = Arc::new(ArcSwap::from(prepared_on.policy_snapshot()));
+    let live = Arc::new(ArcSwap::from_pointee(prepared_on.clone()));
+    let host = Arc::downgrade(&live);
+    prepared_on.bind_managed_decisions(move || host.upgrade().map(|host| host.load_full()));
+    let publish = async {
+        gate.0.notified().await;
+        live.store(Arc::new(current));
+        let mut config = import_config();
+        config.policy.grants = vec![grant(
+            "group:support",
+            action,
+            "per_user",
+            20,
+            &["p-ops"],
+            &[],
+        )];
+        live.load()
+            .policy_snapshot
+            .store(Arc::new(PolicySnapshot::from_config(&config, 3)));
+        gate.1.notify_one();
+    };
+    let identity = identity(None);
+    let (decision, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(prepare(&prepared_on, &identity, action, json!({})), publish)
+    })
+    .await
+    .unwrap();
+    let decision = decision.unwrap();
+    assert_eq!(
+        passed(&decision),
+        [("per_user".into(), finite(&["OPS"]), Some(20))]
+    );
+    assert_eq!(decision.finalize_context.policy_generation, 3);
 }
 
 #[tokio::test]
@@ -2308,12 +2497,12 @@ fn publish_retained(
         crate::imports::ImportedCredentialPurpose::Execution,
         "fixture".into(),
     );
-    let prepared = base.prepare_imported_service_change(&record, None)?;
+    let prepared = base.prepare_imported_service_change(record.clone(), None)?;
     base.with_imported_catalog(
-        ImportedCatalog {
+        Arc::new(ImportedCatalog {
             revision: 1,
-            services: vec![record],
-        },
+            services: vec![stored(record).stored()],
+        }),
         prepared,
     )
 }
@@ -2373,12 +2562,12 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
             crate::imports::ImportedCredentialPurpose::Execution,
             "fixture".into(),
         );
-        let prepared = base.prepare_imported_service_change(&record, None)?;
+        let prepared = base.prepare_imported_service_change(record.clone(), None)?;
         base.with_imported_catalog(
-            ImportedCatalog {
+            Arc::new(ImportedCatalog {
                 revision: 1,
-                services: vec![record],
-            },
+                services: vec![stored(record).stored()],
+            }),
             prepared,
         )
     };
@@ -2753,4 +2942,146 @@ async fn crafted_imported_schemas_are_never_evaluated() {
             "{action}: {elapsed:?}"
         );
     }
+}
+
+#[test]
+fn prepared_import_reuses_unchanged_schemas_and_verifies_actual_order() {
+    let original = runtime(vec![], false);
+    let publish = |base: &BrokerRuntime, record: ImportedServiceRecord| {
+        let prepared = base
+            .prepare_imported_service_change(record.clone(), None)
+            .unwrap();
+        base.with_imported_catalog(
+            Arc::new(ImportedCatalog {
+                revision: base.import_catalog_revision() + 1,
+                services: vec![stored(record).stored()],
+            }),
+            prepared,
+        )
+        .unwrap()
+    };
+    let mut edit = original
+        .imported_catalog()
+        .service(SERVICE)
+        .unwrap()
+        .clone();
+    edit.actions.reverse();
+    edit.definition.display_name = "Ops \"📋\"".into();
+    let renamed = publish(&original, edit.clone());
+    edit.definition.invocation_limit = Some(crate::imports::ImportedInvocationLimit {
+        requests: 13,
+        window_seconds: 60,
+    });
+    let limited = publish(&renamed, edit.clone());
+    edit.version += 1;
+    let refreshed = publish(&limited, edit.clone());
+    for next in [&renamed, &limited, &refreshed] {
+        assert!(std::ptr::eq(
+            next.prepared_api_routes(),
+            original.prepared_api_routes()
+        ));
+        for action in &edit.actions {
+            let name = &action.definition.action;
+            assert!(std::ptr::eq(
+                original.prepared_api_action(SERVICE, name).unwrap(),
+                next.prepared_api_action(SERVICE, name).unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                original.prepared_capability(SERVICE, name).unwrap(),
+                next.prepared_capability(SERVICE, name).unwrap()
+            ));
+        }
+        let cold = serving::ServingCatalog::new(
+            &next.config,
+            &next.resource_types,
+            &next.services,
+            &next.imported_catalog,
+            None,
+            |s| next.providers.contains_key(s),
+        );
+        let mut rebuilt = next.clone();
+        rebuilt.serving = Arc::new(cold);
+        assert_eq!(
+            next.scoped_mcp_diagnostics(SERVICE),
+            rebuilt.scoped_mcp_diagnostics(SERVICE)
+        );
+        for action in &edit.actions {
+            let name = &action.definition.action;
+            assert_eq!(
+                next.prepared_api_action(SERVICE, name)
+                    .unwrap()
+                    .catalog_json()
+                    .text(None),
+                rebuilt
+                    .prepared_api_action(SERVICE, name)
+                    .unwrap()
+                    .catalog_json()
+                    .text(None)
+            );
+        }
+    }
+    let prepared = refreshed
+        .prepare_imported_service_change(edit.clone(), None)
+        .unwrap();
+    let mut mismatch = stored(edit.clone());
+    mismatch.actions.swap(0, 1);
+    assert!(
+        refreshed
+            .with_imported_catalog(
+                Arc::new(ImportedCatalog {
+                    revision: 5,
+                    services: vec![mismatch.stored()]
+                }),
+                prepared
+            )
+            .is_err()
+    );
+    let changed = &mut edit.actions[0].definition;
+    changed.description.push_str(" updated");
+    let updated = publish(&refreshed, edit.clone());
+    for (index, action) in edit.actions.iter().enumerate() {
+        let name = &action.definition.action;
+        assert_eq!(
+            std::ptr::eq(
+                original.prepared_api_action(SERVICE, name).unwrap(),
+                updated.prepared_api_action(SERVICE, name).unwrap()
+            ),
+            index != 0
+        );
+    }
+}
+
+#[test]
+fn a_longer_service_name_can_cross_the_aggregate_mcp_limit() {
+    use crate::mcp::{OutputSchemas, ProjectionMode, project_catalog};
+    let mut runtime = runtime(vec![], false);
+    let mut catalog = crate::empty_catalog(json!({}));
+    catalog.services = runtime.api_services_all();
+    let maximum = [ProjectionMode::Http, ProjectionMode::Stdio]
+        .into_iter()
+        .map(|mode| {
+            let tools = project_catalog(&catalog, mode, OutputSchemas::On).unwrap();
+            serde_json::to_vec(&tools).unwrap().len()
+        })
+        .max()
+        .unwrap();
+    Arc::make_mut(&mut runtime.config).mcp.max_catalog_bytes = maximum;
+    runtime.check_import_catalog_budgets().unwrap();
+    let mut edit = runtime.imported_catalog().service(SERVICE).unwrap().clone();
+    edit.definition.display_name.push('!');
+    let Err(ManagedStoreError::InputInvalid(message)) =
+        runtime.prepare_imported_service_change(edit.clone(), None)
+    else {
+        panic!("longer label must exceed the exact limit")
+    };
+    assert!(message.contains("complete MCP catalog budget"), "{message}");
+    assert_eq!(
+        runtime
+            .imported_catalog()
+            .service(SERVICE)
+            .unwrap()
+            .definition
+            .display_name,
+        "Ticketing"
+    );
 }

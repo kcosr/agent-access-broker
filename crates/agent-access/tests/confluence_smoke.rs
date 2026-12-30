@@ -76,15 +76,18 @@ async fn cli_invokes_confluence_read_actions_against_stubbed_backend() {
             updated_at: Some("2026-06-02T11:00:00.000Z".to_string()),
             created_by: Some(ConfluenceCommentAuthor {
                 account_id: Some("creator-1".to_string()),
-                display_name: Some("Creator One".to_string()),
+                display_name: None,
             }),
             updated_by: Some(ConfluenceCommentAuthor {
                 account_id: Some("editor-1".to_string()),
-                display_name: Some("Editor One".to_string()),
+                display_name: None,
             }),
             bodies: BTreeMap::from([(
-                "storage".to_string(),
-                "<p>private deploy steps</p>".to_string(),
+                "atlas_doc_format".to_string(),
+                serde_json::json!({"type":"doc","version":1,"content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"private deploy steps"}]}
+                ]})
+                .to_string(),
             )]),
         },
         search_page: Mutex::new(Some(ConfluenceSearchPage {
@@ -134,10 +137,13 @@ async fn cli_invokes_confluence_read_actions_against_stubbed_backend() {
     assert_eq!(page_json["result"]["space"], "ENG");
     assert_eq!(page_json["result"]["createdAt"], "2026-06-01T10:00:00.000Z");
     assert_eq!(
-        page_json["result"]["createdBy"]["displayName"],
-        "Creator One"
+        page_json["result"]["createdBy"],
+        serde_json::json!({"accountId":"creator-1","displayName":null})
     );
-    assert_eq!(page_json["result"]["updatedBy"]["accountId"], "editor-1");
+    assert_eq!(
+        page_json["result"]["updatedBy"],
+        serde_json::json!({"accountId":"editor-1","displayName":null})
+    );
     assert_eq!(
         page_json["result"]["webUrl"],
         "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456"
@@ -2753,6 +2759,13 @@ struct StubConfluenceBackend {
     metadata_calls: Mutex<u32>,
 }
 
+fn read_fixture_page(page: &ConfluencePage, body_format: Option<&str>) -> ConfluencePage {
+    let mut page = page.clone();
+    page.bodies
+        .retain(|name, _| Some(name.as_str()) == body_format);
+    page
+}
+
 fn read_fixture_node(page: &ConfluencePage) -> ConfluenceNode {
     assert_eq!(page.status.as_deref(), Some("current"));
     ConfluenceNode {
@@ -2801,7 +2814,7 @@ impl ConfluenceBackend for StubConfluenceBackend {
         if kind != ConfluenceNodeKind::Page || status != ConfluenceContentStatus::Current {
             return Err(ConfluenceBackendError::NotFound);
         }
-        let page = self.page_metadata(id, credential).await?;
+        let page = self.page_metadata(id, None, credential).await?;
         Ok(ConfluenceBackendResponse {
             value: read_fixture_node(&page.value),
             status: page.status,
@@ -2835,6 +2848,7 @@ impl ConfluenceBackend for StubConfluenceBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &agent_access_confluence::AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         *self.metadata_calls.lock().unwrap() += 1;
@@ -2842,7 +2856,7 @@ impl ConfluenceBackend for StubConfluenceBackend {
             return Err(ConfluenceBackendError::NotFound);
         }
         Ok(ConfluenceBackendResponse {
-            value: self.page.clone(),
+            value: read_fixture_page(&self.page, None),
             status: 200,
             duration_ms: 3,
         })
@@ -2851,13 +2865,16 @@ impl ConfluenceBackend for StubConfluenceBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         _credential: &agent_access_confluence::AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         if page_id != self.page.id {
             return Err(ConfluenceBackendError::NotFound);
         }
+        assert_eq!(space.key, self.page.space);
         Ok(ConfluenceBackendResponse {
-            value: self.page.clone(),
+            value: read_fixture_page(&self.page, body_format),
             status: 200,
             duration_ms: 4,
         })
@@ -3072,7 +3089,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
                 budget,
             )
             .await?;
-        let page = self.page_metadata(id, credential).await?;
+        let page = self.page_metadata(id, None, credential).await?;
         Ok(ConfluenceBackendResponse {
             value: ConfluenceRegularPage {
                 node: response.value,
@@ -3144,6 +3161,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
     async fn page_metadata(
         &self,
         page_id: &str,
+        _space: Option<&ConfluenceSpace>,
         credential: &agent_access_confluence::AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.credentials.lock().unwrap().push(
@@ -3169,9 +3187,14 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
     async fn page(
         &self,
         page_id: &str,
+        body_format: Option<&str>,
+        space: &ConfluenceSpace,
         credential: &agent_access_confluence::AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
-        self.page_metadata(page_id, credential).await
+        let mut response = self.page_metadata(page_id, Some(space), credential).await?;
+        assert_eq!(response.value.space, space.key);
+        response.value = read_fixture_page(&response.value, body_format);
+        Ok(response)
     }
 
     async fn page_hierarchy(
@@ -4185,8 +4208,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
             return Err(ConfluenceBackendError::NotFound);
         }
         let start = next_position
-            .and_then(|position| position.strip_prefix("start="))
-            .and_then(|value| value.parse::<usize>().ok())
+            .map(|cursor| cursor.parse::<usize>().expect("fixture cursor"))
             .unwrap_or(0);
         let attachments = self
             .attachments
@@ -4203,7 +4225,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
             .cloned()
             .collect::<Vec<_>>();
         let next_start = start + page.len();
-        let next_position = (next_start < attachments.len()).then(|| format!("start={next_start}"));
+        let next_position = (next_start < attachments.len()).then(|| next_start.to_string());
         Ok(ConfluenceBackendResponse {
             value: ConfluenceAttachmentListPage {
                 attachments: page,
@@ -4226,8 +4248,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
             return Err(ConfluenceBackendError::NotFound);
         }
         let start = next_position
-            .and_then(|position| position.strip_prefix("start="))
-            .and_then(|value| value.parse::<usize>().ok())
+            .map(|cursor| cursor.parse::<usize>().expect("fixture cursor"))
             .unwrap_or(0);
         let attachments = self
             .blog_attachments
@@ -4244,7 +4265,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
             .cloned()
             .collect::<Vec<_>>();
         let next_start = start + page.len();
-        let next_position = (next_start < attachments.len()).then(|| format!("start={next_start}"));
+        let next_position = (next_start < attachments.len()).then(|| next_start.to_string());
         Ok(ConfluenceBackendResponse {
             value: ConfluenceAttachmentListPage {
                 attachments: page,
@@ -4267,8 +4288,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
             return Err(ConfluenceBackendError::NotFound);
         }
         let start = next_position
-            .and_then(|position| position.strip_prefix("start="))
-            .and_then(|value| value.parse::<usize>().ok())
+            .map(|cursor| cursor.parse::<usize>().expect("fixture cursor"))
             .unwrap_or(0);
         let attachments = self
             .page_draft_attachments
@@ -4285,7 +4305,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
             .cloned()
             .collect::<Vec<_>>();
         let next_start = start + page.len();
-        let next_position = (next_start < attachments.len()).then(|| format!("start={next_start}"));
+        let next_position = (next_start < attachments.len()).then(|| next_start.to_string());
         Ok(ConfluenceBackendResponse {
             value: ConfluenceAttachmentListPage {
                 attachments: page,
@@ -4308,8 +4328,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
             return Err(ConfluenceBackendError::NotFound);
         }
         let start = next_position
-            .and_then(|position| position.strip_prefix("start="))
-            .and_then(|value| value.parse::<usize>().ok())
+            .map(|cursor| cursor.parse::<usize>().expect("fixture cursor"))
             .unwrap_or(0);
         let attachments = self
             .blog_draft_attachments
@@ -4326,7 +4345,7 @@ impl ConfluenceBackend for WriteStubConfluenceBackend {
             .cloned()
             .collect::<Vec<_>>();
         let next_start = start + page.len();
-        let next_position = (next_start < attachments.len()).then(|| format!("start={next_start}"));
+        let next_position = (next_start < attachments.len()).then(|| next_start.to_string());
         Ok(ConfluenceBackendResponse {
             value: ConfluenceAttachmentListPage {
                 attachments: page,

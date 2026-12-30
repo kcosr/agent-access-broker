@@ -26,8 +26,9 @@
 //!   [`admitted_request`] for the admission decision, with
 //!   [`admitted_inputs`] sharing its inputs back with the host,
 //!   [`spooled_body_part`] and
-//!   [`spooled_body_file`] for body parts the host spooled to disk, and
-//!   [`invocation`] for the final invocation built after staging.
+//!   [`spooled_body_file`] for body parts the host spooled to disk,
+//!   [`invocation`] for the final invocation built after staging, and
+//!   [`with_output_content_format`] for its admitted output format.
 //! - **Initial scopes**: [`with_correlation_context`] and
 //!   [`with_provider_context`] set the correlation and provider action that
 //!   upstream requests carry; [`hook_context`] and [`with_hook_context`] run a
@@ -77,6 +78,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
+pub use crate::admitted::with_output_content_format;
 pub use crate::contract::{ContractViolation, HookContext};
 pub use crate::correlation::{with_correlation_context, with_provider_context};
 pub use crate::finalization::with_provider_finalization;

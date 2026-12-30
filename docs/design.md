@@ -42,14 +42,15 @@ through the ordinary provider invocation map. See the
 
 ## MCP connection views
 
-Aggregate MCP and service-specific connections share one bounded registry for
-listing, canonical dispatch targets and action details. `/mcp/<service>` and
+Aggregate and service-specific MCP connections use the same selection rules
+for listing, canonical dispatch targets and action details. `/mcp/<service>` and
 `mcp serve --service <service>` select an immutable view and preserve raw provider
 names; transport mode independently determines local-file capabilities. Pure
 adapter naming hooks derive imported names from accepted metadata. Readiness is
-computed before caller filtering and published with the immutable runtime,
-without a name table, extra discovery or credential lookup. HTTP routes share
-one endpoint and bind sessions to the view. Output-schema advertisement is a
+computed before caller filtering and published with the immutable runtime.
+Each HTTP request resolves name conflicts over the caller's visible actions.
+HTTP routes share one endpoint and bind sessions to the view.
+Output-schema advertisement is a
 third, per-connection projection dimension. For each admitted HTTP request,
 the Broker takes `outputSchemas` from the query first, then from the issuing
 application's `.mcp` setting for a Broker token issued through an application,
@@ -59,9 +60,18 @@ built-in defaults are off. Presentation-default reloads preserve HTTP sessions
 and admitted selections; stdio retains its selection until restart. When selected, a tool
 whose action declares result schemas advertises an `outputSchema` that core
 composes from the catalog entry for its transport and helpers carry core-owned
-schemas; otherwise none is composed. Readiness and publication budgets measure
-the schema-bearing projection. Current authorization, credential
-selection, revision fences, limits and audit remain in their existing owners.
+schemas. The Broker prepares stdio tools even when HTTP MCP is disabled.
+It retains HTTP tool definitions when that listener is enabled. Readiness
+and publication budgets measure both transports with output schemas enabled.
+
+For [prepared stdio discovery](http-api.md#prepared-stdio-discovery), the
+Broker selects visible tools and resolves naming conflicts on each request.
+It returns one page, a single tool's invocation metadata or one action detail.
+A continuation binds the next position to the caller, execution context,
+connection view, presentation options and ordered tool fingerprints. The
+runtime keeps the signing key across managed edits. A file reload or restart
+replaces it. The CLI validates the selected target before handling local
+files or secrets. The normal invoke route checks current authority again.
 See the [MCP contract](mcp.md) for connection setup, naming, readiness and transport
 boundaries.
 
@@ -690,8 +700,31 @@ configuration's descriptor (a `ServiceProvider`), so offline configuration
 validation, TOML and managed policy validation, runtime admission, discovery,
 the runtime catalog, OpenAPI, the send schema, and managed credential forms all
 read the same descriptor instead of parallel per-service tables. The runtime
-validates every descriptor once per configuration generation and caches it; the
-per-request path never rebuilds an action catalog.
+prepares each executable action's capabilities and schema representations when
+it loads the configuration or accepts an import. Unchanged actions share
+encoded data across catalog edits. File reload can also reuse action bytes
+when the service identity, surface, preferred output format, HTTP MCP setting
+and complete action descriptor match. Reload rebuilds routes, readiness and
+policy. A label change updates the affected tool descriptions. A rate or
+grant change requires no new action schemas.
+
+After identity and management checks, discovery selects the current catalog
+and policy together. Subsequent local credential checks use that selection
+throughout the response. The Broker assembles only the permitted operations,
+routes and actions. It assigns JSON-send variant indices in visible order.
+The HTTP transport groups adjacent JSON pieces into independent chunks of up to
+16 KiB as it sends them. A buffered chunk cannot retain a larger shared schema.
+The Broker keeps no caller-specific catalog between requests. Invocations
+independently check current authority and the original dispatch fences.
+
+A streamed spec, service list, service detail or capability response owns one
+idle timer through delivery. Each nonempty chunk handed to HTTP restarts the
+`limits.streaming_idle_timeout_ms` interval until the last declared byte.
+The final chunk releases the permits and cancels the timer immediately, as does
+dropping the body. These documents have no trailers. On expiry the timer
+releases the unread document and both admission permits even when HTTP flow
+control has stopped polling the body. Only that response expires. If HTTP
+requests more data, the body reports an error.
 
 Validation rejects a descriptor before activation (and in offline `config
 validate`) when an action's input schema is not an object schema that compiles
@@ -948,9 +981,10 @@ actions.
   declare returned rich bodies: page/blog/draft views, body-bearing comment and
   reply collections, single comment views, and supported comment/reply writes.
   Each returned body is one tagged value. Configured-out page/comment bodies are
-  omitted, while existing blog/draft storage read support is retained. Markdown
-  and text use available ADF before storage; exact native output uses only that
-  source. Body-free searches and attachment results remain body-free.
+  omitted, while existing blog/draft storage read support is retained. Current
+  page views request one v2 representation. Markdown and text use ADF when
+  configured, otherwise storage. Native output selects its own source.
+  Searches and attachment lists return metadata only.
 - **GitLab REST** (`gitlab`) — repository-scoped project, issue, merge-request,
   review discussion, current/historical diff, branch, protected branch, file,
   REST commit, CI pipeline, and CI job actions.
@@ -1019,9 +1053,11 @@ actions.
   declares execution and dedicated-slot material requirements; core uses it for
   encrypted persistence, personal profiles, local availability and management
   input descriptions. Basic uses existing username/token storage and SDK
-  placement. Prepared credential writes check the exact import record in the
-  store and retain the admitted snapshot under the host publication lock,
-  including personal and administered writes.
+  placement. Prepared credential writes check the exact import record in
+  the store. Personal and administrator-managed personal credentials can be
+  saved across unrelated catalog edits within one configuration. The host
+  checks the selected service under its publication lock. Writes to shared
+  import slots also retain their catalog revision precondition.
 
   URL and uploaded JSON sources enter that same compiler. The generic adapter
   source contract selects retained document input without core interpreting
@@ -1092,17 +1128,18 @@ Finalization uses the same pinned descriptor and format to replace each declared
 body with `{format,value}`. ADF is an object; the other values are strings. The
 ordinary JSON envelope and surrounding metadata remain structured on every
 interface. Optional/null/empty source rules are explicit in `bodyFields`.
-Confluence validates every fetched configured source before discarding unselected
-ones. A malformed or absent source, conversion failure or exhausted budget never
-causes a second format selection or upstream request.
+A provider can use `ProviderInvocation::output_content_format()` to request the
+source for the pinned format. An absent or malformed source, conversion failure
+or exhausted budget never causes a second format selection or upstream request.
 
 Client preferences use `defaults.preferred_output_content_format` and its
 environment equivalent. Service content sections use `preferred_output_format`.
 HTTP MCP takes the per-request preference from its literal endpoint query;
 stdio may set a process preference. Action details report the effective preference
-without altering the canonical service-default catalog. CLI invocation uses one
-fresh catalog/version check; final authority and preference resolution stay in
-the Broker. Catalog v3 and send v2 describe this contract.
+without altering the canonical service-default catalog. Typed CLI commands
+and `invoke` check the current catalog version. Stdio fetches the selected
+tool's metadata. The Broker makes the final authorization and preference
+decisions. Catalog v3 and send v2 describe this contract.
 
 Body-bearing native mutations attach a nonserialized completed-operation receipt.
 If presentation or final-size validation fails after verified completion, the
@@ -3218,10 +3255,13 @@ records only admitted requests, and keeps memory per key independent of
 capacity that could reject other principals. History survives reloads and
 count-only changes; a window change resets that history. Removing a shared cap
 discards its history, enabling it starts empty, and restart clears all histories.
-Aggregate policy is installed and reconciled under the runtime publication epoch
-fence. Managed override changes reforecast pending requests without extending
-deadlines. Actual runtime publication cancels
-pending admission; already-admitted operations keep their snapshot semantics.
+The scheduler installs aggregate policy at configuration reload. Managed
+imports preserve these caps and the original waiting budget. The scheduler
+retains a principal override or its verified absence. It applies the current
+service default under the admission lock when forecasting and charging. A
+managed rate change wakes the affected queues. A different window starts an
+empty history on its first charge. A compatible catalog replacement preserves
+pending tickets and already-admitted work.
 Global administrators manage managed-store overrides through
 `/v1/admin/principals/{principal}/service-limits`, which reports each configured
 service's effective limit and its `source` (`principal`, `service`, or
@@ -3247,7 +3287,7 @@ one absolute operation deadline across waiting and execution.
 
 Waiters retain existing global/per-principal request and MCP response slots.
 There is no separate queue-count setting or cross-service concurrency isolation.
-Observed pending cancellation, abandonment, runtime publication or shutdown removes the ticket
+Observed pending cancellation, abandonment, configuration reload or shutdown removes the ticket
 without a charge or dispatch; admission that wins the race keeps its charge.
 The original identity is revalidated after admission without remapping it.
 Detected connection loss affects pending admission only; unread bodies or proxies

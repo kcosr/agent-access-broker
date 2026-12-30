@@ -220,7 +220,7 @@ fn make_wire(
 }
 
 struct CompiledAction {
-    definition: ImportedActionDefinition,
+    read_only: bool,
     name: String,
     input: CompiledSchema,
     output: Option<CompiledSchema>,
@@ -258,7 +258,7 @@ impl CompiledAction {
         }
         let name = source_tool_name(definition)?.to_owned();
         Ok(Self {
-            definition: definition.clone(),
+            read_only: definition.read_only,
             name,
             input: CompiledSchema::input(&definition.input_schema)?,
             output: definition
@@ -423,7 +423,7 @@ impl Provider for McpProvider {
         }
         match outcome {
             Ok(mut result) => {
-                if !action.definition.read_only {
+                if !action.read_only {
                     result["mutationStatus"] = json!("applied_unverified");
                     result["retrySafe"] = json!(false);
                 }
@@ -432,7 +432,7 @@ impl Provider for McpProvider {
                     .with_upstream(state.status, Some(elapsed)))
             }
             Err(mut error) => {
-                if !action.definition.read_only {
+                if !action.read_only {
                     // A tool call that was never dispatched, or that the SDK
                     // refused or proved unsent, applied nothing; anything
                     // else may have been applied.

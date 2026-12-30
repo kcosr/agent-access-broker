@@ -131,7 +131,11 @@ service account, picks one. Each type takes its own route:
 The gateway types require `providers.confluence.cloud_id`, and every accepted
 type's route must be covered by `allowed_upstream_hosts`, both API bases
 included, which validation checks (see
-[route coverage](configuration.md#providersjira)).
+[route coverage](configuration.md#providersjira)). The Broker uses v2 for
+[page reads](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-page/#api-pages-id-get)
+and [attachment metadata](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-attachment/).
+It uses v1 for CQL `content/search`, stored-token `user/current` checks, page
+moves, attachment uploads and binary downloads.
 
 For ordinary managed browser or `user_manage` credential management, enable the
 owner's self-service flag and grant them a `per_user` action on a service that
@@ -225,39 +229,41 @@ document one service-account token holding both products' scopes.
   stored and service tokens, each probed on the route its type selects; OAuth
   connections are checked by connecting them.
 
-Each action needs these Atlassian OAuth scopes. Confluence's REST API v1 calls
-use classic scopes and its v2 calls granular ones:
+Use the following OAuth scopes for each action. **Content reads** means
+`read:page:confluence` and `read:space:confluence` for the page or blog post and
+its space. The Broker checks location even for attachment and comment actions.
 
 | Actions | Scopes |
 | --- | --- |
 | `account.view` | `read:me` at connection time |
 | `space.list` | `read:space:confluence` |
-| `page.view`, `attachment.list`, `verify` | `read:confluence-content.all` |
-| `search`, `blog.search` | `search:confluence` |
-| `page.update` | `read:confluence-content.all`, `write:confluence-content` |
-| `page.move` | `read:confluence-content.all`, `write:confluence-content`, `read:page:confluence`, `read:space:confluence`, `read:content.metadata:confluence`, `read:hierarchical-content:confluence` |
-| `page.create`, `page.draft.create`, `page.draft.stage` | `read:confluence-content.all`, `read:page:confluence`, `read:space:confluence`, `write:page:confluence` |
-| `page.draft.view`, `blog.view`, `blog.draft.view` | `read:page:confluence`, `read:space:confluence` |
-| `page.draft.update`, `blog.update`, `blog.draft.stage`, `blog.draft.update` | `read:page:confluence`, `read:space:confluence`, `write:page:confluence` |
+| `search`, `blog.search` | `search:confluence` plus content reads when the Broker checks individual results against content grants, exclusions or token restrictions |
+| `page.view`, `blog.view`, `page.draft.view`, `blog.draft.view` | Content reads |
+| `verify`, `blog.verify`, `page.draft.verify`, `blog.draft.verify` | Content reads plus `read:attachment:confluence` when checking `expectAttachmentId` |
+| `page.create`, `page.draft.create` | `read:space:confluence`, `write:page:confluence` and the parent's read scope (`read:page:confluence` for a page or the default homepage, `read:folder:confluence` for a folder) |
 | `blog.create`, `blog.draft.create` | `read:space:confluence`, `write:page:confluence` |
-| `page.draft.publish`, `blog.draft.publish` | `read:confluence-content.all`, `read:page:confluence`, `read:space:confluence`, `read:attachment:confluence`, `write:page:confluence` |
-| `page.draft.discard` | `read:confluence-content.all`, `read:page:confluence`, `read:space:confluence`, `delete:page:confluence` |
-| `blog.draft.discard` | `read:page:confluence`, `read:space:confluence`, `delete:page:confluence` |
-| `page.draft.verify`, `page.draft.attachment.list`, `blog.draft.verify`, `blog.draft.attachment.list`, `blog.attachment.list` | `read:page:confluence`, `read:space:confluence`, `read:attachment:confluence` |
-| `page.draft.attachment.add`, `blog.draft.attachment.add` | `read:page:confluence`, `read:space:confluence`, `read:attachment:confluence`, `write:confluence-file` |
-| `page.draft.attachment.download`, `blog.draft.attachment.download` | `read:page:confluence`, `read:space:confluence`, `read:attachment:confluence`, `readonly:content.attachment:confluence` |
-| `attachment.add` | `read:confluence-content.all`, `write:confluence-file` |
-| `attachment.download` | `read:confluence-content.all`, `readonly:content.attachment:confluence` |
-| `blog.attachment.add` | `read:page:confluence`, `read:space:confluence`, `write:confluence-file` |
-| `blog.attachment.download` | `read:confluence-content.all`, `read:page:confluence`, `read:space:confluence`, `readonly:content.attachment:confluence` |
-| `blog.verify` | `read:confluence-content.all`, `read:page:confluence`, `read:space:confluence` |
-| `page.*_comment.list`, `.view` and `.reply.list`, and the `blog.*` equivalents | `read:comment:confluence` and the container's reads |
-| `page.footer_comment.add`, `blog.footer_comment.add` | `write:comment:confluence` and the container's reads |
-| `*_comment.reply.add`, `*_comment.update` on pages and blogs | `read:comment:confluence`, `write:comment:confluence` and the container's reads |
-| `*_comment.delete` on pages and blogs | `read:comment:confluence`, `delete:comment:confluence` and the container's reads |
+| `page.update`, `blog.update`, `page.draft.stage`, `blog.draft.stage`, `page.draft.update`, `blog.draft.update` | Content reads and `write:page:confluence` |
+| `page.move` | Content reads, `write:confluence-content`, `read:content.metadata:confluence`, `read:hierarchical-content:confluence` |
+| `page.draft.publish`, `blog.draft.publish` | Content reads and `write:page:confluence` plus `read:attachment:confluence` for new drafts |
+| `page.draft.discard`, `blog.draft.discard` | Content reads and `delete:page:confluence` |
+| `attachment.list`, `blog.attachment.list`, `page.draft.attachment.list`, `blog.draft.attachment.list` | Content reads and `read:attachment:confluence` |
+| `attachment.add`, `blog.attachment.add` | Content reads and `write:confluence-file` |
+| `page.draft.attachment.add`, `blog.draft.attachment.add` | Content reads, `write:confluence-file`, `read:attachment:confluence` |
+| `attachment.download`, `blog.attachment.download`, `page.draft.attachment.download`, `blog.draft.attachment.download` | Content reads, `read:attachment:confluence`, `readonly:content.attachment:confluence` |
+| `*_comment.list`, `*_comment.view`, `*_comment.reply.list` on pages and blogs | Content reads and `read:comment:confluence` |
+| `page.footer_comment.add`, `blog.footer_comment.add` | Content reads and `write:comment:confluence` |
+| `*_comment.reply.add`, `*_comment.update` on pages and blogs | Content reads, `read:comment:confluence`, `write:comment:confluence` |
+| `*_comment.delete` on pages and blogs | Content reads, `read:comment:confluence`, `delete:comment:confluence` |
 
-A comment's container reads are `read:confluence-content.all` for a page and
-`read:page:confluence` with `read:space:confluence` for a blog post.
+When [location checks](confluence-content-access.md) require full ancestry,
+include the read scope for each kind of ancestor the Broker must visit.
+Alongside pages, these can be [folders](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-folder/)
+(`read:folder:confluence`), [databases](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-database/)
+(`read:database:confluence`), [whiteboards](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-whiteboard/)
+(`read:whiteboard:confluence`) and [Smart Links](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-smart-link/)
+(`read:embed:confluence`). Enable the needed scopes in the Atlassian app and
+the Broker profile. Reconnect users after changing the profile.
+
 The OAuth registration already requests `read:me` and `offline_access`.
 It needs no additional `read:confluence-user` scope for `account.view`. See
 [Atlassian scopes](oauth.md#atlassian-scopes).
@@ -774,14 +780,16 @@ userinfo, no explicit port, and no fragment, and accepts two shapes:
   no space segment.
 
 Any other shape is `locator_invalid`. Every URL locator carries a page or blog
-ID: a space-only URL such as `/wiki/spaces/{space}` or its `overview` is not a
-locator. The URL's space segment never becomes a scope. The broker looks up the
-page and authorizes its space key; the segment must name that space by its key
-or URL alias, otherwise scope resolution is denied with `scope_unresolved`. A caller-supplied `space` field is rejected
-by `deny_unknown_fields` on every action except `page.create`, which requires it.
-All page-id actions except `page.create` confirm page→space by lookup before
-authorization. Attachment downloads confirm the parent page space first, then
-prove attachment→page membership after authorization and before streaming bytes.
+ID. The URL's space segment never becomes a scope. The Broker confirms a
+current page's location by lookup before authorization. It checks the returned
+page ID and status and matches `spaceId` to the resolved space. A URL segment
+that matches neither the exact space key nor its URL alias results in
+`scope_unresolved`. Use `space` for page creation. Omit it on `page.view`.
+
+The v2 page response supplies account IDs for the creator and last editor
+when available. In `page.view`, `createdBy.displayName` and
+`updatedBy.displayName` are null when only IDs are supplied. The Broker makes
+no extra user lookup to populate those names.
 
 ## `search` and CQL
 
@@ -1054,9 +1062,7 @@ storage. Empty comment source configuration preserves metadata reads without
 `body`, and removes content-writing actions from discovery. Draft reads and
 configured comment reads fail if the requested source is missing upstream;
 optional page/blog bodies are omitted when no source is returned. A present
-empty valid source produces a present tagged body. For a selected native page
-format, an absent source produces no `body` even if another source is present.
-This applies to exact selection and to preferences resolved to a native format.
+empty valid source produces a present tagged body.
 
 ### Preferences and discovery
 
@@ -1078,13 +1084,16 @@ validation when a required source is configured.
 
 ### Validation and conversion
 
-For Markdown or text, a page uses returned ADF first, otherwise storage. Every
-fetched configured source is validated before an unselected representation is
-discarded. Malformed ADF fails instead of selecting storage. ADF output is a
-JSON object, including when Confluence supplied a serialized JSON string; source
-bytes are bounded before parsing. Storage output is a string containing the
-native XML. Markdown and text are readable derivatives, not edit-round-trip
-representations.
+`page.view` requests one v2 `body-format` for the resolved output format.
+Native `adf` selects `atlas_doc_format` and `storage` selects `storage`.
+Markdown and text select `atlas_doc_format` when enabled, otherwise `storage`.
+Metadata reads omit `body-format`. If Confluence omits the requested source,
+the response contains metadata without `body`, even when both formats are
+enabled. The Broker never requests another source or retries a failed conversion.
+
+ADF output is a JSON object. The Broker bounds the serialized source before
+parsing it. Storage output is a string containing the native XML. Use native
+output for editing because conversion to Markdown or text can lose detail.
 
 Storage conversion is deterministic and offline. A bounded fragment parser
 preserves namespaced `ac:` and `ri:` elements and handles standard text,
@@ -1259,11 +1268,12 @@ draft body/title/version and requires draft version `1`. New drafts publish with
 the current published version to match the handle's bound base version, then
 publish as that base version plus one. The accepted response must preserve the
 expected identity, placement and version; an inconsistent accepted response
-retains an applied-but-unverified receipt. New-draft attachments are verified on
-the published current content. Discard is supported only for new drafts; a
-staged draft discard fails closed until live behavior is proven. After a new
-draft discard, the broker verifies that the draft is gone and that current
-content was not created as a side effect.
+retains an applied-but-unverified receipt. Publication checks that all new-draft
+attachment IDs appear on the published content. Discard is supported only for
+new drafts. The Broker checks that both the draft and the current content are
+absent after discard. If Confluence accepted a write but a check fails,
+`mutationStatus=applied_unverified` and `retrySafe=false` mean you must check
+the actual Confluence state before attempting another write.
 
 New-draft attachment add/list/download are supported for page and blog drafts.
 Upload uses the v1 content attachment endpoint with `status=draft` and
@@ -1411,6 +1421,20 @@ or over-depth comment responses instead of returning partial results.
 
 ## Attachments
 
+Published attachment lists, download checks, verification and publication
+checks use the owner's v2 collection with `status=current`. The Broker
+requires each result to be current and to identify the authorized page
+(`pageId`) or blog post (`blogPostId`). Missing or conflicting owners fail
+the request. [New draft lists](#page-and-blog-drafts) omit the status filter
+and also require the correct owner.
+
+The Broker checks [v2 pagination](https://developer.atlassian.com/cloud/confluence/rest/v2/intro/#using-the-rest-api)
+against the configured site and collection. If a response supplies both a
+next `Link` header and `_links.next`, they must agree on the cursor.
+`limits.max_upstream_response_bytes` bounds the cursor length. Internal
+membership scans reject repeated cursors and stop after 100 pages of up to
+200 attachments each. Request and byte budgets can stop a scan earlier.
+
 **`attachment.add`** accepts multipart parts and applies the same per-file checks
 as Jira (non-empty `field`/`filename`, no `/` or `\` in the filename, size within
 caps, an exact `upload_media_types` match, 64-hex `sha256`), confirming the
@@ -1440,25 +1464,23 @@ for policy evaluation. See [attachment media policy](configuration.md#jira-and-c
 for syntax and examples. Media rules do not inspect file contents or change
 space authorization, attachment membership, byte caps, or draft restrictions.
 
-**`attachment.list`** is cursor-paginated. Its input accepts `{ pageId }` or
-`{ url }` plus optional `maxResults` and `nextPageToken`. The `nextPageToken` is
-an opaque broker-signed continuation carrying Confluence's next position. It
-expires 15 minutes after it is issued and is bound to the action, the page ID
-and its space, the effective `maxResults` (an omitted value equals the
-configured default; larger values equal the cap), the execution context, the principal and whether it
-authenticated, the credential mode, the
-[credential binding](#continuation-credential-binding) (which includes the
-tenant or gateway route), and the Confluence route configuration
-(`tenant_host` and `cloud_id`). `blog.attachment.list`
-tokens bind the blog ID, space key, and space ID instead of the page. When
-`broker_tokens.hash_key_ref` is configured, list tokens are signed with that
-stable key and validate across restarts and instances whose clocks differ by up
-to a minute; otherwise the broker signs with a key generated for each runtime
-generation that cannot validate after a reload, a restart, or on a different
-instance. Any other binding, an expired token, or an earlier token version is
-rejected with `input_invalid`; every page is authorized again. Confluence
-positions are bounded only by `limits.max_upstream_response_bytes`, as for
-search.
+**`attachment.list`** accepts `pageId` or `url`. **`blog.attachment.list`**
+accepts `blogId` or `url`. Both accept `maxResults` and `nextPageToken`.
+All attachment lists, including drafts, default to the smaller of
+`providers.confluence.search.max_results` and 250. Larger values are capped
+at that limit. Pass a returned `nextPageToken` unchanged with the same target
+and effective limit. An invalid or expired token returns `input_invalid`.
+Restart the listing without a token in that case.
+
+Each token carries the v2 cursor and expires after 15 minutes. The Broker
+signs it against the action, content ID, space key and ID, effective
+`maxResults`, execution context, principal and authentication status,
+credential mode, [credential binding](#continuation-credential-binding)
+and configured `tenant_host` and `cloud_id`. The Broker authorizes every
+page again. Configuring `broker_tokens.hash_key_ref` lets tokens survive
+restarts and work across instances whose clocks differ by up to a minute.
+Otherwise a reload, restart or change of instance invalidates the token.
+Earlier token versions fail even with a stable signing key.
 
 Draft attachment list pagination tokens use the same continuation model but bind
 the draft handle facts (content type and ID, space key and ID, origin, base

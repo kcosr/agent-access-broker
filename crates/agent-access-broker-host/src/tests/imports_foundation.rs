@@ -462,7 +462,8 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
                         .unwrap()
                         .clone();
                     candidate.status = request.status;
-                    let prepared = runtime.prepare_imported_service_change(&candidate, None)?;
+                    let prepared =
+                        runtime.prepare_imported_service_change(candidate.clone(), None)?;
                     let result = runtime
                         .managed_store()
                         .unwrap()
@@ -507,6 +508,16 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
         !old.runtime
             .imported_action_available("observability", "inspect")
     );
+    // An ordinary management operation admitted before this publication
+    // uses the installed runtime. It must not mutate the detached handle.
+    let revision = state
+        .managed_policy_mutation_from_snapshot(old.clone(), |runtime| {
+            Ok(runtime.imported_catalog().revision)
+        })
+        .await
+        .unwrap();
+    assert_eq!(revision, current.runtime.imported_catalog().revision);
+    assert_ne!(revision, old.runtime.imported_catalog().revision);
     let stale = state
         .imported_service_mutation(old, |_| -> Result<(BrokerRuntime, ()), ManagedStoreError> {
             panic!("stale snapshot must fail before invoking the mutation")
@@ -583,18 +594,99 @@ async fn ordinary_policy_edits_preserve_token_store_snapshot_identity() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn a_file_reload_cannot_revive_a_detached_pre_revocation_policy() {
+    use agent_access_core::{
+        ExecutionContext, GovernedOperationContext, InvokeRequest, ManagedPolicyGrantStatusRequest,
+        OperationContext,
+    };
+
+    let fixture = fixture();
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let first = state.current();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", fixture.tokens["alice"])
+            .parse()
+            .unwrap(),
+    );
+    let identity = first.runtime.resolve_identity(&headers).unwrap();
+    let held = || {
+        first.runtime.invoke(
+            GovernedOperationContext {
+                admission: None,
+                operation: OperationContext {
+                    agent_request_id: "held".into(),
+                    broker_request_id: "held".into(),
+                    identity: identity.clone(),
+                    service: "observability".into(),
+                    action: "inspect".into(),
+                    source: SourceContext::unknown(),
+                },
+                execution_context: ExecutionContext::new("default").unwrap(),
+            },
+            InvokeRequest::new(json!({"message":"synthetic input"})),
+        )
+    };
+    state
+        .imported_service_mutation(first.clone(), |runtime| {
+            let mut request = update(runtime.imported_catalog(), ImportedServiceStatus::Enabled);
+            request.definition.display_name = "Renamed observations".into();
+            let mut candidate = (**runtime.imported_catalog().services[0]).clone();
+            candidate.definition = request.definition.clone();
+            let prepared = runtime.prepare_imported_service_change(candidate.clone(), None)?;
+            let changed = runtime
+                .managed_store()
+                .unwrap()
+                .update_imported_service(request, |catalog| {
+                    runtime.with_imported_catalog(catalog.clone(), prepared)
+                })?;
+            Ok((changed.value, ()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(held().await.status, 200);
+    let second = state.current();
+    state
+        .managed_policy_mutation_from_snapshot(second.clone(), |runtime| {
+            runtime
+                .disable_managed_policy_grant(ManagedPolicyGrantStatusRequest {
+                    grant_id: "import-alice".into(),
+                    expected_version: 1,
+                    updated_by: "admin".into(),
+                })
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+    assert!(second.runtime.policy_generation() > first.runtime.policy_generation());
+    assert_eq!(held().await.status, 403);
+
+    let mut config = fixture.config.clone();
+    config.limits.max_concurrent_requests += 1;
+    broker.reload_config(&config).await;
+    assert!(state.current().generation > second.generation);
+    // It still gets the ordinary grant denial from the final policy
+    // of the prior configuration, even though its own pointer is stale.
+    assert_eq!(held().await.status, 403);
+    drop((first, second, state));
+    broker.stop().await;
+}
+
 #[test]
 fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparations() {
     let fixture = fixture();
     let runtime = &fixture.runtime;
     let store = runtime.managed_store().unwrap();
-    let mut other = runtime.imported_catalog().services[0].clone();
+    let mut other = (**runtime.imported_catalog().services[0]).clone();
     other.definition.service = "other_import".into();
     other.status = ImportedServiceStatus::Draft;
     other.actions.clear();
     other.slot_versions.clear();
     let prepared = runtime
-        .prepare_imported_service_change(&other, None)
+        .prepare_imported_service_change(other.clone(), None)
         .unwrap();
     let draft = store
         .create_imported_service(other.definition, "admin", |catalog| {
@@ -607,7 +699,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     mismatched.definition.display_name = "Uncommitted definition".into();
     let prepared = draft
         .value
-        .prepare_imported_service_change(&mismatched, None)
+        .prepare_imported_service_change(mismatched.clone(), None)
         .unwrap();
     assert!(
         draft
@@ -619,7 +711,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     mismatched.actions[0].definition.read_only = !mismatched.actions[0].definition.read_only;
     let prepared = draft
         .value
-        .prepare_imported_service_change(&mismatched, None)
+        .prepare_imported_service_change(mismatched.clone(), None)
         .unwrap();
     assert!(
         draft
@@ -630,7 +722,11 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     );
     let prepared = runtime
         .prepare_imported_service_change(
-            runtime.imported_catalog().service("observability").unwrap(),
+            runtime
+                .imported_catalog()
+                .service("observability")
+                .unwrap()
+                .clone(),
             None,
         )
         .unwrap();
@@ -718,7 +814,7 @@ fn unavailable_import_semantics_do_not_block_restart_or_cleanup() {
         .clone();
     candidate.status = ImportedServiceStatus::Disabled;
     let prepared = runtime
-        .prepare_imported_service_change(&candidate, None)
+        .prepare_imported_service_change(candidate.clone(), None)
         .unwrap();
     runtime
         .managed_store()
@@ -903,7 +999,7 @@ fn publish_draft(
         updated_at: String::new(),
         updated_by: "admin".into(),
     };
-    let prepared = runtime.prepare_imported_service_change(&record, None)?;
+    let prepared = runtime.prepare_imported_service_change(record.clone(), None)?;
     runtime
         .managed_store()
         .unwrap()
@@ -1052,7 +1148,7 @@ fn configured_connection_ids_collide_with_imports_on_startup_reload_and_write() 
         updated_by: "admin".into(),
     };
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     let Err(error) =
         runtime
@@ -1135,7 +1231,7 @@ fn import_identity_collisions_name_both_owners_on_startup_reload_and_write() {
         updated_by: "admin".into(),
     };
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     let Err(error) =
         runtime

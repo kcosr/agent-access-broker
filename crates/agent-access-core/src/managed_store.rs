@@ -24,6 +24,8 @@ use principal_access::{require_self_service, validate_principal_access};
 #[path = "imported_store.rs"]
 mod imported_store;
 pub use imported_store::*;
+mod import_writer;
+pub use import_writer::{ImportCredential, PreparedImportWriter, UnconfirmedImportChange};
 mod imported_documents;
 mod imported_gateway_routes;
 pub use imported_documents::ImportedDocumentMetadata;
@@ -897,6 +899,8 @@ pub struct ManagedStore {
     schema_checksum: String,
     latest_migration_checksum: String,
     applied_migrations_this_open: Arc<BTreeSet<String>>,
+    /// Only set on the private handle used to commit a prepared import.
+    import_writer: Option<Arc<import_writer::ImportWriter>>,
     #[cfg(test)]
     oidc_completion_transaction_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -1020,6 +1024,7 @@ impl ManagedStore {
             schema_checksum,
             latest_migration_checksum,
             applied_migrations_this_open: Arc::new(applied_migrations_this_open),
+            import_writer: None,
             #[cfg(test)]
             oidc_completion_transaction_hook: None,
         };
@@ -8895,15 +8900,19 @@ fn policy_grant_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Manage
     })
 }
 
+fn policy_grant_actions(json: &str) -> Result<Vec<String>, ManagedStoreError> {
+    serde_json::from_str(json).map_err(|_| {
+        ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
+    })
+}
+
 fn policy_grant_from_row(
     conn: &Connection,
     row: ManagedPolicyGrantRow,
 ) -> Result<ManagedPolicyGrantRecord, ManagedStoreError> {
     let subjects = policy_grant_subjects(conn, &row.grant_id, &row.status)?;
     let execution_contexts = policy_grant_contexts(conn, &row.grant_id)?;
-    let actions = serde_json::from_str(&row.actions_json).map_err(|_| {
-        ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
-    })?;
+    let actions = policy_grant_actions(&row.actions_json)?;
     let crate::ObjectOnly(resources) = serde_json::from_str(&row.resources_json).map_err(|_| {
         ManagedStoreError::SchemaInvalid("policy grant resource scopes are malformed".to_string())
     })?;

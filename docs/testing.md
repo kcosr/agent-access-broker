@@ -424,10 +424,10 @@ Confluence's separate shape and content-preparation stages, GitLab's
 configuration-dependent search routes, and CloudBees' categorized input errors.
 `native_documentation_preserves_every_spec_and_tool_projection` reuses the same
 configuration enumerator to compare provider documentation with capabilities,
-catalog, OpenAPI and JSON-send projections. It checks the fixed 16 MiB
-service/catalog read bound separately from the 64 MiB tool-projection budget,
-and both MCP modes/views, including that documentation growth leaves
-initial tool definitions unchanged. For every action/configuration it serializes
+catalog, OpenAPI and JSON-send projections. It checks the fixture's service
+and catalog sizes against 16 MiB separately from the 64 MiB tool-projection
+budget. It covers both MCP modes and views, including that documentation
+growth leaves initial tool definitions unchanged. For every action/configuration it serializes
 the actual SDK action-detail result, including `mcpTool`, structured content and
 the escaped text copy, and requires it plus HTTP's framing reserve to fit the
 minimum 64 KiB response setting. These are descriptor and projection tests;
@@ -2141,7 +2141,7 @@ invalid/null values, body-free actions and configuration reload. Capability
 checks occur after identity/token admission and action resolution, before policy
 and provider lookup; tests assert no provider call for rejected exact formats.
 
-Every CLI invocation performs one fresh catalog/version check. Tests distinguish
+Typed commands and `invoke` perform a fresh catalog/version check. Tests distinguish
 ordinary JSON stdout's permitted missing-catalog-action path from I/O-dependent
 and exact-selector refusals. Old/new version mismatch, rejected retired
 controls/settings/environment, and unchanged spec JSON export are required.
@@ -2260,12 +2260,13 @@ tracing/log captures, errors, object identifiers, and metric labels.
 Deterministic Confluence normalized-read coverage uses the same top-level
 protocol and capability checks. Descriptor tests enumerate exactly 26 body-capable
 actions across page/blog/draft views, body-bearing comment/reply collections,
-comment views, and mutation readbacks. They cover root, wrapped, and collection
-placement; native blog-storage normalization; empty/missing representation maps;
-configured-out body omission; present-empty bodies; and deterministic
-ADF-before-storage selection. Serialized
-ADF source bytes are bounded before one parse, and malformed selected ADF fails
-without falling back to storage.
+comment views, and mutation readbacks. They cover root, wrapped and collection
+placement, native blog-storage normalization, empty or missing representation
+maps, disabled sources and present-empty bodies. For `page.view`, check
+the v2 request's single `body-format` against the admitted output format.
+Markdown and text request ADF when enabled, otherwise storage. Metadata-only
+reads omit `body-format`. Bound serialized ADF bytes before parsing. Missing
+or malformed ADF must never trigger another request for storage.
 
 Confluence storage golden/adversarial tests cover standard HTML, namespaced
 `ac:`/`ri:` references, macros, active-content suppression, entities, unknown
@@ -2275,8 +2276,7 @@ Body-free actions remain body-free, collection bodies are replaced in place,
 and verification errors preserve their original outcome. Confluence exact ADF and
 storage selections must return the requested configured source, omitting optional
 bodies when that source is absent; required draft/comment source absence remains
-an error. Validate all fetched configured representations, even an unselected one.
-Retain blog/draft storage reads when blog writes are disabled.
+an error. Retain blog/draft storage reads when blog writes are disabled.
 
 Confluence CLI tests derive output-content flags from capabilities, reject
 unsupported selections and retain JSON output. Source and selected-body bounds,
@@ -2978,6 +2978,19 @@ CLI, Broker authorization/catalog, and HTTP GitLab backend against a local
 stub server. Coverage includes both provisioning paths, private file delivery,
 metadata filtering, issuance caps, ownership denials, pagination, and uncertain
 mutation results. It creates no live GitLab accounts or credentials.
+
+## Prepared stdio discovery
+
+- `cargo test --locked -p agent-access --bin agent-access mcp::` checks bounded
+  pages, opaque cursors, token changes, old Broker replies and invalid targets.
+- `cargo test --locked -p agent-access --test mcp_stdio wire::` drives the CLI
+  subprocess against a recording mock Broker. It checks a scoped call without
+  prior listing, one invocation, refusal before local file access and no
+  full-catalog retry against an incompatible Broker.
+- `cargo test --locked -p agent-access-broker-host --lib tests::discovery::`
+  exercises the Broker router. Service summaries retain the full list's
+  visibility and credential checks. Action detail tests cover HTTP MCP
+  disabled, hidden actions, naming conflicts and catalog visibility.
 
 ## Optional live Codex discovery smoke
 

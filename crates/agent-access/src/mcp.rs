@@ -1,6 +1,7 @@
 //! Local MCP adapter. The SDK owns the wire protocol; the broker owns authorization.
 
 mod discovery;
+pub(crate) mod stdio;
 pub(crate) mod tools;
 mod transport;
 
@@ -11,16 +12,13 @@ use anyhow::{Context, Result};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-        Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-        Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
     },
     service::{QuitReason, RequestContext},
 };
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::json;
 
-const PAGE_SIZE: usize = 100;
 const CONFIG_ERROR: &str = "Cannot resolve broker configuration or identity. Check agent-access config syntax, broker URL/TLS settings, and token sources. Use HTTPS when sending identity tokens to a non-local broker.";
 const TRANSPORT_ERROR: &str = "Broker transport was rejected. Use a valid HTTPS broker URL and TLS configuration. Non-local HTTP with an identity token requires --allow-insecure-broker-http for development and is never allowed when AGENT_ACCESS_ENVIRONMENT=production.";
 
@@ -121,17 +119,12 @@ impl ServerHandler for BrokerMcp {
         let settings = self
             .settings()
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let tools = tokio::select! {
+        let cursor = request.and_then(|params| params.cursor);
+        tokio::select! {
             biased;
-            _ = context.ct.cancelled() => return Err(ErrorData::internal_error("Request cancelled", None)),
-            result = tools::list_tools(&settings, &self.view, self.output_schemas) => result
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
-        };
-        paginate(
-            tools.tools,
-            &tools.binding,
-            request.and_then(|params| params.cursor).as_deref(),
-        )
+            _ = context.ct.cancelled() => Err(ErrorData::internal_error("Request cancelled", None)),
+            result = stdio::list(&settings, &self.view, self.output_schemas, cursor.as_deref()) => result,
+        }
     }
 
     async fn call_tool(
@@ -183,46 +176,6 @@ fn tool_error(message: impl Into<String>, include_text_copy: bool) -> CallToolRe
     result
 }
 
-fn paginate(
-    mut tools: Vec<Tool>,
-    binding: &Value,
-    cursor: Option<&str>,
-) -> Result<ListToolsResult, ErrorData> {
-    tools.sort_by(|left, right| left.name.cmp(&right.name));
-    let serialized = serde_json::to_vec(&(binding, &tools))
-        .map_err(|_| ErrorData::internal_error("Cannot serialize broker catalog", None))?;
-    let fingerprint = format!("{:x}", Sha256::digest(serialized));
-    let offset = match cursor {
-        None => 0,
-        Some(cursor) => {
-            let invalid = || {
-                ErrorData::invalid_params(
-                    "Invalid or stale catalog cursor; restart tools/list without a cursor",
-                    None,
-                )
-            };
-            let (expected, offset) = cursor.split_once(':').ok_or_else(invalid)?;
-            let offset: usize = offset.parse().map_err(|_| invalid())?;
-            if expected != fingerprint
-                || offset == 0
-                || offset >= tools.len()
-                || !offset.is_multiple_of(PAGE_SIZE)
-            {
-                return Err(invalid());
-            }
-            offset
-        }
-    };
-    let end = offset.saturating_add(PAGE_SIZE).min(tools.len());
-    let next_cursor = (end < tools.len()).then(|| format!("{fingerprint}:{end}"));
-    let mut result =
-        ListToolsResult::with_all_items(tools.into_iter().skip(offset).take(PAGE_SIZE).collect())
-            .with_ttl_ms(0)
-            .with_cache_scope(CacheScope::Private);
-    result.next_cursor = next_cursor;
-    Ok(result)
-}
-
 pub async fn serve(
     cli: crate::Cli,
     config: PathBuf,
@@ -262,6 +215,20 @@ mod tests {
     use super::*;
     use clap::Parser;
     use serde_json::json;
+
+    pub(super) fn settings(server: &wiremock::MockServer) -> crate::ResolvedCliSettings {
+        crate::ResolvedCliSettings {
+            url: server.uri(),
+            request_timeout_ms: 30_000,
+            tls: Default::default(),
+            token: Some("broker-secret".into()),
+            token_from_literal_arg: false,
+            identity_header: "X-Agent-Access-Identity-Token".into(),
+            identity_scheme: "raw".into(),
+            allow_insecure_broker_http: false,
+            preferred_output_content_format: None,
+        }
+    }
 
     #[test]
     fn include_text_copy_is_an_explicit_strict_startup_boolean() {
@@ -427,68 +394,6 @@ mod tests {
         }
     }
 
-    fn catalog(count: usize) -> Vec<Tool> {
-        (0..count)
-            .map(|index| {
-                Tool::new(
-                    format!("tool_{index:04}"),
-                    "test",
-                    json!({"type":"object"}).as_object().unwrap().clone(),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn pagination_is_complete_stable_and_identity_private() {
-        let mut tools = catalog(201);
-        tools.reverse();
-        let first = paginate(
-            tools,
-            &json!({"view":"Aggregate","identity":"alice","context":"internal"}),
-            None,
-        )
-        .unwrap();
-        assert_eq!(first.tools.len(), 100);
-        assert_eq!(first.tools[0].name, "tool_0000");
-        assert_eq!(first.ttl_ms, Some(0));
-        assert_eq!(first.cache_scope, Some(CacheScope::Private));
-        let second = paginate(
-            catalog(201),
-            &json!({"view":"Aggregate","identity":"alice","context":"internal"}),
-            first.next_cursor.as_deref(),
-        )
-        .unwrap();
-        assert_eq!(second.tools[0].name, "tool_0100");
-        let third = paginate(
-            catalog(201),
-            &json!({"view":"Aggregate","identity":"alice","context":"internal"}),
-            second.next_cursor.as_deref(),
-        )
-        .unwrap();
-        assert_eq!(third.tools.len(), 1);
-        assert_eq!(third.tools[0].name, "tool_0200");
-        assert!(third.next_cursor.is_none());
-    }
-
-    #[test]
-    fn stale_and_invalid_cursors_fail_instead_of_skipping_changed_tools() {
-        let first = paginate(catalog(101), &json!({}), None).unwrap();
-        assert!(paginate(catalog(102), &json!({}), first.next_cursor.as_deref()).is_err());
-        let mut changed = catalog(101);
-        changed[0].description = Some("updated schema description".into());
-        assert!(paginate(changed, &json!({}), first.next_cursor.as_deref()).is_err());
-        for cursor in ["", "100", "x:100", "x:0", "x:99999999999999999999999999999"] {
-            assert!(paginate(catalog(101), &json!({}), Some(cursor)).is_err());
-        }
-        assert!(
-            paginate(Vec::new(), &json!({}), None)
-                .unwrap()
-                .tools
-                .is_empty()
-        );
-    }
-
     #[test]
     fn one_canonical_service_is_optional_and_immutable_in_cli_syntax() {
         for service in ["fake", "jira-team", "team_2"] {
@@ -577,34 +482,6 @@ mod tests {
         assert!(help.contains("--output-schemas <MODE>"), "{help}");
         assert!(help.contains("client [mcp].output_schemas"), "{help}");
         assert!(help.contains("[possible values: on, off]"), "{help}");
-    }
-
-    #[test]
-    fn pagination_binds_view_identity_context_and_complete_dispatch_metadata() {
-        let binding = json!({"view":McpView::Service("one".into()),"outputSchemas":OutputSchemas::Off,"identity":{"principal":"alice"},"executionContext":"internal"});
-        let first = paginate(catalog(101), &binding, None).unwrap();
-        for (field, replacement) in [
-            ("view", json!(McpView::Aggregate)),
-            ("view", json!(McpView::Service("two".into()))),
-            ("outputSchemas", json!(OutputSchemas::On)),
-            ("identity", json!({"principal":"bob"})),
-            ("executionContext", json!("external")),
-        ] {
-            let mut changed = binding.clone();
-            changed[field] = replacement;
-            assert!(paginate(catalog(101), &changed, first.next_cursor.as_deref()).is_err());
-        }
-        let mut changed = serde_json::to_value(catalog(101)).unwrap();
-        changed[0]["_meta"] = json!({"agent-access/service":"one","agent-access/action":"changed"});
-        assert!(
-            paginate(
-                serde_json::from_value(changed).unwrap(),
-                &binding,
-                first.next_cursor.as_deref()
-            )
-            .is_err()
-        );
-        assert!(paginate(catalog(101), &binding, first.next_cursor.as_deref()).is_ok());
     }
 
     #[test]

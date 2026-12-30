@@ -393,6 +393,7 @@ impl ConfluenceBackend for MatrixBackend {
     async fn page_metadata(
         &self,
         id: &str,
+        _space: Option<&ConfluenceSpace>,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.record("page_metadata");
@@ -404,10 +405,12 @@ impl ConfluenceBackend for MatrixBackend {
     async fn page(
         &self,
         id: &str,
+        body_format: Option<&str>,
+        _space: &ConfluenceSpace,
         _credential: &AtlassianCredential,
     ) -> Result<ConfluenceBackendResponse<ConfluencePage>, ConfluenceBackendError> {
         self.record("page");
-        ok(self.page_value(id))
+        ok(self.page_value(id)).map(|page| fixture_page_body(page, body_format))
     }
     async fn blog_metadata(
         &self,
@@ -1303,3 +1306,5 @@ cases! {
     space_list: "space.list" => "space_list",
     verify: "verify" => "page_metadata",
 }
+
+mod readback;

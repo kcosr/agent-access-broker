@@ -1,6 +1,6 @@
 //! Fixed discovery helpers. These describe broker capabilities; they do not execute actions.
 use agent_access_core::mcp::{McpView, OutputSchemas};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value};
 
@@ -24,7 +24,9 @@ pub(super) async fn call(
         super::tools::require_absolute(path)?;
     }
     let result = match name {
-        "services_list" => crate::discovery::services_list(settings, text("prefix"), false).await,
+        "services_list" => {
+            crate::discovery::services_summary(settings, view.service(), text("prefix")).await
+        }
         "resource_access_describe" => {
             crate::discovery::resource_access_describe(
                 settings,
@@ -78,16 +80,6 @@ pub(super) async fn call(
         && let Some(selected) = view.service()
     {
         validate_scoped_service_detail(&value, selected)?;
-    }
-    if !is_error
-        && name == "services_list"
-        && let Some(selected) = view.service()
-    {
-        value
-            .get_mut("services")
-            .and_then(Value::as_array_mut)
-            .context("invalid broker service list")?
-            .retain(|service| service["service"] == selected);
     }
     if !is_error && let Some(output) = output {
         value = super::tools::save_json_response(output, &value)?;

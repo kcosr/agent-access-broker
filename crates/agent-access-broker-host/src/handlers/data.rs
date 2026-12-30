@@ -7,10 +7,10 @@ use crate::handlers::common::{
 use crate::observability;
 use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{
-    BrokerResponse, ErrorBody, ExecutionContext, GovernedIdentityFailureContext,
-    GovernedOperationContext, IdentityContext, IdentitySummary, InvokeRequest, OperationContext,
-    ResourceAccessQuery, ResponseEnvelope, SourceContext, new_broker_request_id,
-    upload_spool_file_prefix,
+    BrokerResponse, BrokerRuntime, ErrorBody, ExecutionContext, GovernedIdentityFailureContext,
+    GovernedOperationContext, IdentityContext, IdentitySummary, InvokeRequest, JsonDocument,
+    OperationContext, PreparedDiscoveredService, ResourceAccessQuery, ResponseEnvelope,
+    SourceContext, new_broker_request_id, upload_spool_file_prefix,
 };
 use agent_access_provider::{
     BrokerBodyPart, BrokerBodyPartSpec, Decision, ProviderError, ProviderReason,
@@ -261,21 +261,20 @@ async fn me_service_limits(
     {
         return Ok(Vec::new());
     }
-    let visible = snapshot
-        .runtime
-        .policy_visible_services(identity, &execution_context)
-        .into_iter()
-        .map(|service| service.service.clone())
-        .collect::<BTreeSet<_>>();
+    let Ok(selection) = snapshot.runtime.discovery_selection() else {
+        // Account access is independent of policy freshness.
+        return Ok(Vec::new());
+    };
+    let visible = selection.policy_service_names(identity, &execution_context);
     if visible.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(snapshot
-        .runtime
+    Ok(selection
+        .runtime()
         .effective_invocation_limits(&identity.principal)
         .await?
         .into_iter()
-        .filter(|limit| visible.contains(&limit.service))
+        .filter(|limit| visible.contains(limit.service.as_str()))
         .map(|limit| SelfServiceLimit {
             service: limit.service,
             requests: limit.requests,
@@ -378,6 +377,51 @@ pub(crate) async fn capabilities(
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    services_response(state, remote_addr, headers, Ok(ServicesView::Capabilities)).await
+}
+
+pub(crate) async fn services(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    services_response(state, remote_addr, headers, services_view(query.as_deref())).await
+}
+
+enum ServicesView {
+    Capabilities,
+    Full,
+    Summary {
+        service: Option<String>,
+        prefix: Option<String>,
+    },
+}
+
+fn services_view(query: Option<&str>) -> Result<ServicesView, &'static str> {
+    let mut fields = projection_fields(query, &[], &["summary", "service", "prefix"])?;
+    if fields.is_empty() {
+        return Ok(ServicesView::Full);
+    }
+    if fields.get("summary").map(String::as_str) != Some("true") {
+        return Err("service list filters require summary=true");
+    }
+    let service = fields.remove("service");
+    if service.as_deref().is_some_and(|id| !is_service_name(id)) {
+        return Err("service name is invalid");
+    }
+    Ok(ServicesView::Summary {
+        service,
+        prefix: fields.remove("prefix"),
+    })
+}
+
+async fn services_response(
+    state: AppState,
+    remote_addr: SocketAddr,
+    headers: HeaderMap,
+    view: Result<ServicesView, &'static str>,
+) -> axum::response::Response {
     let request_id = match request_id_from_headers(&headers, String::new(), String::new()) {
         Ok(request_id) => request_id,
         Err(response) => return envelope_response(*response).into_response(),
@@ -396,16 +440,33 @@ pub(crate) async fn capabilities(
     .await
     {
         Ok(context) => {
-            discovery_blocking(request_id.clone(), move || {
-                let _permits = context._permits;
-                let body = context.snapshot.runtime.capabilities(
-                    &context.identity,
-                    context
-                        .execution_context
-                        .as_ref()
-                        .expect("governed discovery resolves an execution context"),
-                );
-                (StatusCode::OK, Json(body)).into_response()
+            // The summary belongs to the ordinary service list. Keep its identity,
+            // admission and execution context checks even on an invalid query.
+            let view = match view {
+                Ok(view) => view,
+                Err(message) => {
+                    return envelope_response(input_error_envelope(
+                        request_id,
+                        new_broker_request_id(),
+                        message,
+                    ))
+                    .into_response();
+                }
+            };
+            discovery_blocking(&state, context, request_id.clone(), move |context| {
+                let selection = match context.snapshot.runtime.discovery_selection() {
+                    Ok(selection) => selection,
+                    Err(error) => {
+                        return discovery_selection_error(request_id, String::new(), error);
+                    }
+                };
+                services_document(&context, &selection, view)
+                    .and_then(super::spec::json_body)
+                    .map(|response| retain_discovery_permits(response, context._permits))
+                    .unwrap_or_else(|| {
+                        envelope_response(discovery_unavailable_envelope(request_id))
+                            .into_response()
+                    })
             })
             .await
         }
@@ -413,49 +474,68 @@ pub(crate) async fn capabilities(
     }
 }
 
-pub(crate) async fn services(
-    State(state): State<AppState>,
-    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let request_id = match request_id_from_headers(&headers, String::new(), String::new()) {
-        Ok(request_id) => request_id,
-        Err(response) => return envelope_response(*response).into_response(),
-    };
-    match discovery_context(
-        &state,
-        remote_addr,
-        headers,
-        request_id.clone(),
+fn discovery_selection_error(
+    request_id: String,
+    service: String,
+    error: ProviderError,
+) -> axum::response::Response {
+    envelope_response(discovery_error_envelope(
+        request_id,
+        new_broker_request_id(),
+        service,
         String::new(),
-        String::new(),
-        DiscoveryMode {
-            resolve_execution_context: true,
-        },
-    )
-    .await
-    {
-        Ok(context) => {
-            discovery_blocking(request_id.clone(), move || {
-                let _permits = context._permits;
-                (
-                    StatusCode::OK,
-                    Json(
-                        context.snapshot.runtime.visible_services(
-                            &context.identity,
-                            context
-                                .execution_context
-                                .as_ref()
-                                .expect("governed discovery resolves an execution context"),
-                        ),
-                    ),
-                )
-                    .into_response()
-            })
-            .await
+        error.reason_code(),
+        &error.message,
+    ))
+    .into_response()
+}
+
+fn services_document(
+    context: &DiscoveryContext,
+    selection: &agent_access_core::DiscoverySelection<'_>,
+    view: ServicesView,
+) -> Option<JsonDocument> {
+    let execution = context.execution_context.as_ref()?;
+    let mut document = JsonDocument::new();
+    if let ServicesView::Summary { service, prefix } = view {
+        // As in HTTP MCP's services_list, project names directly from the
+        // caller's selection, without materializing capabilities or schemas.
+        let mut services = selection.services(&context.identity, execution, service.as_deref());
+        if let Some(prefix) = prefix {
+            services.retain(|entry| entry.descriptor.service.starts_with(&prefix));
         }
-        Err(response) => *response,
+        services.sort_unstable_by_key(|entry| entry.descriptor.service.as_str());
+        document.literal("{\"services\":[");
+        for (index, entry) in services.into_iter().enumerate() {
+            if index > 0 {
+                document.literal(",");
+            }
+            document.json(&entry.summary());
+        }
+        document.literal("]}");
+        return Some(document);
     }
+    let services = selection.services(&context.identity, execution, None);
+    let include_identity = matches!(view, ServicesView::Capabilities);
+    if include_identity {
+        document.literal("{\"identity\":");
+        document.json(&context.identity.summary());
+        document.literal(",\"services\":");
+    }
+    document.literal("[");
+    for (index, service) in services.into_iter().enumerate() {
+        if index > 0 {
+            document.literal(",");
+        }
+        document.literal("{");
+        service.prepared()?.append_fields(&mut document)?;
+        document.literal("}");
+    }
+    document.literal("]");
+    if include_identity {
+        document.literal("}");
+    }
+    Some(document)
 }
 
 pub(crate) async fn service(
@@ -509,6 +589,33 @@ fn service_detail_no_store(mut response: axum::response::Response) -> axum::resp
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// A managed publication may have landed after the admission rebind. Resolve
+/// limits against the runtime that supplied these capabilities.
+pub(crate) fn select_service_detail(
+    runtime: &BrokerRuntime,
+    identity: &IdentityContext,
+    context: &ExecutionContext,
+    service: &str,
+    request_id: String,
+) -> Result<(BrokerRuntime, PreparedDiscoveredService), Box<axum::response::Response>> {
+    let selection = runtime.discovery_selection().map_err(|error| {
+        Box::new(discovery_selection_error(
+            request_id.clone(),
+            service.to_owned(),
+            error,
+        ))
+    })?;
+    let Some(selected) = selection.services(identity, context, Some(service)).pop() else {
+        let denied = not_found_envelope(request_id, new_broker_request_id(), service.to_owned());
+        return Err(Box::new(envelope_response(denied).into_response()));
+    };
+    let Some(capabilities) = selected.prepared() else {
+        let unavailable = discovery_unavailable_envelope(request_id);
+        return Err(Box::new(envelope_response(unavailable).into_response()));
+    };
+    Ok((selection.runtime().clone(), capabilities))
 }
 
 async fn service_detail_response(
@@ -589,20 +696,26 @@ async fn service_detail_response(
     // The worker owns a permit reference even when the deadline or request
     // cancels its JoinHandle. It returns the admitted context with static data.
     let permits = context._permits.clone();
+    let owner = state.reloadable.clone();
+    let selection_request_id = request_id.clone();
     let static_detail = tokio::task::spawn_blocking(move || {
-        let capabilities = context.snapshot.runtime.service_capabilities(
+        let mut context = context;
+        context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
+        let (runtime, capabilities) = select_service_detail(
+            &context.snapshot.runtime,
             &context.identity,
             context
                 .execution_context
                 .as_ref()
                 .expect("governed discovery resolves an execution context"),
             &service,
-        );
-        (context, service, capabilities)
+            selection_request_id,
+        )?;
+        Ok::<_, Box<axum::response::Response>>((context, service, runtime, capabilities))
     })
     .await;
     let response = match static_detail {
-        Ok((context, service, Some(capabilities))) => {
+        Ok(Ok((context, service, runtime, capabilities))) => {
             let state = state.clone();
             // Managed limit reads also contain a noncancelable store worker.
             // Keep the admitted context alive until that read finishes if the
@@ -614,12 +727,19 @@ async fn service_detail_response(
                     &context.snapshot,
                     &context.identity,
                     capabilities,
+                    &runtime,
                 )
                 .await
             })
             .await;
             match live_detail {
-                Ok(Ok(detail)) => (StatusCode::OK, Json(detail)).into_response(),
+                Ok(Ok(detail)) => detail
+                    .into_document()
+                    .and_then(super::spec::json_body)
+                    .unwrap_or_else(|| {
+                        envelope_response(discovery_unavailable_envelope(request_id))
+                            .into_response()
+                    }),
                 Ok(Err(error)) => {
                     let (cause, reason_code) = match error {
                         crate::ingress::invocation_limits::InvocationObservationError::RuntimePublished => ("runtime_replaced", None),
@@ -641,12 +761,7 @@ async fn service_detail_response(
                 }
             }
         }
-        Ok((_, service, None)) => envelope_response(not_found_envelope(
-            request_id,
-            new_broker_request_id(),
-            service,
-        ))
-        .into_response(),
+        Ok(Err(response)) => *response,
         Err(_) => {
             tracing::warn!(event = "discovery_unavailable", cause = "static_worker");
             envelope_response(discovery_unavailable_envelope(request_id)).into_response()
@@ -657,7 +772,9 @@ async fn service_detail_response(
     retain_discovery_permits(response, permits)
 }
 
-fn retain_discovery_permits(
+/// Keep both admission leases until the response ends or is dropped. The
+/// wrapper forwards trailers and the original body errors unchanged.
+pub(super) fn retain_discovery_permits(
     response: axum::response::Response,
     permits: Arc<RequestPermits>,
 ) -> axum::response::Response {
@@ -743,7 +860,7 @@ async fn service_discovery_response(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    discovery_blocking(request_id.clone(), move || {
+    discovery_blocking(&state, context, request_id.clone(), move |context| {
         let _permits = context._permits;
         let invalid = |message: &str| {
             envelope_response(input_error_envelope(
@@ -753,15 +870,18 @@ async fn service_discovery_response(
             ))
             .into_response()
         };
-        let runtime = &context.snapshot.runtime;
+        let selection = match context.snapshot.runtime.discovery_selection() {
+            Ok(selection) => selection,
+            Err(error) => return discovery_selection_error(request_id, service, error),
+        };
         let execution_context = context
             .execution_context
             .as_ref()
             .expect("discovery context");
         let discovery = if resource_access {
-            runtime.service_discovery(&context.identity, execution_context, &service)
+            selection.service_discovery(&context.identity, execution_context, &service)
         } else {
-            runtime.agent_service_discovery(&context.identity, execution_context, &service)
+            selection.agent_service_discovery(&context.identity, execution_context, &service)
         };
         let Some(discovery) = discovery else {
             return envelope_response(not_found_envelope(
@@ -863,10 +983,18 @@ fn bounded_resource_access_response(
 /// File reads and credential decryption must not block async HTTP workers. The
 /// closure owns request permits until all local discovery work has completed.
 async fn discovery_blocking(
+    state: &AppState,
+    mut context: DiscoveryContext,
     request_id: String,
-    work: impl FnOnce() -> axum::response::Response + Send + 'static,
+    work: impl FnOnce(DiscoveryContext) -> axum::response::Response + Send + 'static,
 ) -> axum::response::Response {
-    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
+    let owner = state.reloadable.clone();
+    tokio::task::spawn_blocking(move || {
+        context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
+        work(context)
+    })
+    .await
+    .unwrap_or_else(|_| {
         envelope_response(discovery_unavailable_envelope(request_id)).into_response()
     })
 }
@@ -880,8 +1008,66 @@ fn discovery_query_fields(
     } else {
         &["resource", "resourceType", "prefix"]
     };
+    query_fields(query, allowed)
+}
+
+/// Ordinary JSON ignores unrelated query parameters. A request using the
+/// new options must be unambiguous, including fields before the selector.
+pub(super) fn projection_fields(
+    query: Option<&str>,
+    ordinary: &[&str],
+    projection: &[&str],
+) -> Result<BTreeMap<String, String>, &'static str> {
     let mut fields = BTreeMap::new();
-    // URL decoding is safe here: both existence and caller visibility are known.
+    let mut unknown = false;
+    let mut strict = false;
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if projection.contains(&name.as_ref()) {
+            strict = true;
+        } else if !ordinary.contains(&name.as_ref()) {
+            unknown = true;
+            continue;
+        } else if name == "format" && value == agent_access_core::mcp::STDIO_FORMAT {
+            strict = true;
+        }
+        if fields
+            .insert(name.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return Err("discovery query fields must not be repeated");
+        }
+    }
+    if !strict {
+        return Ok(fields);
+    }
+    if unknown || fields.values().any(String::is_empty) {
+        return Err("discovery query contains an unknown or empty field");
+    }
+    // The form decoder skips empty fields and replaces invalid UTF-8.
+    if let Some(raw) = query.filter(|raw| !raw.is_empty()) {
+        let malformed = raw.split('%').skip(1).any(|suffix| {
+            !suffix
+                .as_bytes()
+                .get(..2)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+        });
+        if malformed
+            || raw.split('&').any(str::is_empty)
+            || percent_encoding::percent_decode_str(raw)
+                .decode_utf8()
+                .is_err()
+        {
+            return Err("discovery query is malformed");
+        }
+    }
+    Ok(fields)
+}
+
+fn query_fields(
+    query: Option<&str>,
+    allowed: &[&str],
+) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut fields = BTreeMap::new();
     for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
         if !allowed.contains(&name.as_ref()) || value.is_empty() {
             return Err("discovery query contains an unknown or empty field");
@@ -1120,6 +1306,7 @@ async fn discovery_context_with_capacity(
             ));
         }
     };
+    let snapshot = crate::admission::after_wait(&state.reloadable, snapshot, None);
     observability::record_principal(&identity.principal);
     if let Some(execution_context) = execution_context.as_ref()
         && let Err(error) = snapshot
@@ -1354,6 +1541,11 @@ async fn admit_invoke_with_identity(
             Ok(admitted) => admitted,
             Err(response) => return Err(Box::new(envelope_response(*response).into_response())),
         };
+    let snapshot = crate::admission::after_wait(
+        &state.reloadable,
+        snapshot,
+        Some((&context.operation.service, &context.operation.action)),
+    );
     Ok(AdmittedInvocation {
         snapshot,
         context,
@@ -1580,12 +1772,18 @@ async fn invoke_admitted(
         permits,
     } = admitted;
 
-    let action_descriptor = snapshot
-        .runtime
-        .service_descriptor(&context.operation.service)
-        .and_then(|service| service.action(&context.operation.action).cloned());
-    let raw_result_action = action_supports_raw_result(action_descriptor.as_ref());
-    let exports_secrets = action_exports_secrets(action_descriptor.as_ref());
+    let (raw_result_action, exports_secrets) = {
+        let service = snapshot
+            .runtime
+            .service_descriptor(&context.operation.service);
+        let action = service
+            .as_ref()
+            .and_then(|s| s.action(&context.operation.action));
+        (
+            action_supports_raw_result(action),
+            action_exports_secrets(action),
+        )
+    };
     if raw_result_requested && !raw_result_action {
         let response = snapshot
             .runtime
@@ -2325,6 +2523,30 @@ mod tests {
     };
     use agent_access_provider::ActionDescriptor;
     use serde_json::json;
+
+    #[test]
+    fn strict_discovery_query_decodes_each_key_and_value_once() {
+        assert!(matches!(
+            super::services_view(Some("unrelated=&")),
+            Ok(super::ServicesView::Full)
+        ));
+        assert!(super::services_view(Some("unrelated=x&summary=true")).is_err());
+        let fields =
+            super::projection_fields(Some("p%72efix=a+b%2B%26%3D%2520%C3%A9"), &[], &["prefix"])
+                .unwrap();
+        assert_eq!(fields["prefix"], "a b+&=%20é");
+        for invalid in [
+            "prefix=a&p%72efix=b",
+            "prefix=unescaped%",
+            "prefix=%C0%AE",
+            "prefix=a&",
+        ] {
+            assert!(
+                super::projection_fields(Some(invalid), &[], &["prefix"]).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn resource_access_aggregate_limit_preserves_complete_results_or_returns_no_partial_body()

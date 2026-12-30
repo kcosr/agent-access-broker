@@ -88,42 +88,86 @@ pub struct AggregateMcpNameIssue {
 pub fn aggregate_name_issues<'a>(
     identities: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<BTreeMap<(String, String), AggregateMcpNameIssue>, ProjectionError> {
-    let mut seen = BTreeSet::new();
-    let mut names: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (service, action) in identities {
-        let identity = (service.to_owned(), action.to_owned());
-        if !seen.insert(identity.clone()) {
+    classify_names(
+        identities
+            .into_iter()
+            .map(|(service, action)| (tool_name(service, action), service, action)),
+    )
+}
+
+// Both the local registry and the HTTP view classify all visible actions,
+// including files. The HTTP path borrows its names from the published view.
+pub(super) fn classify_names<'a, N: AsRef<str> + Ord>(
+    names: impl Iterator<Item = (N, &'a str, &'a str)>,
+) -> Result<BTreeMap<(String, String), AggregateMcpNameIssue>, ProjectionError> {
+    let mut names = names.collect::<Vec<_>>();
+    names.sort_unstable();
+    let mut issues = BTreeMap::new();
+    for group in names.chunk_by(|a, b| a.0 == b.0) {
+        if group.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(ProjectionError(
                 "runtime catalog has duplicate action identities",
             ));
         }
-        names
-            .entry(tool_name(service, action))
-            .or_default()
-            .push(identity);
-    }
-    let mut issues = BTreeMap::new();
-    for (name, identities) in names {
+        let name = group[0].0.as_ref();
         let code = if name.len() > MAX_AGGREGATE_TOOL_NAME_BYTES {
             AggregateMcpIssueCode::NameTooLong
-        } else if is_helper(&name) {
+        } else if is_helper(name) {
             AggregateMcpIssueCode::ReservedName
-        } else if identities.len() > 1 {
+        } else if group.len() > 1 {
             AggregateMcpIssueCode::NameConflict
         } else {
             continue;
         };
-        for identity in identities {
+        for (_, service, action) in group {
             issues.insert(
-                identity,
+                (service.to_string(), action.to_string()),
                 AggregateMcpNameIssue {
-                    name: name.clone(),
+                    name: name.to_owned(),
                     code,
                 },
             );
         }
     }
     Ok(issues)
+}
+
+pub(super) fn description_suffix(service: &str, action: &ApiActionSpec) -> String {
+    let mut text = format!(" — {}.{}: {}", service, action.action, action.description);
+    if action.documentation.is_some() {
+        text.push_str(&format!(
+            " Detailed usage: request action details for service=\"{}\" and action=\"{}\" through your client's available discovery tools.",
+            service, action.action
+        ));
+    }
+    text
+}
+
+pub(super) fn action_definition(
+    service: &str,
+    action: &ApiActionSpec,
+    name: &str,
+    description: &str,
+    mode: ProjectionMode,
+    output_schemas: OutputSchemas,
+) -> Value {
+    let mut definition = json!({
+        "name":name,
+        "description":description,
+        "annotations":{"readOnlyHint":action.read_only},
+        "_meta":{
+            "agent-access/service":service,
+            "agent-access/action":action.action,
+            "agent-access/sensitive-output-pointers":action.sensitive_output_pointers
+        }
+    });
+    definition["inputSchema"] = input_schema(action, mode);
+    if output_schemas == OutputSchemas::On
+        && let Some(schema) = crate::output_schema::action_output_schema(action, mode)
+    {
+        definition["outputSchema"] = schema;
+    }
+    definition
 }
 
 #[derive(Debug)]
@@ -251,32 +295,19 @@ impl ToolRegistry {
                         .clone()
                         .ok_or(ProjectionError("service view is unavailable"))?,
                 };
-                let mut description = format!(
-                    "{} — {}.{}: {}",
-                    service.display_name, service.service, action.action, action.description
+                let description = format!(
+                    "{}{}",
+                    service.display_name,
+                    description_suffix(&service.service, action)
                 );
-                if action.documentation.is_some() {
-                    description.push_str(&format!(
-                        " Detailed usage: request action details for service=\"{}\" and action=\"{}\" through your client's available discovery tools.",
-                        service.service, action.action
-                    ));
-                }
-                let mut definition = json!({
-                    "name": name,
-                    "description": description,
-                    "inputSchema": input_schema(action, mode),
-                    "annotations": {"readOnlyHint": action.read_only},
-                    "_meta": {
-                        "agent-access/service": service.service,
-                        "agent-access/action": action.action,
-                        "agent-access/sensitive-output-pointers": action.sensitive_output_pointers
-                    }
-                });
-                if output_schemas == OutputSchemas::On
-                    && let Some(schema) = crate::output_schema::action_output_schema(action, mode)
-                {
-                    definition["outputSchema"] = schema;
-                }
+                let definition = action_definition(
+                    &service.service,
+                    action,
+                    &name,
+                    &description,
+                    mode,
+                    output_schemas,
+                );
                 let target = ToolTarget::Action {
                     service: service.service.clone(),
                     action: action.action.clone(),
@@ -351,23 +382,14 @@ impl ToolRegistry {
     /// an action without a tool here. With [`OutputSchemas::On`], a tool's
     /// `outputSchema` composes the payload schemas and replaces
     /// `resultSchemas`; an action without a tool keeps them.
-    pub fn describe_action(&self, service: &str, spec: &ApiActionSpec, mut detail: Value) -> Value {
+    pub fn describe_action(&self, service: &str, spec: &ApiActionSpec, detail: Value) -> Value {
         let tool = self.action_detail(service, &spec.action);
-        if let Some(object) = detail.as_object_mut() {
-            object.remove("scopedMcpName");
-            if self.output_schemas == OutputSchemas::Off || tool.is_some() {
-                object.remove("resultSchemas");
-            }
-        }
-        if let Some(tool) = tool {
-            detail["mcpTool"] = tool;
-        } else if action_eligible(spec, self.mode)
-            && let Some(issue) = self.action_unavailable(service, &spec.action)
-        {
-            detail["mcpToolUnavailable"] = json!(issue.code.as_str());
-        }
-        detail["service"] = json!(service);
-        detail
+        let issue = if action_eligible(spec, self.mode) {
+            self.action_unavailable(service, &spec.action)
+        } else {
+            None
+        };
+        describe(service, detail, self.output_schemas, tool, issue)
     }
 
     /// Naming diagnostics contain only this action's name and reason. Callers
@@ -382,30 +404,55 @@ impl ToolRegistry {
     }
 }
 
-struct ProjectionBudget {
+pub(super) fn describe(
+    service: &str,
+    mut detail: Value,
+    schemas: OutputSchemas,
+    tool: Option<Value>,
+    issue: Option<&AggregateMcpNameIssue>,
+) -> Value {
+    if let Some(object) = detail.as_object_mut() {
+        object.remove("scopedMcpName");
+        if schemas == OutputSchemas::Off || tool.is_some() {
+            object.remove("resultSchemas");
+        }
+    }
+    if let Some(tool) = tool {
+        detail["mcpTool"] = tool;
+    } else if let Some(issue) = issue {
+        detail["mcpToolUnavailable"] = json!(issue.code.as_str());
+    }
+    detail["service"] = json!(service);
+    detail
+}
+
+pub(super) struct ProjectionBudget {
     remaining: usize,
     count: usize,
 }
 impl ProjectionBudget {
-    fn new(max_bytes: usize) -> Result<Self, ProjectionError> {
+    pub(super) fn new(max_bytes: usize) -> Result<Self, ProjectionError> {
         Ok(Self {
             remaining: max_bytes
                 .checked_sub(2)
-                .ok_or(ProjectionError("catalog exceeds work limit"))?,
+                .ok_or(ProjectionError(super::CATALOG_WORK_LIMIT))?,
             count: 0,
         })
     }
-    fn add(&mut self, definition: &Value) -> Result<(), ProjectionError> {
-        if self.count > 0 {
-            self.remaining = self
-                .remaining
-                .checked_sub(1)
-                .ok_or(ProjectionError("catalog exceeds work limit"))?;
-        }
-        serde_json::to_writer(&mut *self, definition)
-            .map_err(|_| ProjectionError("catalog exceeds work limit"))?;
+    pub(super) fn charge(&mut self, bytes: usize) -> Result<(), ProjectionError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(usize::from(self.count > 0))
+            .and_then(|remaining| remaining.checked_sub(bytes))
+            .ok_or(ProjectionError(super::CATALOG_WORK_LIMIT))?;
         self.count += 1;
         Ok(())
+    }
+
+    fn add(&mut self, definition: &Value) -> Result<(), ProjectionError> {
+        self.charge(0)?;
+        serde_json::to_writer(&mut *self, definition)
+            .map_err(|_| ProjectionError(super::CATALOG_WORK_LIMIT))
     }
 }
 impl std::io::Write for ProjectionBudget {
@@ -475,7 +522,7 @@ impl ScopedMcpReadiness {
             truncated: false,
         }
     }
-    fn issue(&mut self, code: ScopedMcpIssueCode, actions: &[String]) {
+    pub(super) fn issue(&mut self, code: ScopedMcpIssueCode, actions: &[String]) {
         self.ready = false;
         if self.issues.len() == 128 {
             self.truncated = true;
@@ -491,24 +538,16 @@ impl ScopedMcpReadiness {
     }
 }
 
-/// `descriptor` must already contain all active actions before caller filtering.
-/// This is infallible: scoped incompatibility never blocks aggregate publication.
-/// The budget check uses the schema-bearing projection of both transports, so
-/// readiness never depends on a connection's output-schema selection.
-pub fn evaluate_scoped_mcp_readiness(
-    descriptor: &agent_access_provider::ServiceDescriptor,
-    max_bytes: usize,
+pub(super) fn check_scoped_names<'a>(
+    actions: impl Iterator<Item = &'a agent_access_provider::ActionDescriptor>,
 ) -> ScopedMcpReadiness {
-    let Some(service) = crate::api_service_spec(descriptor, false) else {
-        return ScopedMcpReadiness::unavailable();
-    };
     let mut result = ScopedMcpReadiness {
         ready: true,
         issues: Vec::new(),
         truncated: false,
     };
     let mut names: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for action in &descriptor.actions {
+    for action in actions {
         let name = action.raw_scoped_mcp_name();
         if let Some(code) = scoped_name_issue(name) {
             result.issue(code, std::slice::from_ref(&action.action));
@@ -520,6 +559,21 @@ pub fn evaluate_scoped_mcp_readiness(
     for actions in names.values().filter(|actions| actions.len() > 1) {
         result.issue(ScopedMcpIssueCode::DuplicateName, actions);
     }
+    result
+}
+
+/// `descriptor` must already contain all active actions before caller filtering.
+/// This is infallible: scoped incompatibility never blocks aggregate publication.
+/// The budget check uses the schema-bearing projection of both transports, so
+/// readiness never depends on a connection's output-schema selection.
+pub fn evaluate_scoped_mcp_readiness(
+    descriptor: &agent_access_provider::ServiceDescriptor,
+    max_bytes: usize,
+) -> ScopedMcpReadiness {
+    let Some(service) = crate::api_service_spec(descriptor, false) else {
+        return ScopedMcpReadiness::unavailable();
+    };
+    let mut result = check_scoped_names(descriptor.actions.iter());
     if result.ready {
         let view = McpView::Service(service.service.clone());
         let mut catalog = crate::empty_catalog(json!({}));

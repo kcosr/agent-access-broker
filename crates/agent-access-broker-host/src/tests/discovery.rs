@@ -1,5 +1,7 @@
 use super::*;
 
+mod stdio;
+
 #[tokio::test]
 async fn cloudbees_ci_catalog_and_discovery_follow_job_grant_and_context() {
     let mut config = context_aware_fake_config("");
@@ -162,8 +164,7 @@ async fn cloudbees_ci_catalog_and_discovery_follow_job_grant_and_context() {
     assert_eq!(hidden.status(), StatusCode::FORBIDDEN);
 }
 
-#[tokio::test]
-async fn cloudbees_ci_discovery_reports_job_inputs_and_reachable_controllers() {
+fn cloudbees_discovery_config() -> BrokerConfig {
     let mut config = fake_config("");
     config
         .providers
@@ -258,6 +259,78 @@ async fn cloudbees_ci_discovery_reports_job_inputs_and_reachable_controllers() {
             priority: None,
         });
     }
+    config
+}
+
+#[tokio::test]
+async fn service_summary_matches_the_compact_projection_and_rechecks_credentials() {
+    let config = cloudbees_discovery_config();
+    let broker = TestBroker::start_config(&config).await;
+    let app = broker.app();
+    let full = response_json(governed_get(app.clone(), "/v1/services", "ci-list", &[]).await).await;
+    assert_eq!(full.as_array().unwrap().len(), 2);
+    for (query, prefix, service) in [
+        ("summary=true", None, None),
+        ("summary=true&prefix=cloud", Some("cloud"), None),
+        (
+            "summary=true&service=cloudbees_ci",
+            None,
+            Some("cloudbees_ci"),
+        ),
+        (
+            "service=fake&prefix=%66&summary=true",
+            Some("f"),
+            Some("fake"),
+        ),
+        (
+            "prefix=F&summary=true&service=fake",
+            Some("F"),
+            Some("fake"),
+        ),
+        ("summary=true&service=missing", None, Some("missing")),
+    ] {
+        let mut expected =
+            agent_access_core::mcp::project_service_list(full.clone(), prefix, false).unwrap();
+        if let Some(name) = service {
+            expected["services"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|row| row["service"] == name);
+        }
+        let response = governed_get(
+            app.clone(),
+            &format!("/v1/services?{query}"),
+            "ci-summary",
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await, expected, "{query}");
+    }
+
+    // A locally missing credential keeps the service visible for setup,
+    // with no stale action names on the next request.
+    let token = config.credentials.service["cloudbees_ci"]
+        .token_ref
+        .as_ref()
+        .unwrap();
+    std::fs::remove_file(token.strip_prefix("file:").unwrap()).unwrap();
+    let response = governed_get(
+        app,
+        "/v1/services?summary=true&service=cloudbees_ci",
+        "ci-setup",
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["services"][0]["availability"]["state"], "unavailable");
+    assert_eq!(body["services"][0]["actions"], json!([]));
+}
+
+#[tokio::test]
+async fn cloudbees_ci_discovery_reports_job_inputs_and_reachable_controllers() {
+    let config = cloudbees_discovery_config();
     let broker = TestBroker::start_config(&config).await;
     let app = broker.app();
     let capabilities = response_json(
@@ -315,6 +388,119 @@ async fn cloudbees_ci_discovery_reports_job_inputs_and_reachable_controllers() {
             }
         })
     );
+}
+
+#[tokio::test]
+async fn prepared_discovery_responses_keep_lengths_and_caller_visibility() {
+    for granted in [true, false] {
+        let mut config = fake_config("");
+        if !granted {
+            config.policy.grants.clear();
+        }
+        let broker = TestBroker::start_config(&config).await;
+        let snapshot = broker.state().current();
+        let caller = agent_access_core::IdentityContext::anonymous();
+        let context = agent_access_core::ExecutionContext::new("default").unwrap();
+        let visible = snapshot
+            .runtime
+            .service_capabilities(&caller, &context, "fake");
+        assert_eq!(visible.is_some(), granted);
+        let services = serde_json::to_value(visible.as_slice()).unwrap();
+        for uri in [
+            "/v1/services",
+            "/v1/services?summary=true",
+            "/v1/capabilities",
+            "/v1/services/fake",
+        ] {
+            let response = governed_get(broker.app(), uri, "prepared-discovery", &[]).await;
+            if uri == "/v1/services/fake" {
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                if !granted {
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                    let denied = response_json(response).await;
+                    assert_eq!(denied["reasonCode"], "service_action_denied");
+                    assert!(!denied.to_string().contains("echo"));
+                    continue;
+                }
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let length = response.headers()["content-length"]
+                .to_str()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), length)
+                .await
+                .unwrap();
+            assert_eq!(bytes.len(), length);
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            match uri {
+                "/v1/services" => assert_eq!(body, services),
+                "/v1/services?summary=true" => assert_eq!(
+                    body,
+                    agent_access_core::mcp::project_service_list(services.clone(), None, false)
+                        .unwrap()
+                ),
+                "/v1/capabilities" => assert_eq!(
+                    body,
+                    json!({"identity": caller.summary(), "services": services})
+                ),
+                _ => {
+                    let mut detail = services[0].clone();
+                    detail["scopedMcpReady"] = json!(snapshot.runtime.scoped_mcp_ready("fake"));
+                    assert_eq!(body, detail);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn service_summary_filters_are_strict_and_require_normal_admission() {
+    let broker = TestBroker::start_config(&fake_config("")).await;
+    for query in [
+        "summary=false",
+        "summary=TRUE",
+        "service=fake",
+        "prefix=f",
+        "summary=true&prefix=",
+        "summary=true&service=",
+        "summary=true&service=fake%2Fother",
+        "summary=true&format=stdio-v1",
+        "summary=true&visibility=all",
+        "summary=true&summary=true",
+        "summary=true&service=fake&service=fake",
+        "summary=true&prefix=f&%70refix=f",
+        "summary=true&&service=fake",
+        "summary=true&prefix=%a",
+        "summary=true&prefix=%FF",
+    ] {
+        let response = governed_get(
+            broker.app(),
+            &format!("/v1/services?{query}"),
+            "invalid-summary",
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(response_json(response).await["reasonCode"], "input_invalid");
+    }
+    let broker = TestBroker::start_config(&context_aware_fake_config("")).await;
+    for query in ["summary=true", "summary=true&prefix="] {
+        let response = governed_get(
+            broker.app(),
+            &format!("/v1/services?{query}"),
+            "summary-context",
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response_json(response).await["reasonCode"],
+            "execution_context_required"
+        );
+    }
 }
 
 #[tokio::test]
@@ -578,7 +764,12 @@ async fn discovery_agent_caveats_filter_resources_without_catalog_gating() {
 #[tokio::test]
 async fn gateway_agent_discovery_matches_missing_services_and_keeps_explicit_access() {
     let fixture = spec_agent_fixture(&["fake", "gitlab_git"], true).await;
-    for route in ["/v1/services", "/v1/capabilities", "/v1/spec/catalog"] {
+    for route in [
+        "/v1/services",
+        "/v1/services?summary=true",
+        "/v1/capabilities",
+        "/v1/spec/catalog",
+    ] {
         let response = spec_get(
             fixture.app.clone(),
             route,
@@ -604,6 +795,15 @@ async fn gateway_agent_discovery_matches_missing_services_and_keeps_explicit_acc
         );
     }
     for service in ["gitlab_git", "missing"] {
+        let summary = spec_get(
+            fixture.app.clone(),
+            &format!("/v1/services?summary=true&service={service}"),
+            "gateway-summary",
+            Some(&fixture.agent_token),
+        )
+        .await;
+        assert_eq!(summary.status(), StatusCode::OK);
+        assert_eq!(response_json(summary).await, json!({"services":[]}));
         for suffix in [
             "",
             "/actions",
@@ -770,6 +970,18 @@ async fn discovery_non_invoke_token_retains_service_visibility() {
             .as_array()
             .unwrap()
             .is_empty()
+    );
+    let summary = spec_get(
+        fixture.app.clone(),
+        "/v1/services?summary=true&service=fake",
+        "discovery-manage-summary",
+        Some(&fixture.agent_token),
+    )
+    .await;
+    assert_eq!(summary.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(summary).await["services"][0]["actions"],
+        json!(["echo"])
     );
     let actions = spec_get(
         fixture.app.clone(),

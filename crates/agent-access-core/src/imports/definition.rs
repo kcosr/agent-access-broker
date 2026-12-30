@@ -267,6 +267,28 @@ pub fn parse_import_endpoint(endpoint: &str) -> Result<ImportEndpoint<'_>, Strin
 }
 
 impl ImportedServiceDefinition {
+    /// Only the label, discovery identity and rate are independent of execution.
+    /// Destructure exhaustively so new settings require an explicit decision.
+    pub(crate) fn same_execution(&self, other: &Self) -> bool {
+        let Self {
+            service,
+            adapter_kind,
+            endpoint,
+            connection_settings,
+            execution_bindings,
+            transport_auth,
+            display_name: _,
+            discovery: _,
+            invocation_limit: _,
+        } = self;
+        service == &other.service
+            && adapter_kind == &other.adapter_kind
+            && endpoint == &other.endpoint
+            && connection_settings == &other.connection_settings
+            && execution_bindings == &other.execution_bindings
+            && transport_auth == &other.transport_auth
+    }
+
     /// The parsed endpoint; see [`parse_import_endpoint`].
     pub fn endpoint(&self) -> Result<ImportEndpoint<'_>, String> {
         parse_import_endpoint(&self.endpoint)

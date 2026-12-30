@@ -150,7 +150,7 @@ fn update(
     let mut record = runtime.imported_catalog().service(service).unwrap().clone();
     change(&mut record);
     let prepared = runtime
-        .prepare_imported_service_change(&record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     runtime
         .managed_store()
@@ -277,7 +277,7 @@ fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallback() 
     // accepted actions are unchanged. The source cap must survive that path.
     let record = runtime.imported_catalog().service("records").unwrap();
     let prepared = runtime
-        .prepare_imported_service_change(record, None)
+        .prepare_imported_service_change(record.clone(), None)
         .unwrap();
     let refreshed = runtime
         .managed_store()
@@ -306,7 +306,15 @@ fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallback() 
     ] {
         runtime = update(&runtime, "records", |record| record.status = status);
         assert_limits(&runtime, "records", 9, 30, 7);
+        // This unavailable import has no executable, but its descriptor
+        // must survive an unrelated edit exactly as cold activation builds it.
+        let retained = runtime.services["records"].clone();
+        runtime = update(&runtime, "other_import", |record| {
+            record.definition.display_name.push('!');
+        });
+        assert!(Arc::ptr_eq(&retained, &runtime.services["records"]));
         let restarted = BrokerRuntime::new(fixture.config.clone()).unwrap();
+        assert_eq!(runtime.services, restarted.services);
         assert_eq!(
             restarted
                 .imported_catalog()

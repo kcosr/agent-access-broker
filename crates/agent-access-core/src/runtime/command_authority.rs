@@ -578,24 +578,32 @@ impl BrokerRuntime {
     /// the credentials themselves after the concurrency permit.
     async fn plan_command_invocation(
         &self,
-        snapshot: &PolicySnapshot,
+        snapshot: &mut Arc<PolicySnapshot>,
         identity: &IdentityContext,
         context: &ExecutionContext,
         service: &str,
         action: &str,
         token: Option<&ParsedAgentInvokeTokenCaveats<'_>>,
     ) -> Result<CommandAuthorization, ProviderError> {
-        let band = self.command_band(snapshot, identity, context, service, action);
+        let mut checked = BTreeSet::new();
         let mut available = BTreeSet::new();
         let mut failures = BTreeMap::new();
-        for mode in band
-            .iter()
-            .map(|candidate| candidate.credential_mode.clone())
-            .collect::<BTreeSet<_>>()
-        {
-            if !self.command_mode_configured(service, &mode) {
-                continue;
-            }
+        // Re-evaluate grants after both the scope hook and credential reads.
+        // Each credential mode is checked at most once, even during edits.
+        let band = loop {
+            *snapshot = self.decision_policy(Some((service, action)))?;
+            let band = self.command_band(snapshot, identity, context, service, action);
+            let Some(mode) = band
+                .iter()
+                .map(|candidate| &candidate.credential_mode)
+                .find(|mode| {
+                    self.command_mode_configured(service, mode) && !checked.contains(*mode)
+                })
+                .cloned()
+            else {
+                break band;
+            };
+            checked.insert(mode.clone());
             match self
                 .command_credential_check(service, &mode, identity)
                 .await
@@ -608,7 +616,7 @@ impl BrokerRuntime {
                 }
                 Err(None) => {}
             }
-        }
+        };
         self.plan_command_grants(
             snapshot,
             identity,
@@ -647,10 +655,7 @@ impl BrokerRuntime {
                 ReasonCode::BrokerProviderContractFailed,
                 "command authority is not exact-only",
             ),
-            _ => ProviderError::deny(
-                ReasonCode::ServiceActionDenied,
-                "policy denied command action",
-            ),
+            _ => decision::denied_action(true),
         })
     }
 
@@ -766,7 +771,7 @@ impl BrokerRuntime {
 
 /// What preparation needs to admit a call to a command-enforced action.
 pub(super) struct CommandAdmissionRequest<'a> {
-    pub snapshot: &'a PolicySnapshot,
+    pub snapshot: &'a mut Arc<PolicySnapshot>,
     pub identity: &'a IdentityContext,
     pub context: &'a ExecutionContext,
     pub service: &'a str,

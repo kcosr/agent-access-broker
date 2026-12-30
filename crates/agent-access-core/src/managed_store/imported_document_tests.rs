@@ -46,7 +46,7 @@ fn uploaded_document_atomic_preview_and_exact_bytes_survive_restart() {
     let bytes = b"{ \"marker\": \"source-only-private-content\", \"paths\": {} }\n";
     let prepared = prepared_document(&draft, bytes);
     assert!(!format!("{prepared:?}").contains("source-only-private-content"));
-    let saved = store
+    let saved = prepared_store(&store, &draft)
         .write_imported_document_preview(document_preview(&draft), &prepared, accept)
         .unwrap()
         .catalog;
@@ -69,8 +69,13 @@ fn uploaded_document_atomic_preview_and_exact_bytes_survive_restart() {
     assert_eq!(preview.service_version, saved.services[0].version);
     assert_eq!(preview.catalog_revision, saved.revision);
     drop(store);
-    let reopened = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap();
-    assert_eq!(reopened.imported_catalog().unwrap(), saved);
+    let reopened = ManagedStore::open(
+        &config,
+        &test_execution_contexts(),
+        ManagedStoreOpenMode::Startup,
+    )
+    .unwrap();
+    assert_eq!(reopened.imported_catalog().unwrap(), *saved);
     assert_eq!(
         reopened.imported_document(&saved.services[0]).unwrap(),
         bytes
@@ -104,7 +109,7 @@ fn uploaded_document_failed_candidate_and_stale_proof_preserve_source_preview_an
         store.write_imported_document_preview(document_preview(&saved), &first, accept),
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert_eq!(store.imported_catalog().unwrap(), saved);
+    assert_eq!(store.imported_catalog().unwrap(), *saved);
     assert_eq!(store.imported_preview("observability").unwrap(), preview);
     assert_eq!(
         store.imported_document(&saved.services[0]).unwrap(),
@@ -114,7 +119,7 @@ fn uploaded_document_failed_candidate_and_stale_proof_preserve_source_preview_an
         store.imported_document(&draft.services[0]),
         Err(ManagedStoreError::VersionConflict)
     ));
-    let mut mismatched = saved.services[0].clone();
+    let mut mismatched = (**saved.services[0]).clone();
     mismatched.document = None;
     assert!(matches!(
         store.imported_document(&mismatched),
@@ -163,7 +168,7 @@ fn uploaded_document_draft_settings_retain_source_and_remote_switch_deletes_atom
             .update_imported_service(remote.clone(), reject)
             .is_err()
     );
-    assert_eq!(store.imported_catalog().unwrap(), saved);
+    assert_eq!(store.imported_catalog().unwrap(), *saved);
     assert_eq!(store.imported_document(&saved.services[0]).unwrap(), b"{}");
     let changed = store
         .update_imported_service(remote, accept)
@@ -229,7 +234,14 @@ fn uploaded_document_corrupt_content_is_rejected_on_load_and_reopen() {
         .unwrap();
     assert!(store.imported_document(&saved.services[0]).is_err());
     drop(store);
-    assert!(ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).is_err());
+    assert!(
+        ManagedStore::open(
+            &config,
+            &test_execution_contexts(),
+            ManagedStoreOpenMode::Startup
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -250,8 +262,13 @@ fn uploaded_document_schema_031_upgrade_preserves_durable_rows() {
             })
             .unwrap()],
     };
-    let old =
-        ManagedStore::open_with_catalog(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup, previous).unwrap();
+    let old = ManagedStore::open_with_catalog(
+        &config,
+        &test_execution_contexts(),
+        ManagedStoreOpenMode::Startup,
+        previous,
+    )
+    .unwrap();
     let bytes = GOLDEN_SERVICE_ROWS[2].1;
     {
         let conn = old.connection.lock().unwrap();
@@ -265,7 +282,12 @@ fn uploaded_document_schema_031_upgrade_preserves_durable_rows() {
         );
     }
     drop(old);
-    let upgraded = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap();
+    let upgraded = ManagedStore::open(
+        &config,
+        &test_execution_contexts(),
+        ManagedStoreOpenMode::Startup,
+    )
+    .unwrap();
     assert!(upgraded.migration_applied_this_open(MANAGED_STORE_IMPORTED_SOURCE_DOCUMENTS_VERSION));
     let catalog = upgraded.imported_catalog().unwrap();
     assert!(catalog.services[0].document.is_none());
