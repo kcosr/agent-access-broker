@@ -26,6 +26,58 @@ fn summary(runtime: &BrokerRuntime) -> DiscoveredService {
 }
 
 #[test]
+fn mcp_service_projection_and_access_share_one_credential_observation() {
+    let config = jira_config();
+    let path = config.credentials.service["jira"]
+        .token_ref
+        .as_ref()
+        .unwrap()
+        .strip_prefix("file:")
+        .unwrap()
+        .to_owned();
+    let runtime = BrokerRuntime::new(config).unwrap();
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    let selected = runtime.discovery_selection().unwrap();
+    let (services, access) = selected.services_with_discovery(&identity, &context, None, "jira");
+    let access = access.unwrap();
+    let jira = services
+        .iter()
+        .find(|s| s.descriptor.service == "jira")
+        .unwrap();
+    assert_eq!(jira.actions[0].action, "issue.view");
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        access.actions(Some("ENG"), None, None).unwrap().actions,
+        ["issue.view"]
+    );
+    let page = access
+        .resource_access(&ResourceAccessQuery::default())
+        .unwrap();
+    assert_eq!(page.availability.state, AvailabilityState::Available);
+    assert!(!page.access.is_empty());
+
+    // No observation survives into another request.
+    let next = runtime.discovery_selection().unwrap();
+    let (services, access) =
+        next.services_with_discovery(&identity, &context, Some("jira"), "jira");
+    assert!(services[0].actions.is_empty());
+    let access = access.unwrap();
+    assert!(
+        access
+            .actions(Some("ENG"), None, None)
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    let page = access
+        .resource_access(&ResourceAccessQuery::default())
+        .unwrap();
+    assert_eq!(page.availability.state, AvailabilityState::Unavailable);
+    assert!(page.access.is_empty());
+}
+
+#[test]
 fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing() {
     let config = jira_config();
     let path = config.credentials.service["jira"]
@@ -55,6 +107,18 @@ fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing()
     assert!(service.resource_scopes.is_empty());
     let identity = agent_one_identity();
     let context = default_execution_context();
+    let selection = runtime.discovery_selection().unwrap();
+    let prepared = selection
+        .services(&identity, &context, Some("jira"))
+        .pop()
+        .unwrap()
+        .prepared()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&prepared).unwrap(),
+        serde_json::to_vec(&service).unwrap()
+    );
+    assert!(prepared.actions.is_empty());
     let discovery = runtime
         .service_discovery(&identity, &context, "jira")
         .unwrap();

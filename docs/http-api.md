@@ -588,6 +588,15 @@ identity-required envelope. Success responses are raw JSON, not
 configured identity source headers, `Authorization`, `Cookie`, and
 `X-Agent-Access-Context`.
 
+The Broker prepares action schemas at startup, reload and import publication.
+It selects the caller's visible actions and routes for each request and sends
+the resulting JSON with an exact `Content-Length`. A discovery request waiting
+through both a catalog replacement and a file reload may be unable to match
+its catalog to the final policy of its configuration. In that case the Broker
+returns HTTP 409 `version_conflict` before starting the document. Request a
+fresh view. A slow reader holds both a global and a per-principal request
+slot until the Broker finishes sending the response or drops it.
+
 Supported query parameters are `auth=include|omit`, `visibility=caller|all`,
 and `format=json`. `auth=omit` removes rendered auth descriptions but does not
 make the route public. `visibility=caller` is the default and filters provider

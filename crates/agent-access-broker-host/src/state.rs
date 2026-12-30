@@ -26,6 +26,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 
+mod import_publication;
+pub(crate) use import_publication::CatalogBasis;
+
 const READINESS_CACHE_TTL: Duration = Duration::from_secs(1);
 const MICROSOFT_METADATA_MAX_AGE_SECONDS: i64 = 3600;
 const MICROSOFT_REFRESH_THROTTLE_SECONDS: i64 = 30;
@@ -56,6 +59,8 @@ pub(crate) struct ReloadableState {
     /// Shared so that a reload can hand its guard to the owner that finishes
     /// a published generation after the reload's waiter is gone.
     pub(crate) policy_mutation_lock: Arc<TokioMutex<()>>,
+    /// Only portal imports wait here. Grant edits and reload never take it.
+    portal_import_publishers: TokioMutex<()>,
     pub(crate) reload_lock: TokioMutex<()>,
     pub(crate) reload_in_progress: AtomicBool,
     pub(crate) shared_ingress: Arc<IngressGuards>,
@@ -101,6 +106,8 @@ pub(crate) struct ReloadableState {
     pub(crate) sign_in_completion_barrier: Mutex<Option<Arc<McpBlockingBarrier>>>,
     #[cfg(test)]
     pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
+    #[cfg(test)]
+    pub(crate) before_import_commit: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     /// Blocks an access key resolution's store lookup inside its blocking
     /// task, and reports when that task has released the route's capacity.
     #[cfg(test)]
@@ -202,6 +209,7 @@ pub(crate) type MicrosoftOidcTestComponents =
 
 #[derive(Clone)]
 pub(crate) struct RuntimeSnapshot {
+    pub(crate) prepared_spec: Arc<crate::handlers::spec::PreparedSpecConfig>,
     /// Cloned only for a managed edit. Every configuration publication,
     /// even a same-settings refresh, supersedes directory and writer reads.
     pub(crate) lifecycle: Arc<()>,
@@ -657,6 +665,9 @@ impl RuntimeSnapshot {
     ) -> Arc<Self> {
         runtime.retain_audit_lock(&state_locks);
         Arc::new(Self {
+            prepared_spec: Arc::new(crate::handlers::spec::PreparedSpecConfig::new(
+                runtime.config(),
+            )),
             generation,
             lifecycle: Arc::new(()),
             caller_security_epoch: 1,
@@ -895,6 +906,7 @@ impl ReloadableState {
             active_lock_set: ArcSwap::from(Arc::clone(&snapshot.state_locks)),
             state_lock_history: Mutex::new(vec![Arc::downgrade(&snapshot.state_locks)]),
             policy_mutation_lock: Arc::new(TokioMutex::new(())),
+            portal_import_publishers: TokioMutex::new(()),
             reload_lock: TokioMutex::new(()),
             reload_in_progress: AtomicBool::new(false),
             shared_ingress: Arc::new(IngressGuards::new()),
@@ -928,6 +940,8 @@ impl ReloadableState {
             sign_in_completion_barrier: Mutex::new(None),
             #[cfg(test)]
             before_token_store_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_import_commit: Mutex::new(None),
             #[cfg(test)]
             access_key_resolution_store_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1247,40 +1261,6 @@ impl ReloadableState {
             },
         );
         next
-    }
-
-    /// Own the complete DB commit and runtime publication even when the HTTP
-    /// waiter disappears. Adapter discovery and preparation happen before this.
-    pub(crate) async fn imported_service_mutation<T, F>(
-        self: &Arc<Self>,
-        snapshot: Arc<RuntimeSnapshot>,
-        operation: F,
-    ) -> Result<T, ManagedStoreError>
-    where
-        T: Send + 'static,
-        F: FnOnce(BrokerRuntime) -> Result<(BrokerRuntime, T), ManagedStoreError> + Send + 'static,
-    {
-        let state = self.clone();
-        tokio::spawn(async move {
-            let _guard = state.policy_mutation_lock.lock().await;
-            if !Arc::ptr_eq(&state.current(), &snapshot) {
-                return Err(ManagedStoreError::VersionConflict);
-            }
-            let (runtime, result) =
-                snapshot.spawn_store_write(operation).await.map_err(|_| {
-                    ManagedStoreError::Unavailable("import mutation owner failed".into())
-                })??;
-            if snapshot.runtime.shares_import_catalog(&runtime) {
-                // Ordinary policy mutations publish through their shared ArcSwap.
-                // Keep snapshot identity stable for admitted OIDC/token operations.
-                return Ok(result);
-            }
-            let next = state.publish_managed_catalog(&snapshot, runtime);
-            next.runtime.warn_aggregate_mcp_names();
-            Ok(result)
-        })
-        .await
-        .map_err(|_| ManagedStoreError::Unavailable("import publication owner failed".into()))?
     }
 
     pub(crate) fn last_reload_attempt(&self) -> Option<ReloadAttemptSummary> {

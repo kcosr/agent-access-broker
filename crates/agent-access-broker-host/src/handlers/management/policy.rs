@@ -298,13 +298,7 @@ struct PolicyGrantListQuery {
 fn configured_policy_services(
     context: &crate::handlers::management::common::ManagementContext,
 ) -> BTreeSet<String> {
-    context
-        .snapshot
-        .runtime
-        .configured_service_capabilities()
-        .into_iter()
-        .map(|capabilities| capabilities.service)
-        .collect()
+    context.snapshot.runtime.registered_service_names()
 }
 
 pub(super) fn policy_management_scope(
@@ -521,16 +515,12 @@ pub(crate) async fn admin_policy_catalog(
     let services = context
         .snapshot
         .runtime
-        .configured_service_capabilities()
-        .into_iter()
-        .filter(|capabilities| {
-            policy_management_scope(&context).authorizes_service(&capabilities.service)
+        .service_descriptors()
+        .filter(|descriptor| {
+            policy_management_scope(&context).authorizes_service(&descriptor.service)
         })
-        .map(|capabilities| {
-            let descriptor = context
-                .snapshot
-                .runtime
-                .service_descriptor(&capabilities.service);
+        .map(|descriptor| {
+            let capabilities = descriptor.capabilities();
             let runtime = &context.snapshot.runtime;
             let aggregate_invocation_limit = runtime
                 .configured_invocation_limits()
@@ -538,9 +528,7 @@ pub(crate) async fn admin_policy_catalog(
             let mut catalog = service_catalog(
                 runtime.effective_credentials(),
                 capabilities,
-                descriptor
-                    .as_ref()
-                    .map(|descriptor| &descriptor.credentials),
+                Some(&descriptor.credentials),
                 aggregate_invocation_limit,
             );
             if runtime

@@ -707,7 +707,14 @@ mod tests {
                     &config,
                     &catalog,
                     &contracts,
-                    config.providers.registry().resource_types(),
+                    &BTreeMap::from([(
+                        "inventory".to_owned(),
+                        Arc::new(descriptor(
+                            &catalog.services[0],
+                            &config,
+                            config.providers.registry().resource_types(),
+                        )),
+                    )]),
                     None,
                     None,
                     &runtime.network,

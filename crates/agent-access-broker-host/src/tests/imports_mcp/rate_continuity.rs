@@ -192,3 +192,57 @@ async fn disabled_actions_take_normal_admission_and_discovery_sees_an_enable_aft
     let retained = crate::admission::after_wait(&state, disabled, Some(("one", "update")));
     assert!(Arc::ptr_eq(&retained, &state.current()));
 }
+
+#[tokio::test]
+async fn mcp_service_detail_selects_the_runtime_published_after_the_host_rebind() {
+    struct Release(Arc<crate::state::McpBlockingBarrier>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    let fixture = fixture_http_with(|config| config.mcp.protocol_timeout_ms = 20_000).await;
+    let token = admin_token(&fixture);
+    let session = initialize(&fixture, "alice", "one").await;
+    let current = management(&fixture, &token, Method::GET, "", None).await;
+    let mut body = versions(&current);
+    body["definition"] = current["service"]["definition"].clone();
+    body["definition"]["displayName"] = json!("New service label");
+    body["definition"]["invocationLimit"] = json!({"requests":17,"windowSeconds":20});
+    let state = fixture.broker.state();
+    let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
+    let _release = Release(barrier.clone());
+    *state.mcp_preprotocol_barrier.lock().unwrap() =
+        Some((crate::mcp::PreProtocolPhase::Discovery, barrier.clone()));
+
+    // Hold between the host's after_wait and core's discovery selection.
+    // The live observer must use the catalog that supplied this label.
+    let pending = rpc(
+        &fixture,
+        "alice",
+        "one",
+        &session,
+        2,
+        "tools/call",
+        json!({
+            "name":"services_describe","arguments":{"service":"one"}
+        }),
+    );
+    let publish = async {
+        barrier.reached.notified().await;
+        management(&fixture, &token, Method::PATCH, "", Some(body)).await;
+        barrier.release();
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(Box::pin(pending), Box::pin(publish))
+    })
+    .await
+    .unwrap();
+    let detail = mcp::structured(&response);
+    assert_eq!(detail["displayName"], "New service label");
+    assert_eq!(detail["limits"]["invocations"]["requests"], 17);
+    assert_eq!(detail["limits"]["invocations"]["windowSeconds"], 20);
+    assert_eq!(detail["limits"]["invocations"]["countedRequests"], 0);
+    assert!(upstream_calls(&fixture).is_empty());
+}

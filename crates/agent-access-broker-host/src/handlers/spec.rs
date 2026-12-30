@@ -5,21 +5,21 @@ use crate::handlers::common::{
     request_id_from_headers, resolve_request_identity_pending,
 };
 use crate::handlers::management::common::{
-    effective_management_authority, management_admin_authorized,
+    management_admin_authorized, read_management_authority, restrict_management_authority,
 };
 use crate::observability;
-use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
+use crate::state::{AppState, ReloadableState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{
-    ApiCatalog, BrokerResponse, BrokerTokenClass, EXECUTION_CONTEXT_HEADER, ErrorBody,
-    ExecutionContext, GovernedOperationContext, HttpRouteSpec, IdentityContext, OperationContext,
-    PolicyReadScope, PolicyWriteScope, PrincipalRole, RenderAuthMode, ResponseEnvelope,
-    RouteAccess, RouteFeature, SourceContext, empty_catalog, http_route_specs,
-    new_broker_request_id, openapi_from_catalog, send_schema_from_catalog,
+    ApiServiceSelection, BrokerConfig, BrokerResponse, BrokerTokenClass, EXECUTION_CONTEXT_HEADER,
+    ErrorBody, ExecutionContext, GovernedOperationContext, IdentityContext, JsonDocument,
+    ManagedManagementAuthority, OperationContext, PolicyReadScope, PolicyWriteScope,
+    PreparedApiRoute, PreparedOpenApi, PrincipalRole, RenderAuthMode, ResponseEnvelope,
+    RouteAccess, RouteFeature, SourceContext, new_broker_request_id,
 };
 use agent_access_provider::{Decision, ReasonCode, ResourceScopes};
-use axum::Json;
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Query, State};
-use axum::http::header::{CACHE_CONTROL, VARY};
+use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, VARY};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use serde::Deserialize;
@@ -27,6 +27,49 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+/// These settings are constant for the entire configured lifecycle, including
+/// managed catalog edits. The active caller still selects the permitted view.
+pub(crate) struct PreparedSpecConfig {
+    ordinary: PreparedOpenApi,
+    with_mcp: Option<PreparedOpenApi>,
+    vary: Option<HeaderValue>,
+}
+
+impl PreparedSpecConfig {
+    pub(crate) fn new(config: &BrokerConfig) -> Self {
+        let headers = config
+            .identity
+            .sources
+            .iter()
+            .map(|source| source.header.clone())
+            .collect::<Vec<_>>();
+        let cookie = &config.browser_auth.session_cookie_name;
+        let ordinary = PreparedOpenApi::new(&headers, cookie, |_, _| {});
+        let mcp = &config.mcp;
+        let with_mcp = mcp
+            .public_url
+            .as_deref()
+            .filter(|_| mcp.enabled)
+            .map(|url| {
+                PreparedOpenApi::new(&headers, cookie, |document, auth| {
+                    super::mcp_openapi::add(document, url, auth, mcp);
+                })
+            });
+        let mut values = BTreeSet::from([
+            "Authorization".to_string(),
+            "Cookie".to_string(),
+            EXECUTION_CONTEXT_HEADER.to_string(),
+        ]);
+        values.extend(headers);
+        let vary = HeaderValue::from_str(&values.into_iter().collect::<Vec<_>>().join(", ")).ok();
+        Self {
+            ordinary,
+            with_mcp,
+            vary,
+        }
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,7 +87,17 @@ struct SpecContext {
     browser_session: Option<BrowserSession>,
     source: SourceContext,
     execution_context: Option<ExecutionContext>,
-    _permits: RequestPermits,
+    permits: RequestPermits,
+}
+
+impl SpecContext {
+    // Keep the latest compatible catalog reached between waits. If a file
+    // reload retires this lifecycle during the next wait, its last policy
+    // may match this catalog but no longer match the admission catalog.
+    fn after_wait(mut self, state: &ReloadableState) -> Self {
+        self.snapshot = crate::admission::after_wait(state, self.snapshot, None);
+        self
+    }
 }
 
 struct SpecAccess {
@@ -107,13 +160,14 @@ async fn spec_document_response(
     }
     let mut context = match spec_context(&state, remote_addr, &headers, request_id, document).await
     {
-        Ok(context) => context,
+        Ok(context) => context.after_wait(&state.reloadable),
         Err(response) => return *response,
     };
-    let access = match spec_access(&context, &query, document).await {
+    let (access, mut managed) = match spec_access(&context, &query, document).await {
         Ok(access) => access,
         Err(response) => return envelope_response(*response).into_response(),
     };
+    context = context.after_wait(&state.reloadable);
     if should_resolve_execution_context(&access) {
         context.execution_context = match resolve_execution_context_or_response(
             &context.snapshot,
@@ -186,45 +240,48 @@ async fn spec_document_response(
         );
     }
     let failure_request_id = context.request_id.clone();
-    let (context, access, catalog) = match tokio::task::spawn_blocking(move || {
-        let catalog = render_catalog(&context, &access);
-        (context, access, catalog)
+    let response = tokio::task::spawn_blocking(move || {
+        // This is the single discovery decision, after identity and authority
+        // waits and before the first credential read. Do not resolve indices
+        // against another runtime after it.
+        let context = context.after_wait(&state.reloadable);
+        let runtime = &context.snapshot.runtime;
+        let selected = if should_resolve_execution_context(&access) {
+            runtime.discovery_selection()
+        } else {
+            runtime.ungoverned_discovery_selection()
+        }?;
+        if let Some(authority) = &mut managed {
+            restrict_management_authority(selected.runtime(), authority);
+        }
+        let access = access_for_authority(&context, &query, managed.as_ref());
+        let rendered = render_document(&context, &access, &selected, auth, document)
+            .and_then(json_body)
+            .map(|mut response| {
+                let headers = response.headers_mut();
+                headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                if let Some(vary) = &context.snapshot.prepared_spec.vary {
+                    headers.insert(VARY, vary.clone());
+                }
+                super::data::retain_discovery_permits(response, Arc::new(context.permits))
+            });
+        Ok::<_, agent_access_provider::ProviderError>(rendered)
     })
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            return envelope_response(discovery_unavailable_envelope(failure_request_id))
-                .into_response();
+    .await;
+    match response {
+        Ok(Ok(Some(response))) => response,
+        Ok(Err(error)) if error.reason_code() == ReasonCode::VersionConflict => {
+            envelope_response(spec_error_envelope(
+                failure_request_id,
+                new_broker_request_id(),
+                document,
+                ReasonCode::VersionConflict,
+                &error.message,
+            ))
+            .into_response()
         }
-    };
-    let document = match document {
-        "catalog" => serde_json::to_value(catalog).expect("api catalog serializes"),
-        "openapi" => {
-            let mut document = openapi_from_catalog(
-                &catalog,
-                auth,
-                &identity_header_names(&context.snapshot),
-                &context
-                    .snapshot
-                    .runtime
-                    .config()
-                    .browser_auth
-                    .session_cookie_name,
-            );
-            let mcp = &context.snapshot.runtime.config().mcp;
-            if mcp.enabled
-                && (access.can_agent_invoke || access.visibility_all)
-                && let Some(url) = mcp.public_url.as_deref()
-            {
-                super::mcp_openapi::add(&mut document, url, auth, mcp);
-            }
-            document
-        }
-        "send-schema" => send_schema_from_catalog(&catalog),
-        _ => unreachable!("unknown spec document"),
-    };
-    raw_spec_json_response(&context.snapshot, document)
+        _ => envelope_response(discovery_unavailable_envelope(failure_request_id)).into_response(),
+    }
 }
 
 /// A spec request's identity failure: the source's authentication budget is
@@ -361,7 +418,7 @@ async fn spec_context(
         browser_session: resolved.browser_session,
         source,
         execution_context: None,
-        _permits: RequestPermits {
+        permits: RequestPermits {
             _global: global_permit,
             _principal: principal_permit,
         },
@@ -372,8 +429,7 @@ async fn spec_access(
     context: &SpecContext,
     query: &SpecQuery,
     document: &str,
-) -> Result<SpecAccess, Box<BrokerResponse<Value>>> {
-    let visibility_all_requested = visibility_all_requested(query);
+) -> Result<(SpecAccess, Option<ManagedManagementAuthority>), Box<BrokerResponse<Value>>> {
     if let Some(visibility) = query.visibility.as_deref()
         && visibility != "caller"
         && visibility != "all"
@@ -386,9 +442,23 @@ async fn spec_access(
             "visibility must be caller or all",
         )));
     }
-    let managed = effective_management_authority(&context.snapshot, &context.identity)
+    let managed = read_management_authority(&context.snapshot, &context.identity)
         .await
         .ok();
+    // Role and token class determine the requested view. The raw per-service
+    // authority must still be restricted after selecting the current catalog.
+    Ok((
+        access_for_authority(context, query, managed.as_ref()),
+        managed,
+    ))
+}
+
+fn access_for_authority(
+    context: &SpecContext,
+    query: &SpecQuery,
+    managed: Option<&ManagedManagementAuthority>,
+) -> SpecAccess {
+    let visibility_all_requested = visibility_all_requested(query);
     let enabled = context.snapshot.runtime.config().management.enabled;
     let config = &context.snapshot.runtime.config().management;
     let class = token_class(context);
@@ -396,10 +466,8 @@ async fn spec_access(
     let classless_admin = class.is_none()
         && config.allow_classless_admin_identities
         && management_admin_authorized(context.snapshot.runtime.config(), &context.identity);
-    let role = managed.as_ref().map(|authority| authority.principal.role);
-    let human = managed
-        .as_ref()
-        .is_some_and(|authority| authority.principal.kind == "user");
+    let role = managed.map(|authority| authority.principal.role);
+    let human = managed.is_some_and(|authority| authority.principal.kind == "user");
     let global_read = human && matches!(role, Some(PrincipalRole::Admin | PrincipalRole::Auditor));
     let global_write = human && role == Some(PrincipalRole::Admin);
     let admin_class = class == Some(BrokerTokenClass::Admin)
@@ -411,27 +479,21 @@ async fn spec_access(
         && (classless_admin
             || (class == Some(BrokerTokenClass::Admin) && global_read)
             || (policy_class
-                && managed
-                    .as_ref()
-                    .is_some_and(|authority| match &authority.policy_read_scope {
-                        PolicyReadScope::Global => true,
-                        PolicyReadScope::Services { services } => !services.is_empty(),
-                    })));
+                && managed.is_some_and(|authority| match &authority.policy_read_scope {
+                    PolicyReadScope::Global => true,
+                    PolicyReadScope::Services { services } => !services.is_empty(),
+                })));
     let can_policy_write = enabled
         && (classless_admin
             || (class == Some(BrokerTokenClass::Admin) && global_write)
             || (policy_class
-                && managed.as_ref().is_some_and(|authority| {
-                    match &authority.policy_write_scope {
-                        PolicyWriteScope::Global => true,
-                        PolicyWriteScope::Services { services } => !services.is_empty(),
-                    }
+                && managed.is_some_and(|authority| match &authority.policy_write_scope {
+                    PolicyWriteScope::Global => true,
+                    PolicyWriteScope::Services { services } => !services.is_empty(),
                 })));
-    let self_service = enabled
-        && managed
-            .as_ref()
-            .is_some_and(|authority| authority.principal.self_service_enabled);
-    Ok(SpecAccess {
+    let self_service =
+        enabled && managed.is_some_and(|authority| authority.principal.self_service_enabled);
+    SpecAccess {
         visibility_all: visibility_all_requested && can_admin_read,
         can_agent_invoke: class
             .as_ref()
@@ -445,35 +507,73 @@ async fn spec_access(
         can_admin_read,
         can_admin_write,
         role,
-    })
+    }
 }
 
-fn render_catalog(context: &SpecContext, access: &SpecAccess) -> ApiCatalog {
-    let mut catalog = empty_catalog(
-        serde_json::to_value(context.identity.summary()).expect("identity serializes"),
-    );
-    catalog.services = if access.visibility_all {
-        context.snapshot.runtime.api_services_all()
-    } else if let Some(execution_context) = context.execution_context.as_ref() {
-        context
-            .snapshot
-            .runtime
-            .api_services_for_identity(&context.identity, execution_context)
+fn render_document(
+    context: &SpecContext,
+    access: &SpecAccess,
+    selected: &agent_access_core::DiscoverySelection<'_>,
+    auth: RenderAuthMode,
+    document: &str,
+) -> Option<JsonDocument> {
+    let runtime = selected.runtime();
+    let selected_services = if access.visibility_all {
+        selected.all_services()
+    } else if let Some(execution) = context.execution_context.as_ref() {
+        selected.api_services(&context.identity, execution, None)
     } else {
         Vec::new()
     };
-    catalog.execution_context = context.execution_context.clone();
-    catalog.resource_types = context.snapshot.runtime.resource_type_metadata();
-    catalog.routes = http_route_specs(context.snapshot.runtime.resource_types())
+    let services = selected_services
         .into_iter()
+        .map(|entry| {
+            let name = &entry.descriptor.service;
+            let service = runtime.prepared_api_service(name)?;
+            let actions = entry
+                .actions
+                .into_iter()
+                .map(|action| runtime.prepared_api_action(name, &action.action))
+                .collect::<Option<Vec<_>>>()?;
+            Some(ApiServiceSelection {
+                service,
+                actions,
+                scoped_mcp_ready: runtime.scoped_mcp_ready(name),
+                resource_scopes: entry.resource_scopes,
+                availability: entry.availability,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let prepared = runtime.prepared_api_routes();
+    let routes = prepared
+        .routes()
+        .iter()
         .filter(|route| route_visible(context, access, route))
         .filter(|route| {
             route
                 .required_feature
                 .is_none_or(|feature| route_feature_available(&context.snapshot, feature))
         })
-        .collect();
-    catalog
+        .collect::<Vec<_>>();
+    match document {
+        "catalog" => prepared.catalog(
+            &services,
+            &routes,
+            &serde_json::to_value(context.identity.summary()).ok()?,
+            context.execution_context.as_ref(),
+        ),
+        "openapi" => {
+            let config = &context.snapshot.prepared_spec;
+            let view = config
+                .with_mcp
+                .as_ref()
+                .filter(|_| access.can_agent_invoke || access.visibility_all)
+                .unwrap_or(&config.ordinary);
+            Some(prepared.openapi(&services, &routes, view, auth))
+        }
+        "send-schema" => Some(prepared.send_schema(&services, &routes)),
+        _ => unreachable!("unknown spec document"),
+    }
 }
 
 /// Whether this generation's configuration provides a route's feature. A
@@ -505,7 +605,7 @@ fn should_resolve_execution_context(access: &SpecAccess) -> bool {
     !access.visibility_all && access.can_agent_invoke
 }
 
-fn route_visible(context: &SpecContext, access: &SpecAccess, route: &HttpRouteSpec) -> bool {
+fn route_visible(context: &SpecContext, access: &SpecAccess, route: &PreparedApiRoute) -> bool {
     match route.access {
         RouteAccess::Authenticated | RouteAccess::Spec => true,
         RouteAccess::AgentInvoke => access.visibility_all || access.can_agent_invoke,
@@ -582,26 +682,35 @@ fn validate_format(
     }
 }
 
-fn raw_spec_json_response(snapshot: &RuntimeSnapshot, value: Value) -> axum::response::Response {
-    let mut response = (StatusCode::OK, Json(value)).into_response();
-    let headers = response.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(value) = HeaderValue::from_str(&vary_header(snapshot)) {
-        headers.insert(VARY, value);
-    }
-    response
-}
-
-fn vary_header(snapshot: &RuntimeSnapshot) -> String {
-    let mut values = BTreeSet::from([
-        "Authorization".to_string(),
-        "Cookie".to_string(),
-        EXECUTION_CONTEXT_HEADER.to_string(),
-    ]);
-    for source in identity_header_names(snapshot) {
-        values.insert(source);
-    }
-    values.into_iter().collect::<Vec<_>>().join(", ")
+/// No producer task or accumulating queue. The transport pulls bounded
+/// pieces, and dropping the body releases every unconsumed reference.
+pub(crate) fn json_body(document: JsonDocument) -> Option<axum::response::Response> {
+    let length = document.len()?;
+    // Each body item can become a separate HTTP/2 DATA frame. Group adjacent
+    // schema pieces, punctuation and reference indices only as the socket
+    // asks for them. A single large piece passes through without copying.
+    let limit = length.min(16 * 1024);
+    let mut pieces = document.into_chunks().peekable();
+    let frames = std::iter::from_fn(move || {
+        let first = pieces.next()?;
+        let Some(second) = pieces.next_if(|p| first.len() + p.len() <= limit) else {
+            return Some(first);
+        };
+        let mut frame = bytes::BytesMut::with_capacity(limit);
+        frame.extend_from_slice(&first);
+        frame.extend_from_slice(&second);
+        while let Some(piece) = pieces.next_if(|p| frame.len() + p.len() <= limit) {
+            frame.extend_from_slice(&piece);
+        }
+        Some(frame.freeze())
+    });
+    let stream = futures_util::stream::iter(frames.map(Ok::<_, std::convert::Infallible>));
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, length)
+        .body(Body::from_stream(stream))
+        .ok()
 }
 
 async fn resolve_execution_context_or_response(
@@ -638,14 +747,6 @@ async fn resolve_execution_context_or_response(
     }
 }
 
-fn identity_header_names(snapshot: &RuntimeSnapshot) -> Vec<String> {
-    let mut values = BTreeSet::new();
-    for source in &snapshot.runtime.config().identity.sources {
-        values.insert(source.header.clone());
-    }
-    values.into_iter().collect::<Vec<_>>()
-}
-
 fn spec_error_envelope(
     agent_request_id: String,
     broker_request_id: String,
@@ -677,6 +778,222 @@ fn spec_error_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::TestBroker;
+
+    async fn spec_broker() -> TestBroker {
+        let directory = crate::tests::test_temp_dir();
+        let token = directory.join("token");
+        crate::test_support::write_private_file(&token, b"fixture-spec-token").unwrap();
+        let path = directory.join("spec.toml");
+        let config = format!(
+            r#"[deployment]
+environment = "test"
+enable_fake_service = true
+[providers.fake]
+[identity]
+mode = "required"
+authority = "toml"
+[[identity.sources]]
+name = "spec-reader"
+type = "static_principals"
+header = "Authorization"
+scheme = "Bearer"
+[[identity.sources.principals]]
+principal = "reader"
+token_refs = ["file:{}"]
+[policy]
+authority = "toml"
+default_decision = "deny"
+[limits]
+upload_spool_dir = "{}"
+max_concurrent_requests_per_principal = 1
+"#,
+            token.display(),
+            directory.join("spool").display()
+        );
+        crate::test_support::write_private_file(&path, config.as_bytes()).unwrap();
+        TestBroker::start_with(TestBroker::builder_at(path)).await
+    }
+
+    #[tokio::test]
+    async fn a_held_spec_body_keeps_the_reader_slot_until_drop_or_completion() {
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        async fn get(broker: &TestBroker, document: &str) -> axum::response::Response {
+            let request = Request::builder()
+                .uri(format!("/v1/spec/{document}"))
+                .extension(ConnectInfo(
+                    "127.0.0.1:41081".parse::<SocketAddr>().unwrap(),
+                ))
+                .header(agent_access_provider::REQUEST_ID_HEADER, "spec-held")
+                .header("Authorization", "Bearer fixture-spec-token")
+                .body(Body::empty())
+                .unwrap();
+            broker.app().oneshot(request).await.unwrap()
+        }
+
+        let broker = spec_broker().await;
+        for document in ["catalog", "openapi.json", "send-schema.json"] {
+            let held = get(&broker, document).await;
+            assert_eq!(held.status(), StatusCode::OK);
+            let mut body = held.into_body();
+            assert!(body.frame().await.unwrap().unwrap().is_data());
+            let denied = get(&broker, document).await;
+            assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+            let bytes = axum::body::to_bytes(denied.into_body(), 32_768)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["reasonCode"],
+                "concurrency_limited"
+            );
+            drop(body);
+            let next = get(&broker, document).await;
+            assert_eq!(next.status(), StatusCode::OK);
+            let length = next.headers()[CONTENT_LENGTH]
+                .to_str()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut stream = next.into_body();
+            let mut received = 0;
+            while let Some(frame) = stream.frame().await {
+                received += frame.unwrap().into_data().unwrap().len();
+            }
+            assert_eq!(received, length);
+            assert!(
+                broker
+                    .state()
+                    .shared_ingress
+                    .try_principal_concurrency("reader", 1)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn spec_keeps_the_latest_same_lifecycle_snapshot_across_authority_and_reload() {
+        let broker = spec_broker().await;
+        let state = AppState {
+            reloadable: broker.state(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer fixture-spec-token"),
+        );
+        let mut context = spec_context(
+            &state,
+            "127.0.0.1:41081".parse().unwrap(),
+            &headers,
+            "spec-rebind".into(),
+            "catalog",
+        )
+        .await
+        .unwrap();
+        // Model a request admitted on an older managed snapshot of the
+        // same lifecycle. The next publication is a real file reload.
+        let published = state.reloadable.current();
+        context.snapshot = Arc::new((*published).clone());
+        let rebound = context.after_wait(&state.reloadable);
+        assert!(Arc::ptr_eq(&rebound.snapshot, &published));
+        let running = broker.running();
+        let config = std::fs::read_to_string(running.config_path()).unwrap();
+        running
+            .rewrite_config(config.replace("per_principal = 1", "per_principal = 2"))
+            .unwrap();
+        assert!(running.reload().await.unwrap().is_success());
+        assert!(!published.same_lifecycle(&state.reloadable.current()));
+        let retained = rebound.after_wait(&state.reloadable);
+        assert!(Arc::ptr_eq(&retained.snapshot, &published));
+        assert!(retained.snapshot.runtime.discovery_selection().is_ok());
+    }
+
+    #[tokio::test]
+    async fn streamed_get_and_head_have_the_exact_json_length() {
+        use axum::http::Request;
+        use axum::{Router, routing::get};
+        use tower::ServiceExt;
+
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                let mut document = JsonDocument::new();
+                document.literal("[");
+                document.json(&"π".repeat(20_000));
+                document.literal("]");
+                json_body(document).unwrap()
+            }),
+        );
+        let expected = serde_json::to_vec(&["π".repeat(20_000)]).unwrap();
+        for method in ["GET", "HEAD"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+            assert_eq!(
+                response.headers()[CONTENT_LENGTH],
+                expected.len().to_string()
+            );
+            let body = axum::body::to_bytes(response.into_body(), expected.len())
+                .await
+                .unwrap();
+            if method == "GET" {
+                assert_eq!(body.as_ref(), expected.as_slice());
+            } else {
+                assert!(body.is_empty());
+            }
+        }
+        let mut invalid = JsonDocument::new();
+        invalid.json(&std::collections::BTreeMap::from([((true, false), false)]));
+        assert!(json_body(invalid).is_none());
+    }
+
+    #[test]
+    fn dropping_a_stream_releases_selected_action_storage() {
+        use serde_json::value::RawValue;
+        let raw: Arc<RawValue> = RawValue::from_string("{}".into()).unwrap().into();
+        let mut document = JsonDocument::new();
+        document.raw(raw.clone());
+        let response = json_body(document).unwrap();
+        assert_eq!(Arc::strong_count(&raw), 2);
+        drop(response);
+        assert_eq!(Arc::strong_count(&raw), 1);
+    }
+
+    #[tokio::test]
+    async fn transport_groups_tiny_fragments_without_buffering_the_whole_document() {
+        use futures_util::StreamExt;
+        let mut document = JsonDocument::new();
+        document.literal("[0");
+        for _ in 0..20_000 {
+            document.literal(",");
+            document.literal("1");
+        }
+        document.literal("]");
+        let expected = format!("[0{}]", ",1".repeat(20_000));
+        let response = json_body(document).unwrap();
+        assert_eq!(
+            response.headers()[CONTENT_LENGTH],
+            expected.len().to_string()
+        );
+        let mut stream = response.into_body().into_data_stream();
+        for expected in expected.as_bytes().chunks(16 * 1024) {
+            assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), expected);
+        }
+        assert!(stream.next().await.is_none());
+    }
 
     fn access(visibility_all: bool) -> SpecAccess {
         SpecAccess {

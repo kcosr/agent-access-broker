@@ -687,27 +687,42 @@ pub(crate) async fn effective_management_authority(
     snapshot: &RuntimeSnapshot,
     identity: &agent_access_core::IdentityContext,
 ) -> Result<ManagedManagementAuthority, agent_access_core::ManagedStoreError> {
-    let principal = identity.principal.clone();
-    let mut authority = snapshot
-        .managed_store_call(move |store| store.management_authority(&principal))
-        .await?;
-    let configured = snapshot
+    let mut authority = read_management_authority(snapshot, identity).await?;
+    let selected = snapshot
         .runtime
-        .configured_service_capabilities()
-        .into_iter()
-        .map(|service| service.service)
-        .collect::<BTreeSet<_>>();
-    let enabled = delegated_policy_management_enabled(snapshot.runtime.config());
+        .ungoverned_discovery_selection()
+        .map_err(|_| agent_access_core::ManagedStoreError::VersionConflict)?;
+    restrict_management_authority(selected.runtime(), &mut authority);
+    Ok(authority)
+}
+
+/// Read one store view. Discovery intersects the result with the catalog it
+/// chooses after this wait, including services added or removed during it.
+pub(crate) async fn read_management_authority(
+    snapshot: &RuntimeSnapshot,
+    identity: &agent_access_core::IdentityContext,
+) -> Result<ManagedManagementAuthority, agent_access_core::ManagedStoreError> {
+    let principal = identity.principal.clone();
+    snapshot
+        .managed_store_call(move |store| store.management_authority(&principal))
+        .await
+}
+
+pub(crate) fn restrict_management_authority(
+    runtime: &BrokerRuntime,
+    authority: &mut ManagedManagementAuthority,
+) {
+    let enabled = delegated_policy_management_enabled(runtime.config());
+    let configured = |service: &str| enabled && runtime.service_descriptor(service).is_some();
     if let PolicyReadScope::Services { services } = &mut authority.policy_read_scope {
-        services.retain(|service| enabled && configured.contains(service));
+        services.retain(|service| configured(service));
     }
     if let PolicyWriteScope::Services { services } = &mut authority.policy_write_scope {
-        services.retain(|service| enabled && configured.contains(service));
+        services.retain(|service| configured(service));
     }
     authority
         .authorities
-        .retain(|entry| enabled && configured.contains(&entry.service));
-    Ok(authority)
+        .retain(|entry| configured(&entry.service));
 }
 
 /// A management request's identity failure, or a request without an
@@ -854,6 +869,7 @@ pub(crate) async fn management_context(
         Ok(_) => return Err(identity_failure(None).await),
         Err(failure) => return Err(identity_failure(Some(failure)).await),
     };
+    let mut snapshot = crate::admission::after_wait(&state.reloadable, snapshot, None);
     let browser_password_change_required = resolved.password_change_required;
     let browser_session = resolved.browser_session;
     let identity = resolved.identity;
@@ -915,12 +931,14 @@ pub(crate) async fn management_context(
             ))
         }
     } else {
-        match effective_management_authority(&snapshot, &identity).await {
+        match read_management_authority(&snapshot, &identity).await {
             Err(error) => Err((
                 error.reason_code(),
                 "managed authority could not be resolved",
             )),
-            Ok(authority) => {
+            Ok(mut authority) => {
+                snapshot = crate::admission::after_wait(&state.reloadable, snapshot, None);
+                restrict_management_authority(&snapshot.runtime, &mut authority);
                 let role = authority.principal.role;
                 principal_role = Some(role);
                 let global_read = matches!(role, PrincipalRole::Admin | PrincipalRole::Auditor)

@@ -111,7 +111,15 @@ pub(crate) async fn serve_http(
                                 }
                             };
                             let protocol = match stream.get_ref().1.alpn_protocol() {
-                                Some(b"h2") => Protocol::Http2,
+                                Some(b"h2") => {
+                                    // Flush short writes at HTTP/2 flow-control boundaries.
+                                    // Waiting for a delayed TCP ACK can otherwise stall
+                                    // the peer's next WINDOW_UPDATE on large responses.
+                                    if stream.get_ref().0.set_nodelay(true).is_err() {
+                                        tracing::trace!(event = "http2_tcp_nodelay_unavailable");
+                                    }
+                                    Protocol::Http2
+                                }
                                 Some(b"http/1.1") | None => Protocol::Http1,
                                 Some(_) => return,
                             };

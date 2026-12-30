@@ -50,6 +50,8 @@ pub use imports::{
 mod input_explanation;
 mod lookup_access;
 mod mcp_views;
+mod serving;
+pub use serving::PreparedActionDetail;
 mod owned;
 mod personal_credentials;
 pub use personal_credentials::ConnectionTokenProfile;
@@ -76,7 +78,8 @@ mod universal_reach_tests;
 pub(crate) use audit_sqlite::override_query_limits as override_audit_query_limits;
 pub use audit_sqlite::{AuditVerifyCheck, AuditVerifyReport, verify_sqlite_audit_database};
 pub use availability::{
-    AvailabilityState, CredentialRequirement, DiscoveredService, ServiceAvailability,
+    AvailabilityState, CredentialRequirement, DiscoveredService, DiscoverySelection,
+    PreparedDiscoveredService, SelectedService, ServiceAvailability,
 };
 pub use owned::InvocationControl;
 mod resource_access;
@@ -102,9 +105,9 @@ use crate::{
     ManagedStoreOpenMode, NormalizedPolicyGrant, NormalizedPolicyGrantIssueField,
     NormalizedPolicyGrantValidationIssue, PolicyGrantConfig, PolicyReadScope,
     PolicyValidationIssue, PolicyWriteScope, ResourceBoundary, ResourceCatalog,
-    ResourceGroupDefinition, ResourceSelection, ResponseEnvelope, api_service_spec,
-    credential_mode_available, gateway_upstream_authorization, is_safe_identifier,
-    is_safe_principal, normalized_policy_grant_validation_issues, validate_broker_config,
+    ResourceGroupDefinition, ResourceSelection, ResponseEnvelope, credential_mode_available,
+    gateway_upstream_authorization, is_safe_identifier, is_safe_principal,
+    normalized_policy_grant_validation_issues, validate_broker_config,
 };
 use crate::{ConfigError, HostConfigError, load_secret_ref_value};
 use agent_access_provider::host::{ContractViolation, HookContext, with_provider_context};
@@ -1726,27 +1729,56 @@ static UNRESOLVED_RESOURCE_TYPE: ResourceTypeDescriptor = ResourceTypeDescriptor
 struct PolicySnapshot {
     authority: PolicyAuthority,
     generation: u64,
-    grants: Vec<RuntimePolicyGrant>,
-    resource_catalog: ManagedResourceCatalog,
-    resources: ResourceCatalog,
+    grants: Arc<[RuntimePolicyGrant]>,
+    resource_catalog: Arc<ManagedResourceCatalog>,
+    resources: Arc<ResourceCatalog>,
+    actions: ActionSource,
+}
+
+/// Only a discovery selection uses the immutable action set. An invocation
+/// always uses the live fences, even if it follows a successful listing.
+#[derive(Debug, Clone, Copy)]
+enum ActionSource {
+    Live,
+    Discovery,
+}
+
+impl ActionSource {
+    fn available(self, runtime: &BrokerRuntime, service: &str, action: &str) -> bool {
+        match self {
+            Self::Live => runtime.imported_action_available(service, action),
+            Self::Discovery => runtime.prepared_capability(service, action).is_some(),
+        }
+    }
 }
 
 impl PolicySnapshot {
+    /// Finish selecting the whole response at the same policy and catalog
+    /// even if an import retires during a later local credential read.
+    fn for_discovery(&self) -> Arc<Self> {
+        Arc::new(Self {
+            actions: ActionSource::Discovery,
+            ..self.clone()
+        })
+    }
+
     fn from_config(config: &BrokerConfig, generation: u64) -> Self {
         Self {
+            actions: ActionSource::Live,
             authority: PolicyAuthority::Toml,
             generation,
-            resource_catalog: ManagedResourceCatalog {
+            resource_catalog: Arc::new(ManagedResourceCatalog {
                 attribute_bindings: Vec::new(),
                 resource_fences: Default::default(),
                 resources: config.policy.resources.clone(),
                 resource_groups: config.policy.resource_groups.clone(),
-            },
+            }),
             resources: ResourceCatalog::new(
                 &config.policy.resources,
                 &config.policy.resource_groups,
             )
-            .expect("validated resource catalog"),
+            .expect("validated resource catalog")
+            .into(),
             grants: config
                 .policy
                 .grants
@@ -1771,11 +1803,13 @@ impl PolicySnapshot {
         catalog: ManagedResourceCatalog,
     ) -> Self {
         Self {
+            actions: ActionSource::Live,
             authority: PolicyAuthority::Managed,
             generation,
             resources: ResourceCatalog::new(&catalog.resources, &catalog.resource_groups)
-                .expect("validated managed resource catalog"),
-            resource_catalog: catalog,
+                .expect("validated managed resource catalog")
+                .into(),
+            resource_catalog: Arc::new(catalog),
             grants: grants
                 .into_iter()
                 .flat_map(RuntimePolicyGrant::from_managed)
@@ -1789,6 +1823,7 @@ impl PolicySnapshot {
 
     fn with_config_generation(&self, generation: u64) -> Self {
         Self {
+            actions: ActionSource::Live,
             authority: self.authority,
             generation: match self.authority {
                 PolicyAuthority::Toml => generation,
@@ -1935,7 +1970,7 @@ pub struct BrokerRuntime {
     /// Command-import budgets and live process supervisors, carried from
     /// each generation to the next, as import dispatch fences are.
     command_registry: crate::imports::CommandRegistry,
-    scoped_mcp: Arc<BTreeMap<String, crate::mcp::ScopedMcpReadiness>>,
+    serving: Arc<serving::ServingCatalog>,
     /// Validated descriptors for providers and gateways, fixed per generation.
     services: Arc<BTreeMap<String, Arc<ServiceDescriptor>>>,
     /// `[limits.invocations]` resolved for this generation.
@@ -2532,7 +2567,7 @@ impl BrokerRuntime {
             &config,
             &imported_catalog,
             &imported_credential_contracts,
-            resource_types.registry(),
+            &services,
             managed_store.as_ref(),
             credential_key_ring.as_ref(),
             &network,
@@ -2631,6 +2666,14 @@ impl BrokerRuntime {
         gateways.extend(imported_gateways);
         let mut gateway_configs = config.gateways.clone();
         gateway_configs.extend(imports::managed_gateway_configs(&config, &imported_catalog));
+        let serving = Arc::new(serving::ServingCatalog::new(
+            &source_config,
+            &resource_types,
+            &services,
+            &imported_catalog,
+            previous,
+            |name| provider_map.contains_key(name) || gateways.contains_key(name),
+        ));
         let mut runtime = Self {
             gateways: Arc::new(gateways),
             gateway_configs: Arc::new(gateway_configs),
@@ -2655,7 +2698,7 @@ impl BrokerRuntime {
             command_registry: previous
                 .map(|previous| previous.command_registry.clone())
                 .unwrap_or_default(),
-            scoped_mcp: Arc::new(BTreeMap::new()),
+            serving,
             invocation_limits,
             resource_types: Arc::new(resource_types),
             policy_snapshot,
@@ -2680,7 +2723,6 @@ impl BrokerRuntime {
             provider_fixtures,
         };
         runtime.initialize_import_dispatch(previous);
-        runtime.initialize_scoped_mcp_readiness(None);
         runtime
             .check_import_catalog_budgets()
             .map_err(runtime_managed_store_error)?;
@@ -3680,12 +3722,7 @@ impl BrokerRuntime {
         execution_context: &ExecutionContext,
         view: &crate::mcp::McpView,
     ) -> Vec<ApiServiceSpec> {
-        if identity
-            .source
-            .as_ref()
-            .and_then(|source| source.token_class.as_ref())
-            .is_some_and(|token_class| token_class != &BrokerTokenClass::AgentInvoke)
-        {
+        if !DiscoverySelection::allows_api_services(identity) {
             return Vec::new();
         }
         self.available_service_descriptors(
@@ -3696,10 +3733,7 @@ impl BrokerRuntime {
         )
         .iter()
         .filter_map(|service| {
-            let mut spec = api_service_spec(
-                &service.descriptor,
-                self.scoped_mcp_ready(&service.descriptor.service),
-            )?;
+            let mut spec = service.descriptor.owned_api_spec()?;
             spec.availability = Some(service.availability.clone());
             Some(spec)
         })
@@ -3707,19 +3741,9 @@ impl BrokerRuntime {
     }
 
     pub fn api_services_all(&self) -> Vec<ApiServiceSpec> {
-        self.services
-            .values()
-            .filter_map(|descriptor| {
-                let mut descriptor = (**descriptor).clone();
-                descriptor.actions.retain(|action| {
-                    self.imported_action_available(&descriptor.service, &action.action)
-                });
-                (!descriptor.actions.is_empty())
-                    .then(|| {
-                        api_service_spec(&descriptor, self.scoped_mcp_ready(&descriptor.service))
-                    })
-                    .flatten()
-            })
+        self.all_invoke_services(ActionSource::Live)
+            .iter()
+            .filter_map(SelectedService::owned_api_spec)
             .collect()
     }
 
@@ -3737,9 +3761,9 @@ impl BrokerRuntime {
             None,
         )
         .iter()
-        .filter(|service| matches!(service.descriptor.surface, ServiceSurface::Invoke))
+        .filter(|service| service.descriptor.is_invoke())
         .map(|service| DiscoveredService {
-            capabilities: service.descriptor.capabilities(),
+            capabilities: service.descriptor.owned_capabilities(),
             availability: service.availability.clone(),
         })
         .collect()
@@ -3754,7 +3778,7 @@ impl BrokerRuntime {
     ) -> Vec<ServiceCapabilities> {
         self.visible_service_descriptors(identity, execution_context, &self.policy_snapshot())
             .iter()
-            .map(ServiceDescriptor::capabilities)
+            .map(SelectedService::owned_capabilities)
             .collect()
     }
 
@@ -3765,7 +3789,7 @@ impl BrokerRuntime {
         identity: &IdentityContext,
         execution_context: &ExecutionContext,
         policy_snapshot: &PolicySnapshot,
-    ) -> Vec<ServiceDescriptor> {
+    ) -> Vec<SelectedService<'_>> {
         self.visible_service_descriptors_for_service(
             identity,
             execution_context,
@@ -3780,7 +3804,7 @@ impl BrokerRuntime {
         execution_context: &ExecutionContext,
         policy_snapshot: &PolicySnapshot,
         selected_service: Option<&str>,
-    ) -> Vec<ServiceDescriptor> {
+    ) -> Vec<SelectedService<'_>> {
         if !identity.authenticated && self.config.identity.mode == "required" {
             return Vec::new();
         }
@@ -3813,10 +3837,8 @@ impl BrokerRuntime {
                             token_caveats.as_ref(),
                         )
                     })
-                    .cloned()
                     .collect::<Vec<_>>();
-                (!actions.is_empty())
-                    .then(|| ServiceDescriptor::clone(descriptor).with_actions(actions))
+                (!actions.is_empty()).then(|| SelectedService::new(self, descriptor, actions))
             })
             .collect()
     }
@@ -3892,13 +3914,9 @@ impl BrokerRuntime {
                             )
                         })
                     })
-                    .cloned()
                     .collect::<Vec<_>>();
-                (!actions.is_empty()).then(|| {
-                    ServiceDescriptor::clone(descriptor)
-                        .with_actions(actions)
-                        .capabilities()
-                })
+                (!actions.is_empty())
+                    .then(|| SelectedService::new(self, descriptor, actions).owned_capabilities())
             })
             .collect()
     }
@@ -4228,9 +4246,9 @@ impl BrokerRuntime {
             Some(service),
         )
         .into_iter()
-        .find(|service| matches!(service.descriptor.surface, ServiceSurface::Invoke))
+        .find(|service| service.descriptor.is_invoke())
         .map(|service| DiscoveredService {
-            capabilities: service.descriptor.capabilities(),
+            capabilities: service.descriptor.owned_capabilities(),
             availability: service.availability,
         })
     }
@@ -4942,8 +4960,7 @@ impl BrokerRuntime {
 
         let service_descriptor = self.services.get(&service).cloned();
         // An action whose I/O kind this host does not serve is not admitted.
-        let Some(action_descriptor) = self.served_action_descriptor(&service, &action).cloned()
-        else {
+        let Some(action_descriptor) = self.served_action_descriptor(&service, &action) else {
             return Err(Box::new(owned::PreparationFailure::new(
                 FinalizeContext {
                     required_actions: Vec::new(),
@@ -5811,7 +5828,7 @@ impl BrokerRuntime {
                     match containment_authority {
                         Some(authority) => authority,
                         None => admitted_authority(
-                            &action_descriptor,
+                            action_descriptor,
                             &scopes,
                             search_authorization,
                             self.command_enforced(&service, &action),
@@ -5884,7 +5901,7 @@ impl BrokerRuntime {
             &identity,
             &execution_context,
             &service,
-            &action_descriptor,
+            action_descriptor,
             token_caveats.as_ref(),
             &policy.credential_mode,
         );
@@ -5894,7 +5911,7 @@ impl BrokerRuntime {
                 &identity,
                 &execution_context,
                 &service,
-                &action_descriptor,
+                action_descriptor,
                 source,
                 token_caveats.as_ref(),
                 &policy.credential_mode,
@@ -5904,7 +5921,7 @@ impl BrokerRuntime {
                 &identity,
                 &execution_context,
                 &service,
-                &action_descriptor,
+                action_descriptor,
                 &scopes,
                 token_caveats.as_ref(),
                 &policy.credential_mode,
@@ -6437,7 +6454,7 @@ impl BrokerRuntime {
         service: &str,
         action: &str,
     ) -> Vec<PolicyCandidate> {
-        if !self.imported_action_available(service, action) {
+        if !policy_snapshot.actions.available(self, service, action) {
             return Vec::new();
         }
         let resource_scope = self.action_resource_scope(service, action);
@@ -6446,7 +6463,6 @@ impl BrokerRuntime {
             .grants
             .iter()
             .filter_map(|grant| {
-                let rank = subject_rank(&grant.subject, identity)?;
                 if grant.service != service
                     || !grant.actions.iter().any(|item| item == action)
                     || !grant.execution_contexts.contains(execution_context)
@@ -6456,6 +6472,7 @@ impl BrokerRuntime {
                 {
                     return None;
                 }
+                let rank = subject_rank(&grant.subject, identity)?;
                 let boundary = resource_scope.as_ref().map_or_else(
                     ResourceBoundary::default,
                     |resource_scope| {
@@ -8583,7 +8600,7 @@ fn single_policy_credential_mode(candidates: &[PolicyCandidate]) -> Result<Strin
 }
 
 fn subject_rank(subject: &str, identity: &IdentityContext) -> Option<u8> {
-    if subject == format!("user:{}", identity.principal) {
+    if subject.strip_prefix("user:") == Some(identity.principal.as_str()) {
         return Some(2);
     }
     subject.strip_prefix("group:").and_then(|group| {

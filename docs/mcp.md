@@ -665,8 +665,16 @@ adapter never treats a tool listing as authorization to execute.
 Listings paginate at 100 tools, including the fixed helpers. Cursors bind the
 selected view, the [output-schema selection](#output-schemas), caller
 identity/context, and complete tool definitions; relevant changes require
-restarting without a cursor.
-Native tool lists and calls fetch a fresh catalog. Discovery helpers fetch their
+restarting without a cursor. Restart any listing in progress after a Broker
+upgrade.
+
+HTTP MCP uses prepared definitions and checks current visibility on every
+request. It counts the complete selected registry before decoding just the
+requested page. A tool call resolves its name from visible metadata and does
+not require listing the tools first. The Broker checks the size of service
+and action details, including a requested text copy, before decoding them.
+
+Stdio tool lists and calls fetch a fresh catalog. Discovery helpers fetch their
 own current broker capability sources. Service-specific helpers first validate
 the current selected catalog and readiness, then restrict results before saving
 any local output file. The adapter does not advertise push

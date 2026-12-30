@@ -113,6 +113,35 @@ pub(super) fn add(
 mod tests {
     use super::*;
     #[test]
+    fn prepared_mcp_paths_and_security_match_the_complete_document() {
+        use agent_access_core::{
+            PreparedApiRoutes, PreparedOpenApi, empty_catalog, openapi_from_catalog,
+        };
+        use agent_access_provider::ResourceTypeRegistry;
+        let defaults = McpConfig {
+            include_text_copy: true,
+            ..McpConfig::default()
+        };
+        let registry = ResourceTypeRegistry::new([]).unwrap();
+        let routes = PreparedApiRoutes::new(&registry, &[]);
+        let headers = ["X-Test-User".into()];
+        let extend = |document: &mut Value, auth| {
+            add(document, "https://broker.example.com/mcp", auth, &defaults);
+        };
+        let config = PreparedOpenApi::new(&headers, "session", extend);
+        for auth in [RenderAuthMode::Include, RenderAuthMode::Omit] {
+            let mut reference =
+                openapi_from_catalog(&empty_catalog(json!({})), auth, &headers, "session");
+            extend(&mut reference, auth);
+            let expected = serde_json::to_string(&reference).unwrap();
+            let document = routes.openapi(&[], &[], &config, auth);
+            assert_eq!(document.len(), Some(expected.len()));
+            let actual = document.into_chunks().flatten().collect::<Vec<_>>();
+            assert_eq!(String::from_utf8(actual).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn documents_mcp_protocol_without_rest_envelopes_or_send_routes() {
         let catalog = agent_access_core::empty_catalog(json!({}));
         let mut document = agent_access_core::openapi_from_catalog(
