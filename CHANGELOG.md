@@ -44,10 +44,11 @@ All notable changes to this project are documented in this file.
 ### Fixed
 
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
-  checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections)
-  and restart any in-progress attachment listings without a token. Page views
-  can return null author display names. Markdown and text request ADF when
-  enabled, otherwise storage. A missing source leaves the body absent.
+  checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).
+  Restart in-progress attachment listings without a token. Each response
+  lists at most 250 attachments. Page views can return null author display
+  names. Markdown and text request ADF when enabled, otherwise storage.
+  A missing source leaves the body absent.
 
 - Preserve compatible queued invocations through managed import edits. Recheck
   current grants after waits and recalculate affected service rates without
