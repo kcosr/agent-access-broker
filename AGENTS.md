@@ -1462,6 +1462,10 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
 
 ## Layout
 
+- `tools/sqlite-rollback/` contains standalone recovery tooling for isolated
+  SQLite copies. Keep it independent of Broker runtime and storage code.
+  Run `python3 -B tools/sqlite-rollback/test_rollback.py` after changing it.
+
 - `crates/agent-access-git-http`: the linked Git gateway protocol. It owns strict
   nested Git configuration, descriptors, smart HTTP paths, packet/ref/capability
   validation and credential-verification advertisement checks. The assembly

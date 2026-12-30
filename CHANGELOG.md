@@ -52,6 +52,11 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- [SQLite recovery tools](tools/sqlite-rollback/README.md) export managed
+  policy, compare an isolated backup and apply reviewed changes. Reconcile
+  credentials and authentication separately before restoring traffic.
+  ([#195](https://github.com/kcosr/agent-access-broker/pull/195))
+
 - [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
   `ProviderInvocation::output_content_format()` to choose an upstream source
   for the format selected by the host.
