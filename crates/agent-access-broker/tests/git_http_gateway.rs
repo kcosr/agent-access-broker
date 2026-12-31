@@ -66,10 +66,14 @@ fn real_git_clone_fetch_and_push_normalize_repository_suffix_without_following_r
     }
     command.env("NO_PROXY", "*").env("no_proxy", "*");
     let output = run_command_with_timeout(&mut command, &[], Duration::from_secs(120));
+    // An exact filter that matches no tests also exits successfully.
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success(),
-        "Git gateway fixture failed: stdout={}; stderr={}",
-        String::from_utf8_lossy(&output.stdout),
+        output.status.success()
+            && stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+        "Git gateway fixture failed: stdout={stdout}; stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
