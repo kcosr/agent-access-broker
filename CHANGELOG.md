@@ -6,6 +6,18 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+### Added
+
+### Changed
+
+### Fixed
+
+### Removed
+
+## [0.4.0] - 2026-12-31
+
+### Breaking Changes
+
 - Upgrade the Broker before the CLI. For rollback, revert the CLI first.
   Stdio MCP and `actions describe` use the Broker's new
   [`stdio-v1` catalog format](docs/http-api.md). Tool lists are paged so
@@ -99,8 +111,6 @@ All notable changes to this project are documented in this file.
   current grants after waits and recalculate affected service rates without
   resetting unrelated queues or shared caps. See [imported services](docs/imported-services.md).
   ([#181](https://github.com/kcosr/agent-access-broker/pull/181))
-
-### Removed
 
 ## [0.3.0] - 2026-12-26
 
