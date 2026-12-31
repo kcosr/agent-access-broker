@@ -788,11 +788,13 @@ after one minute and times out after five minutes; the tests' own assertions
 about deadlines and shutdown still apply. Each test gets its own process;
 fixtures retain private directories, ports, and subprocess cleanup.
 
-The development profile optimizes `sha2` so measuring a large debug executable
-stays practical. The test profile also optimizes `argon2`, `blake2` and
-`libsqlite3-sys`. Password tests still use the production Argon2id parameters of
-64 MiB and three passes. SQLite keeps its normal durability and actual-database
-schema and integrity checks, and workspace crates retain debug assertions.
+The development profile optimizes `sha2` for measuring large debug executables
+and `argon2`, `blake2` and `libsqlite3-sys` for logins and database operations.
+The test profile inherits these settings, so Rust tests and the development
+Broker used by browser tests share the optimizations. Password tests still
+use the production Argon2id parameters of 64 MiB and three passes. SQLite
+keeps its normal durability and actual-database schema and integrity checks,
+and workspace crates retain debug assertions.
 
 ```bash
 cargo fmt --check
