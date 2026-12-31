@@ -301,7 +301,11 @@ For the full sequence, see
    have earlier losses. Escalate privileged drops or uncertain writes to the
    operator using the [recovery guide](../operator-guide.md#writer-health-and-recovery).
 4. After an operator prepares a validated configuration change, use
-   **Reload config** and inspect **Last reload** for **Applied** or **Rejected**.
+   **Reload config** and inspect **Last reload** for **Applied**, **Rejected**
+   or **Failed**. If the request fails and you still have administrator access,
+   the portal keeps the error in the dialog and requests fresh status. After a
+   timeout, close the dialog and use **Refresh** to check **Generation** and
+   **Last reload** before trying another reload.
    When the new configuration narrows or removes a registered
    [application](../applications.md#registering-an-application), the reload
    notice names each application whose tokens it ended and why. If that step

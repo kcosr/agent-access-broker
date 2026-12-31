@@ -1,21 +1,29 @@
 // Runtime configuration reload.
 import { useMemo } from "react";
-import { brokerApi } from "../api";
+import { ApiError, brokerApi } from "../api";
 import { applicationTokensNotice } from "../lib/applications";
+import { viewerKey } from "../lib/portal-queries";
 import { useToast } from "../workbench";
-import { useSession } from "../app/session";
+import { isSessionFailure, useSession } from "../app/session";
 import { useModal } from "../app/modal";
 import { usePortalInvalidation } from "../data/invalidation";
 
 export function useRuntimeActions() {
-  const { attempt } = useSession();
+  const { attempt, session, getSession } = useSession();
+  const viewer = viewerKey(session);
   const toast = useToast();
   const { confirm } = useModal();
   const invalidate = usePortalInvalidation();
 
   return useMemo(() => {
     async function reload() {
-      const status = await attempt((current) => brokerApi.adminConfigReload(current));
+      const status = await attempt((current) => brokerApi.adminConfigReload(current)).catch((error: unknown) => {
+        // A failed reload can still update Last reload. Keep the original error in the dialog.
+        const authFailure = isSessionFailure(error) || (error instanceof ApiError && error.status === 403);
+        const current = getSession();
+        if (!authFailure && !current.passwordChangeRequired && viewerKey(current) === viewer) invalidate.runtime();
+        throw error;
+      });
       await invalidate.session();
       invalidate.admin();
       invalidate.console();
@@ -40,5 +48,5 @@ export function useRuntimeActions() {
     }
 
     return { reload, confirmReload };
-  }, [attempt, toast, confirm, invalidate]);
+  }, [attempt, toast, confirm, invalidate, viewer, getSession]);
 }
