@@ -728,8 +728,10 @@ after one minute and times out after five minutes; the tests' own assertions
 about deadlines and shutdown still apply. Each test gets its own process;
 fixtures retain private directories, ports, and subprocess cleanup.
 
-The Cargo test profile optimizes the `argon2`, `blake2`, and `libsqlite3-sys`
-dependencies. Password tests still use the production Argon2id parameters of
+The development profile optimizes `argon2`, `blake2` and `libsqlite3-sys` for
+logins and database operations. The test profile inherits these settings, so
+Rust tests and the development Broker used by browser tests share the
+optimizations. Password tests still use the production Argon2id parameters of
 64 MiB and three passes. SQLite keeps its normal durability and actual-database
 schema and integrity checks, and workspace crates retain debug assertions.
 
@@ -920,15 +922,19 @@ processes and removes temporary state.
 
 ### Unix process signals
 
-On Unix, run the real-signal parent fixture separately:
+On Unix, run the real-signal parent fixture after the workspace suite. Keep
+the same target and profile. Selecting workspace libraries reuses the suite's
+dependency features and leaves the development executables in place.
 
 ```bash
-cargo test --locked -p agent-access-broker-host --lib lifecycle::tests::unix_signal_smoke_in_isolated_child_processes -- --ignored --exact
+cargo test --locked --workspace --lib lifecycle::tests::unix_signal_smoke_in_isolated_child_processes -- --ignored --exact
 ```
 
-The parent starts guarded child fixtures for SIGTERM/SIGINT shutdown and SIGUSR2
-reload. Never invoke `lifecycle::tests::unix_signal_smoke_child_harness` directly; it is an
-entrypoint for the parent. Do not broaden this command to all ignored tests,
+Check for one passing parent in the host library. Other libraries report zero
+matches. The parent starts guarded child fixtures for SIGTERM/SIGINT shutdown
+and SIGUSR2 reload. Never invoke the child entrypoint
+`lifecycle::tests::unix_signal_smoke_child_harness` directly.
+Do not broaden this command to all ignored tests,
 which include separately authorized live-provider smokes. Record the signal
 fixture as not applicable on non-Unix platforms.
 

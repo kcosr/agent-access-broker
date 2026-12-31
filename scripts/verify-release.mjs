@@ -16,6 +16,7 @@ import { inspectLocalToolchain, provenanceBuildPlan } from "./verify-release-pro
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ROOT = resolve(dirname(SCRIPT_PATH), "..");
 const PROVENANCE_VARIABLES = ["AGENT_ACCESS_BUILD_COMMIT", "AGENT_ACCESS_BUILD_PROVENANCE", "AGENT_ACCESS_REQUIRE_BUILD_PROVENANCE"];
+const UNIX_SIGNAL_PARENT = "lifecycle::tests::unix_signal_smoke_in_isolated_child_processes";
 const stamp = () => new Date().toISOString();
 export const MINIMUM_NEXTEST_VERSION = "0.9.150";
 
@@ -154,8 +155,9 @@ export function qualificationPlan({ root, outputDir, commit, target, platform = 
     { id: "downstream-consumer", command: [node, "scripts/verify-downstream-consumer.mjs", "--commit", commit,
       "--evidence-dir", join(outputDir, "downstream-consumer")] },
     { id: "rust-clippy", command: cargoCommand("clippy", ...native, "--all-targets", "--all-features", "--", "-D", "warnings"), cargo: true },
-    { id: "unix-signals", command: cargoCommand("test", ...native, "-p", "agent-access-broker-host", "--lib",
-      "lifecycle::tests::unix_signal_smoke_in_isolated_child_processes", "--", "--ignored", "--exact", "--color=never"), cargo: true, notApplicable: platform === "win32" },
+    // Match the workspace feature set without replacing the dev binaries used below.
+    { id: "unix-signals", command: cargoCommand("test", ...native, "--workspace", "--lib",
+      UNIX_SIGNAL_PARENT, "--", "--ignored", "--exact", "--color=never"), cargo: true, notApplicable: platform === "win32" },
     { id: "broker-sample", command: [binaries.brokerBinary, "--config", "agent-access-broker.sample.toml", "config", "validate"] },
     { id: "broker-production-sample", command: [binaries.brokerBinary, "--config", "agent-access-broker.production.sample.toml", "config", "validate"] },
     { id: "cli-sample", command: [binaries.cliBinary, "--config", "agent-access.sample.toml", "config", "validate"] },
@@ -188,8 +190,12 @@ export function assertQualificationSource(root, commit, env = process.env) {
 }
 
 export function assertUnixSignalTestExecuted(output) {
-  const summaries = output.match(/^test result:.*$/gm) ?? [];
-  if (summaries.length !== 1 || !/^test result: ok\. 1 passed; 0 failed; 0 ignored;/.test(summaries[0])) {
+  // Each library prints a summary, even when the exact filter selects nothing.
+  const results = output.match(/^test .* \.\.\. .*$/gm) ?? [];
+  const summaries = (output.match(/^test result:.*$/gm) ?? [])
+    .filter((line) => !/^test result: ok\. 0 passed; 0 failed; 0 ignored; 0 measured;/.test(line));
+  if (results.length !== 1 || results[0] !== `test ${UNIX_SIGNAL_PARENT} ... ok`
+      || summaries.length !== 1 || !/^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;/.test(summaries[0])) {
     throw new Error("The required Unix signal gate must execute exactly one passing parent test");
   }
 }

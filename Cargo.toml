@@ -86,15 +86,15 @@ wiremock = "0.6"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation"] }
 argon2 = "0.5"
 
-# Keep production password parameters in tests without paying for an
-# unoptimized memory-hard implementation on every fixture login.
-[profile.test.package.argon2]
+# The test profile inherits these dev overrides. Portal tests also launch a
+# dev build, so both paths exercise production password parameters efficiently.
+[profile.dev.package.argon2]
 opt-level = 3
 
-[profile.test.package.blake2]
+[profile.dev.package.blake2]
 opt-level = 3
 
-# Schema-heavy fixtures use bundled SQLite; optimize its C implementation
-# while retaining debug assertions and normal durability in workspace code.
-[profile.test.package.libsqlite3-sys]
+# Optimize bundled SQLite for schema-heavy fixtures in both profiles.
+# Workspace code keeps its debug assertions and normal durability.
+[profile.dev.package.libsqlite3-sys]
 opt-level = 3
