@@ -111,7 +111,8 @@ version with `cargo install --locked --version 0.9.150 cargo-nextest`. Preflight
 records its version and fails with installation instructions when it is missing
 or too old. The gate runs sixteen tests concurrently without retries or fail-fast
 and ignores default subset filters; Cargo doctests run in a separate required
-gate. The exact ignored Unix signal parent continues to run with plain Cargo.
+gate. Plain Cargo runs the exact ignored Unix signal parent with
+`--workspace --lib` to reuse the suite's build. Only the host library runs a test.
 
 The public API gate also requires the `nightly-2026-07-13` Rust toolchain,
 installed with rustup, and `cargo-public-api` 0.52.0 on `PATH`. Set
@@ -190,7 +191,7 @@ node scripts/check-changelog.mjs
 On Unix, also run the required isolated real-signal parent fixture:
 
 ```bash
-cargo test --locked -p agent-access-broker-host --lib lifecycle::tests::unix_signal_smoke_in_isolated_child_processes -- --ignored --exact
+cargo test --locked --workspace --lib lifecycle::tests::unix_signal_smoke_in_isolated_child_processes -- --ignored --exact
 ```
 
 It tests SIGTERM/SIGINT shutdown and SIGUSR2 reload without live credentials.
