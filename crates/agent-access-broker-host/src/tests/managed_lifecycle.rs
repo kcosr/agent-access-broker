@@ -47,6 +47,7 @@ async fn status(app: &Router) -> Value {
 
 pub(crate) struct Site {
     config_path: PathBuf,
+    service_token: PathBuf,
     id: uuid::Uuid,
     db: Database,
     audit: PathBuf,
@@ -64,6 +65,7 @@ impl Site {
         write_reload_config_with_managed_store(&config_path, &audit, &token, &spool, &db, id);
         Self {
             config_path,
+            service_token: token,
             id,
             db,
             audit,
@@ -103,6 +105,14 @@ struct ManagedProcess {
 
 impl ManagedProcess {
     async fn start(site: &Site) -> Self {
+        Self::start_inner(site, None).await.0
+    }
+
+    async fn start_inner(
+        site: &Site,
+        config: Option<&BrokerConfig>,
+    ) -> (Self, crate::lifecycle::Listening, Option<String>) {
+        let gateway = config.is_some();
         use crate::lifecycle::{
             self, LoggingMode, ServeControl, ServeOptions, SignalSource, StartupHooks,
         };
@@ -110,19 +120,40 @@ impl ManagedProcess {
             config_path: site.config_path.clone(),
             release_approval: None,
             listen: "127.0.0.1:0".parse().unwrap(),
-            gateway_listen: None,
+            gateway_listen: gateway.then(|| "127.0.0.1:0".parse().unwrap()),
             local_socket: None,
             listener_tls_files: Default::default(),
-            body_hard_cap: Some(4096),
+            body_hard_cap: Some(if gateway { 64 * 1024 * 1024 } else { 4096 }),
             reload_timeout: TestBroker::RELOAD_TIMEOUT,
             shutdown_timeout: Duration::from_secs(10),
         };
         let composition = crate::test_composition::composition();
         let (name, version) = crate::test_composition::TEST_ASSEMBLY;
         let identity = crate::AssemblyIdentity::new(name, version);
-        lifecycle::initialize_test_service(&composition, &identity, &options)
+        let local = lifecycle::initialize_test_service(&composition, &identity, &options)
             .await
             .unwrap();
+        // TOML grants are validated against the principal inventory during
+        // activation. Seed it under a commissioned owner, then surrender.
+        let token = if let Some(config) = config {
+            let driver = Driver::new(site.db.config());
+            let owner =
+                agent_access_core::postgresql::ownership::TestOwner::start(driver.clone(), local)
+                    .await
+                    .unwrap();
+            let store = Arc::new(agent_access_core::StorageScope::new(driver)).bind(owner.term());
+            let token = owner
+                .term()
+                .admit()
+                .unwrap()
+                .scope(issue_gateway_token(config, &store))
+                .await;
+            drop(store);
+            owner.shutdown().await.unwrap();
+            Some(token)
+        } else {
+            None
+        };
         let (shutdown, stop) = tokio::sync::oneshot::channel();
         let (requests, reload) = tokio::sync::mpsc::unbounded_channel();
         let (listening, started) = tokio::sync::oneshot::channel();
@@ -147,14 +178,18 @@ impl ManagedProcess {
             .unwrap()
             .term()
             .clone();
-        Self {
-            app: served.public_app,
-            first,
-            first_locks: Arc::downgrade(&served.state.current().state_locks),
-            reload: requests,
-            shutdown,
-            task,
-        }
+        (
+            Self {
+                app: served.public_app.clone(),
+                first,
+                first_locks: Arc::downgrade(&served.state.current().state_locks),
+                reload: requests,
+                shutdown,
+                task,
+            },
+            served,
+            token,
+        )
     }
 
     async fn stage(&self) {
@@ -186,6 +221,100 @@ impl ManagedProcess {
             .unwrap();
         assert!(report.is_clean(), "{report:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_gateway_retires_and_reactivates_while_an_expired_writer_is_blocked() {
+    use super::lingering_close::{
+        EarlyAnswer, EarlyOrigin, check_stalled_refusal, configure_early_origin,
+        push_request_through_router, ready_pack, wait_until,
+    };
+    use crate::handlers::gateway::detached_uploads;
+    use crate::http_server::ConnectionTasks;
+    use tokio_util::task::TaskTracker;
+
+    let mut origin = EarlyOrigin::start(EarlyAnswer::RefuseThenStall);
+    let site = Site::new().await;
+    let mut config = git_gateway_config(&site.audit, true, &["repo.fetch", "repo.push"]);
+    config.limits.max_http_body_bytes = 64 * 1024 * 1024;
+    // The real supervisor verifies all service material before activation.
+    config
+        .credentials
+        .service
+        .get_mut("fake")
+        .unwrap()
+        .token_ref = Some(format!("file:{}", site.service_token.display()));
+    config.postgresql = Some(site.db.config().clone());
+    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
+        kind: "postgresql".into(),
+        deployment_id: Some(site.id),
+        configuration_revision: 1,
+        key_set_revision: 1,
+        require_registered_principal_for_invocation: false,
+    });
+    configure_early_origin(&mut config, &origin);
+    std::fs::write(&site.config_path, ConfigDoc::from_config(&config).render()).unwrap();
+
+    let (broker, served, token) = ManagedProcess::start_inner(&site, Some(&config)).await;
+    wait_ready(&broker.app).await;
+    let token = token.unwrap();
+    let guards = served.state.shared_ingress.clone();
+    let gateway = served.gateway_app.clone().unwrap();
+    drop(served);
+    let tracker = TaskTracker::new();
+    let tasks = ConnectionTasks::tracked_by(tracker.clone());
+    let response = gateway
+        .oneshot(push_request_through_router(
+            "managed-stall",
+            &token,
+            ready_pack(),
+            &tasks,
+        ))
+        .await
+        .unwrap();
+    check_stalled_refusal(response).await;
+    assert!(broker.first.outstanding() > 0);
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    tracker.close();
+    tokio::time::timeout(Duration::from_secs(7), tracker.wait())
+        .await
+        .unwrap();
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    assert_eq!(guards.principal_in_flight_requests("gateway-user"), 0);
+    assert!(detached_uploads() > 0);
+    wait_until(|| {
+        read_audit_records(&site.audit).iter().any(|r| {
+            r["agentRequestId"] == "managed-stall"
+                && r["upstreamStatus"] == 413
+                && r["reasonCode"] == "gateway_request_body_denied"
+        })
+    })
+    .await;
+
+    // The listener stays up across terms. Neither the transfer registration
+    // nor the request owner may keep the retiring runtime alive.
+    broker.first.withdraw();
+    wait_ready(&broker.app).await;
+    assert!(!broker.first.serving());
+    assert_eq!(broker.first.outstanding(), 0);
+    let observer = agent_access_core::postgresql::test_support::test_client(site.db.config()).await;
+    let next: i64 = observer
+        .query_one(
+            "SELECT generation FROM main.broker_ownership WHERE holder_id IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(next, broker.first.id().generation + 1);
+    drop(observer);
+    assert!(detached_uploads() > 0);
+    origin.close();
+    wait_until(|| detached_uploads() == 0).await;
+    broker.stop().await;
+    let records = require_audit_request(&site.audit, "managed-stall", "gitlab_git", "repo.push");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["providerAudit"]["gateway"]["phase"], "failed");
 }
 
 #[tokio::test]

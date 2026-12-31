@@ -107,25 +107,25 @@ pub(crate) async fn initialize_test_service(
     composition: &super::BrokerComposition,
     identity: &super::AssemblyIdentity,
     options: &super::ServeOptions,
-) -> Result<()> {
+) -> Result<LocalDeployment> {
     use agent_access_core::postgresql::{deployment::DeploymentApproval, schema};
 
     let backends = composition.registry().clone();
     let status = identity.build_status(composition)?;
     let options = options.clone();
-    let (driver, approval) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (driver, local) = tokio::task::spawn_blocking(move || -> Result<_> {
         let prepared = Prepared::read(options, backends, status, None)?;
-        let approval = DeploymentApproval::initial(&measure(&prepared)?)?;
+        let local = measure(&prepared)?;
         let config = prepared
             .config
             .postgresql
             .as_ref()
             .context("a PostgreSQL test database is required")?;
-        Ok((Driver::new(config), approval))
+        Ok((Driver::new(config), local))
     })
     .await??;
-    schema::initialize(&driver, &approval).await?;
-    Ok(())
+    schema::initialize(&driver, &DeploymentApproval::initial(&local)?).await?;
+    Ok(local)
 }
 
 pub(super) async fn serve(
