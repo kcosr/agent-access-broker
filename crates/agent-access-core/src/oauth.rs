@@ -1825,7 +1825,12 @@ impl OAuthManager {
             .filter(|current| current.version == entry.version)
             .ok_or(OAuthError::Stale)?;
         let lease = make_lease(owner, binding, &current, c, entry, profile);
-        tracing::info!(target:"agent_access_core::oauth",event="target_revalidation",owner,registration=%binding.registration,connection_id=%c.id,outcome=if lease.is_ok(){"admitted"}else{"permission_denied"});
+        let outcome = match &lease {
+            Ok(_) => "admitted",
+            Err(OAuthError::Permission) => "permission_denied",
+            Err(_) => return lease,
+        };
+        tracing::info!(target:"agent_access_core::oauth",event="target_revalidation",owner,registration=%binding.registration,connection_id=%c.id,outcome);
         if lease.is_err() {
             // Discovery runs once per access version, so this records each
             // decision that denies the connection, not every lease check.

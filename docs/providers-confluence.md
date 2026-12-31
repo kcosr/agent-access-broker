@@ -1277,7 +1277,9 @@ before reading the body, even when no profile request would be needed.
 
 The Broker uses the page's execution credential for at most one
 [Confluence bulk user request](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-user/)
-to `POST /wiki/api/v2/users-bulk`. Atlassian requires site access and
+to `POST /wiki/api/v2/users-bulk`. The service's upstream allowlist must
+cover that path on the selected site or OAuth gateway. A Broker routing
+refusal withholds the result. Atlassian requires site access and
 profile visibility. OAuth also needs an explicitly requested and validated
 `read:user:confluence` scope for this site. See
 [Atlassian scopes](oauth.md#atlassian-scopes) before changing a registration.
