@@ -46,6 +46,21 @@ A client-only installation can have `pg_config` without the server
 executables. Each managed fixture owns its temporary server and
 credentials. No installed service, persistent database or login is needed.
 
+### Optional transaction pool tests
+
+With PgBouncer 1.25.1 on `PATH` or `AGENT_ACCESS_TEST_PGBOUNCER_BIN` set to
+its executable, run the five private transaction pool tests after the workspace
+suite. Use the same target and profile as the suite to reuse its library builds.
+
+```bash
+cargo test --locked --workspace --lib postgresql::driver::tests::pgbouncer:: -- --ignored --test-threads=1
+```
+
+Check that the core library reports five passes. Other libraries report zero
+matching tests. The fixtures start their own pooler and database.
+
+### Portal and other PostgreSQL fixtures
+
 The real-Broker portal specs, listener TLS smoke and local demo launchers
 use Python 3 and [the PostgreSQL helper](../scripts/local_postgresql.py).
 It also checks `pg_config --bindir` when the tools are missing from `PATH`.
@@ -984,15 +999,19 @@ processes and removes temporary state.
 
 ### Unix process signals
 
-On Unix, run the real-signal parent fixture separately:
+On Unix, run the real-signal parent fixture after the workspace suite. Keep
+the same target and profile. Selecting workspace libraries reuses the suite's
+dependency features and leaves the development executables in place.
 
 ```bash
-cargo test --locked -p agent-access-broker-host --lib lifecycle::tests::unix_signal_smoke_in_isolated_child_processes -- --ignored --exact
+cargo test --locked --workspace --lib lifecycle::tests::unix_signal_smoke_in_isolated_child_processes -- --ignored --exact
 ```
 
-The parent starts guarded child fixtures for SIGTERM/SIGINT shutdown and SIGUSR2
-reload. Never invoke `lifecycle::tests::unix_signal_smoke_child_harness` directly; it is an
-entrypoint for the parent. Do not broaden this command to all ignored tests,
+Check for one passing parent in the host library. Other libraries report zero
+matches. The parent starts guarded child fixtures for SIGTERM/SIGINT shutdown
+and SIGUSR2 reload. Never invoke the child entrypoint
+`lifecycle::tests::unix_signal_smoke_child_harness` directly.
+Do not broaden this command to all ignored tests,
 which include separately authorized live-provider smokes. Record the signal
 fixture as not applicable on non-Unix platforms.
 
