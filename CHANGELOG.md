@@ -59,7 +59,7 @@ All notable changes to this project are documented in this file.
   `page.mentions.view` grants. An unavailable lookup leaves the page readable.
   Page bodies, properties, names and author summaries are marked sensitive.
   Providers can check exact product scopes on revalidated delegated access.
-  ([#211](https://github.com/kcosr/agent-access-broker/pull/211), [#212](https://github.com/kcosr/agent-access-broker/pull/212))
+  ([#211](https://github.com/kcosr/agent-access-broker/pull/211), [#212](https://github.com/kcosr/agent-access-broker/pull/212), [#214](https://github.com/kcosr/agent-access-broker/pull/214))
 
 - [SQLite recovery tools](tools/sqlite-rollback/README.md) export managed
   policy, compare an isolated backup and apply reviewed changes. Reconcile
@@ -161,7 +161,7 @@ All notable changes to this project are documented in this file.
 - [Confluence page reads](docs/providers-confluence.md#page-properties-and-mentions)
   show visible properties tables inside supported migrated content in Markdown
   and text. Hidden blocks show a notice. Native ADF and storage retain them.
-  ([#210](https://github.com/kcosr/agent-access-broker/pull/210))
+  ([#210](https://github.com/kcosr/agent-access-broker/pull/210), [#214](https://github.com/kcosr/agent-access-broker/pull/214))
 
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
   checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).
