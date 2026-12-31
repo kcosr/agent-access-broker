@@ -456,10 +456,19 @@ pub fn valid_account_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':'))
 }
 
-pub(crate) fn known_account_id(id: &str) -> bool {
+/// A syntactically valid account ID other than Atlassian's placeholder identities.
+pub fn known_account_id(id: &str) -> bool {
     valid_account_id(id)
         && !id.eq_ignore_ascii_case("unknown")
         && !id.eq_ignore_ascii_case("anonymous")
+}
+
+/// Whether an upstream display name is suitable for a minimal account result.
+pub fn valid_display_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 512
+        && !name.contains('@')
+        && !name.contains(char::is_control)
 }
 
 /// Project a Jira or Confluence current-user response onto the fields an
@@ -479,12 +488,7 @@ pub fn account_result(user: &Value) -> Result<Value, ProviderError> {
     if let Some(name) = user
         .get("displayName")
         .and_then(Value::as_str)
-        .filter(|name| {
-            !name.trim().is_empty()
-                && name.len() <= 512
-                && !name.contains('@')
-                && !name.contains(char::is_control)
-        })
+        .filter(|name| valid_display_name(name))
     {
         result["displayName"] = Value::from(name);
     }
