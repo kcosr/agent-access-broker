@@ -42,7 +42,7 @@ const ACTION_STATUS_TEXT: Record<ActionStatusChange, string> = {
 
 export function useImportActions() {
   const queryClient = useQueryClient();
-  const { session, attempt } = useSession();
+  const { session, getSession, attempt } = useSession();
   const { confirm } = useModal();
   const toast = useToast();
   const viewer = viewerKey(session);
@@ -69,12 +69,19 @@ export function useImportActions() {
     async function run<T>(operation: (current: Session) => Promise<T>, message: string | ((result: T) => string), changesResourceTypes = false) {
       const result = await attempt(operation);
       await Promise.all([refresh(), changesResourceTypes ? refreshResourceTypes() : null]);
-      toast(typeof message === "string" ? message : message(result), { tone: "success" });
+      if (viewerKey(getSession()) === viewer) toast(typeof message === "string" ? message : message(result), { tone: "success" });
       return result;
     }
 
+    // The session runner can retry a CSRF rejection with a refreshed session.
+    // Never send one administrator’s draft or document under another viewer.
+    function draftSession(current: Session) {
+      if (viewerKey(current) !== viewer) throw new Error("The signed-in account changed. Review the import again.");
+      return current;
+    }
+
     function create(definition: ImportDefinition): Promise<ImportRecordResult> {
-      return run((current) => brokerApi.createImport(current, definition), `Draft ${definition.service} created`);
+      return run((current) => brokerApi.createImport(draftSession(current), definition), `Draft ${definition.service} created`);
     }
 
     function update(data: Versioned, definition: ImportDefinition, confirmAffectedGrants: boolean): Promise<ImportRecordResult> {
@@ -94,7 +101,7 @@ export function useImportActions() {
     /** An uploaded replacement publishes the same review/quarantine result as discovery. */
     async function uploadDocument(data: Versioned, file: File): Promise<ImportPreviewResult> {
       try {
-        const result = await attempt((current) => brokerApi.uploadImportDocument(current, data.service.definition.service, importVersions(data), file));
+        const result = await attempt((current) => brokerApi.uploadImportDocument(draftSession(current), data.service.definition.service, importVersions(data), file));
         await refresh();
         return result;
       } catch (failure) {
@@ -193,7 +200,7 @@ export function useImportActions() {
     }
 
     return { refresh, create, update, discover, uploadDocument, accept, confirmServiceStatus, confirmActionStatus, writeToken, writePersonalToken, confirmDeleteToken };
-  }, [queryClient, viewer, attempt, confirm, toast, session.principal]);
+  }, [queryClient, viewer, attempt, confirm, toast, getSession, session.principal]);
 }
 
 export type ImportActions = ReturnType<typeof useImportActions>;

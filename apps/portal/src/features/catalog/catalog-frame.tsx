@@ -4,10 +4,11 @@ import { canWriteAdmin } from "../../lib/capabilities";
 // `?import=1` on any Catalog page (the command palette links there).
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
-import { ErrorState, Modal, Sidebar, SidebarItem, SidebarSection, SkeletonSidebar, StatusDot } from "../../workbench";
+import { Banner, ErrorState, Modal, Sidebar, SidebarItem, SidebarSection, SkeletonSidebar, StatusDot } from "../../workbench";
 import { PortalPage } from "../../app/top-bar";
 import { paths } from "../../app/paths";
 import { useSession } from "../../app/session";
+import { viewerKey } from "../../lib/portal-queries";
 import { urlParam, useUrlState } from "../../lib/url-state";
 import { useAdminAccessKeyTypes, useResourceCatalog } from "../../data/queries";
 import { importBlocker, stateNeedsAttention, useCatalogServices, type CatalogIndex } from "./catalog-data";
@@ -29,7 +30,7 @@ export function useImportDialog() {
   const [state, setState] = useUrlState(IMPORT_STATE);
   const { session } = useSession();
   return {
-    principal: session.principal,
+    viewer: viewerKey(session),
     open: state.import && canWriteAdmin(session) && !session.passwordChangeRequired,
     show: () => setState({ import: true }, { history: "push" }),
     close: () => setState({ import: false })
@@ -42,7 +43,7 @@ export function CatalogFrame({ section, drawer, children }: { section: CatalogSe
   return (
     <PortalPage sidebar={<CatalogSidebar index={index} section={section} onImport={dialog.show} />} drawer={drawer}>
       {children}
-      {dialog.open ? <NewImportDialog key={dialog.principal} query={index.importsQuery} onClose={dialog.close} /> : null}
+      {dialog.open ? <NewImportDialog key={dialog.viewer} query={index.importsQuery} onClose={dialog.close} /> : null}
     </PortalPage>
   );
 }
@@ -88,27 +89,33 @@ function CatalogSidebar({ index, section, onImport }: { index: CatalogIndex; sec
 
 /** Import service: create a draft, then continue on its Import tab. */
 function NewImportDialog({ query, onClose }: { query: CatalogIndex["importsQuery"]; onClose: () => void }) {
-  const { session, runQuery } = useSession();
+  const { session, getSession, runQuery } = useSession();
   const actions = useImportActions();
   const navigate = useNavigate();
   // After creating, the draft's page replaces this URL; closing must not rewrite it.
   const created = useRef(false);
-  // A capability change can briefly surface the previous query's data. It
-  // may keep this user's existing draft mounted, never choose a new adapter.
-  const imports = query.data ?? null;
-  const blocker = importBlocker(query.isPlaceholderData ? null : imports);
+  // Previous-viewer placeholder data must never select or authorize an adapter.
+  const imports = query.isPlaceholderData ? null : query.data ?? null;
+  const blocker = importBlocker(imports);
   // With no data a retry clears query.error. Retain the focused Retry button
   // until it finishes, including when the next response is another error.
   const [retryError, setRetryError] = useState<Error | null>(null);
   const error = query.error ?? (query.isFetching ? retryError : null);
-  const [editing, setEditing] = useState(!blocker);
+  const ready = !blocker && !error;
+  const [editing, setEditing] = useState(ready);
   // Let the loading dialog return focus to its opener before the editor
   // mounts. Once open, keep the draft across settings refreshes.
   useEffect(() => {
-    if (!blocker) setEditing(true);
-  }, [blocker]);
+    if (ready) setEditing(true);
+  }, [ready]);
   const [uploadRetry, setUploadRetry] = useState<{ data: ImportRecordResult; file: OpenApiDocumentFile; error: string } | null>(null);
-  const openDraft = (data: ImportRecordResult) => navigate(paths.catalogService(data.service.definition.service, "import"), { replace: true });
+  function sameViewer() {
+    const current = getSession();
+    return !current.passwordChangeRequired && viewerKey(current) === viewerKey(session);
+  }
+  function openDraft(data: ImportRecordResult) {
+    if (sameViewer()) navigate(paths.catalogService(data.service.definition.service, "import"), { replace: true });
+  }
   if (uploadRetry) return <ImportDocumentModal
     data={uploadRetry.data}
     initialFile={uploadRetry.file}
@@ -124,41 +131,41 @@ function NewImportDialog({ query, onClose }: { query: CatalogIndex["importsQuery
     onUploaded={() => openDraft(uploadRetry.data)}
     onClose={() => openDraft(uploadRetry.data)}
   />;
-  if (!imports || !editing) {
-    if (!blocker) return null;
+  const settingsError = error ? (
+    <ErrorState
+      compact
+      title="Couldn’t load import settings"
+      error={error}
+      retrying={query.isFetching}
+      onRetry={() => {
+        setRetryError(error);
+        void query.refetch().finally(() => setRetryError(null));
+      }}
+    />
+  ) : null;
+  if (!editing) {
+    if (ready) return null;
     return (
       <Modal open title="Import service" size="lg" onClose={onClose} closeOnScrim={false}>
-        {error ? (
-          <ErrorState
-            compact
-            title="Couldn’t load import settings"
-            error={error}
-            retrying={query.isFetching}
-            onRetry={() => {
-              setRetryError(error);
-              void query.refetch().finally(() => setRetryError(null));
-            }}
-          />
-        ) : (
-          <p role="status">{blocker}</p>
-        )}
+        {settingsError ?? <p role="status">{blocker}</p>}
       </Modal>
     );
   }
   return (
     <ImportEditor
       principal={session.principal ?? ""}
-      authentication={imports.importAuthentication}
-      availableKinds={imports.availableKinds}
-      commandImports={imports.commandImports.map((entry) => entry.name)}
-      gatewayBindings={imports.gatewayBindings}
-      operatorEnabled={imports.operatorEnabled}
+      authentication={imports?.importAuthentication ?? []}
+      availableKinds={imports?.availableKinds ?? []}
+      commandImports={imports?.commandImports.map((entry) => entry.name) ?? []}
+      gatewayBindings={imports?.gatewayBindings ?? []}
+      creationBlocker={settingsError ?? (blocker ? <Banner tone="warning" slim>{blocker}</Banner> : null)}
       onClose={() => {
         if (!created.current) onClose();
       }}
       onSave={async (definition, _confirmed, document) => {
         const result = await actions.create(definition);
         created.current = true;
+        if (!sameViewer()) return;
         if (document) {
           try {
             await actions.uploadDocument(result, document.file);

@@ -586,23 +586,61 @@ test("a failed next page keeps the loaded records and retries the same page", as
   await expect(main.getByRole("alert")).toHaveCount(0);
 });
 
-test("an unavailable audit store can be retried without showing an empty history", async ({ page }) => {
-  await fixture(page);
-  await expect(rowLinks(page).first()).toBeVisible();
-  let unavailable = true;
-  await page.route((url) => url.pathname.endsWith("/audit/events"), async (route) => {
-    if (!unavailable) return route.fallback();
-    await route.fulfill({ status: 503, json: { ok: false, reasonCode: "audit_store_unavailable", error: { message: "Unavailable" } } });
+const unsupported = "This broker does not support audit queries with its current configuration.";
+const unsupportedResponse = {
+  status: 404, json: { ok: false, reasonCode: "audit_query_unavailable", error: { message: "Queries disabled" } }
+};
+
+for (const [reason, response, expected] of [
+  ["unsupported queries", unsupportedResponse, unsupported],
+  ["a store outage", { status: 503, json: { ok: false, reasonCode: "audit_store_unavailable", error: { message: "Unavailable" } } }, "Audit history is temporarily unavailable"],
+  ["other failures", { status: 500, json: { ok: false, reasonCode: "operation_failed", error: { message: "The audit query failed" } } }, "The audit query failed"]
+] as const) {
+  test(`audit history explains ${reason} and retries without showing an empty result`, async ({ page }) => {
+    await fixture(page);
+    await expect(rowLinks(page)).toHaveCount(3);
+    await page.route(url => url.pathname.endsWith("/audit/events"), route => route.fulfill(response), { times: 1 });
+    const main = page.getByRole("main");
+    await main.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(main.getByRole("alert")).toContainText(expected);
+    await expect(main.getByText("No matching records", { exact: true })).toHaveCount(0);
+    await main.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(rowLinks(page)).toHaveCount(3);
+    await expect(main.getByRole("alert")).toHaveCount(0);
   });
+}
+
+test("unsupported audit continuation preserves loaded records and retries the same cursor", async ({ page }) => {
+  const { requests } = await fixture(page, { paged: true });
+  await page.route(url => url.pathname.endsWith("/audit/events") && url.searchParams.has("cursor"),
+    route => route.fulfill(unsupportedResponse), { times: 1 });
   const main = page.getByRole("main");
-  await main.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(main.getByRole("alert")).toContainText("Audit history is temporarily unavailable");
-  await expect(main.getByText("No matching records", { exact: true })).toHaveCount(0);
-  unavailable = false;
+  await main.getByRole("button", { name: "Load more records", exact: true }).click();
+  await expect(main.getByRole("alert")).toContainText(`More records could not be loaded: ${unsupported}`);
+  await expect(rowLinks(page)).toHaveCount(3);
   await main.getByRole("button", { name: "Retry", exact: true }).click();
-  await expect(rowLinks(page).first()).toBeVisible();
+  await expect(rowLinks(page)).toHaveCount(4);
+  expect(requests.at(-1)?.searchParams.get("cursor")).toBe("next-page");
   await expect(main.getByRole("alert")).toHaveCount(0);
 });
+
+for (const entry of ["direct link", "loaded record"]) {
+  test(`unsupported audit queries can be retried in the timeline from a ${entry}`, async ({ page }) => {
+    await fixture(page);
+    await page.route("**/audit/requests/*", route => route.fulfill(unsupportedResponse), { times: 1 });
+    if (entry === "direct link") {
+      await page.goto(`${baseUrl}/ui/admin/audit?request=${REQUEST_ID}&record=preflight`);
+    } else {
+      await rowLinks(page).filter({ hasText: "issue.view on jira" }).click();
+      await page.getByRole("tab", { name: /^Timeline/ }).click();
+    }
+    const drawer = page.getByRole("complementary").filter({ has: page.getByRole("alert") });
+    await expect(drawer.getByRole("alert")).toContainText(unsupported);
+    await drawer.getByRole("button", { name: "Retry" }).click();
+    if (entry === "direct link") await page.getByRole("tab", { name: /^Timeline/ }).click();
+    await expect(page.getByRole("list", { name: "Request timeline" }).getByRole("button")).toHaveCount(2);
+  });
+}
 
 test("audit query timeouts are explained in place", async ({ page }) => {
   await fixture(page, { timeout: true });

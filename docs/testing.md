@@ -3480,8 +3480,8 @@ MCP and OAuth fixtures remain regression checks. `imports-swagger.spec.ts` adds 
 real-service Basic/form journey, including shared, personal and administered
 credential entry. Descriptor rendering and unavailable guidance also have
 mocked browser contracts; those do not establish upstream integration.
-`imports-openapi-upload.spec.ts` uses mocked browser contracts for source
-switching, browse/drop selection, local file checks, document replacement, and
+`imports-openapi-upload.spec.ts` uses mocked browser contracts for late
+settings, draft recovery across refreshes, administrator changes, source switching, browse/drop selection, local file checks, document replacement, and
 recovery of the created draft after an upload response is lost.
 `imports-openapi-upload-live.spec.ts` runs the upload journey against the
 isolated Broker, checking saved metadata and review behavior. The mocked tests
