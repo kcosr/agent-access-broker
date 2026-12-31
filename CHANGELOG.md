@@ -109,7 +109,7 @@ All notable changes to this project are documented in this file.
   values or enabling **Reload config**. After a reload error, it keeps the
   error visible and refreshes status for the same administrator. **Last
   reload** distinguishes a failed attempt from a rejected configuration.
-  ([#179](https://github.com/kcosr/agent-access-broker/pull/179), [#209](https://github.com/kcosr/agent-access-broker/pull/209))
+  ([#179](https://github.com/kcosr/agent-access-broker/pull/179), [#209](https://github.com/kcosr/agent-access-broker/pull/209), [#213](https://github.com/kcosr/agent-access-broker/pull/213))
 
 - The Broker prepares discovery schemas when it loads or changes a service.
   HTTP specs, service listings and HTTP MCP reuse them while checking current
@@ -131,12 +131,12 @@ All notable changes to this project are documented in this file.
 - [Import service](docs/imported-services.md#administrative-workflow) waits for
   settings and preserves the open draft, including its service ID, adapter and
   selected file, when settings refresh. Retry failed reads in the dialog.
-  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#209](https://github.com/kcosr/agent-access-broker/pull/209))
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#209](https://github.com/kcosr/agent-access-broker/pull/209), [#213](https://github.com/kcosr/agent-access-broker/pull/213))
 
 - The portal reports temporary outages on empty or non-JSON HTTP 502, 503 and
   504 responses without signing out or repeating a change. Audit lists and
   timelines explain when the Broker configuration does not support queries.
-  ([#209](https://github.com/kcosr/agent-access-broker/pull/209))
+  ([#209](https://github.com/kcosr/agent-access-broker/pull/209), [#213](https://github.com/kcosr/agent-access-broker/pull/213))
 
 - Release request capacity after a gateway upload is refused and its
   upstream stops reading. The [upload cutoff](docs/design.md) also applies
