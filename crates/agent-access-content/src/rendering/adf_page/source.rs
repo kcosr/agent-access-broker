@@ -4,7 +4,7 @@
 //! a type error on the affected path only. Ordinary values use serde_json's
 //! decoder. The native selector always gets the original document.
 use super::*;
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 pub(super) fn page_source(
     source: &str,
@@ -17,11 +17,22 @@ pub(super) fn page_source(
 }
 
 struct PageValue(Value);
-struct PageVisitor;
+enum PageVisitor {
+    Ordinary,
+    MacroParams,
+}
 
 impl<'de> Deserialize<'de> for PageValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(PageVisitor)
+        deserializer.deserialize_any(PageVisitor::Ordinary)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for PageVisitor {
+    type Value = PageValue;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<PageValue, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -44,8 +55,13 @@ impl<'de> Visitor<'de> for PageVisitor {
         let mut object = Map::new();
         let mut ambiguous_node = false;
         while let Some(key) = input.next_key::<String>()? {
+            // Only the properties ID is a parameter object. An ordinary
+            // mention's attrs.id belongs to the generic JSON decoder.
+            let parameter_id = matches!(self, Self::MacroParams) && key == "id";
             let mut value = match key.as_str() {
-                "content" | "attrs" | "parameters" | "nestedContent" | "macroParams" | "hidden" => {
+                "macroParams" => input.next_value_seed(Self::MacroParams)?.0,
+                _ if parameter_id => input.next_value::<PageValue>()?.0,
+                "content" | "attrs" | "parameters" | "nestedContent" | "hidden" => {
                     input.next_value::<PageValue>()?.0
                 }
                 _ => input.next_value::<Value>()?,
@@ -56,10 +72,15 @@ impl<'de> Visitor<'de> for PageVisitor {
                     "type" | "version" | "attrs" | "extensionType" | "extensionKey" | "content" => {
                         ambiguous_node = true
                     }
-                    // The extension handlers treat these as uncertain visibility
-                    // or an unsupported embedded document, and skip just that branch.
-                    "parameters" | "nestedContent" | "macroParams" | "hidden" | "value" => {
-                        value = Value::Null
+                    // An array is invalid at all these locations. A genuine
+                    // null may mean unset, so it cannot represent ambiguity.
+                    _ if parameter_id
+                        || matches!(
+                            key.as_str(),
+                            "parameters" | "nestedContent" | "macroParams" | "hidden" | "value"
+                        ) =>
+                    {
+                        value = Value::Array(Vec::new());
                     }
                     _ => {}
                 }
@@ -67,7 +88,7 @@ impl<'de> Visitor<'de> for PageVisitor {
             object.insert(key, value);
         }
         Ok(PageValue(if ambiguous_node {
-            Value::Null
+            Value::Array(Vec::new())
         } else {
             Value::Object(object)
         }))

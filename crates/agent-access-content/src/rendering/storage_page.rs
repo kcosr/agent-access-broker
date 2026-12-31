@@ -6,9 +6,9 @@ use super::*;
 // html5ever normally repairs HTML by closing paragraphs before tables and
 // moving invalid table children elsewhere in the tree. That can move a user
 // outside a hidden macro or parameter. Parse paired HTML tags as ordinary
-// elements in page mode. Prefixes are charged by preflight. Original x- names
-// are prefixed too, so source names can never masquerade as a different tag.
-const TAG_PREFIX: &str = "x-";
+// elements in page mode. No HTML element starts with z, including raw text
+// and void elements. Charge one byte per prefix, including original z names.
+const TAG_PREFIX: &str = "z";
 
 pub(super) fn tag_prefix(name: &str, page: bool) -> &'static str {
     if page
@@ -29,6 +29,12 @@ pub(super) fn tag_name(name: &str, page: bool) -> &str {
     } else {
         name
     }
+}
+
+// A comment marker carries inline content. Other namespaces may contain
+// hidden bodies, alternate branches, parameters or reference metadata.
+pub(super) fn opaque_inline(name: &str) -> bool {
+    name.contains(':') && name != "ac:inline-comment-marker"
 }
 
 /// Apply provider-validated names to eligible page mentions. Native storage
@@ -92,7 +98,13 @@ pub(super) fn is_inline(node: &Handle) -> bool {
         "ac:macro" | "ac:structured-macro" => {
             attr_value(&attrs.borrow(), "ac:name") == Some("status")
         }
-        "ac:link" | "ac:image" | "ri:user" | "ri:attachment" | "ri:page" | "ri:blog-post"
+        "ac:link"
+        | "ac:image"
+        | "ac:inline-comment-marker"
+        | "ri:user"
+        | "ri:attachment"
+        | "ri:page"
+        | "ri:blog-post"
         | "time" => true,
         _ => false,
     }
@@ -142,6 +154,14 @@ impl<'a> StorageRenderer<'a> {
         name: &str,
         attrs: &[html5ever::Attribute],
     ) -> Result<BoundedString, ContentRenderError> {
+        if self.in_link_label {
+            return match name {
+                "ac:image" => self.render_confluence_image(node, depth),
+                _ if opaque_inline(name) || is_active_storage_element(name) => self.empty(),
+                _ if html_inline_element(name) => self.render_storage_node(node, depth),
+                _ => self.render_children_inline(node, depth),
+            };
+        }
         let macro_name = if matches!(name, "ac:structured-macro" | "ac:macro") {
             self.page_state().non_key();
             attr_value(attrs, "ac:name")
@@ -158,6 +178,7 @@ impl<'a> StorageRenderer<'a> {
             // The extension renderer selects the fallback itself, only when
             // the primary is missing. Other walks must never enter it.
             "ac:adf-fallback" | "ac:default-parameter" | "ac:macro-id" => return self.empty(),
+            "ac:inline-comment-marker" => return self.render_children_inline(node, depth),
             "ri:user" => return self.render_page_user(attrs, None),
             "ac:link" => return self.render_page_link(node, depth),
             "time" => {
@@ -173,7 +194,9 @@ impl<'a> StorageRenderer<'a> {
             "br" => self.page_state().hard_break(),
             "hr" => {
                 self.page_state().non_key();
+                self.page_state().line_break();
                 self.page_state().text("—");
+                self.page_state().line_break();
             }
             "img" | "ac:image" | "ri:attachment" | "ri:page" | "ri:blog-post" => {
                 self.page_state().non_key();
@@ -395,38 +418,54 @@ impl<'a> StorageRenderer<'a> {
                 "ac:link-body" | "ac:plain-text-link-body"
             ) && label.is_none()
             {
-                label = Some(self.collect_plain_descendants(child, depth + 1)?);
+                label = Some(child.clone());
             }
         }
-        if !ambiguous
-            && let Some(target) = target.as_ref()
+        let target = target.filter(|_| !ambiguous);
+        if let Some(target) = target.as_ref()
             && let NodeData::Element { name, attrs, .. } = &target.data
+            && name.local.as_ref() == "ri:user"
         {
-            let attrs = attrs.borrow();
-            if name.local.as_ref() == "ri:user" {
-                let explicit = label
-                    .as_ref()
-                    .map(BoundedString::as_str)
-                    .filter(|value| !matches!(value.trim(), "" | "@"));
-                return self.render_page_user(&attrs, explicit);
-            }
-            if label.is_none() {
-                self.page_state().non_key();
-                let value = match name.local.as_ref() {
-                    "ri:attachment" => self.render_attachment(&attrs)?,
-                    "ri:page" | "ri:blog-post" => self.render_content_reference(&attrs)?,
-                    _ => self.fragment("[link]")?,
-                };
-                self.page_state().text(value.as_str());
-                return Ok(value);
-            }
+            let plain = label
+                .as_ref()
+                .map(|body| self.collect_plain_descendants(body, depth + 1))
+                .transpose()?;
+            let explicit = plain
+                .as_ref()
+                .map(BoundedString::as_str)
+                .filter(|value| !matches!(value.trim(), "" | "@"));
+            return self.render_page_user(&attrs.borrow(), explicit);
         }
-        if let Some(label) = label {
-            return self.format_plain_prose(label);
+        if let Some(body) = label {
+            if element_named(&body, "ac:plain-text-link-body") {
+                let plain = self.collect_plain_descendants(&body, depth + 1)?;
+                if !plain.as_str().trim().is_empty() {
+                    return self.format_plain_prose(plain);
+                }
+            } else {
+                // Record only the chosen label. A blank or suppressed body
+                // must leave no fragments before the target fallback.
+                self.in_link_label = true;
+                let rendered = self.render_children_inline(&body, depth + 1);
+                self.in_link_label = false;
+                let rendered = rendered?;
+                if !rendered.as_str().trim().is_empty() {
+                    self.page_state().text(rendered.as_str());
+                    return Ok(rendered);
+                }
+            }
         }
         self.page_state().non_key();
-        self.page_state().text("[link]");
-        self.fragment("[link]")
+        let value = match target.as_deref().map(|target| &target.data) {
+            Some(NodeData::Element { name, attrs, .. }) => match name.local.as_ref() {
+                "ri:attachment" => self.render_attachment(&attrs.borrow())?,
+                "ri:page" | "ri:blog-post" => self.render_content_reference(&attrs.borrow())?,
+                _ => self.fragment("[link]")?,
+            },
+            _ => self.fragment("[link]")?,
+        };
+        self.page_state().text(value.as_str());
+        Ok(value)
     }
 }
 

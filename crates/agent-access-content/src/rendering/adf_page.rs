@@ -189,8 +189,10 @@ impl<'a> AdfRenderer<'a> {
         {
             let checkpoint = self.page_state().checkpoint();
             match self.render_node(doc, depth + 1) {
-                Ok(body) if !body.is_empty() => return Ok(body),
-                Ok(_) | Err(ContentRenderError::MalformedDocument) => {
+                // Validity depends on the source, even when a renderer
+                // produces no characters for the nonempty document.
+                Ok(body) => return Ok(body),
+                Err(ContentRenderError::MalformedDocument) => {
                     self.page_state().rollback(checkpoint);
                 }
                 Err(error) => return Err(error),
@@ -254,22 +256,34 @@ impl<'a> AdfRenderer<'a> {
 }
 
 fn details_params(params: Option<&Value>) -> Option<(Option<&str>, bool)> {
-    let Some(params) = params else {
+    let Some(params) = params.filter(|v| !v.is_null()) else {
         return Some((None, false));
     };
-    let Some(values) = params.as_object()?.get("macroParams") else {
+    let Some(values) = params
+        .as_object()?
+        .get("macroParams")
+        .filter(|v| !v.is_null())
+    else {
         return Some((None, false));
     };
     let values = values.as_object()?;
     let hidden = match values.get("hidden") {
-        None => false,
-        Some(value) if value.as_object()?.is_empty() => false,
-        Some(value) => page::hidden_flag(value.get("value")?.as_str()?)?,
+        None | Some(Value::Null) => false,
+        Some(Value::Object(flag)) if flag.is_empty() => false,
+        Some(Value::Object(flag)) => match flag.get("value")? {
+            Value::Null if flag.len() == 1 => false,
+            Value::String(value) => page::hidden_flag(value)?,
+            _ => return None,
+        },
+        _ => return None,
     };
-    let id = values
-        .get("id")
-        .and_then(|v| v.get("value"))
-        .and_then(Value::as_str);
+    let id = match values.get("id") {
+        None | Some(Value::Null) => None,
+        Some(id) => match id.as_object()?.get("value") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str()?),
+        },
+    };
     Some((id, hidden))
 }
 
