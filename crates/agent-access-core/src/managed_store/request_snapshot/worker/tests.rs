@@ -477,7 +477,7 @@ async fn only_unexplained_revisions_fence_unrelated_delegated_sends() {
     assert_ne!(access.revision_for_test(), before);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn snapshot_metrics_track_hits_fallbacks_discards_and_live_identity_mix() {
     let store = store().await;
     let hasher = BrokerTokenHasher {
@@ -578,11 +578,14 @@ async fn snapshot_metrics_track_hits_fallbacks_discards_and_live_identity_mix() 
     assert_eq!(refreshed.reload_published, 1);
     assert_eq!(refreshed.reload_cancelled, 0);
 
-    // Cancelled owner refresh reconciles via reload_cancelled.
-    {
-        let cancelled = store.refresh_request_snapshot();
-        let _ = timeout(Span::from_nanos(1), cancelled).await;
-    }
+    // On this current-thread runtime the PostgreSQL connection task cannot
+    // deliver the reply during the first poll. Drop the refresh while pending.
+    let mut refresh = Box::pin(store.refresh_request_snapshot());
+    assert!(futures_util::poll!(&mut refresh).is_pending());
+    let in_flight = store.request_snapshot_metrics();
+    assert_eq!(in_flight.reload_attempts, 2);
+    assert_eq!(in_flight.reload_cancelled, 0);
+    drop(refresh);
     let after_cancel = store.request_snapshot_metrics();
     assert_eq!(after_cancel.reload_cancelled, 1);
     assert_eq!(
