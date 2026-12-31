@@ -3391,8 +3391,10 @@ transport may still write bytes it has already accepted or hold its socket
 until the peer or network closes it. Up to 16 such writers per process may
 release request capacity early. At that limit further expired uploads keep
 their permits until the writer drops. Structured logs report the active
-count as `detached_uploads`. Even at the limit, expiry releases the PostgreSQL
-transfer registration so the stalled writer cannot block role retirement.
+count as `detached_uploads`. A send cancelled before response headers keeps
+its permits until the writer drops and does not count toward the 16 detached
+slots. Even at the limit, expiry releases the PostgreSQL transfer registration
+so the stalled writer cannot block role retirement.
 
 Local-password hashes run outside PostgreSQL transactions with two login/change jobs and one reserved administrative job per
 store, plus a fresh account/password-state check before commit.
