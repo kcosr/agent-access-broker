@@ -4103,7 +4103,7 @@ async fn refused_connection_does_not_claim_uncertain_upload_processing() {
 
 #[tokio::test]
 async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_polling() {
-    for accepted in [false, true] {
+    for (accepted, cancelled) in [(false, false), (true, false), (false, true)] {
         let temp = test_temp_dir();
         let token = temp.join("upstream-token");
         let identity_token = temp.join("identity-token");
@@ -4143,6 +4143,34 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
             let mut audit = progress.state.lock().unwrap();
             audit.lease = prepared.retain_gateway_request_body();
             audit.send = GatewayUploadSendState::Pending;
+            if cancelled {
+                audit.frames = Some(Box::pin(stream::pending()));
+                audit.disposal = prepared.retain_gateway_request_body();
+            }
+        }
+        if cancelled {
+            // Cancel the handler before the send returns, while the transport
+            // still holds an unpolled body. Only the upload can supply a reason.
+            let guard = GatewayDisposalAudit::default();
+            assert!(guard.0.upload.set(progress.clone()).is_ok());
+            drop(guard);
+            runtime
+                .complete_prepared_gateway_operation(
+                    prepared,
+                    200,
+                    1,
+                    json!({"gateway":{"requestBytes":0}}),
+                )
+                .await
+                .unwrap();
+        } else {
+            let _ = runtime
+                .fail_prepared_gateway_operation(
+                    prepared,
+                    ProviderError::error(ReasonCode::UpstreamProtocolFailed, "gateway send ended")
+                        .with_audit(json!({"gateway":{"requestBytes":0}})),
+                )
+                .await;
         }
         drop(GatewayUploadOwner {
             progress: progress.clone(),
@@ -4151,13 +4179,6 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
             progress.finish_send(false);
         }
         drop(progress);
-        let _ = runtime
-            .fail_prepared_gateway_operation(
-                prepared,
-                ProviderError::error(ReasonCode::UpstreamProtocolFailed, "gateway send ended")
-                    .with_audit(json!({"gateway":{"requestBytes":0}})),
-            )
-            .await;
         drain_gateway_test_audit(&runtime).await;
         let records = audit_records(&audit_path);
         let terminal: Vec<_> = records
@@ -4165,6 +4186,7 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
             .filter(|record| record["providerAudit"]["gateway"]["phase"] == "failed")
             .collect();
         assert_eq!(terminal.len(), 1, "accepted={accepted}: {records:?}");
+        assert_eq!(terminal[0]["reasonCode"], "upstream_protocol_failed");
         assert_eq!(terminal[0]["providerAudit"]["gateway"]["requestBytes"], 0);
         assert!(
             terminal[0]["providerAudit"]["gateway"]["message"]

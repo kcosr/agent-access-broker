@@ -532,11 +532,12 @@ impl Stream for GatewayUploadOwner {
     ) -> std::task::Poll<Option<Self::Item>> {
         use std::task::Poll;
         let progress = &self.progress;
+        let _previous_reader;
         let mut state = progress.state.lock().unwrap();
         if std::mem::take(&mut state.expired) {
             return Poll::Ready(Some(Err(io::Error::other("gateway upload expired"))));
         }
-        state.reader.take();
+        _previous_reader = state.reader.take();
         let Some(frames) = &mut state.frames else {
             return Poll::Ready(None);
         };
@@ -578,9 +579,7 @@ impl Stream for GatewayUploadOwner {
                 (None, None)
             }
         };
-        state.frames.take();
-        progress.settle(&mut state, failure);
-        progress.stopped.cancel();
+        progress.settle(state, failure, None);
         Poll::Ready(result)
     }
 }
