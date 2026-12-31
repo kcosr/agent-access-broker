@@ -474,7 +474,6 @@ pub(super) fn prepare_protocol_request_body(
     if agent_access_provider::host::gateway_body_is_empty_complete(&body) {
         return GatewayPreparedRequestBody::Bytes(Vec::new());
     }
-    let failure = Arc::new(AtomicU8::new(REPLAY_FAILURE_NONE));
     let progress = Arc::new(GatewayRequestUploadProgress::new());
     let stream = agent_access_provider::host::gateway_body_stream(body).filter_map(
         move |frame| async move {
@@ -485,101 +484,129 @@ pub(super) fn prepare_protocol_request_body(
             }
         },
     );
-    let stream = Box::pin(stream);
-    let state = (
-        stream,
-        failure.clone(),
-        progress.clone(),
-        limits.idle_timeout,
-        0usize,
-        limits.request_body_max_bytes,
-        false,
-        GatewayUploadOwner {
-            progress: progress.clone(),
-            _permits: permits,
-        },
-    );
-    let body = reqwest::Body::wrap_stream(stream::unfold(
-        state,
-        |(mut stream, failure, progress, idle, mut sent, cap, done, mut owner)| async move {
-            if done {
-                return None;
-            }
-            let next = tokio::select! {
-                biased;
-                () = gateway_transfer_interrupted(progress.transfer.get()) => None,
-                result = timeout(idle, stream.next()) => match result {
-                    Ok(next) => next,
-                    Err(_) => Some(Err(GatewayBodyError::IdleTimeout)),
-                },
+    let idle = limits.idle_timeout;
+    let cap = limits.request_body_max_bytes;
+    let frames = stream::unfold(
+        (Box::pin(stream), 0usize),
+        move |(mut stream, mut sent)| async move {
+            let frame = match timeout(idle, stream.next()).await {
+                Ok(next) => next?,
+                Err(_) => Err(GatewayBodyError::IdleTimeout),
             };
-            // Suspension can race a ready read. Never return a newly read
-            // frame to the upstream transport after losing this term.
-            if progress
-                .transfer
-                .get()
-                .is_some_and(|transfer| !transfer.can_continue())
-            {
-                owner._permits.take();
-                progress.finish_audit(Some(ReasonCode::ManagedStoreUnavailable));
-                return Some((
-                    Err(io::Error::other("gateway transfer interrupted")),
-                    (stream, failure, progress, idle, sent, cap, true, owner),
-                ));
-            }
-            let bytes = match next {
-                None => {
-                    progress.mark_complete();
-                    return None;
-                }
-                Some(Ok(GatewayBodyFrame::Data(bytes))) => {
-                    let next_sent = sent.saturating_add(bytes.len());
-                    if next_sent > cap {
+            let bytes = match frame {
+                Ok(GatewayBodyFrame::Data(bytes)) => {
+                    sent = sent.saturating_add(bytes.len());
+                    if sent > cap {
                         Err(GatewayBodyError::TooLarge)
                     } else {
-                        sent = next_sent;
                         Ok(bytes)
                     }
                 }
-                Some(Err(error)) => Err(error),
-                Some(Ok(_)) => Err(GatewayBodyError::Read),
+                Err(error) => Err(error),
+                Ok(_) => Err(GatewayBodyError::Read),
             };
-            let done = bytes.is_err();
-            progress.bytes.store(sent as u64, Ordering::Relaxed);
-            if done {
-                owner._permits.take();
-            }
-            let bytes = bytes.map_err(|error| {
-                progress.finish_audit(Some(match error {
-                    GatewayBodyError::TooLarge => ReasonCode::GatewayRequestCapExceeded,
-                    GatewayBodyError::Timeout | GatewayBodyError::IdleTimeout => {
-                        ReasonCode::UpstreamTimeout
-                    }
-                    _ => ReasonCode::GatewayRequestBodyDenied,
-                }));
-                failure.store(
-                    match error {
-                        GatewayBodyError::TooLarge => REPLAY_FAILURE_CAP_EXCEEDED,
-                        GatewayBodyError::Timeout | GatewayBodyError::IdleTimeout => {
-                            REPLAY_FAILURE_TIMEOUT
-                        }
-                        _ => REPLAY_FAILURE_BODY_READ,
-                    },
-                    Ordering::Relaxed,
-                );
-                io::Error::other(error)
-            });
-            progress.bytes.store(sent as u64, Ordering::Relaxed);
-            progress.mark_progress();
-            Some((
-                bytes,
-                (stream, failure, progress, idle, sent, cap, done, owner),
-            ))
+            Some((bytes, (stream, sent)))
         },
-    ));
+    );
+    {
+        let mut state = progress.lock_state();
+        state.frames = Some(Box::pin(frames));
+        state.permits = permits;
+    }
+    let body = reqwest::Body::wrap_stream(GatewayUploadOwner {
+        progress: progress.clone(),
+    });
     GatewayPreparedRequestBody::Stream {
         body,
-        failure,
+        failure: progress.failure.clone(),
         progress,
+    }
+}
+
+impl GatewayRequestUploadProgress {
+    pub(super) fn install_transfer(&self, transfer: Transfer) -> Result<(), ProviderError> {
+        let mut state = self.lock_state();
+        if state.transfer.is_some() {
+            return Err(contract_failure());
+        }
+        let frames = state.frames.take().ok_or_else(contract_failure)?;
+        state.transfer = Some(transfer.clone());
+        // Wake a pending body read on suspension. The interrupt future and
+        // its registration are dropped with the frame stream at cutoff.
+        state.frames = Some(Box::pin(
+            frames.take_until(async move { transfer.cancelled().await }),
+        ));
+        Ok(())
+    }
+}
+
+impl Stream for GatewayUploadOwner {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let progress = &self.progress;
+        let _previous_reader;
+        let mut state = progress.lock_state();
+        if std::mem::take(&mut state.expired) {
+            return Poll::Ready(Some(Err(io::Error::other("gateway upload expired"))));
+        }
+        _previous_reader = state.reader.take();
+        let Some(frames) = &mut state.frames else {
+            return Poll::Ready(None);
+        };
+        let next = match frames.as_mut().poll_next(cx) {
+            Poll::Pending => {
+                state.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(next) => next,
+        };
+        // take_until ends the stream on suspension. Also fence a ready
+        // frame racing suspension before exposing it to the HTTP client.
+        if state
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| !transfer.can_continue())
+        {
+            progress.settle(state, Some(ReasonCode::ManagedStoreUnavailable), None);
+            return Poll::Ready(Some(Err(io::Error::other("gateway transfer interrupted"))));
+        }
+        let (result, failure) = match next {
+            Some(Ok(bytes)) => {
+                progress
+                    .bytes
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                progress.mark_progress();
+                return Poll::Ready(Some(Ok(bytes)));
+            }
+            Some(Err(error)) => {
+                let (code, reason) = match error {
+                    GatewayBodyError::TooLarge => (
+                        REPLAY_FAILURE_CAP_EXCEEDED,
+                        ReasonCode::GatewayRequestCapExceeded,
+                    ),
+                    GatewayBodyError::Timeout | GatewayBodyError::IdleTimeout => {
+                        (REPLAY_FAILURE_TIMEOUT, ReasonCode::UpstreamTimeout)
+                    }
+                    _ => (
+                        REPLAY_FAILURE_BODY_READ,
+                        ReasonCode::GatewayRequestBodyDenied,
+                    ),
+                };
+                progress.failure.store(code, Ordering::Relaxed);
+                progress.mark_progress();
+                (Some(Err(io::Error::other(error))), Some(reason))
+            }
+            None => {
+                progress.mark_complete();
+                (None, None)
+            }
+        };
+        progress.settle(state, failure, None);
+        Poll::Ready(result)
     }
 }
