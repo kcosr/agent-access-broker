@@ -4,6 +4,8 @@ mod content_access;
 mod draft_publish_access;
 #[path = "common/list_mcp.rs"]
 mod list_mcp;
+#[path = "confluence_smoke/page_properties.rs"]
+mod page_properties;
 #[path = "confluence_smoke/plain_inputs.rs"]
 mod plain_inputs;
 #[path = "common/search_exclusions.rs"]

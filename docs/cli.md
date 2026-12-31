@@ -1975,6 +1975,7 @@ Continue `more` and `scan_budget` results even when empty. See
 agent-access --url http://127.0.0.1:8787 confluence page view 123456
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --output-content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --output-content-format storage
+agent-access --url http://127.0.0.1:8787 confluence page view 123456 --include-page-properties
 agent-access --url http://127.0.0.1:8787 confluence page view --page-url 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456'
 agent-access --url http://127.0.0.1:8787 confluence page search --text 'runbook' --max-results 10
 agent-access --url http://127.0.0.1:8787 confluence page search --cql 'contributor = currentUser() ORDER BY lastModified DESC'
@@ -1989,6 +1990,12 @@ agent-access --url http://127.0.0.1:8787 confluence page footer-comment list 123
 agent-access --url http://127.0.0.1:8787 confluence blog view 222222
 agent-access --url http://127.0.0.1:8787 confluence blog create --space ENG --title "Release Notes" --content-file release.md --content-format markdown
 ```
+
+Current page reads show visible Page Properties tables and embedded mention
+labels in Markdown and text. Add `--include-page-properties` for structured
+rows from the selected source. Check `result.pagePropertiesStatus` for gaps.
+Native ADF and storage preserve hidden sections. See
+[Page Properties and mentions](providers-confluence.md#page-properties-and-mentions).
 
 The `currentUser()` search requires a `per_user` search grant. It finds pages
 you created or edited and sorts by the latest change from anyone. To find the

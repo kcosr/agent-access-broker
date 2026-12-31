@@ -334,6 +334,7 @@ Typed CLI examples:
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --output-content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --output-content-format adf
+agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --include-page-properties
 agent-access --url http://127.0.0.1:8787 confluence page view --page-url 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789'
 agent-access --url http://127.0.0.1:8787 confluence page create --space ENG --title 'Deploy Runbook' --content-file page.md --content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page create --space ENG --title 'Child Runbook' --parent-kind page --parent-id 123456789 --content-file child.storage.html --content-format storage
@@ -352,6 +353,7 @@ Generic invoke uses canonical action names and compact JSON inputs:
 ```bash
 agent-access invoke confluence.page.view --input-json '{"pageId":"123456789"}'
 agent-access invoke confluence.page.view --input-json '{"pageId":"123456789"}' --output-content-format markdown
+agent-access invoke confluence.page.view --input-json '{"pageId":"123456789","includePageProperties":true}'
 agent-access invoke confluence.page.view --input-json '{"url":"https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789"}'
 agent-access invoke confluence.search --input-json '{"query":{"type":"text","value":"runbook"},"spaces":["ENG"],"maxResults":10}'
 agent-access invoke confluence.page.update --input-file confluence-page-update.json
@@ -1100,16 +1102,18 @@ preserves namespaced `ac:` and `ri:` elements and handles standard text,
 headings, lists, tables, safe links, image alternative text, task/layout
 containers, readable Confluence references, and code/noformat macros. Scripts,
 styles, frames, objects, embeds, templates, forms, inputs, active HTML/widget/
-include macros, macro parameters, and opaque internal identifiers are
-suppressed. Valid unknown containers keep safe textual descendants; valid
-unknown leaves use a fixed placeholder. Conversion makes no additional provider
-call and does not follow links or pagination. It runs after current content
-location has been rechecked against the admitted grants.
+include macros, arbitrary macro parameters and opaque internal identifiers are
+suppressed. Current page reads recognize the specific parameters described in
+[Page Properties and mentions](#page-properties-and-mentions).
+Valid unknown containers keep safe textual descendants. Valid unknown leaves
+use a fixed placeholder. Conversion makes no provider calls and follows no
+links or pagination. The Broker can measure output locally before the final
+location check. It releases content only after rechecking the admitted grants.
 
 All declared returned sources and selected bodies are bounded by
 `providers.confluence.content.max_body_bytes`. Source parsing, depth, work,
 aggregate bodies, final serialized JSON and transport limits also apply.
-Malformed content or overflow produces the fixed sanitized
+A malformed source or body overflow produces the fixed sanitized
 `upstream_protocol_failed`/502 response. A read whose Markdown conversion
 exceeds its limit may be invoked manually with exact `adf` or `storage` when
 supported; native selection still validates and bounds the source. No automatic
@@ -1139,8 +1143,61 @@ appears as `[user]`. Treat page-supplied labels as unverified.
 A recognized `details` macro with Hidden enabled shows
 `[hidden page properties]`. Unclear visibility shows
 `[unsupported page properties]`. Both cases skip the contents in readable
-formats. **Hidden is a presentation setting.** Native
+formats and structured rows. **Hidden is a presentation setting.** Native
 `adf` and `storage` retain the original content, including hidden sections.
+
+### Extracting visible properties
+
+Set `includePageProperties` to `true` on `page.view` to extract rows from
+the same source as the selected body. The default is false. The option needs
+only page read access and makes no additional Confluence requests. For example,
+a response can include these fields alongside `body`.
+
+```json
+{
+  "pagePropertiesStatus": "complete",
+  "hiddenPagePropertiesCount": 0,
+  "pageProperties": [
+    {
+      "id": "contacts",
+      "orientation": "vertical",
+      "rows": [
+        {
+          "key": "Owner",
+          "value": "@Alex Example",
+          "mentions": [
+            {"accountId": "account-1", "label": "@Alex Example", "displayName": null}
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+Each entry describes one visible properties macro with usable pairs. Its
+`id` is the authored properties ID or null. Vertical tables have a key on the
+left and a value on the right. Horizontal tables have a header row above one
+row of values. The arrays preserve document order, repeated keys and repeated
+mentions. Values use plain text regardless of the selected format. A mention
+can have a null `accountId` or `label`. The local read leaves `displayName` null.
+Use account IDs to distinguish people with the same label.
+
+Check `pagePropertiesStatus` before interpreting empty arrays.
+
+| Status | Meaning |
+| --- | --- |
+| `complete` | The selected source was inspected for supported visible properties. There may be none. |
+| `partial` | A relevant region was unsupported or ambiguous. Use the available rows and check the body for other information. |
+| `limited` | A cap stopped collection. Only complete entries within budget are returned. |
+| `unavailable` | No body was available. The array is empty and the hidden count is zero. |
+
+The hidden count covers observed skipped blocks and can be a lower bound on
+incomplete reads. Limits are 32 visible macros, 256 pairs, 512 mentions and
+128 KiB of serialized properties, with up to 256 bytes per properties ID,
+512 per key and 16 KiB per value. A tight budget can omit the entire optional
+group. Treat missing requested fields as unavailable. The page itself
+remains subject to the normal validation and size limits.
 
 ## Normalized rich-content write contract
 

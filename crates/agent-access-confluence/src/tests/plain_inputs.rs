@@ -119,7 +119,7 @@ fn parse_locator(
     config: &ConfluenceProviderConfig,
 ) -> Result<(), ProviderError> {
     match action {
-        "page.view" => page_locator_from_inputs(inputs, config).map(|_| ()),
+        "page.view" => page_read::parse(action, inputs, config).map(|_| ()),
         "attachment.list" => parse_attachment_list_inputs(inputs, config).map(|_| ()),
         "blog.view" => parse_blog_view_inputs(inputs, config).map(|_| ()),
         "blog.attachment.list" => parse_blog_attachment_list_inputs(inputs, config).map(|_| ()),

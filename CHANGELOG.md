@@ -21,6 +21,12 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- [Confluence page reads](docs/providers-confluence.md#extracting-visible-properties)
+  can return ordered property rows and labeled mentions with
+  `includePageProperties`. The CLI accepts `--include-page-properties`.
+  Page bodies, properties and author summaries are marked sensitive.
+  ([#211](https://github.com/kcosr/agent-access-broker/pull/211))
+
 - [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
   `ProviderInvocation::output_content_format()` to choose an upstream source
   for the format selected by the host.

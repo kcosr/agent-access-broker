@@ -123,6 +123,21 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
                 .contains("Give exactly one of pageId or url.")
         );
     }
+    assert_eq!(
+        schema["properties"]["includePageProperties"]["type"],
+        "boolean"
+    );
+    let pointers = tool["_meta"]["agent-access/sensitive-output-pointers"]
+        .as_array()
+        .unwrap();
+    for path in [
+        "/result/body",
+        "/result/pageProperties",
+        "/result/createdBy",
+        "/result/updatedBy",
+    ] {
+        assert!(pointers.contains(&json!(path)), "{path}");
+    }
     let upload = tools
         .iter()
         .find(|tool| tool["_meta"]["agent-access/action"] == "attachment.add")
@@ -196,6 +211,15 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
             "123456"
         );
     }
+    let properties = mcp.request("tools/call", json!({
+        "name": name, "arguments": {"inputs": {"url": PAGE_URL, "includePageProperties": true}}
+    })).await;
+    let metadata = &properties["result"]["structuredContent"]["result"];
+    assert_eq!(metadata["pagePropertiesStatus"], "unavailable");
+    assert_eq!(metadata["pageProperties"], json!([]));
+    assert_eq!(metadata["hiddenPagePropertiesCount"], 0);
+    assert!(metadata.get("body").is_none());
+
     let request_file = broker.directory().join("page-inputs.json");
     std::fs::write(&request_file, json!({"url": PAGE_URL}).to_string()).unwrap();
     let from_file = mcp
