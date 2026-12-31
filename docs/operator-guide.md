@@ -969,8 +969,8 @@ place, inspect the approval with `store verify --candidate --report FILE`
 using a fresh output file, and correct the cause before activating an
 eligible instance. Check readiness and the active revision before resuming
 traffic. An HTTP failure alone does not establish which revision PostgreSQL
-accepted. Changing
-the database endpoint, deployment ID or route-check peers requires a restart.
+accepted. Changing the database endpoint, deployment ID or route-check
+peers requires a restart.
 Follow the [stopped approval procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
 for changes to measured settings that cannot be reloaded.
 

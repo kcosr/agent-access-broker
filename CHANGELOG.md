@@ -101,6 +101,7 @@ All notable changes to this project are documented in this file.
   [candidate verification](docs/postgresql-commands.md#verify-a-deployment)
   explain configuration revision mismatches and the next required revision.
   **Admin > System** refreshes status after a failed reload.
+  ([#202](https://github.com/kcosr/agent-access-broker/pull/202))
 
 - [Admin > System](docs/portal-guide/admin-maintenance.md#check-configuration-status)
   shows the Broker node ID and policy generation alongside the configuration
