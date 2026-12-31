@@ -11,6 +11,7 @@ mod continuation;
 mod cql;
 mod documentation;
 mod locations;
+mod page_read;
 mod present;
 mod space_list;
 #[cfg(test)]
@@ -658,17 +659,15 @@ fn confluence_content_actions(config: &ConfluenceProviderConfig) -> Vec<ActionDe
         confluence_read_action(
             "page.view",
             "View a Confluence page after page-to-space confirmation",
-            json!({
-                "type": "object",
-                "properties": {
-                    "pageId": { "type": "string", "description": "Page ID. Give exactly one of pageId or url." },
-                    "url": { "type": "string", "description": "Current page browser URL, not a resource identity URI. Give exactly one of pageId or url." }
-                },
-                "additionalProperties": false
-            }),
+            page_read::page_schema(),
         )
         .audit_input("pageId", "Page ID")
-        .audit_input("url", "URL"),
+        .audit_input("url", "URL")
+        .audit_input("includePageProperties", "Include page properties")
+        .sensitive_output("/result/body")
+        .sensitive_output("/result/pageProperties")
+        .sensitive_output("/result/createdBy")
+        .sensitive_output("/result/updatedBy"),
         confluence_read_action(
             "search",
             "Search Confluence pages with CQL or title text; omitted spaces use effective authorized spaces; empty CQL and ORDER BY alone are supported",
@@ -1465,7 +1464,7 @@ impl ConfluenceProvider {
             "page.view" => {
                 // A URL's space segment may be the space's URL alias: only the
                 // page's looked-up space key is a scope.
-                let locator = page_locator_from_inputs(inputs, &self.config)?;
+                let locator = page_read::parse(action, inputs, &self.config)?.locator;
                 Err(page_scope_requires_lookup(locator.page_id))
             }
             "search" => {
@@ -2995,60 +2994,6 @@ impl ConfluenceProvider {
             )))
         })
         .await
-    }
-
-    async fn invoke_page_view(
-        &self,
-        request: ProviderInvocation,
-    ) -> Result<ProviderResult, ProviderError> {
-        let credential = &self.execution_credential(request.admitted())?;
-        let authorized_space = admitted_space(request.admitted())?;
-        let locator = page_locator_from_inputs(request.inputs(), &self.config)?;
-        let authorized_page = locator.page_id.as_str();
-
-        let space = ContentOperationState::admitted_space_for(&request)?;
-        let body_format =
-            present::page_body_format(&self.config.content, request.output_content_format())?;
-        let response = self
-            .backend
-            .page(authorized_page, body_format, space, credential)
-            .await
-            .map_err(confluence_backend_error)?;
-        let page = response.value;
-        if page.id != authorized_page || page.space != authorized_space {
-            return Err(ProviderError::deny(
-                ReasonCode::ScopeUnresolved,
-                "Confluence page response no longer matches the authorized scope",
-            ));
-        }
-        require_current_page(&page)?;
-        enforce_page_body_sizes(
-            &page,
-            &self.config.content.page_formats,
-            self.config.content.max_body_bytes,
-        )?;
-        let mut url_fallbacks = BrowserUrlFallbacks::default();
-        let result = page_view_result(
-            &page,
-            &self.config.content.page_formats,
-            &self.config,
-            &mut url_fallbacks,
-        )?;
-        enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
-        Ok(ProviderResult::new(result)
-            .with_audit(url_fallbacks.into_audit(json!({
-                "provider": "confluence",
-                "operation": "page.view",
-                "pageId": page.id,
-                "space": page.space,
-                "returnedUrlFields": ["webUrl", "spaceUrl"],
-                "credentialMode": request.credential_mode(),
-                "egressProxy": self.backend.egress_proxy_audit(credential),
-            })))
-            .with_upstream(Some(response.status), Some(response.duration_ms))
-            .with_object_ids(json!({
-                "pageId": page.id,
-            })))
     }
 
     async fn invoke_search(
@@ -9441,32 +9386,6 @@ struct PageLocator {
     /// A URL locator's space segment: a space key or a space's URL alias. It
     /// only has to name the resolved page's space; it is never a scope.
     url_space: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PageViewInputs {
-    page_id: Option<String>,
-    url: Option<String>,
-}
-
-fn page_locator_from_inputs(
-    inputs: &Value,
-    config: &ConfluenceProviderConfig,
-) -> Result<PageLocator, ProviderError> {
-    let inputs: PageViewInputs = serde_json::from_value(inputs.clone()).map_err(|_| {
-        ProviderError::deny(
-            ReasonCode::InputInvalid,
-            "confluence.page.view inputs are invalid",
-        )
-    })?;
-    required_page_locator(
-        inputs.page_id,
-        inputs.url,
-        config,
-        "confluence.page.view",
-        ("pageId", "url"),
-    )
 }
 
 fn required_page_locator(

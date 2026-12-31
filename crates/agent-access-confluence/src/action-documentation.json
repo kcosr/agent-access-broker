@@ -1020,7 +1020,7 @@
   },
   "page.view": {
     "scope": "Authorize the current page location using space, exact-page or page/folder subtree resources. Owner-bound comment and attachment actions resolve the actual page and membership; each action needs its own permission. An exact page does not cover child pages.",
-    "presentation": "Returns metadata and an optional {format,value} body. outputContentFormat supports markdown (default preference), text and configured adf/storage formats. Markdown and text request ADF when enabled, otherwise storage. A missing source omits body. Malformed content fails the request. The Broker never fetches a second source. ADF output is an object.",
+    "presentation": "Returns metadata and an optional {format,value} body. outputContentFormat supports markdown (preferred), text and configured adf/storage formats. Markdown and text read ADF when enabled, otherwise storage. They render supported visible Page Properties tables and embedded mention labels, showing [user] for missing labels. Hidden blocks show a notice. Native ADF objects and storage strings retain hidden content. A missing source omits body. The Broker never fetches a second source.",
     "inputExamples": [
       {
         "label": "Canonical inputs",
@@ -1033,11 +1033,19 @@
         "inputs": {
           "url": "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789"
         }
+      },
+      {
+        "label": "Extract visible Page Properties",
+        "inputs": {
+          "pageId": "123456789",
+          "includePageProperties": true
+        }
       }
     ],
     "resultMetadata": "Created and updated times and account IDs are included when available. Both createdBy.displayName and updatedBy.displayName may be null.",
     "typedCommand": "Typed CLI wrapper: agent-access confluence page view [OPTIONS] [PAGE_ID]; run agent-access confluence page view --help for flags and input alternatives.",
-    "resourceIdentities": "A disclosed /wiki/content/page/ID selector is a stable identity, not a browser URL. Extract its immutable ID and supply pageId. Exact identity follows the same object after an external move; space/token boundaries still test current placement. Browser URL alternatives must name the resolved current space key or alias."
+    "resourceIdentities": "A disclosed /wiki/content/page/ID selector is a stable identity, not a browser URL. Extract its immutable ID and supply pageId. Exact identity follows the same object after an external move; space/token boundaries still test current placement. Browser URL alternatives must name the resolved current space key or alias.",
+    "pageProperties": "Set includePageProperties to true for ordered pageProperties with id, orientation and rows of key, value and mentions. Each mention has nullable accountId, source label and displayName. Labels come from page content and may be inaccurate. Check pagePropertiesStatus (complete, partial, limited or unavailable) and hiddenPagePropertiesCount before relying on empty results. Hidden blocks are excluded. This option makes no directory requests."
   },
   "search": {
     "pagination": "Pass returned nextPageToken unchanged as nextPageToken to this action with the same query, spaces and effective maxResults. Tokens expire 15 minutes after issuance and a Broker reload or restart invalidates them. Every page is authorized again; any change to the bound effective authority rejects continuation, while an unrelated policy publication does not. The token also binds execution context, principal, credential mode/method and the service route. scanStatus is more when upstream candidates remain, scan_budget when a bounded scan stopped before exhaustion, or exhausted when no continuation remains. An empty page with more or scan_budget can still continue. On a rejected continuation, repeat the search without the token.",

@@ -2716,6 +2716,9 @@ enum ConfluencePageCommand {
         page_id: Option<String>,
         #[arg(long)]
         page_url: Option<String>,
+        /// Include ordered rows and mentions from visible Page Properties tables.
+        #[arg(long)]
+        include_page_properties: bool,
         #[command(flatten)]
         response: OutputContentArgs,
     },
@@ -5628,19 +5631,21 @@ async fn run_confluence_command(ctx: &CliContext<'_>, command: &ConfluenceComman
             ConfluencePageCommand::View {
                 page_id,
                 page_url,
+                include_page_properties,
                 response,
             } => {
-                let inputs = match (page_id.as_deref(), page_url.as_deref()) {
-                    (Some(page_id), None) => serde_json::json!({ "pageId": page_id }),
-                    (None, Some(url)) => serde_json::json!({ "url": url }),
-                    _ => require_cli_input(Err(anyhow::anyhow!(
-                        "confluence page view requires exactly one page id or --page-url"
-                    ))),
-                };
+                let mut inputs = confluence_page_argument_locator_inputs(
+                    page_id.as_deref(),
+                    page_url.as_deref(),
+                    "confluence page view",
+                );
+                if *include_page_properties {
+                    inputs.insert("includePageProperties".into(), serde_json::json!(true));
+                }
                 run_typed_invoke_value(
                     ctx,
                     "confluence.page.view",
-                    inputs,
+                    inputs.into(),
                     response.output_content_format,
                 )
                 .await

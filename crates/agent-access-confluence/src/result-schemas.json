@@ -31,6 +31,33 @@
       },
       "required": ["representation", "value"]
     },
+    "propertyMention": {
+      "type": "object",
+      "properties": {
+        "accountId": {"type": ["string", "null"]},
+        "label": {"type": ["string", "null"]},
+        "displayName": {"type": ["string", "null"]}
+      },
+      "required": ["accountId", "label", "displayName"]
+    },
+    "propertyRow": {
+      "type": "object",
+      "properties": {
+        "key": {"type": "string"},
+        "value": {"type": "string"},
+        "mentions": {"type": "array", "items": {"$ref": "#/definitions/propertyMention"}, "maxItems": 512}
+      },
+      "required": ["key", "value", "mentions"]
+    },
+    "pageProperty": {
+      "type": "object",
+      "properties": {
+        "id": {"type": ["string", "null"]},
+        "orientation": {"enum": ["horizontal", "vertical"]},
+        "rows": {"type": "array", "items": {"$ref": "#/definitions/propertyRow"}, "maxItems": 256}
+      },
+      "required": ["id", "orientation", "rows"]
+    },
     "bodyMap": {
       "description": "Native bodies keyed by representation, per the configured or requested formats. The body property is absent when no body is projected.",
       "type": "object",
@@ -598,6 +625,9 @@
           "updatedAt": {"type": ["string", "null"]},
           "createdBy": {"$ref": "#/definitions/author"},
           "updatedBy": {"$ref": "#/definitions/author"},
+          "pageProperties": {"type": "array", "items": {"$ref": "#/definitions/pageProperty"}, "maxItems": 32},
+          "pagePropertiesStatus": {"enum": ["complete", "partial", "limited", "unavailable"]},
+          "hiddenPagePropertiesCount": {"type": "integer", "minimum": 0},
           "body": {"$ref": "#/definitions/bodyMap"}
         },
         "required": [
