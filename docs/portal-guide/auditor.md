@@ -161,6 +161,7 @@ verify credentials, reveal identity tokens or secrets, or accept changes.
 | **Audit** is absent | Ask the operator whether the configured audit store supports portal queries. SQLite does; JSONL is intended for shipping logs. |
 | The list is empty | Widen the time range and remove principal/service/action filters. Use the exact stable ID from the record or client receipt. |
 | Suggestions are unavailable | Enter the known filter identifiers manually; suggestions do not determine authorization or query availability. |
+| The Broker does not support audit queries | Ask the operator to check the audit destination. Only SQLite supports history queries. After service resumes, use **Retry** on the list, next page or request timeline. |
 | A query or timeline fails | Use the displayed retry control and preserve the request ID; follow [audit operations](../operator-guide.md#audit-operations) if the failure persists. |
 
 Return to the [portal guide](index.md) or continue with

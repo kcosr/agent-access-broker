@@ -164,10 +164,16 @@ selecting service credentials, personal credentials, or both. These MCP imports
 do not support anonymous upstream execution.
 
 1. Open **Admin > Catalog** as a base administrator, choose **Import service**,
-   and create a draft; the draft opens on the service's **Import** tab. Supply a service ID,
-   display name, MCP endpoint, and execution credential bindings. The service ID,
-   upstream destination, and accepted source-to-action mappings are durable
-   identities. A different destination requires a new service ID.
+   and wait for the operator’s import settings. If they fail to load, choose
+   **Retry**. A settings refresh keeps the open form and selected file. If the
+   operator withdraws a choice, select an approved one before creating the
+   draft. If a gateway destination changes, review and select its binding again.
+   Switching accounts or changing roles closes the previous form.
+   For MCP, supply a service ID, display name, endpoint and execution credential
+   bindings. The service ID, upstream destination and accepted source-to-action
+   mappings are durable
+   identities. A different destination requires a new service ID. Choose
+   **Create draft** to open the service’s **Import** tab.
 2. Configure a shared execution token, personal credentials, or both. Discovery
    normally uses the shared execution token. Advanced setup can select a separate
    discovery token or the invoking administrator's personal token. A separate

@@ -38,6 +38,36 @@ test("a broken JSON success response is reported as unreadable", async () => {
   await expect(brokerApi.session()).rejects.toThrow("unreadable response (HTTP 200)");
 });
 
+for (const status of [502, 503, 504]) {
+  test.each(["", "<html>private proxy diagnostics</html>"])(`unstructured ${status} reports an outage without replaying a write (case %#)`, async (body) => {
+    const fetch = vi.fn().mockResolvedValue(new Response(body, { status }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(brokerApi.changePassword({ authenticated: true, role: "admin" }, "old", "new"))
+      .rejects.toMatchObject({ status, message: `The broker is temporarily unavailable (HTTP ${status}). Check the broker or its reverse proxy.` });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+}
+
+test.each([
+  [401, "identity_required"],
+  [502, "upstream_connection_failed"],
+  [503, "managed_store_unavailable"],
+  [504, "operation_timeout"]
+] as const)("structured %i errors preserve the server's reason and identifiers", async (status, reasonCode) => {
+  const body = { ok: false, reasonCode, requestId: "client", brokerRequestId: "fixture", error: { message: "Broker error" } };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(body, { status })));
+  await expect(brokerApi.session()).rejects.toMatchObject({
+    status, reasonCode, requestId: "client", brokerRequestId: "fixture", message: body.error.message
+  });
+});
+
+test.each([401, 500])("malformed %i errors stay unreadable with their original status", async status => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("<html>private</html>", { status })));
+  await expect(brokerApi.session()).rejects.toMatchObject({
+    status, message: `The broker returned an unreadable response (HTTP ${status}). Check the broker or its reverse proxy.`
+  });
+});
+
 test("refused import changes carry the grants and resources that block them", async () => {
   const affectedGrants = [{ id: "grant-search", reasonCode: "credential_mode_unsupported", reason: "managed policy grant grant-search uses an unsupported credential mode" }];
   const resources = [{ type: "ticketing_project", id: "legacy" }];

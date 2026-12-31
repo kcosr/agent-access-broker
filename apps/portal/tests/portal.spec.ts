@@ -2101,6 +2101,52 @@ test("an identity store outage keeps the signed-in account and Retry reuses its 
   expect(await sessionCookie() === original).toBe(true);
 });
 
+for (const [status, outage] of [
+  [502, "empty"], [503, "proxy HTML"], [504, "empty"]
+] as const) {
+  test(`a proxy outage with ${outage} ${status} keeps the cookie and recovers without replaying a change`, async ({ page }) => {
+    await signInAsAdmin(page);
+    await page.goto(`${baseUrl}/ui/account`);
+    const current = page.getByLabel("Current password", { exact: true });
+    await current.fill(updatedAdminPassword);
+    await page.getByLabel("New password", { exact: true }).fill("unused-new-password");
+    await page.getByLabel("Confirm new password", { exact: true }).fill("unused-new-password");
+    const sessionUrl = baseUrl + "/v1/auth/session";
+    const sessionCookie = async () => (await page.context().cookies(sessionUrl))
+      .find(cookie => cookie.name === "aab_session")?.value;
+    const original = await sessionCookie();
+    expect(Boolean(original)).toBe(true);
+
+    // Real login, cookie and recovery. Intercept only the unavailable interval.
+    const failed = { status, contentType: "text/html", body: outage === "empty" ? "" : "<html>Private proxy details</html>" };
+    let writes = 0;
+    await page.route(baseUrl + "/v1/auth/local/password/change", route => {
+      writes++;
+      return route.fulfill(failed);
+    });
+    await page.getByRole("button", { name: "Update password", exact: true }).click();
+    await expect(page.locator("form").getByRole("alert")).toContainText(
+      `temporarily unavailable (HTTP ${status})`
+    );
+    await expect(current).toBeVisible();
+    expect(writes).toBe(1);
+
+    await page.route(sessionUrl, route => route.fulfill(failed));
+    await page.reload();
+    await expect(page.getByText("Couldn’t connect to the broker", { exact: true })).toBeVisible();
+    await expect(page.getByText("Private proxy details")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toHaveCount(0);
+    expect(await sessionCookie() === original).toBe(true);
+    await page.unroute(sessionUrl);
+    const recovered = page.waitForResponse(sessionUrl);
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    expect((await recovered).status()).toBe(200);
+    await expect(current).toBeVisible();
+    expect(await sessionCookie() === original).toBe(true);
+    expect(writes).toBe(1);
+  });
+}
+
 test("principal Limits distinguish default, service, and override sources", async ({ page }) => {
   const pageErrors = watchPageErrors(page);
   await signInAsAdmin(page);
