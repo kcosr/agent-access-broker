@@ -9,8 +9,8 @@ use crate::listener_tls::ListenerTlsFiles;
 use crate::observability;
 use crate::state::{AppState, ReloadableState, RuntimeSnapshot};
 use agent_access_core::postgresql::{
-    deployment::{BuildIdentity, LocalDeployment, RuntimeInputs},
-    ownership::{Permit, ReloadError},
+    deployment::{BuildIdentity, LocalDeployment, RevisionMismatch, RuntimeInputs},
+    ownership::{OwnershipError, Permit, ReloadError},
 };
 use agent_access_core::{
     AuditConfig, AuditRecord, AuditRuntimeRegistry, AuditStoreType, BackendRegistry, BrokerConfig,
@@ -518,14 +518,7 @@ async fn build_candidate_runtime(
         )
         .await
         .map_err(|_| timed_out())?
-        .map_err(|_| {
-            ReloadFailure::new(
-                AdminDecision::Error,
-                ReasonCode::ConfigAdmissionFailed,
-                vec!["deployment approval refused this revision".to_owned()],
-                Some(hash.clone()),
-            )
-        })?;
+        .map_err(|error| ReloadFailure::refused(error, hash.clone()))?;
     }
     let prepare = BrokerRuntime::prepare_for_reload(config, previous_runtime, &files.inputs);
     tokio::pin!(prepare);
@@ -1265,6 +1258,7 @@ struct ReloadFailure {
     errors: Vec<String>,
     candidate_config_hash: Option<String>,
     event_kind: ReloadFailureEventKind,
+    revision: Option<RevisionMismatch>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1286,6 +1280,7 @@ impl ReloadFailure {
             status: reason_status(reason_code),
             errors,
             candidate_config_hash,
+            revision: None,
             event_kind: ReloadFailureEventKind::Failed,
         }
     }
@@ -1302,7 +1297,27 @@ impl ReloadFailure {
             status: reason_status(reason_code),
             errors,
             candidate_config_hash,
+            revision: None,
             event_kind: ReloadFailureEventKind::Rejected,
+        }
+    }
+
+    fn admission(message: impl Into<String>, hash: String) -> Self {
+        Self::new(
+            AdminDecision::Error,
+            ReasonCode::ConfigAdmissionFailed,
+            vec![message.into()],
+            Some(hash),
+        )
+    }
+
+    fn refused(error: OwnershipError, hash: String) -> Self {
+        if let OwnershipError::Revision(mismatch) = error {
+            let mut failure = Self::admission(mismatch.to_string(), hash);
+            failure.revision = Some(mismatch);
+            failure
+        } else {
+            Self::admission("deployment approval refused", hash)
         }
     }
 
@@ -1705,22 +1720,31 @@ impl ReloadableState {
                     published = Some((next, tokens));
                     Ok(())
                 };
+                let failed = |message| ReloadFailure::admission(message, candidate_hash.clone());
                 let result = match (active.runtime.managed_store(), candidate.target) {
                     (Some(store), Some(target)) => store
                         .term()
                         .apply_reload(store.driver(), target, reconcile, publish)
                         .await
                         .map_err(|error| match error {
-                            ReloadError::Refused(_) => "deployment approval refused this revision",
-                            ReloadError::Pending(_) => "deployment approval outcome pending",
+                            ReloadError::Refused(error) => {
+                                ReloadFailure::refused(error, candidate_hash.clone())
+                            }
+                            ReloadError::Pending(_) => {
+                                failed("deployment approval outcome pending")
+                            }
                             ReloadError::Reconciliation(_) | ReloadError::Publication(_) => {
-                                "deployment reconciliation pending"
+                                failed("deployment reconciliation pending")
                             }
                         }),
-                    (None, None) => reconcile.await.and_then(publish).map(|()| None),
-                    _ => Err("changing managed storage requires a restart"),
+                    (None, None) => reconcile
+                        .await
+                        .and_then(publish)
+                        .map(|()| None)
+                        .map_err(failed),
+                    _ => Err(failed("changing managed storage requires a restart")),
                 };
-                if let Err(message) = result {
+                if let Err(failure) = result {
                     // The reconciliation future may still borrow this snapshot.
                     // Let both drop on return without draining a shared writer.
                     return self
@@ -1735,12 +1759,7 @@ impl ReloadableState {
                                 source: &source,
                                 identity: identity.as_ref(),
                             },
-                            ReloadFailure::new(
-                                AdminDecision::Error,
-                                ReasonCode::ConfigAdmissionFailed,
-                                vec![message.to_owned()],
-                                Some(candidate_hash),
-                            ),
+                            failure,
                         )
                         .await;
                 }
@@ -2027,6 +2046,7 @@ impl ReloadableState {
                     candidateConfigHash = candidate_config_hash,
                     reasonCode = failure.reason_code.as_str(),
                     errorCount = failure.errors.len(),
+                    revisionDiagnostic = failure.revision.map(tracing::field::display),
                     "http.statusCode" = failure.status.as_u16(),
                     durationMs = observability::elapsed_ms(context.started),
                 );

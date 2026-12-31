@@ -952,17 +952,25 @@ same deployment UUID and exactly the next `configuration_revision`. Advance
 `key_set_revision` for a shared key change. Keep those revisions unchanged
 for a local-only change. Validate the candidate and review
 `store verify --candidate --report /private/change.json`. Send the reload
-to the active owner, then run `store verify` on each host. A staged candidate
-cannot serve until the owner approves it. Freeze shared changes during a
-mixed-build rollout.
+to the active owner. After it succeeds, reload or restart the standbys,
+then run `store verify` on each host. A staged candidate cannot serve until
+the owner approves it. Freeze shared changes during a mixed-build rollout.
+
+If shared settings differ at the same revision, the reload message,
+`config_reload_failed` log event and candidate check identify the required
+next revision. For example, at approved revision 1, confirm your edit is
+based on those approved settings before staging `configuration_revision = 2`.
+Reapply stale edits to the approved files. If no shared change was intended,
+check listener flags, the service environment and outbound trust roots.
 
 Approval can commit before reconciliation or runtime publication finishes.
 A pending or uncertain result can close admission. Keep the staged files in
-place, inspect the approval with `store verify --report` using a fresh output
-file, and correct the cause before activating an eligible instance. Check
-readiness and the active revision before resuming traffic. An HTTP failure
-alone does not establish which revision PostgreSQL accepted. Changing
-the database endpoint, deployment ID or route-check peers requires a restart.
+place, inspect the approval with `store verify --candidate --report FILE`
+using a fresh output file, and correct the cause before activating an
+eligible instance. Check readiness and the active revision before resuming
+traffic. An HTTP failure alone does not establish which revision PostgreSQL
+accepted. Changing the database endpoint, deployment ID or route-check
+peers requires a restart.
 Follow the [stopped approval procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
 for changes to measured settings that cannot be reloaded.
 

@@ -171,7 +171,7 @@ export function SystemPage() {
               ) : null}
               <SettingsSection
                 title="Last reload"
-                actions={attempt ? <StatePill tone={attempt.decision === "allow" ? "success" : "danger"}>{attempt.decision === "allow" ? "Applied" : "Rejected"}</StatePill> : null}
+                actions={attempt ? <StatePill tone={attempt.decision === "allow" ? "success" : "danger"}>{attempt.decision === "allow" ? "Applied" : attempt.decision === "deny" ? "Rejected" : "Failed"}</StatePill> : null}
               >
                 {attempt ? (
                   <KeyValue

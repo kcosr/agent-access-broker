@@ -653,6 +653,50 @@ test("System distinguishes the owner lease from a static runtime", async ({ page
   await expect(page.getByText("Runtime", { exact: true })).toBeVisible();
 });
 
+for (const { outcome, status, reasonCode, message } of [
+  { outcome: "rejected", status: 503, reasonCode: "config_admission_failed", message: "Shared settings require revision 9" },
+  { outcome: "status unavailable", status: 503, reasonCode: "managed_store_unavailable", message: "Reload outcome unconfirmed" },
+  { outcome: "forbidden", status: 403, reasonCode: "admin_required", message: "Administrator access required" }
+]) {
+  test(`System keeps the reload error and refreshes status only for an authorized attempt (${outcome})`, async ({ page }) => {
+    await fixture(page, "admin", false);
+    await page.goto(`${baseUrl}/ui/admin/system`);
+    const lastReload = page.getByRole("region", { name: "Last reload" });
+    await expect(lastReload).toContainText("No reload attempts");
+
+    let attempts = 0;
+    let refreshes = 0;
+    await page.route("**/v1/admin/config/reload", (route) => {
+      attempts++;
+      return route.fulfill({ status, json: { ok: false, reasonCode, error: { message } } });
+    });
+    await page.route("**/v1/admin/config/status", (route) => {
+      refreshes++;
+      const lastReloadAttempt = {
+        trigger: "admin_http", attemptedAt: storage.sampledAt, decision: "error", reasonCode,
+        previousGeneration: 1, activeGeneration: 1, message
+      };
+      return route.fulfill(outcome === "status unavailable"
+        ? { status: 503, json: { ok: false, error: { message: "Status unavailable" } } }
+        : { json: envelope({ ...config, lastReloadAttempt }) });
+    });
+    await page.getByRole("button", { name: "Reload config", exact: true }).click();
+    const dialog = page.getByRole("alertdialog");
+    await dialog.getByRole("button", { name: "Reload config" }).click();
+    await expect(dialog.getByRole("alert")).toHaveText(message);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    if (outcome === "status unavailable") {
+      await expect(page.getByRole("alert")).toContainText("Status unavailable");
+      await expect(page.getByRole("region", { name: "PostgreSQL ownership" })).toHaveCount(0);
+    } else {
+      await expect(lastReload).toContainText(outcome === "forbidden" ? "No reload attempts" : message);
+    }
+    if (outcome === "rejected") await expect(lastReload).toContainText("Failed");
+    expect(refreshes).toBe(outcome === "forbidden" ? 0 : 1);
+    expect(attempts).toBe(1);
+  });
+}
+
 test("authorization denial refreshes the session and closes stale mutation dialogs without replay", async ({ page }) => {
   const model = await fixture(page, "admin", false);
   let attempts = 0;

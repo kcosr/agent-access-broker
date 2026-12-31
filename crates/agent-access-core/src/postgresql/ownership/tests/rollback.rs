@@ -77,7 +77,7 @@ async fn stale_eligibility_and_administrator_refusals_keep_their_backends() {
     publish(&term);
     assert!(matches!(
         term.validate_reload(&driver, &stale).await,
-        Err(OwnershipError::Ineligible)
+        Err(OwnershipError::Revision(_))
     ));
     assert_reusable(&observer, &driver, Class::Control, pid).await;
     let reload = term
@@ -90,7 +90,7 @@ async fn stale_eligibility_and_administrator_refusals_keep_their_backends() {
         .await;
     assert!(matches!(
         reload,
-        Err(ReloadError::Refused(OwnershipError::Ineligible))
+        Err(ReloadError::Refused(OwnershipError::Revision(_)))
     ));
     assert!(term.serving());
     assert_reusable(&observer, &driver, Class::Control, pid).await;

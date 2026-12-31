@@ -3278,6 +3278,7 @@ async fn failed_admin_reload_emits_error_level_reload_event() {
         Some("config_parse_failed")
     );
     assert_eq!(number_field(failed, "http.statusCode"), Some(400));
+    assert!(failed.get("revisionDiagnostic").is_none());
     assert!(string_field(failed, "brokerRequestId").is_some());
 }
 

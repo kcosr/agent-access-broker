@@ -219,7 +219,9 @@ impl From<OwnershipError> for ManagedStoreError {
     fn from(error: OwnershipError) -> Self {
         match error {
             OwnershipError::Driver(error) => sql_unavailable(error),
-            OwnershipError::Replaced | OwnershipError::Ineligible => Self::StaleOwner,
+            OwnershipError::Replaced | OwnershipError::Ineligible | OwnershipError::Revision(_) => {
+                Self::StaleOwner
+            }
             OwnershipError::Closed => Self::Unavailable("managed admission is closed".into()),
             _ => Self::StorageFailure,
         }

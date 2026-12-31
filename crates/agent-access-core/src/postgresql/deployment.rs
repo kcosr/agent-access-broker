@@ -25,6 +25,60 @@ pub enum DeploymentError {
     Invalid,
     #[error("deployment approval or ownership changed")]
     Mismatch,
+    #[error("{0}")]
+    Revision(RevisionMismatch),
+}
+
+/// Only revision numbers and a comparison result can reach the reload log.
+#[derive(Clone, Copy, Debug)]
+pub struct RevisionMismatch {
+    candidate: i64,
+    approved: i64,
+    required: i64,
+    same_settings: bool,
+}
+
+impl std::fmt::Display for RevisionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            candidate,
+            approved,
+            required,
+            same_settings,
+        } = *self;
+        let comparison = if same_settings {
+            "match"
+        } else {
+            "differ from"
+        };
+        write!(
+            f,
+            "Measured shared settings {comparison} approved revision {approved}. "
+        )?;
+        if candidate < approved {
+            write!(
+                f,
+                "Candidate revision {candidate} is stale. Start from the approved files. "
+            )?;
+        } else if candidate > required {
+            write!(
+                f,
+                "Candidate revision {candidate} skips revision {required}. "
+            )?;
+        } else {
+            write!(f, "The candidate also uses revision {candidate}. ")?;
+        }
+        if same_settings {
+            write!(
+                f,
+                "Use configuration_revision {approved} for local-only edits. "
+            )?;
+        }
+        write!(
+            f,
+            "For an intended shared change based on the approved settings, set configuration_revision to {required} and verify again."
+        )
+    }
 }
 
 /// Validated inputs for this process, or the exact target measured by a
@@ -127,19 +181,36 @@ impl DeploymentApproval {
             && self.allowed_builds.contains(&local.build)
     }
 
-    /// Called only for an authorized configuration change. Keep the
-    /// currently admitted build and freeze shared settings while mixed.
+    /// Check a proposed advance against this approval alone. A running
+    /// owner must still check its own eligibility and repeat admission.
+    pub fn check_reload_change(&self, target: &LocalDeployment) -> Result<(), DeploymentError> {
+        self.revised(target, false).map(drop)
+    }
+
+    /// Keep the admitted build and freeze shared settings while mixed.
     fn revised(&self, target: &LocalDeployment, pending: bool) -> Result<Self, DeploymentError> {
         self.validate()?;
         if self.pending
             || self.allowed_builds.as_slice() != std::slice::from_ref(&target.build)
             || self.deployment_id != target.deployment_id
-            || self.configuration_revision.checked_add(1) != Some(target.configuration_revision)
             || target.key_set_revision < self.key_set_revision
         {
             return Err(DeploymentError::Mismatch);
         }
         let mut next = Self::initial(target)?;
+        let required = self
+            .configuration_revision
+            .checked_add(1)
+            .ok_or(DeploymentError::Mismatch)?;
+        if target.configuration_revision != required {
+            return Err(DeploymentError::Revision(RevisionMismatch {
+                candidate: target.configuration_revision,
+                approved: self.configuration_revision,
+                required,
+                same_settings: self.key_set_revision == target.key_set_revision
+                    && self.settings_digest == target.settings_digest,
+            }));
+        }
         next.admission_revision = self.admission_revision;
         next.pending = pending;
         Ok(next)
