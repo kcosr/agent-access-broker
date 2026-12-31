@@ -1611,11 +1611,8 @@ async fn unsubmitted_upload_drop_preserves_final_fence_denial() {
         .unwrap();
     runtime.start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}));
     let progress = Arc::new(GatewayRequestUploadProgress::new());
-    progress.audit.lock().unwrap().lease = prepared.retain_gateway_request_body();
-    drop(GatewayUploadOwner {
-        progress,
-        _permits: None,
-    });
+    progress.lock_state().lease = prepared.retain_gateway_request_body();
+    drop(GatewayUploadOwner { progress });
     let response = runtime
         .fail_prepared_gateway_operation(
             prepared,
@@ -4106,7 +4103,7 @@ async fn refused_connection_does_not_claim_uncertain_upload_processing() {
 
 #[tokio::test]
 async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_polling() {
-    for accepted in [false, true] {
+    for (accepted, cancelled) in [(false, false), (true, false), (false, true)] {
         let temp = test_temp_dir();
         let token = temp.join("upstream-token");
         let identity_token = temp.join("identity-token");
@@ -4143,25 +4140,45 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
             .start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}));
         let progress = Arc::new(GatewayRequestUploadProgress::new());
         {
-            let mut audit = progress.audit.lock().unwrap();
+            let mut audit = progress.lock_state();
             audit.lease = prepared.retain_gateway_request_body();
             audit.send = GatewayUploadSendState::Pending;
+            if cancelled {
+                audit.frames = Some(Box::pin(stream::pending()));
+                audit.disposal = prepared.retain_gateway_request_body();
+            }
+        }
+        if cancelled {
+            // Cancel the handler before the send returns, while the transport
+            // still holds an unpolled body. Only the upload can supply a reason.
+            let guard = GatewayDisposalAudit::default();
+            assert!(guard.0.upload.set(progress.clone()).is_ok());
+            drop(guard);
+            runtime
+                .complete_prepared_gateway_operation(
+                    prepared,
+                    200,
+                    1,
+                    json!({"gateway":{"requestBytes":0}}),
+                )
+                .await
+                .unwrap();
+        } else {
+            let _ = runtime
+                .fail_prepared_gateway_operation(
+                    prepared,
+                    ProviderError::error(ReasonCode::UpstreamProtocolFailed, "gateway send ended")
+                        .with_audit(json!({"gateway":{"requestBytes":0}})),
+                )
+                .await;
         }
         drop(GatewayUploadOwner {
             progress: progress.clone(),
-            _permits: None,
         });
         if accepted {
             progress.finish_send(false);
         }
         drop(progress);
-        let _ = runtime
-            .fail_prepared_gateway_operation(
-                prepared,
-                ProviderError::error(ReasonCode::UpstreamProtocolFailed, "gateway send ended")
-                    .with_audit(json!({"gateway":{"requestBytes":0}})),
-            )
-            .await;
         drain_gateway_test_audit(&runtime).await;
         let records = audit_records(&audit_path);
         let terminal: Vec<_> = records
@@ -4169,6 +4186,7 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
             .filter(|record| record["providerAudit"]["gateway"]["phase"] == "failed")
             .collect();
         assert_eq!(terminal.len(), 1, "accepted={accepted}: {records:?}");
+        assert_eq!(terminal[0]["reasonCode"], "upstream_protocol_failed");
         assert_eq!(terminal[0]["providerAudit"]["gateway"]["requestBytes"], 0);
         assert!(
             terminal[0]["providerAudit"]["gateway"]["message"]
@@ -4177,4 +4195,91 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
                 .contains("uncertain")
         );
     }
+}
+
+#[test]
+fn panicking_upload_frame_allows_cleanup_in_either_drop_order() {
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let guards = Arc::new(crate::ingress::guards::IngressGuards::new());
+    for expire_first in [false, true] {
+        let progress = Arc::new(GatewayRequestUploadProgress::new());
+        {
+            let mut state = progress.lock_state();
+            state.send = GatewayUploadSendState::Pending;
+            state.permits = Some(RequestPermits {
+                _global: guards.try_global_concurrency(1).unwrap(),
+                _principal: guards.try_principal_concurrency("caller", 1).unwrap(),
+            });
+            state.frames = Some(Box::pin(stream::poll_fn(|_| panic!("frame poll"))));
+        }
+        let mut owner = GatewayUploadOwner {
+            progress: progress.clone(),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            Pin::new(&mut owner).poll_next(&mut cx)
+        }));
+        assert!(result.is_err());
+        assert!(progress.state.is_poisoned());
+
+        if expire_first {
+            progress.expire(&ACTIVE);
+            // Cancellation before headers keeps the writer charged until Drop.
+            assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
+            assert_eq!(guards.global_in_flight_requests(), 1);
+            assert_eq!(guards.principal_in_flight_requests("caller"), 1);
+        }
+        drop(owner);
+        progress.finish_send(false);
+        progress.expire(&ACTIVE);
+        assert!(progress.stopped.is_cancelled());
+        assert_eq!(guards.global_in_flight_requests(), 0);
+        assert_eq!(guards.principal_in_flight_requests("caller"), 0);
+    }
+}
+
+#[tokio::test]
+async fn expired_uploads_stop_replay_and_keep_capacity_at_the_detached_writer_limit() {
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let guards = Arc::new(crate::ingress::guards::IngressGuards::new());
+    let open = || {
+        let limits = gateway_test_limits(1024);
+        let permits = RequestPermits {
+            _global: guards.try_global_concurrency(2).unwrap(),
+            _principal: guards.try_principal_concurrency("caller", 2).unwrap(),
+        };
+        let GatewayPreparedRequestBody::Stream { body, progress, .. } =
+            prepare_protocol_request_body(
+                protocol_body(Body::from("ready"), &limits),
+                false,
+                &limits,
+                Some(permits),
+            )
+        else {
+            panic!("expected a stream")
+        };
+        progress.finish_send(false);
+        progress.expire(&ACTIVE);
+        progress.expire(&ACTIVE);
+        assert_eq!(progress.bytes.load(Ordering::Relaxed), 0);
+        body
+    };
+    let mut detached: Vec<_> = (0..MAX_DETACHED_UPLOADS).map(|_| open()).collect();
+    assert_eq!(ACTIVE.load(Ordering::Relaxed), MAX_DETACHED_UPLOADS);
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    let mut retained = open();
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    assert_eq!(guards.principal_in_flight_requests("caller"), 1);
+    assert!(retained.frame().await.unwrap().is_err());
+    assert!(retained.frame().await.is_none());
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    drop(detached.pop());
+    let mut next = open();
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    assert!(next.frame().await.unwrap().is_err());
+    assert_eq!(ACTIVE.load(Ordering::Relaxed), MAX_DETACHED_UPLOADS);
+    drop((retained, next, detached));
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    assert_eq!(guards.principal_in_flight_requests("caller"), 0);
+    assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
 }

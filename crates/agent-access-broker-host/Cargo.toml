@@ -55,6 +55,7 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+socket2 = "0.6.4"
 agent-access-git-http = { path = "../agent-access-git-http" }
 tokio = { workspace = true, features = ["test-util"] }
 # The host's own integration tests use its test support.

@@ -168,6 +168,11 @@ impl ConnectionTasks {
         self.0.spawn(task);
     }
 
+    #[cfg(test)]
+    pub(crate) fn cancel_for_test(&self) {
+        self.0.cancel.cancel();
+    }
+
     /// Tasks tracked by `tracker` alone, for requests served in process.
     #[cfg(test)]
     pub(crate) fn tracked_by(tracker: TaskTracker) -> Self {
