@@ -537,3 +537,77 @@ fn hidden_property_notice_is_for_current_page_conversion_only() {
         xml
     );
 }
+
+#[test]
+fn hints_are_validated_and_consumed_only_by_an_eligible_readable_page() {
+    let cfg = config();
+    let source = r#"<p><ri:user ri:account-id="example-2"/></p>"#;
+    let good = json!({"accountId":"example-2","displayName":"Sam Example"});
+    let render = |action, format, hints: Value, mut body: Value| {
+        body["resolvedUsers"] = hints;
+        select(
+            action,
+            &cfg,
+            json!({"body":body}),
+            Some(format),
+            None,
+            4096,
+            65536,
+        )
+    };
+    for hints in [
+        json!(null),
+        json!([]),
+        json!([good, good]),
+        json!([good,{"accountId":"other","displayName":"Other"}]),
+        json!([{"accountId":"example-2","displayName":"Sam","extra":true}]),
+        json!([{"accountId":"anonymous","displayName":"Sam"}]),
+        json!([{"accountId":"example-2","displayName":"@Sam"}]),
+        json!([{"accountId":"example-2","displayName":null}]),
+        json!([{"accountId":"other","displayName":"Sam"}]),
+    ] {
+        assert!(
+            render(
+                "page.view",
+                OutputContentFormat::Text,
+                hints,
+                storage(source)
+            )
+            .is_err()
+        );
+    }
+    for (action, format, body) in [
+        ("page.view", OutputContentFormat::Storage, storage(source)),
+        (
+            "page.view",
+            OutputContentFormat::Text,
+            storage("<p>no users</p>"),
+        ),
+        ("page.view", OutputContentFormat::Text, json!({})),
+        (
+            "page.view",
+            OutputContentFormat::Markdown,
+            json!({
+                "storage":storage(source)["storage"],"atlas_doc_format":adf_body("other")["atlas_doc_format"]
+            }),
+        ),
+        (
+            "page.draft.view",
+            OutputContentFormat::Text,
+            storage(source),
+        ),
+    ] {
+        assert!(render(action, format, json!([good]), body).is_err());
+    }
+    let selected = render(
+        "page.view",
+        OutputContentFormat::Text,
+        json!([good]),
+        storage(source),
+    )
+    .unwrap();
+    assert_eq!(
+        selected["body"],
+        json!({"format":"text","value":"[user: Sam Example]"})
+    );
+}

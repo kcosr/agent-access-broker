@@ -141,3 +141,106 @@ async fn typed_page_properties_follow_the_selected_body() {
     }
     stop(broker).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optional_lookup_keeps_the_page_without_a_companion_grant() {
+    let broker = start_broker(&["page.view"], backend()).await;
+    let local = page(
+        &broker,
+        &[
+            "view",
+            "123456",
+            "--include-page-properties",
+            "--output-content-format",
+            "storage",
+        ],
+    );
+    assert!(local.get("mentionResolution").is_none());
+    let mut enriched = page(
+        &broker,
+        &[
+            "view",
+            "123456",
+            "--include-page-properties",
+            "--resolve-mentions",
+            "--output-content-format",
+            "storage",
+        ],
+    );
+    assert_eq!(
+        enriched
+            .as_object_mut()
+            .unwrap()
+            .remove("mentionResolution"),
+        Some(json!({
+            "status":"unavailable","reason":"insufficient_permissions","users":[]
+        }))
+    );
+    assert_eq!(enriched, local);
+
+    let labeled = page(
+        &broker,
+        &["view", "--page-url", PAGE_URL, "--resolve-mentions"],
+    );
+    assert_eq!(
+        labeled["mentionResolution"],
+        json!({"status":"not_needed","users":[]})
+    );
+    assert!(labeled.get("pageProperties").is_none());
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_mentions_requires_both_grants_and_returns_only_missing_name_results() {
+    let broker = start_broker(&["page.mentions.view"], backend()).await;
+    let denied = confluence_cli()
+        .args([
+            "--url",
+            &broker.public_url(),
+            "confluence",
+            "page",
+            "mentions",
+            "view",
+            "123456",
+        ])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let denied: Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert_eq!(denied["reasonCode"], "service_action_denied");
+    assert!(denied.get("result").is_none());
+    stop(broker).await;
+
+    let broker = start_broker(&["page.view", "page.mentions.view"], backend()).await;
+    let direct = page(&broker, &["mentions", "view", "--page-url", PAGE_URL]);
+    assert_eq!(
+        direct,
+        json!({
+            "id":"123456","version":7,"mentionResolution":{"status":"not_needed","users":[]}
+        })
+    );
+    let sent = confluence_cli()
+        .args([
+            "--url",
+            &broker.public_url(),
+            "send",
+            "--request-json",
+            &json!({
+                "version":"agent-access.send.v2","kind":"invoke","service":"confluence",
+                "action":"page.mentions.view","inputs":{"pageId":"123456"}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&sent.stdout).unwrap()["result"],
+        direct
+    );
+    stop(broker).await;
+}

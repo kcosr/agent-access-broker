@@ -17,6 +17,9 @@ use agent_access_provider::test_support::TestHost;
 use agent_access_provider::{OAuthClientAuth, OAuthRotation, OAuthScopeMode, OAuthTokenEncoding};
 use wiremock::matchers::{body_partial_json, query_param, query_param_is_missing};
 
+#[path = "atlassian_products/page_mentions.rs"]
+mod page_mentions;
+
 const JIRA_GATEWAY: &str = "/ex/jira/11111111-2222-4333-8444-555555555555/rest/api/3";
 const CONFLUENCE_GATEWAY: &str = "/ex/confluence/11111111-2222-4333-8444-555555555555/wiki";
 /// Jira work scopes. Watcher candidate search requires additional consent.
@@ -98,6 +101,14 @@ fn confluence_config(gateway: Option<&str>) -> agent_access_confluence::Confluen
 /// gateway. Alice has `per_user` grants on project `ENG` and space
 /// `~alice`.
 async fn products_fixture(atlassian: &MockServer, token_profile: bool) -> OAuthFixture {
+    products_fixture_with_scopes(atlassian, token_profile, profile_scopes()).await
+}
+
+async fn products_fixture_with_scopes(
+    atlassian: &MockServer,
+    token_profile: bool,
+    scopes: Vec<String>,
+) -> OAuthFixture {
     let gateway = atlassian.uri();
     let host = TestHost::default();
     let providers = vec![
@@ -139,7 +150,7 @@ async fn products_fixture(atlassian: &MockServer, token_profile: bool) -> OAuthF
                         "default".into(),
                         OAuthPermissionProfile {
                             scope_mode: OAuthScopeMode::Explicit,
-                            scopes: Some(profile_scopes()),
+                            scopes: Some(scopes),
                             audience: ATLASSIAN_OAUTH_AUDIENCE.into(),
                             target: CLOUD_ID.into(),
                         },

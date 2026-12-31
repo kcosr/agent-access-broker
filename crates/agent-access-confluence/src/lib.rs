@@ -581,6 +581,7 @@ fn confluence_lookup_requirement(action: &str) -> LookupRequirement {
     }
     match action {
         "page.view"
+        | "page.mentions.view"
         | "page.create"
         | "page.update"
         | "page.move"
@@ -664,10 +665,22 @@ fn confluence_content_actions(config: &ConfluenceProviderConfig) -> Vec<ActionDe
         .audit_input("pageId", "Page ID")
         .audit_input("url", "URL")
         .audit_input("includePageProperties", "Include page properties")
+        .audit_input("resolveMentions", "Resolve mentions")
+        .companion_read("page.mentions.view")
         .sensitive_output("/result/body")
         .sensitive_output("/result/pageProperties")
+        .sensitive_output("/result/mentionResolution")
         .sensitive_output("/result/createdBy")
         .sensitive_output("/result/updatedBy"),
+        confluence_read_action(
+            "page.mentions.view",
+            "Resolve unlabeled mentions on a current Confluence page with page.view access",
+            page_read::locator_schema(),
+        )
+        .audit_input("pageId", "Page ID")
+        .audit_input("url", "URL")
+        .companion_read("page.view")
+        .sensitive_output("/result/mentionResolution"),
         confluence_read_action(
             "search",
             "Search Confluence pages with CQL or title text; omitted spaces use effective authorized spaces; empty CQL and ORDER BY alone are supported",
@@ -1461,7 +1474,7 @@ impl ConfluenceProvider {
                 space_list::parse_inputs(inputs, &self.config.listing, &self.limits)?;
                 Ok(ResourceScopes::new())
             }
-            "page.view" => {
+            "page.view" | "page.mentions.view" => {
                 // A URL's space segment may be the space's URL alias: only the
                 // page's looked-up space key is a scope.
                 let locator = page_read::parse(action, inputs, &self.config)?.locator;
@@ -1840,7 +1853,7 @@ impl ConfluenceProvider {
         match request.action() {
             "account.view" => self.invoke_account_view(request).await,
             "space.list" => self.invoke_space_list(request).await,
-            "page.view" => self.invoke_page_view(request).await,
+            "page.view" | "page.mentions.view" => self.invoke_page_view(request).await,
             "search" => self.invoke_search(request).await,
             "page.create" => self.invoke_page_create(request).await,
             "page.update" => self.invoke_page_update(request).await,

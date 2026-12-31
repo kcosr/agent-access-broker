@@ -25,6 +25,7 @@ const WRITE_ACTIONS: &[&str] = &[
 
 const LOCATORS: &[(&str, &str, &str)] = &[
     ("page.view", "pageId", "url"),
+    ("page.mentions.view", "pageId", "url"),
     ("attachment.list", "pageId", "url"),
     ("blog.view", "blogId", "url"),
     ("blog.attachment.list", "blogId", "url"),
@@ -44,11 +45,11 @@ fn configurations() -> Vec<(&'static str, ConfluenceProviderConfig, usize)> {
     let mut object = all.clone();
     object.content.page_formats = vec!["atlas_doc_format".into()];
     vec![
-        ("default", default, 63),
-        ("content-disabled", disabled, 48),
-        ("pages-text-only", text, 65),
-        ("pages-object-only", object, 65),
-        ("all-enabled", all, 65),
+        ("default", default, 64),
+        ("content-disabled", disabled, 49),
+        ("pages-text-only", text, 66),
+        ("pages-object-only", object, 66),
+        ("all-enabled", all, 66),
     ]
 }
 
@@ -119,7 +120,7 @@ fn parse_locator(
     config: &ConfluenceProviderConfig,
 ) -> Result<(), ProviderError> {
     match action {
-        "page.view" => page_read::parse(action, inputs, config).map(|_| ()),
+        "page.view" | "page.mentions.view" => page_read::parse(action, inputs, config).map(|_| ()),
         "attachment.list" => parse_attachment_list_inputs(inputs, config).map(|_| ()),
         "blog.view" => parse_blog_view_inputs(inputs, config).map(|_| ()),
         "blog.attachment.list" => parse_blog_attachment_list_inputs(inputs, config).map(|_| ()),

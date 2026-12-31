@@ -1040,10 +1040,18 @@ The immutable `companion_read_authorized(action)` accessor is available on
 `false` without an explicit declaration and host proof for that exact action
 name. Before fetching any optional content, check every direct read needed for
 the requested inclusions. Reject the request if any required proof is missing.
-Other unproved companions leave the base operation and unrelated inclusions
-usable. Preliminary host scope-resolution reads may already
+For a documented best-effort inclusion, skip the unproved read and report
+its unavailability. Other unproved companions leave the base operation and
+unrelated inclusions usable. Preliminary host scope-resolution reads may already
 have occurred. Reuse the primary execution credential and exact admitted source
-resources; the proof does not authorize another resource or credential mode.
+resources. The proof never authorizes another resource or credential mode.
+
+[Confluence page reads](providers-confluence.md#page-properties-and-mentions)
+use a best-effort inclusion. With `resolveMentions`, `page.view` must prove
+`page.mentions.view` before looking up unlabeled users. Missing proof leaves
+the authorized page intact. Direct `page.mentions.view` strictly requires a
+`page.view` proof before reading a body. Both use the same page evidence,
+including its lineage depth. The final location check follows the lookup.
 
 Jira `issue.view` declares `comment.list` and `comment.view` to guard
 `includeComments` and independently declares `worklog.list` and `worklog.view`
@@ -1229,6 +1237,14 @@ token serves, so the provider must check that on every use:
    the client asks it for each authorized hop immediately before sending that
    hop, so the authorizer calls `revalidated_access_for` per hop, as the
    example below does.
+
+An optional request can check `DelegatedAccess::has_verified_scope` on that
+same revalidated access immediately before presentation. The host uses
+`with_verified_scopes` for explicitly requested product scopes proven on the
+current access version and matching target. It excludes `offline_access`.
+The membership check is exact. Without proof, skip the optional request.
+Recheck after renewal. The upstream still controls access to individual
+objects. Never include scopes or profile information in diagnostics.
 
 ```rust check
 use agent_access_provider::{

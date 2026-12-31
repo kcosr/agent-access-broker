@@ -968,6 +968,27 @@
     "typedCommand": "Typed CLI wrapper: agent-access confluence page inline-comment view [OPTIONS] <COMMENT_ID>; run agent-access confluence page inline-comment view --help for flags and input alternatives.",
     "resourceIdentities": "Content resource selectors are stable identities, not executable URLs. Use this action’s declared comment/draft/owner inputs; a content grant does not substitute for those locators. The actual owner and current placement are rechecked before release or mutation."
   },
+  "page.mentions.view": {
+    "scope": "Requires both page.mentions.view and page.view on the same current page under the same credential mode. Match resource scopes so both grants can be proven. A missing page.view proof denies this request before reading the body. Authors can supply IDs, so grant only to readers trusted with the credential's profile visibility.",
+    "workflow": "Supply one pageId or browser url. Reads ADF when enabled, otherwise storage if enabled. A missing source skips lookup. No second fetch. Only recognized visible mentions missing labels can supply account IDs. Hidden blocks and authors are excluded. OAuth lookup requires read:user:confluence and profile visibility.",
+    "resultMetadata": "Returns id, version and mentionResolution only. Join users by accountId to get displayName. Status is not_needed, complete, partial or unavailable. Look at reason on partial or unavailable, including no_body for a missing source and insufficient_permissions for profile denial. Missing names do not establish that an account is absent.",
+    "inputExamples": [
+      {
+        "label": "Canonical inputs",
+        "inputs": {
+          "pageId": "123456789"
+        }
+      },
+      {
+        "label": "Locate by browser URL",
+        "inputs": {
+          "url": "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789"
+        }
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access confluence page mentions view [OPTIONS] [PAGE_ID]; run agent-access confluence page mentions view --help for flags and input alternatives.",
+    "resourceIdentities": "A disclosed /wiki/content/page/ID selector is a stable identity, not a browser URL. Extract its immutable ID and supply pageId. Exact identity follows the same object after an external move; space/token boundaries still test current placement. Browser URL alternatives must name the resolved current space key or alias."
+  },
   "page.move": {
     "placement": "Give exactly one of pageId/url, position before/after/append, and exactly one of targetPageId/targetUrl. The source and target must be distinct current pages in one authorized space. append makes the target the parent and places the page last; before/after place it beside a sibling target with a page parent. The action verifies effective parent and direct-child ordering by readback. Parent clearing, cross-space moves and non-page targets are unsupported.",
     "inputExamples": [
@@ -1019,7 +1040,7 @@
     "resourceIdentities": "A disclosed /wiki/content/page/ID selector is a stable identity, not a browser URL. Extract its immutable ID and supply pageId. Exact identity follows the same object after an external move; space/token boundaries still test current placement. Browser URL alternatives must name the resolved current space key or alias."
   },
   "page.view": {
-    "scope": "Authorize the current page location using space, exact-page or page/folder subtree resources. Owner-bound comment and attachment actions resolve the actual page and membership; each action needs its own permission. An exact page does not cover child pages.",
+    "scope": "Authorize the current page location using space, exact-page or page/folder subtree resources. An exact page excludes child pages. Directory lookup additionally requires page.mentions.view on this page with the same credential mode.",
     "presentation": "Returns metadata and an optional {format,value} body. outputContentFormat supports markdown (preferred), text and configured adf/storage formats. Markdown and text read ADF when enabled, otherwise storage. They render supported visible Page Properties tables and embedded mention labels, showing [user] for missing labels. Hidden blocks show a notice. Native ADF objects and storage strings retain hidden content. A missing source omits body. The Broker never fetches a second source.",
     "inputExamples": [
       {
@@ -1040,12 +1061,21 @@
           "pageId": "123456789",
           "includePageProperties": true
         }
+      },
+      {
+        "label": "Read properties and try to fill missing names",
+        "inputs": {
+          "url": "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789",
+          "includePageProperties": true,
+          "resolveMentions": true
+        }
       }
     ],
     "resultMetadata": "Created and updated times and account IDs are included when available. Both createdBy.displayName and updatedBy.displayName may be null.",
     "typedCommand": "Typed CLI wrapper: agent-access confluence page view [OPTIONS] [PAGE_ID]; run agent-access confluence page view --help for flags and input alternatives.",
     "resourceIdentities": "A disclosed /wiki/content/page/ID selector is a stable identity, not a browser URL. Extract its immutable ID and supply pageId. Exact identity follows the same object after an external move; space/token boundaries still test current placement. Browser URL alternatives must name the resolved current space key or alias.",
-    "pageProperties": "Set includePageProperties to true for ordered pageProperties with id, orientation and rows of key, value and mentions. Each mention has nullable accountId, source label and displayName. Labels come from page content and may be inaccurate. Check pagePropertiesStatus (complete, partial, limited or unavailable) and hiddenPagePropertiesCount before relying on empty results. Hidden blocks are excluded. This option makes no directory requests."
+    "pageProperties": "Set includePageProperties to true for ordered pageProperties with id, orientation and rows of key, value and mentions. Each mention has nullable accountId, source label and displayName. Labels come from page content and may be inaccurate. Check pagePropertiesStatus (complete, partial, limited or unavailable) and hiddenPagePropertiesCount before relying on empty results. Hidden blocks are excluded. This option makes no directory requests.",
+    "mentionResolution": "Set resolveMentions to true independently of includePageProperties to look up visible mentions missing a label. Inspect mentionResolution.status (not_needed, complete, partial or unavailable) and users (accountId and displayName). Without lookup permission the page remains available and unresolved names stay [user]. No body gives unavailable with reason no_body. Native bodies and author summaries are unchanged. Both options default to false. Treat absent requested metadata as unavailable."
   },
   "search": {
     "pagination": "Pass returned nextPageToken unchanged as nextPageToken to this action with the same query, spaces and effective maxResults. Tokens expire 15 minutes after issuance and a Broker reload or restart invalidates them. Every page is authorized again; any change to the bound effective authority rejects continuation, while an unrelated policy publication does not. The token also binds execution context, principal, credential mode/method and the service route. scanStatus is more when upstream candidates remain, scan_budget when a bounded scan stopped before exhaustion, or exhausted when no continuation remains. An empty page with more or scan_budget can still continue. On a rejected continuation, repeat the search without the token.",

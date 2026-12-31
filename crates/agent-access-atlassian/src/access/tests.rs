@@ -29,6 +29,7 @@ struct Lease {
     target: &'static str,
     audience: &'static str,
     current: AtomicUsize,
+    refresh_on_revalidation: bool,
     revalidation_failure: Mutex<Option<ProviderError>>,
     recovered: AtomicBool,
     recoveries: AtomicUsize,
@@ -41,6 +42,7 @@ impl Lease {
             target,
             audience: ATLASSIAN_OAUTH_AUDIENCE,
             current: AtomicUsize::new(1),
+            refresh_on_revalidation: false,
             revalidation_failure: Mutex::default(),
             recovered: AtomicBool::new(false),
             recoveries: AtomicUsize::new(0),
@@ -76,13 +78,18 @@ fn refresh_busy() -> ProviderError {
 impl DelegatedLease for Lease {
     fn access(&self) -> DelegatedAccess {
         let n = self.current.load(Ordering::SeqCst);
-        DelegatedAccess::new(
+        let access = DelegatedAccess::new(
             format!("oauth-{n}"),
             self.target,
             self.audience,
             format!("v{n}"),
             i64::MAX,
-        )
+        );
+        if n == 2 {
+            access.with_verified_scopes(["read:optional".to_owned()])
+        } else {
+            access
+        }
     }
     fn binding_identity(&self) -> DelegatedBindingId {
         delegated_binding_id("alice-atlassian")
@@ -90,7 +97,12 @@ impl DelegatedLease for Lease {
     async fn revalidate(&self) -> Result<(), ProviderError> {
         match self.revalidation_failure.lock().unwrap().clone() {
             Some(failure) => Err(failure),
-            None => Ok(()),
+            None => {
+                if self.refresh_on_revalidation {
+                    self.current.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
         }
     }
     fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
@@ -144,6 +156,12 @@ async fn static_tokens_present_their_own_authorization_without_revealing_it() {
         assert!(!credential.is_delegated());
         let presented = credential.present().await.unwrap();
         assert!(!presented.is_delegated());
+        let optional = credential
+            .present_for_scope("read:optional")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!optional.is_delegated());
         let rendered = format!("{:?} {credential:?}", presented.authorization());
         assert!(
             !rendered.contains("secret") && !rendered.contains("agent@"),
@@ -185,6 +203,10 @@ async fn unroutable_static_tokens_are_never_presented() {
         assert_eq!(credential.route(), Err(reason));
         assert_eq!(
             credential.present().await.err(),
+            Some(AtlassianAccessError::Unroutable(reason))
+        );
+        assert_eq!(
+            credential.present_for_scope("read:optional").await.err(),
             Some(AtlassianAccessError::Unroutable(reason))
         );
         assert_eq!(
@@ -238,6 +260,45 @@ async fn delegated_access_is_pinned_to_the_gateway_site_and_audience() {
     *lease.revalidation_failure.lock().unwrap() = Some(refresh_busy());
     assert_eq!(
         credential.present().await.err(),
+        Some(AtlassianAccessError::Credential(refresh_busy()))
+    );
+}
+
+/// Only version 2 grants the optional scope. Checking before revalidation,
+/// or revalidating a second time to present, would use a different version.
+#[tokio::test]
+async fn optional_scope_is_checked_on_the_single_revalidated_presentation() {
+    let mut lease = Lease::new(CLOUD_ID);
+    Arc::get_mut(&mut lease).unwrap().refresh_on_revalidation = true;
+    let credential = delegated(&lease, Some(CLOUD_ID));
+    let presented = credential
+        .present_for_scope("read:optional")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(presented.version.as_deref(), Some("v2"));
+    assert!(
+        credential
+            .present_for_scope("read:optional")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(lease.current.load(Ordering::SeqCst), 3);
+
+    let wrong_site = delegated(&lease, Some(OTHER_CLOUD_ID));
+    let error = wrong_site
+        .present_for_scope("read:optional")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        credential_error(error).reason_code(),
+        ReasonCode::CredentialInvalid
+    );
+    *lease.revalidation_failure.lock().unwrap() = Some(refresh_busy());
+    assert_eq!(
+        credential.present_for_scope("read:optional").await.err(),
         Some(AtlassianAccessError::Credential(refresh_busy()))
     );
 }

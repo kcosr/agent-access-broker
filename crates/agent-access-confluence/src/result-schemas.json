@@ -58,6 +58,34 @@
       },
       "required": ["id", "orientation", "rows"]
     },
+    "directoryUser": {
+      "type": "object",
+      "properties": {"accountId": {"type": "string"}, "displayName": {"type": "string"}},
+      "required": ["accountId", "displayName"]
+    },
+    "mentionResolution": {
+      "type": "object",
+      "properties": {
+        "status": {"enum": ["not_needed", "complete", "partial", "unavailable"]},
+        "reason": {"enum": ["insufficient_permissions", "unresolved", "limited", "timeout", "rate_limited", "upstream_unavailable", "no_body"]},
+        "users": {"type": "array", "items": {"$ref": "#/definitions/directoryUser"}, "maxItems": 100}
+      },
+      "required": ["status", "users"]
+    },
+    "pageBodyMap": {
+      "description": "Native body keyed by the configured or requested representation. Absent when no body is projected.",
+      "type": "object",
+      "properties": {
+        "storage": {"$ref": "#/definitions/storageBody"},
+        "atlas_doc_format": {"$ref": "#/definitions/adfBody"},
+        "resolvedUsers": {
+          "description": "Provider-internal input to the current-page codec. Never returned in a selected body.",
+          "type": "array",
+          "items": {"$ref": "#/definitions/directoryUser"},
+          "maxItems": 100
+        }
+      }
+    },
     "bodyMap": {
       "description": "Native bodies keyed by representation, per the configured or requested formats. The body property is absent when no body is projected.",
       "type": "object",
@@ -628,12 +656,24 @@
           "pageProperties": {"type": "array", "items": {"$ref": "#/definitions/pageProperty"}, "maxItems": 32},
           "pagePropertiesStatus": {"enum": ["complete", "partial", "limited", "unavailable"]},
           "hiddenPagePropertiesCount": {"type": "integer", "minimum": 0},
-          "body": {"$ref": "#/definitions/bodyMap"}
+          "mentionResolution": {"$ref": "#/definitions/mentionResolution"},
+          "body": {"$ref": "#/definitions/pageBodyMap"}
         },
         "required": [
           "id", "title", "space", "spaceUrl", "webUrl", "version", "createdAt", "updatedAt", "createdBy",
           "updatedBy"
         ]
+      }
+    },
+    "page.mentions.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string"},
+          "version": {"type": "integer"},
+          "mentionResolution": {"$ref": "#/definitions/mentionResolution"}
+        },
+        "required": ["id", "version", "mentionResolution"]
       }
     },
     "search": {

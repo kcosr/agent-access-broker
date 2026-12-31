@@ -10,12 +10,27 @@ use agent_access_provider::host::UpstreamClientFactory;
 mod attachment_backend;
 pub(crate) use attachment_backend::*;
 
+mod directory;
+pub use directory::ConfluenceDirectoryOutcome;
+pub(crate) use directory::{MAX_DIRECTORY_USERS, directory_timeout};
+
 #[path = "hierarchy_backend.rs"]
 mod hierarchy_backend;
 pub use hierarchy_backend::*;
 
 #[async_trait]
 pub trait ConfluenceBackend: Send + Sync {
+    /// One optional, page-scoped directory read. Errors withhold the page.
+    /// The caller always rechecks the page's location after a soft outcome.
+    async fn resolve_page_mentions(
+        &self,
+        _credential: &AtlassianCredential,
+        _ids: &[String],
+        _reserve: Duration,
+    ) -> Result<ConfluenceDirectoryOutcome, ConfluenceBackendError> {
+        Ok(ConfluenceDirectoryOutcome::UpstreamUnavailable)
+    }
+
     async fn hierarchy_node(
         &self,
         _kind: ConfluenceNodeKind,
@@ -1388,6 +1403,15 @@ impl HttpConfluenceBackend {
 
 #[async_trait]
 impl ConfluenceBackend for HttpConfluenceBackend {
+    async fn resolve_page_mentions(
+        &self,
+        credential: &AtlassianCredential,
+        ids: &[String],
+        reserve: Duration,
+    ) -> Result<ConfluenceDirectoryOutcome, ConfluenceBackendError> {
+        directory::resolve_page_mentions(self, credential, ids, reserve).await
+    }
+
     async fn hierarchy_node(
         &self,
         kind: ConfluenceNodeKind,

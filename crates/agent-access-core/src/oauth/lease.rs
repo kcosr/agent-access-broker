@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Holds the manager of the runtime generation that acquired it, so a lease
 /// taken before a reload is judged by the configuration it was issued under.
@@ -49,21 +49,21 @@ impl ManagedOAuthLease {
         })))
     }
 
-    fn current(&self) -> OAuthLease {
+    fn lock_current(&self) -> MutexGuard<'_, OAuthLease> {
         self.current
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    }
+
+    fn current(&self) -> OAuthLease {
+        self.lock_current().clone()
     }
 
     fn replace(&self, lease: OAuthLease) -> Result<(), ProviderError> {
         if delegated_binding_identity(&self.service, &lease) != self.binding {
             return Err(self.error(OAuthError::Stale));
         }
-        *self
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = lease;
+        *self.lock_current() = lease;
         Ok(())
     }
 
@@ -104,10 +104,15 @@ impl DelegatedLease for ManagedOAuthLease {
     }
 
     fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
-        let lease = self.current();
-        if lease.access_version() != version {
-            return Ok(());
-        }
+        let lease = {
+            let mut current = self.lock_current();
+            if current.access_version() != version {
+                return Ok(());
+            }
+            // A late rejection must never strip the successor's evidence.
+            current.verified_scopes = Arc::default();
+            current.clone()
+        };
         self.manager
             .mark_access_rejected(&lease)
             .map_err(|error| self.error(error))
@@ -120,7 +125,8 @@ impl DelegatedLease for ManagedOAuthLease {
             lease.audience,
             lease.access_version,
             lease.expires_at,
-        );
+        )
+        .with_verified_scopes(lease.verified_scopes);
         match lease.connection.subject {
             Some(subject) => access.with_subject_id(subject),
             None => access,

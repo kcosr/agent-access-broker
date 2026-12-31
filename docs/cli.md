@@ -1976,6 +1976,8 @@ agent-access --url http://127.0.0.1:8787 confluence page view 123456
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --output-content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --output-content-format storage
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --include-page-properties
+agent-access --url http://127.0.0.1:8787 confluence page view 123456 --include-page-properties --resolve-mentions
+agent-access --url http://127.0.0.1:8787 confluence page mentions view 123456
 agent-access --url http://127.0.0.1:8787 confluence page view --page-url 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456'
 agent-access --url http://127.0.0.1:8787 confluence page search --text 'runbook' --max-results 10
 agent-access --url http://127.0.0.1:8787 confluence page search --cql 'contributor = currentUser() ORDER BY lastModified DESC'
@@ -1994,7 +1996,14 @@ agent-access --url http://127.0.0.1:8787 confluence blog create --space ENG --ti
 Current page reads show visible Page Properties tables and embedded mention
 labels in Markdown and text. Add `--include-page-properties` for structured
 rows from the selected source. Check `result.pagePropertiesStatus` for gaps.
-Native ADF and storage preserve hidden sections. See
+Native ADF and storage preserve hidden sections.
+
+Use `--resolve-mentions` independently or with `--include-page-properties`
+to request missing names. Missing lookup permission leaves the page available.
+Check `result.mentionResolution.status` and any `reason`. For a mapping alone,
+`confluence page mentions view` takes a page ID or `--page-url` and requires
+both `page.view` and `page.mentions.view` on the same page. It accepts no
+account ID, body format or page options. See
 [Page Properties and mentions](providers-confluence.md#page-properties-and-mentions).
 
 The `currentUser()` search requires a `per_user` search grant. It finds pages

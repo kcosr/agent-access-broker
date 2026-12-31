@@ -12,7 +12,8 @@ use std::sync::Arc;
 /// read its target, audience, version, expiry and optional connected account
 /// ID through the accessors. They obtain an [`UpstreamAuthorization`] with
 /// [`Self::authorization`] or [`Self::authorization_as`] and hand it to the
-/// upstream client's send methods. Debug output omits the token and account ID.
+/// upstream client's send methods. Debug output omits the token, account ID
+/// and verified scopes.
 /// Only with the `test-support` feature does access compare (`==`), with the
 /// token compared in constant time over digests.
 #[non_exhaustive]
@@ -24,6 +25,7 @@ pub struct DelegatedAccess {
     audience: String,
     version: String,
     expires_at: i64,
+    verified_scopes: Arc<[String]>,
 }
 
 impl DelegatedAccess {
@@ -45,7 +47,22 @@ impl DelegatedAccess {
             audience: audience.into(),
             version: version.into(),
             expires_at,
+            verified_scopes: Arc::default(),
         }
+    }
+
+    /// Records the product scopes the lease explicitly requested and verified
+    /// for this access version, target and audience.
+    pub fn with_verified_scopes(mut self, scopes: impl Into<Arc<[String]>>) -> Self {
+        self.verified_scopes = scopes.into();
+        self
+    }
+
+    /// Whether this exact scope was verified for this access. Check the
+    /// access returned by [`DelegatedCredential::revalidated_access_for`]
+    /// and present that same access when sending an optional request.
+    pub fn has_verified_scope(&self, scope: &str) -> bool {
+        self.verified_scopes.iter().any(|granted| granted == scope)
     }
 
     /// Records the stable upstream account ID established by this connection.
@@ -116,6 +133,7 @@ impl PartialEq for DelegatedAccess {
             & (self.audience == other.audience)
             & (self.version == other.version)
             & (self.expires_at == other.expires_at)
+            & (self.verified_scopes == other.verified_scopes)
     }
 }
 
@@ -362,6 +380,21 @@ mod tests {
                 Err(DelegatedAccessError::Revalidation(revoked()))
             );
         }
+    }
+
+    #[test]
+    fn verified_scope_membership_is_exact_and_omitted_from_debug() {
+        let access = DelegatedAccess::new("token", TARGET, AUDIENCE, "v1", i64::MAX);
+        assert!(!access.has_verified_scope("read:user"));
+        let verified = access
+            .clone()
+            .with_verified_scopes(["read:user".to_owned()]);
+        assert!(verified.clone().has_verified_scope("read:user"));
+        for other in ["read", "read:User", " read:user", "read:user:extra", ""] {
+            assert!(!verified.has_verified_scope(other));
+        }
+        assert_ne!(verified, access);
+        assert_eq!(format!("{verified:?}"), format!("{access:?}"));
     }
 
     #[test]

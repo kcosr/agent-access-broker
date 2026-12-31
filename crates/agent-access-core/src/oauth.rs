@@ -143,6 +143,8 @@ pub struct OAuthLease {
     config_fingerprint: String,
     connection: LeaseConnection,
     access_version: String,
+    /// In-memory proof for this access version only. Recomputed at acquisition.
+    verified_scopes: Arc<[String]>,
     target: String,
     audience: String,
     expires_at: i64,
@@ -1588,10 +1590,7 @@ impl OAuthManager {
                     .validate_entry_targets(owner, binding, &slot, entry, profile, r)
                     .await;
             }
-            eligible(profile, &entry.scopes, &connection.family.targets)?;
-            return Ok(make_lease(
-                owner, binding, &slot, connection, entry, profile,
-            ));
+            return make_lease(owner, binding, &slot, connection, entry, profile);
         }
         if connection.family.retry_not_before > now_millis() {
             return Err(cooldown_error(connection));
@@ -1817,9 +1816,17 @@ impl OAuthManager {
         })?;
         self.active()?;
         let c = current.connection.as_ref().ok_or(OAuthError::Stale)?;
-        let eligibility = eligible(profile, &entry.scopes, &c.family.targets);
-        tracing::info!(target:"agent_access_core::oauth",event="target_revalidation",owner,registration=%binding.registration,connection_id=%c.id,outcome=if eligibility.is_ok(){"admitted"}else{"permission_denied"});
-        if eligibility.is_err() {
+        // The original entry predates discovery. Use its validated version
+        // from the same committed state as the discovered targets.
+        let entry = c
+            .family
+            .access
+            .get(&binding.permission_profile)
+            .filter(|current| current.version == entry.version)
+            .ok_or(OAuthError::Stale)?;
+        let lease = make_lease(owner, binding, &current, c, entry, profile);
+        tracing::info!(target:"agent_access_core::oauth",event="target_revalidation",owner,registration=%binding.registration,connection_id=%c.id,outcome=if lease.is_ok(){"admitted"}else{"permission_denied"});
+        if lease.is_err() {
             // Discovery runs once per access version, so this records each
             // decision that denies the connection, not every lease check.
             log_ineligible(
@@ -1832,8 +1839,7 @@ impl OAuthManager {
                 &c.family.targets,
             );
         }
-        eligibility?;
-        Ok(make_lease(owner, binding, &current, c, entry, profile))
+        lease
     }
     /// After `attempt` could not record its result because a fence ended
     /// its family, tells the family's revocation what the refresh did: `Ok`
@@ -2045,6 +2051,30 @@ fn validate_targets(targets: Vec<OAuthTarget>) -> Result<Vec<OAuthTarget>, OAuth
     }
     Ok(targets)
 }
+fn product_scopes(profile: &OAuthPermissionProfile) -> impl Iterator<Item = &String> {
+    profile
+        .requested_scopes()
+        .iter()
+        .filter(|s| s.as_str() != "offline_access")
+}
+
+/// Only explicit product scopes required by this profile qualify. The token
+/// and this target must both grant each one, even if either grants more.
+fn verified_scopes(
+    profile: &OAuthPermissionProfile,
+    entry: &AccessEntry,
+    targets: &[OAuthTarget],
+) -> Result<Arc<[String]>, OAuthError> {
+    if !entry.targets_validated {
+        return Err(OAuthError::Stale);
+    }
+    eligible(profile, &entry.scopes, targets)?;
+    if !profile.scope_mode.is_explicit() {
+        return Ok(Arc::default());
+    }
+    Ok(product_scopes(profile).cloned().collect())
+}
+
 fn eligible(
     profile: &OAuthPermissionProfile,
     token_scopes: &BTreeSet<String>,
@@ -2054,11 +2084,7 @@ fn eligible(
         .iter()
         .find(|t| t.id == profile.target && t.audience == profile.audience)
         .ok_or(OAuthError::Permission)?;
-    for scope in profile
-        .requested_scopes()
-        .iter()
-        .filter(|s| s.as_str() != "offline_access")
-    {
+    for scope in product_scopes(profile) {
         if !token_scopes.contains(scope) || !target.scopes.contains(scope) {
             return Err(OAuthError::Permission);
         }
@@ -2105,13 +2131,7 @@ fn ineligibility<'a>(
     let target = targets
         .iter()
         .find(|t| t.id == profile.target && t.audience == profile.audience);
-    let requested = || {
-        profile
-            .requested_scopes()
-            .iter()
-            .map(String::as_str)
-            .filter(|s| *s != "offline_access")
-    };
+    let requested = || product_scopes(profile).map(String::as_str);
     Ineligibility {
         target_discovered: target.is_some(),
         missing_token_scopes: requested().filter(|s| !token_scopes.contains(*s)).collect(),
@@ -2327,8 +2347,9 @@ fn make_lease(
     connection: &ConnectionState,
     entry: &AccessEntry,
     profile: &OAuthPermissionProfile,
-) -> OAuthLease {
-    OAuthLease {
+) -> Result<OAuthLease, OAuthError> {
+    let verified_scopes = verified_scopes(profile, entry, &connection.family.targets)?;
+    Ok(OAuthLease {
         token: entry.token.clone(),
         owner: owner.into(),
         binding: binding.clone(),
@@ -2339,10 +2360,11 @@ fn make_lease(
             subject: connection.subject.clone(),
         },
         access_version: entry.version.clone(),
+        verified_scopes,
         target: profile.target.clone(),
         audience: profile.audience.clone(),
         expires_at: entry.expires_at,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -3181,6 +3203,58 @@ pub(crate) mod tests {
                 default.registrations["stub"].permission_profiles["read"].clone(),
             );
         uniform.validate().unwrap();
+    }
+
+    #[test]
+    fn delegated_scope_proof_requires_explicit_validated_access_to_this_target() {
+        let mut profile = OAuthPermissionProfile {
+            scope_mode: OAuthScopeMode::Explicit,
+            scopes: Some(vec!["records.read".into(), "offline_access".into()]),
+            audience: "records-api".into(),
+            target: "one".into(),
+        };
+        let mut entry = access_entry(grant("Bearer", 3600), profile.scope_mode).unwrap();
+        entry.scopes.insert("records.extra".into());
+        let mut targets = vec![
+            OAuthTarget::new("one", "records-api", entry.scopes.clone()),
+            OAuthTarget::new("two", "records-api", entry.scopes.clone()),
+            OAuthTarget::new("one", "other-api", entry.scopes.clone()),
+        ];
+        assert_eq!(
+            verified_scopes(&profile, &entry, &targets),
+            Err(OAuthError::Stale)
+        );
+        entry.targets_validated = true;
+        assert_eq!(
+            &*verified_scopes(&profile, &entry, &targets).unwrap(),
+            &["records.read"]
+        );
+
+        entry.scopes.remove("records.read");
+        assert_eq!(
+            verified_scopes(&profile, &entry, &targets),
+            Err(OAuthError::Permission)
+        );
+        entry.scopes.insert("records.read".into());
+        targets[0].scopes.remove("records.read");
+        assert_eq!(
+            verified_scopes(&profile, &entry, &targets),
+            Err(OAuthError::Permission)
+        );
+
+        profile.scope_mode = OAuthScopeMode::ServerDefault;
+        profile.scopes = None;
+        assert!(
+            verified_scopes(&profile, &entry, &targets)
+                .unwrap()
+                .is_empty()
+        );
+        entry.scopes.clear();
+        assert!(
+            verified_scopes(&profile, &entry, &targets)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4426,6 +4500,7 @@ pub(crate) mod tests {
             access.expires_at(),
         )
         .with_subject_id("alice")
+        .with_verified_scopes(["records.read".to_owned()])
     }
 
     #[tokio::test]
@@ -4455,7 +4530,13 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(refreshed.version(), current.access_version());
         assert_eq!(refreshed.subject_id(), Some("alice"));
+        assert!(refreshed.has_verified_scope("records.read"));
+        assert!(!refreshed.has_verified_scope("offline_access"));
 
+        credential.mark_rejected(first.version()).unwrap();
+        assert_eq!(credential.access(), refreshed);
+        credential.mark_rejected(refreshed.version()).unwrap();
+        assert!(!credential.access().has_verified_scope("records.read"));
         let recovered = credential.recover_after_unauthorized().await.unwrap();
         assert_eq!(recovered, presenting(&recovered, "protected-access-2"));
         assert_eq!(recovered.subject_id(), Some("alice"));
@@ -4559,15 +4640,18 @@ pub(crate) mod tests {
                 subject: Some("private-subject".into()),
             },
             access_version: "version-1".into(),
+            verified_scopes: Arc::from(["private-scope".to_owned()]),
             target: "target".into(),
             audience: "audience".into(),
             expires_at: 100,
         };
         let identity = lease::delegated_binding_identity("records", &lease);
         assert!(!format!("{lease:?}").contains("private-subject"));
+        assert!(!format!("{lease:?}").contains("private-scope"));
         let refreshed = OAuthLease {
             token: "renewed-token".into(),
             access_version: "version-2".into(),
+            verified_scopes: Arc::default(),
             expires_at: 200,
             ..lease.clone()
         };
@@ -5716,6 +5800,11 @@ pub(crate) mod tests {
     async fn ineligible_revalidation_is_recorded_once_where_it_is_decided() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
+        let credential =
+            ManagedOAuthLease::acquire(manager.clone(), "records".into(), "user".into(), binding())
+                .await
+                .unwrap();
+        assert!(credential.access().has_verified_scope("records.read"));
         expire(&manager);
         server.reset().await;
         let mut response = token(1);
@@ -5739,6 +5828,14 @@ pub(crate) mod tests {
                 Err(OAuthError::Permission)
             );
         }
+        // Revalidation cannot lend the prior version's scope evidence when
+        // the new version has lost a required scope.
+        assert!(
+            credential
+                .revalidated_access_for("workspace-one", "records-api")
+                .await
+                .is_err()
+        );
         let logged = events.named("permission_ineligible");
         assert_eq!(logged.len(), 1, "{logged:?}");
         let event = &logged[0];

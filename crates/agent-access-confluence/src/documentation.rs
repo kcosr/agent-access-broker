@@ -33,6 +33,10 @@ pub(super) fn with_guidance(
             json!(
                 "Page bodies are disabled. Requesting includePageProperties returns pagePropertiesStatus unavailable, an empty pageProperties array and hiddenPagePropertiesCount zero."
             )
+        } else if metadata_only_page && key == "mentionResolution" {
+            json!(
+                "Page bodies are disabled. Requesting resolveMentions returns mentionResolution with status unavailable, reason no_body and empty users. No directory request is made."
+            )
         } else if EXAMPLE_KEYS.contains(&key.as_str()) {
             let examples = value
                 .as_array()
