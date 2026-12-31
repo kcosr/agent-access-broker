@@ -124,7 +124,7 @@ All notable changes to this project are documented in this file.
   portal Audit, Activity, and principal activity views, keep Clear filters
   working while a facet field is focused, and discard pending search drafts on
   Clear all or browser Back/Forward.
-  ([#196](https://github.com/kcosr/agent-access-broker/pull/196), [#198](https://github.com/kcosr/agent-access-broker/pull/198))
+  ([#196](https://github.com/kcosr/agent-access-broker/pull/196), [#198](https://github.com/kcosr/agent-access-broker/pull/198), [#200](https://github.com/kcosr/agent-access-broker/pull/200))
 
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
   checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).

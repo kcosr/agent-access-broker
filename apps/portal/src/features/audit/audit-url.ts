@@ -3,7 +3,7 @@
 // truth; filter edits replace the history entry, opening a record pushes one.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useNavigationType } from "react-router";
-import { useLiveLocationGetter } from "../../app/live-location";
+import { useLiveLocationGetter, useLivePopSeq } from "../../app/live-location";
 import {
   DEFAULT_AUDIT_FILTERS,
   NO_AUDIT_OPEN,
@@ -71,7 +71,7 @@ export function useAuditUrl({ scope, principalId }: AuditUrlOptions) {
   // useLayoutEffect so abandoned concurrent renders never advance draft
   // generations early.
   const identity = `${location.pathname}\0${scope}\0${principalId ?? ""}`;
-  const livePopSeq = getLiveLocation().popSeq;
+  const livePopSeq = useLivePopSeq();
   const [draftReset, setDraftReset] = useState(() => ({
     identity,
     key: location.key,
