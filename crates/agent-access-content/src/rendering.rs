@@ -716,6 +716,7 @@ impl<'a> GitlabTextRenderer<'a> {
         let mut renderer = StorageRenderer {
             format: OutputContentFormat::Text,
             page: None,
+            in_link_label: false,
             max_output_bytes: self.max_output_bytes,
             limits: RenderLimits {
                 max_depth: self.limits.max_depth.saturating_sub(self.depth),
@@ -1034,6 +1035,7 @@ fn render_storage_fragment(
     let mut renderer = StorageRenderer {
         format,
         page,
+        in_link_label: false,
         max_output_bytes,
         limits,
         nodes: 0,
@@ -2220,6 +2222,7 @@ fn validate_string_source_size(source: &str, max_bytes: u64) -> Result<(), Conte
 struct StorageRenderer<'a> {
     format: OutputContentFormat,
     page: Option<PageState<'a>>,
+    in_link_label: bool,
     max_output_bytes: u64,
     limits: RenderLimits,
     nodes: usize,
@@ -2257,7 +2260,9 @@ impl StorageRenderer<'_> {
             NodeData::Text { contents } => {
                 let mut collapsed = self.empty()?;
                 collapsed.push_collapsed_html_text(&contents.borrow())?;
-                if let Some(page) = self.page.as_mut() {
+                if !self.in_link_label
+                    && let Some(page) = self.page.as_mut()
+                {
                     page.html_text(collapsed.as_str());
                 }
                 if self.format == OutputContentFormat::Text {
@@ -2307,10 +2312,14 @@ impl StorageRenderer<'_> {
                     "strike" | "s" | "del" => self.render_wrapped_inline(node, depth, "~~"),
                     "code" => {
                         let plain = self.collect_plain_descendants(node, depth)?;
-                        if let Some(page) = self.page.as_mut() {
+                        if !self.in_link_label
+                            && let Some(page) = self.page.as_mut()
+                        {
                             page.text(plain.as_str());
                         }
-                        if self.format == OutputContentFormat::Text {
+                        if self.format == OutputContentFormat::Text
+                            || (self.in_link_label && plain.as_str().trim().is_empty())
+                        {
                             return Ok(plain);
                         }
                         let mut output = self.empty()?;
@@ -2615,7 +2624,8 @@ impl StorageRenderer<'_> {
                     if is_active_storage_element(storage_page::tag_name(
                         name.local.as_ref(),
                         self.page.is_some(),
-                    )) || (self.page.is_some() && name.local.as_ref().contains(':')) =>
+                    )) || (self.page.is_some()
+                        && storage_page::opaque_inline(name.local.as_ref())) =>
                 {
                     // A plain text traversal cannot interpret nested macro ownership,
                     // visibility or alternative branches. Skip these subtrees entirely.
@@ -3125,28 +3135,34 @@ fn table_cells(row: &Handle, page: bool) -> Vec<Handle> {
 fn html_list_item_child_is_block(node: &Handle, page: bool) -> bool {
     match &node.data {
         NodeData::Text { .. } | NodeData::Comment { .. } => false,
-        NodeData::Element { name, .. } => !matches!(
-            storage_page::tag_name(name.local.as_ref(), page),
-            "a" | "abbr"
-                | "b"
-                | "br"
-                | "code"
-                | "del"
-                | "em"
-                | "i"
-                | "img"
-                | "mark"
-                | "s"
-                | "small"
-                | "span"
-                | "strike"
-                | "strong"
-                | "sub"
-                | "sup"
-                | "u"
-        ),
+        NodeData::Element { name, .. } => {
+            !html_inline_element(storage_page::tag_name(name.local.as_ref(), page))
+        }
         _ => true,
     }
+}
+
+fn html_inline_element(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "abbr"
+            | "b"
+            | "br"
+            | "code"
+            | "del"
+            | "em"
+            | "i"
+            | "img"
+            | "mark"
+            | "s"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "u"
+    )
 }
 
 fn html_pre_code_language(node: &Handle, page: bool) -> Option<String> {

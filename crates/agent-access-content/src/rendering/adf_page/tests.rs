@@ -166,9 +166,11 @@ fn hidden_uncertain_and_duplicate_visibility_never_contribute_rows_or_ids() {
         assert_eq!(inspect(&source).candidates, ["secret"]);
     }
     for hidden in [
-        Value::Null,
         json!(true),
+        json!({"value":null,"other":"false"}),
         json!({"value":true}),
+        json!({"value":["true","false"]}),
+        json!({"value":{"value":"false"}}),
         json!({"value":"maybe"}),
         json!({"foo":"false"}),
         json!([{"value":"false"}]),
@@ -777,4 +779,120 @@ fn legacy_rolls_back_an_overflowing_candidate_list_without_refunding_any_work() 
         select(&source, TEXT, &names).unwrap(),
         "@A\n\n[unsupported legacy content]\n\n@B"
     );
+}
+
+#[test]
+fn null_parameters_are_unset_and_preserve_visible_property_mentions() {
+    for params in [
+        Value::Null,
+        json!({"macroParams":null}),
+        json!({"macroParams":{"hidden":null}}),
+        json!({"macroParams":{"hidden":{"value":null}}}),
+    ] {
+        let mut node = contacts("", vec![mention("visible")]);
+        node["attrs"]["parameters"] = params;
+        let source = doc(vec![node]);
+        let page = inspect(&source);
+        assert_eq!(page.status, "complete");
+        assert_eq!(page.hidden_count, 0);
+        assert_eq!(page.candidates, ["visible"]);
+        assert_eq!(
+            properties(&source)[0]["rows"][0]["mentions"][0]["accountId"],
+            "visible"
+        );
+        assert_eq!(body(&source, TEXT), "Owner | [user]");
+        assert_eq!(select(&source, ADF, &BTreeMap::new()).unwrap(), source);
+    }
+}
+
+#[test]
+fn duplicate_property_ids_or_visibility_members_never_become_unset() {
+    let mut node = contacts("contacts", vec![mention("inside")]);
+    node["attrs"]["parameters"] = json!({"macroParams":{"id":{"value":"contacts"}}});
+    let source = doc(vec![legacy(doc(vec![node])), mention("outside")]).to_string();
+    for duplicate in [
+        source.replace(
+            r#""id":{"value":"contacts"}"#,
+            r#""id":{"value":"contacts"},"id":{"value":"again"}"#,
+        ),
+        source.replace(
+            r#""value":"contacts""#,
+            r#""value":"contacts","value":null"#,
+        ),
+        source.replace(
+            r#""macroParams":{"#,
+            r#""macroParams":{"hidden":null,"hidden":null,"#,
+        ),
+        source.replace(
+            r#""macroParams":{"#,
+            r#""macroParams":{"hidden":{"value":"true","value":null},"#,
+        ),
+        source.replace(
+            r#""macroParams":{"#,
+            r#""macroParams":{"hidden":{"type":"a","type":"b","value":"true"},"#,
+        ),
+        source.replace(
+            r#""macroParams":{"#,
+            r#""macroParams":null,"macroParams":{"#,
+        ),
+        source.replace(
+            r#""parameters":{"macroParams""#,
+            r#""parameters":null,"parameters":{"macroParams""#,
+        ),
+    ] {
+        assert_ne!(source, duplicate);
+        let source = duplicate;
+        let page = inspect_confluence_page_adf(&source, LIMIT, |_| true).unwrap();
+        assert_eq!(page.status, "partial");
+        assert_eq!(page.hidden_count, 0);
+        assert_eq!(page.candidates, ["outside"]);
+        assert!(page.property_blocks(&BTreeMap::new()).unwrap().is_empty());
+        for format in [MD, TEXT] {
+            let selected = select_confluence_page_adf_bounded_with_budget(
+                &source,
+                format,
+                LIMIT,
+                LIMIT,
+                &mut RenderBudget::default(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(selected.value(), "[unsupported page properties]\n\n[user]");
+        }
+    }
+}
+
+#[test]
+fn valid_empty_output_in_a_nonempty_legacy_document_is_format_independent() {
+    let source = doc(vec![legacy(doc(vec![
+        json!({"type":"codeBlock","content":[]}),
+    ]))]);
+    assert_eq!(body(&source, MD), "```\n\n```");
+    assert_eq!(body(&source, TEXT), "");
+    let page = inspect(&source);
+    assert_eq!(page.status, "complete");
+    assert!(page.candidates.is_empty());
+}
+
+#[test]
+fn property_labels_normalize_line_endings_before_recording_missing_label_offsets() {
+    let source = doc(vec![contacts(
+        "",
+        vec![
+            json!({"type":"mention","attrs":{"id":"one","text":"@A\r\nB\rC"}}),
+            text(" / "),
+            json!({"type":"mention","attrs":{"id":"two","displayName":"D\rE\r\nF"}}),
+            text(" / "),
+            mention("missing"),
+        ],
+    )]);
+    let page = inspect(&source);
+    let names = BTreeMap::from([("missing".into(), "Resolved".into())]);
+    let blocks = page.property_blocks(&names).unwrap();
+    let row = &blocks[0]["rows"][0];
+    assert_eq!(row["mentions"][0]["label"], "@A\nB\nC");
+    assert_eq!(row["mentions"][1]["label"], "@D\nE\nF");
+    assert_eq!(row["value"], "@A\nB\nC / @D\nE\nF / @Resolved");
+    assert_eq!(page.candidates, ["missing"]);
+    assert_eq!(select(&source, ADF, &BTreeMap::new()).unwrap(), source);
 }
