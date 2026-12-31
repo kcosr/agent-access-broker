@@ -204,7 +204,7 @@ struct GatewayUploadOwner {
 
 impl Drop for GatewayUploadOwner {
     fn drop(&mut self) {
-        let mut state = self.progress.state.lock().unwrap();
+        let mut state = self.progress.lock_state();
         let detached = state.detached.take();
         state.expired = false;
         if state.frames.is_none() && state.lease.is_none() {
@@ -316,6 +316,14 @@ impl GatewayRequestUploadProgress {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, GatewayUploadState> {
+        // A frame poll may panic with this lock held. Cleanup must still
+        // settle the upload without a second panic during unwinding.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn mark_progress(&self) {
         self.started.store(true, Ordering::Relaxed);
         self.updates.fetch_add(1, Ordering::Relaxed);
@@ -329,7 +337,7 @@ impl GatewayRequestUploadProgress {
     // The stream includes any inspected frames awaiting replay. Serialize a
     // single synchronous poll with expiry so even buffered frames are fenced.
     fn expire(&self, count: &'static AtomicUsize) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         let disposal = state.disposal.take();
         if state.frames.is_none() {
             drop(state);
@@ -342,7 +350,7 @@ impl GatewayRequestUploadProgress {
         // writer charged, even if the send unwinds immediately afterwards.
         let pending = state.send == GatewayUploadSendState::Pending;
         state.expired = true;
-        state.detached = DetachedUpload::reserve(count);
+        state.detached = (!pending).then(|| DetachedUpload::reserve(count)).flatten();
         let detached = state.detached.is_some();
         let failure = match state.send {
             GatewayUploadSendState::Pending => Some(ReasonCode::UpstreamProtocolFailed),
@@ -357,7 +365,7 @@ impl GatewayRequestUploadProgress {
                 "gateway send cancelled before headers"
             );
         } else if detached {
-            tracing::warn!(
+            tracing::info!(
                 detached_uploads = active,
                 limit = MAX_DETACHED_UPLOADS,
                 "gateway upload expired with a live upstream writer"
@@ -381,8 +389,8 @@ impl GatewayRequestUploadProgress {
         let reader = state.reader.take();
         let lease = state.lease.take();
         let permits = if state.expired && state.detached.is_none() {
-            // The writer keeps its charge at the cap. A clone here also
-            // covers a concurrent writer drop during audit submission.
+            // A cancelled send or a writer at the cap keeps its charge.
+            // Hold a clone through audit submission in case the writer drops.
             state.permits.clone()
         } else {
             state.permits.take()
@@ -413,7 +421,7 @@ impl GatewayRequestUploadProgress {
     }
 
     fn finish_send(&self, known_not_processed: bool) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         state.send = if known_not_processed {
             GatewayUploadSendState::KnownNotProcessed
         } else {
@@ -454,7 +462,7 @@ impl GatewayRequestUploadProgress {
 
 impl Drop for GatewayRequestUploadProgress {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         if state.lease.is_none() && state.disposal.is_none() {
             return;
         }
@@ -1626,7 +1634,7 @@ async fn forward_prepared_gateway(
         );
     }
     if let Some(progress) = &upload_progress {
-        let mut state = progress.state.lock().unwrap();
+        let mut state = progress.lock_state();
         state.lease = prepared.retain_gateway_request_body();
         if let Some(disposal) = &disposal {
             state.disposal = prepared.retain_gateway_request_body();
@@ -1835,7 +1843,7 @@ async fn send_gateway_upstream(
             .with_audit(audit.value())
     };
     if let Some(progress) = &upload_progress {
-        progress.state.lock().unwrap().send = GatewayUploadSendState::Pending;
+        progress.lock_state().send = GatewayUploadSendState::Pending;
     }
     let result =
         gateway_send_with_upload_watchdog(builder.send(), upload_progress.clone(), idle_timeout)

@@ -1611,7 +1611,7 @@ async fn unsubmitted_upload_drop_preserves_final_fence_denial() {
         .unwrap();
     runtime.start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}));
     let progress = Arc::new(GatewayRequestUploadProgress::new());
-    progress.state.lock().unwrap().lease = prepared.retain_gateway_request_body();
+    progress.lock_state().lease = prepared.retain_gateway_request_body();
     drop(GatewayUploadOwner { progress });
     let response = runtime
         .fail_prepared_gateway_operation(
@@ -4140,7 +4140,7 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
             .start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}));
         let progress = Arc::new(GatewayRequestUploadProgress::new());
         {
-            let mut audit = progress.state.lock().unwrap();
+            let mut audit = progress.lock_state();
             audit.lease = prepared.retain_gateway_request_body();
             audit.send = GatewayUploadSendState::Pending;
             if cancelled {
@@ -4194,6 +4194,47 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
                 .unwrap()
                 .contains("uncertain")
         );
+    }
+}
+
+#[test]
+fn panicking_upload_frame_allows_cleanup_in_either_drop_order() {
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let guards = Arc::new(crate::ingress::guards::IngressGuards::new());
+    for expire_first in [false, true] {
+        let progress = Arc::new(GatewayRequestUploadProgress::new());
+        {
+            let mut state = progress.lock_state();
+            state.send = GatewayUploadSendState::Pending;
+            state.permits = Some(RequestPermits {
+                _global: guards.try_global_concurrency(1).unwrap(),
+                _principal: guards.try_principal_concurrency("caller", 1).unwrap(),
+            });
+            state.frames = Some(Box::pin(stream::poll_fn(|_| panic!("frame poll"))));
+        }
+        let mut owner = GatewayUploadOwner {
+            progress: progress.clone(),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            Pin::new(&mut owner).poll_next(&mut cx)
+        }));
+        assert!(result.is_err());
+        assert!(progress.state.is_poisoned());
+
+        if expire_first {
+            progress.expire(&ACTIVE);
+            // Cancellation before headers keeps the writer charged until Drop.
+            assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
+            assert_eq!(guards.global_in_flight_requests(), 1);
+            assert_eq!(guards.principal_in_flight_requests("caller"), 1);
+        }
+        drop(owner);
+        progress.finish_send(false);
+        progress.expire(&ACTIVE);
+        assert!(progress.stopped.is_cancelled());
+        assert_eq!(guards.global_in_flight_requests(), 0);
+        assert_eq!(guards.principal_in_flight_requests("caller"), 0);
     }
 }
 
