@@ -24,6 +24,10 @@ function draft(definition: ImportDefinition): ImportPreviewResult {
 async function mockApi(page: Page, gateway = false) {
   const api = {
     current: null as ImportPreviewResult | null,
+    session: { ...ADMIN_SESSION },
+    operatorEnabled: true,
+    binding: { ...GATEWAY_BINDING },
+    availableKinds: gateway ? ["openapi_gateway"] : ["openapi_http"],
     created: [] as ImportDefinition[],
     uploads: [] as { body: Buffer; query: URLSearchParams; headers: Record<string, string> }[],
     failNext: "" as "" | "reject" | "lost" | "conflict",
@@ -35,7 +39,7 @@ async function mockApi(page: Page, gateway = false) {
   await page.route("**/v1/**", async (route) => {
     const request = route.request(), url = new URL(request.url()), method = request.method(), pathname = url.pathname;
     let result: unknown = [];
-    if (pathname === "/v1/auth/session") result = ADMIN_SESSION;
+    if (pathname === "/v1/auth/session") result = api.session;
     else if (pathname === "/v1/resource-types" || pathname === "/v1/me") {
       await route.fulfill({ json: pathname === "/v1/me" ? { principal: "admin", serviceLimits: [] } : { resourceTypes: [] } });
       return;
@@ -45,7 +49,7 @@ async function mockApi(page: Page, gateway = false) {
         api.created.push(definition);
         api.current = draft(definition);
         result = api.current;
-      } else result = { catalogRevision: api.current?.catalogRevision ?? 4, operatorEnabled: true, gatewayBindings: gateway ? [{ ...GATEWAY_BINDING, available: !api.current }] : [], availableKinds: gateway ? ["openapi_gateway"] : ["openapi_http"], commandImports: [], importAuthentication: [], services: api.current ? [api.current.service] : [] };
+      } else result = { catalogRevision: api.current?.catalogRevision ?? 4, operatorEnabled: api.operatorEnabled, gatewayBindings: gateway ? [{ ...api.binding, available: api.binding.available && !api.current }] : [], availableKinds: api.availableKinds, commandImports: [], importAuthentication: [], services: api.current ? [api.current.service] : [] };
     } else if (pathname === "/v1/admin/imports/inventory/document" && method === "PUT") {
       api.events.push("upload");
       const body = request.postDataBuffer()!;
@@ -97,6 +101,222 @@ async function openCreate(page: Page, gateway = false): Promise<Locator> {
   await dialog.getByLabel("Display name").fill("Inventory");
   return dialog;
 }
+
+async function reconnect(page: Page) {
+  await page.clock.setFixedTime(new Date(await page.evaluate(() => Date.now()) + 120_000));
+  await page.evaluate(() => { window.dispatchEvent(new Event("offline")); window.dispatchEvent(new Event("online")); });
+}
+
+test("new import waits for the available types before accepting a service ID", async ({ page }) => {
+  const api = await mockApi(page);
+  let release!: () => void;
+  const settings = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/v1/admin/imports", async (route) => {
+    await settings;
+    await route.fallback();
+  });
+  const dialog = page.getByRole("dialog", { name: "Import service", exact: true });
+  try {
+    await page.goto(`${assets.baseUrl}/ui/admin/catalog?import=1`);
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByLabel("Service ID")).toHaveCount(0);
+    await expect(dialog.getByRole("status")).toHaveText("Loading import settings…");
+  } finally {
+    release();
+  }
+  await dialog.getByLabel("Service ID").fill("inventory");
+  await dialog.getByLabel("Display name").fill("Inventory");
+  await dialog.getByLabel("API base URL").fill("https://api.example.test/v1");
+  await dialog.getByRole("button", { name: "Upload file", exact: true }).click();
+  await dialog.getByLabel("Choose specification JSON file").setInputFiles(file());
+  await dialog.getByRole("button", { name: "Create draft" }).click();
+  await expect(page).toHaveURL(/\/services\/inventory\/import$/);
+  expect(api.created).toMatchObject([{ service: "inventory", adapterKind: "openapi_http" }]);
+  expect(api.uploads).toHaveLength(1);
+  expect(api.errors).toEqual([]);
+});
+
+test("new import lets the administrator close and retry unavailable settings from the sidebar", async ({ page }) => {
+  const api = await mockApi(page);
+  let release!: () => void;
+  const settings = new Promise<void>((resolve) => { release = resolve; });
+  let retryDone!: () => void;
+  const retrySettings = new Promise<void>((resolve) => { retryDone = resolve; });
+  let failures = 0;
+  await page.route("**/v1/admin/imports", async (route) => {
+    await (failures ? retrySettings : settings);
+    await route.fulfill({ status: 503, json: { ok: false, error: { message: `Settings unavailable (${++failures})` } } });
+  }, { times: 2 });
+  const open = page.getByRole("complementary", { name: "Catalog" }).getByRole("button", { name: "Import service", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Import service", exact: true });
+  try {
+    await page.goto(`${assets.baseUrl}/ui/admin/catalog`);
+    await open.click();
+    await expect(dialog.getByRole("status")).toHaveText("Loading import settings…");
+    await expect(dialog.getByLabel("Service ID")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(dialog.getByRole("alert")).toContainText("Settings unavailable (1)");
+  const retry = dialog.getByRole("button", { name: "Retry" });
+  try {
+    await retry.click();
+    await expect(retry).toHaveAttribute("aria-busy", "true");
+    await expect(retry).toBeFocused();
+  } finally {
+    retryDone();
+  }
+  await expect(dialog.getByRole("alert")).toContainText("Settings unavailable (2)");
+  await expect(retry).toBeFocused();
+  await expect(dialog.getByLabel("Service ID")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(open).toBeFocused();
+  await open.click();
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  await expect(dialog.getByLabel("API base URL")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(open).toBeFocused();
+  expect(api.created).toEqual([]);
+  expect(api.errors).toEqual([]);
+});
+
+test("new import keeps the recovered operator settings visible on the next refresh", async ({ page }) => {
+  const api = await mockApi(page);
+  api.availableKinds = [];
+  await page.route("**/v1/admin/imports", (route) =>
+    route.fulfill({ status: 503, json: { ok: false, error: { message: "Settings unavailable" } } }), { times: 1 });
+  await page.goto(`${assets.baseUrl}/ui/admin/catalog?import=1`);
+  const dialog = page.getByRole("dialog", { name: "Import service", exact: true });
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  const notice = dialog.getByRole("status");
+  await expect(notice).toContainText("No import types are enabled");
+
+  let release!: () => void;
+  const settings = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/v1/admin/imports", async (route) => {
+    await settings;
+    await route.fallback();
+  }, { times: 1 });
+  api.availableKinds = ["openapi_http"];
+  try {
+    const refresh = page.waitForRequest("**/v1/admin/imports");
+    await reconnect(page);
+    await refresh;
+    await expect(page.locator("main .wb-progress.is-active")).toHaveCount(1);
+    await expect(notice).toContainText("No import types are enabled");
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(dialog.getByLabel("API base URL")).toBeVisible();
+  expect(api.created).toEqual([]);
+  expect(api.errors).toEqual([]);
+});
+
+test("new import preserves the current draft when the operator changes the available types", async ({ page }) => {
+  const api = await mockApi(page);
+  const dialog = await openCreate(page);
+  const type = dialog.getByLabel("Import type", { exact: true });
+  const create = dialog.getByRole("button", { name: "Create draft" });
+  await dialog.getByLabel("Invocation limit").fill("42");
+  await dialog.getByRole("button", { name: "Upload file", exact: true }).click();
+  await dialog.getByLabel("Choose specification JSON file").setInputFiles(file());
+  await dialog.getByLabel("Upstream authentication", { exact: true }).selectOption("anonymous");
+  const changeKinds = async (kinds: string[]) => {
+    api.availableKinds = kinds;
+    // Reconnecting refreshes stale catalog data.
+    await reconnect(page);
+  };
+  await changeKinds(["mcp_http", "openapi_http"]);
+  await expect(type.locator("option")).toHaveCount(2);
+  await expect(type).toHaveValue("openapi");
+  await expect(dialog.getByLabel("Service ID")).toHaveValue("inventory");
+  await expect(create).toBeEnabled();
+  await changeKinds(["openapi_gateway"]);
+  await expect(create).toBeDisabled();
+  await expect(dialog.getByLabel("Exposure").locator("option:checked")).toContainText("unavailable");
+  await changeKinds(["mcp_http"]);
+  await expect(create).toBeDisabled();
+  await expect(type.locator("option:checked")).toContainText("unavailable");
+  await expect(dialog.getByLabel("Service ID")).toHaveValue("inventory");
+  await changeKinds(["openapi_http"]);
+  await expect(create).toBeEnabled();
+  await expect(dialog.getByLabel("API base URL")).toHaveValue("https://api.example.test/v1");
+  await expect(dialog.getByLabel("Display name")).toHaveValue("Inventory");
+  await expect(dialog.getByLabel("Invocation limit")).toHaveValue("42");
+  await expect(dialog.getByLabel("Upstream authentication", { exact: true })).toHaveValue("anonymous");
+  await create.click();
+  await expect(page).toHaveURL(/\/services\/inventory\/import$/);
+  expect(api.created).toMatchObject([{ service: "inventory", adapterKind: "openapi_http" }]);
+  expect(api.uploads.map(upload => upload.body)).toEqual([file().buffer]);
+  expect(api.errors).toEqual([]);
+});
+
+test("new import retains the draft while retrying a failed settings refresh", async ({ page }) => {
+  const api = await mockApi(page);
+  const dialog = await openCreate(page);
+  const create = dialog.getByRole("button", { name: "Create draft" });
+  await page.route("**/v1/admin/imports", route => route.fulfill({ status: 503, body: "" }), { times: 1 });
+  await reconnect(page);
+  await expect(dialog.getByRole("alert")).toContainText("temporarily unavailable");
+  await expect(dialog.getByLabel("Service ID")).toHaveValue("inventory");
+  await expect(create).toBeDisabled();
+  api.operatorEnabled = false;
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  await expect(dialog).toContainText("Imports are disabled");
+  await expect(create).toBeDisabled();
+  api.operatorEnabled = true;
+  await reconnect(page);
+  await expect(create).toBeEnabled();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expect(dialog.getByLabel("Service ID")).toHaveValue("inventory");
+  expect(api.created).toEqual([]);
+});
+
+test("new import waits for the next administrator’s settings and discards the previous draft", async ({ page }) => {
+  const api = await mockApi(page);
+  const dialog = await openCreate(page);
+  api.session.principal = "another-admin";
+  api.availableKinds = ["mcp_http"];
+  let release!: () => void;
+  const settings = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/v1/admin/imports", async route => {
+    await settings;
+    await route.fallback();
+  });
+  try {
+    await reconnect(page);
+    await expect(dialog.getByRole("status")).toHaveText("Loading import settings…");
+    await expect(dialog.getByLabel("Service ID")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(dialog.getByLabel("Import type", { exact: true })).toHaveValue("mcp_http");
+  await expect(dialog.getByLabel("Service ID")).toHaveValue("");
+  await expect(dialog.getByLabel("Display name")).toHaveValue("");
+  expect(api.created).toEqual([]);
+  expect(api.errors).toEqual([]);
+});
+
+test("new import requires an available binding and explicit approval of a changed destination", async ({ page }) => {
+  const api = await mockApi(page, true);
+  const dialog = await openCreate(page, true);
+  const create = dialog.getByRole("button", { name: "Create draft" });
+  api.binding.available = false;
+  await reconnect(page);
+  await expect(create).toBeDisabled();
+  api.binding.available = true;
+  api.binding.endpoint = "https://changed.example.test/api";
+  await reconnect(page);
+  const binding = dialog.getByLabel("Approved gateway binding", { exact: true });
+  await expect(binding.locator("option:checked")).toContainText("Destination changed");
+  await expect(create).toBeDisabled();
+  await binding.selectOption("inventory");
+  await expect(dialog.getByLabel("API base URL")).toHaveValue(api.binding.endpoint);
+  await expect(dialog.getByLabel("Display name")).toHaveValue("Inventory");
+  await expect(create).toBeEnabled();
+  expect(api.created).toEqual([]);
+});
 
 test("source changes preserve local drafts and upload only exact file bytes and upload settings", async ({ page }) => {
   const api = await mockApi(page);
