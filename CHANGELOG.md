@@ -37,39 +37,12 @@ All notable changes to this project are documented in this file.
   managed-store APIs. See the [provider SDK](docs/provider-sdk.md).
   ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
 
-- Upgrade the Broker before the CLI. For rollback, revert the CLI first.
-  Stdio MCP and `actions describe` use the Broker's new
-  [`stdio-v1` catalog format](docs/http-api.md). Tool lists are paged so
-  clients can use catalogs larger than 16 MiB. Each response must still
-  fit in 16 MiB. Nonverbose `services list` uses `/v1/services?summary=true`.
-  Restart listings without a cursor after upgrading.
-  ([#191](https://github.com/kcosr/agent-access-broker/pull/191), [#192](https://github.com/kcosr/agent-access-broker/pull/192))
-
-- In Broker host tests, `ImportedCatalog.services` now holds
-  `Arc<StoredImport>` entries. To replace a test record, wrap the edited value
-  with `Arc::new(StoredImport::new(record)?)`. The serialized format is unchanged.
-  ([#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
-
 ### Added
-
-- [Confluence page reads](docs/providers-confluence.md#extracting-visible-properties)
-  can return ordered property rows with `includePageProperties` and request
-  missing names with `resolveMentions`. The CLI accepts `--include-page-properties`
-  and `--resolve-mentions`. The directory lookup needs both `page.view` and
-  `page.mentions.view` grants. An unavailable lookup leaves the page readable.
-  Page bodies, properties, names and author summaries are marked sensitive.
-  Providers can check exact product scopes on revalidated delegated access.
-  ([#211](https://github.com/kcosr/agent-access-broker/pull/211), [#212](https://github.com/kcosr/agent-access-broker/pull/212), [#214](https://github.com/kcosr/agent-access-broker/pull/214))
 
 - [SQLite recovery tools](tools/sqlite-rollback/README.md) export managed
   policy, compare an isolated backup and apply reviewed changes. Reconcile
   credentials and authentication separately before restoring traffic.
   ([#195](https://github.com/kcosr/agent-access-broker/pull/195))
-
-- [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
-  `ProviderInvocation::output_content_format()` to choose an upstream source
-  for the format selected by the host.
-  ([#193](https://github.com/kcosr/agent-access-broker/pull/193), [#194](https://github.com/kcosr/agent-access-broker/pull/194))
 
 - **Shared PostgreSQL audit history.** Select one audit destination and
   [provision its schema and roles](docs/postgresql-audit.md) separately
@@ -112,13 +85,56 @@ All notable changes to this project are documented in this file.
   **Admin > System** refreshes status after a failed reload.
   ([#202](https://github.com/kcosr/agent-access-broker/pull/202))
 
+- Automatic PostgreSQL refresh prepares discovery schemas for imported
+  services and reuses unchanged service records.
+  ([#187](https://github.com/kcosr/agent-access-broker/pull/187), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
+
+### Fixed
+
+### Removed
+
+## [0.4.0] - 2026-12-31
+
+### Breaking Changes
+
+- Upgrade the Broker before the CLI. For rollback, revert the CLI first.
+  Stdio MCP and `actions describe` use the Broker's new
+  [`stdio-v1` catalog format](docs/http-api.md). Tool lists are paged so
+  clients can use catalogs larger than 16 MiB. Each response must still
+  fit in 16 MiB. Nonverbose `services list` uses `/v1/services?summary=true`.
+  Restart listings without a cursor after upgrading.
+  ([#191](https://github.com/kcosr/agent-access-broker/pull/191))
+
+- In Broker host tests, `ImportedCatalog.services` now holds
+  `Arc<StoredImport>` entries. To replace a test record, wrap the edited value
+  with `Arc::new(StoredImport::new(record)?)`. The serialized format is unchanged.
+  ([#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189))
+
+### Added
+
+- [Confluence page reads](docs/providers-confluence.md#extracting-visible-properties)
+  can return ordered property rows with `includePageProperties` and request
+  missing names with `resolveMentions`. The CLI accepts `--include-page-properties`
+  and `--resolve-mentions`. The directory lookup needs both `page.view` and
+  `page.mentions.view` grants. An unavailable lookup leaves the page readable.
+  Page bodies, properties, names and author summaries are marked sensitive.
+  Providers can check exact product scopes on revalidated delegated access.
+  ([#211](https://github.com/kcosr/agent-access-broker/pull/211), [#212](https://github.com/kcosr/agent-access-broker/pull/212))
+
+- [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
+  `ProviderInvocation::output_content_format()` to choose an upstream source
+  for the format selected by the host.
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
+
+### Changed
+
 - [Admin > System](docs/portal-guide/admin-maintenance.md#check-configuration-status)
   shows the Broker node ID and policy generation alongside the configuration
   generation. The page waits for the current viewer's status before displaying
   values or enabling **Reload config**. After a reload error, it keeps the
   error visible and refreshes status for the same administrator. **Last
   reload** distinguishes a failed attempt from a rejected configuration.
-  ([#179](https://github.com/kcosr/agent-access-broker/pull/179), [#209](https://github.com/kcosr/agent-access-broker/pull/209), [#213](https://github.com/kcosr/agent-access-broker/pull/213))
+  ([#179](https://github.com/kcosr/agent-access-broker/pull/179), [#209](https://github.com/kcosr/agent-access-broker/pull/209))
 
 - The Broker prepares discovery schemas when it loads or changes a service.
   HTTP specs, service listings and HTTP MCP reuse them while checking current
@@ -127,25 +143,24 @@ All notable changes to this project are documented in this file.
   request slots after the configured streaming idle timeout. Editing one import
   reuses the other [service records](docs/database.md) and their exact JSON
   lengths to reduce temporary memory and time spent checking the size limit.
-  Automatic PostgreSQL refresh prepares the same discovery data and reuses
-  unchanged imports. Grant changes can proceed during
+  Grant changes can proceed during
   [import preparation](docs/imported-services.md#limits-and-admission).
   Restart paged discovery without a cursor after upgrading. JSON decimal
   parsing now preserves round trips. Rediscovery may show a change for a
   number that was previously rounded differently.
-  ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186), [#187](https://github.com/kcosr/agent-access-broker/pull/187), [#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
+  ([#185](https://github.com/kcosr/agent-access-broker/pull/185), [#186](https://github.com/kcosr/agent-access-broker/pull/186), [#188](https://github.com/kcosr/agent-access-broker/pull/188), [#189](https://github.com/kcosr/agent-access-broker/pull/189))
 
 ### Fixed
 
 - [Import service](docs/imported-services.md#administrative-workflow) waits for
   settings and preserves the open draft, including its service ID, adapter and
   selected file, when settings refresh. Retry failed reads in the dialog.
-  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#209](https://github.com/kcosr/agent-access-broker/pull/209), [#213](https://github.com/kcosr/agent-access-broker/pull/213))
+  ([#209](https://github.com/kcosr/agent-access-broker/pull/209))
 
 - The portal reports temporary outages on empty or non-JSON HTTP 502, 503 and
   504 responses without signing out or repeating a change. Audit lists and
   timelines explain when the Broker configuration does not support queries.
-  ([#209](https://github.com/kcosr/agent-access-broker/pull/209), [#213](https://github.com/kcosr/agent-access-broker/pull/213))
+  ([#209](https://github.com/kcosr/agent-access-broker/pull/209))
 
 - Release request capacity after a gateway upload is refused and its
   upstream stops reading. The [upload cutoff](docs/design.md) also applies
@@ -161,7 +176,7 @@ All notable changes to this project are documented in this file.
 - [Confluence page reads](docs/providers-confluence.md#page-properties-and-mentions)
   show visible properties tables inside supported migrated content in Markdown
   and text. Hidden blocks show a notice. Native ADF and storage retain them.
-  ([#210](https://github.com/kcosr/agent-access-broker/pull/210), [#214](https://github.com/kcosr/agent-access-broker/pull/214))
+  ([#210](https://github.com/kcosr/agent-access-broker/pull/210))
 
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
   checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).
@@ -169,14 +184,12 @@ All notable changes to this project are documented in this file.
   lists at most 250 attachments. Page views can return null author display
   names. Markdown and text request ADF when enabled, otherwise storage.
   A missing source leaves the body absent.
-  ([#193](https://github.com/kcosr/agent-access-broker/pull/193), [#194](https://github.com/kcosr/agent-access-broker/pull/194))
+  ([#193](https://github.com/kcosr/agent-access-broker/pull/193))
 
 - Preserve compatible queued invocations through managed import edits. Recheck
   current grants after waits and recalculate affected service rates without
   resetting unrelated queues or shared caps. See [imported services](docs/imported-services.md).
-  ([#181](https://github.com/kcosr/agent-access-broker/pull/181), [#182](https://github.com/kcosr/agent-access-broker/pull/182))
-
-### Removed
+  ([#181](https://github.com/kcosr/agent-access-broker/pull/181))
 
 ## [0.3.0] - 2026-12-26
 
