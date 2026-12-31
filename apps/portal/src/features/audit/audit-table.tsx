@@ -31,7 +31,7 @@ import {
   useAppShell,
   useNow
 } from "../../workbench";
-import { AUDIT_TIMEOUT_MESSAGE, type AuditEventsModel } from "./audit-data";
+import { AUDIT_TIMEOUT_MESSAGE, auditHistoryError, type AuditEventsModel } from "./audit-data";
 import type { AuditUrl } from "./audit-url";
 import { PrincipalName, RelatedService, TokenName, decisionMeta, relatedServiceOf } from "./audit-parts";
 
@@ -238,7 +238,7 @@ export function AuditTable({ label, model, url, who, principalNames, tokenNames,
       </Banner>
     </div>
   ) : events.isError ? (
-    <ErrorState compact title="Records unavailable" error={events.error} onRetry={model.refresh} retrying={events.isFetching} />
+    <ErrorState compact title="Records unavailable" error={auditHistoryError(events.error)} onRetry={model.refresh} retrying={events.isFetching} />
   ) : undefined;
   const empty = (
     <EmptyState
@@ -259,7 +259,7 @@ export function AuditTable({ label, model, url, who, principalNames, tokenNames,
   const pageError: ReactNode = events.isFetchNextPageError
     ? model.timedOut
       ? AUDIT_TIMEOUT_MESSAGE
-      : `More records could not be loaded: ${errorMessage(events.error)}`
+      : `More records could not be loaded: ${errorMessage(auditHistoryError(events.error))}`
     : undefined;
 
   return (
