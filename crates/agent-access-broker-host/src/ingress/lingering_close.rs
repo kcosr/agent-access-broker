@@ -33,8 +33,10 @@
 //!
 //! The waiting and discarding task holds the admitted request's concurrency
 //! permits, so a lingering connection still counts against the global and
-//! per-principal limits until it is done, and never past the lingering
-//! deadline. It runs among its server's connection tasks: graceful shutdown
+//! per-principal limits until it is done. A gateway writer blocked on bytes
+//! already handed to reqwest may outlive this task. The gateway caps those
+//! detached writers and retains capacity for any excess until they drop.
+//! Lingering runs among the server's connection tasks. Graceful shutdown
 //! waits for it and forced shutdown cancels it.
 //!
 //! The remainder is only read and dropped, never parsed or forwarded.
@@ -71,6 +73,7 @@ pub(crate) const LINGER_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct UnreadBody {
     shared: Arc<Shared>,
     tasks: Option<ConnectionTasks>,
+    http1: bool,
     expects_continue: bool,
 }
 
@@ -152,12 +155,12 @@ impl LeftBody {
 /// to the returned handle. Only an HTTP/1 connection's server lingers: an
 /// HTTP/2 stream refuses its remaining body with a stream reset of its own.
 pub(crate) fn track(request: Request) -> (Request, UnreadBody) {
-    let tasks = matches!(
-        request.version(),
-        Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
-    )
-    .then(|| request.extensions().get::<ConnectionTasks>().cloned())
-    .flatten();
+    let tasks = request.extensions().get::<ConnectionTasks>().cloned();
+    let http1 = tasks.is_some()
+        && matches!(
+            request.version(),
+            Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
+        );
     let expects_continue = request
         .headers()
         .get(EXPECT)
@@ -179,6 +182,7 @@ pub(crate) fn track(request: Request) -> (Request, UnreadBody) {
         UnreadBody {
             shared,
             tasks,
+            http1,
             expects_continue,
         },
     )
@@ -209,6 +213,56 @@ impl UnreadBody {
         self.linger_response(response, permits, true)
     }
 
+    /// The upstream body can retain replay frames after the ingress body
+    /// ends, and reqwest can stop polling it completely. Wait for the upload
+    /// itself on every protocol. Only HTTP/1 discards an unread remainder.
+    /// The caller's guard expires a live upload on timeout or task destruction,
+    /// including cancellation before the first poll.
+    pub(crate) fn linger_upload<P: Send + 'static>(
+        self,
+        response: Response,
+        guards: P,
+        stopped: impl Future<Output = ()> + Send + 'static,
+    ) -> Response {
+        let request_deadline = RequestLifetime::current().deadline().map(|d| d.at);
+        let successful = response.status().is_success() || response.status().is_redirection();
+        let deadline = if successful {
+            request_deadline
+        } else {
+            Some(linger_deadline(Instant::now(), request_deadline))
+        };
+        let task = async move {
+            if let Some(at) = deadline {
+                if tokio::time::timeout_at(at, stopped).await.is_err() {
+                    return;
+                }
+            } else {
+                stopped.await;
+            }
+            // The upload drops its frame stream before signalling completion.
+            // A body it handed back is now in Left, with no concurrent holder.
+            let slot = std::mem::replace(&mut *self.shared.slot.lock().unwrap(), Slot::Done);
+            if self.http1
+                && let Slot::Left(left) = slot
+                && left.sent(self.expects_continue)
+            {
+                let until = if successful {
+                    linger_deadline(Instant::now(), request_deadline)
+                } else {
+                    deadline.expect("unsuccessful responses have a deadline")
+                };
+                discard(left.body, until).await;
+            }
+            drop(guards);
+        };
+        if let Some(tasks) = self.tasks {
+            tasks.spawn(task);
+        } else {
+            tokio::spawn(task);
+        }
+        response
+    }
+
     fn linger_response<P: Send + 'static>(
         self,
         response: Response,
@@ -218,7 +272,7 @@ impl UnreadBody {
         let unsuccessful = !(response.status().is_success() || response.status().is_redirection());
         let mut slot = self.shared.slot.lock().unwrap();
         let state = std::mem::replace(&mut *slot, Slot::Done);
-        let Some(tasks) = self.tasks else {
+        let Some(tasks) = self.tasks.filter(|_| self.http1) else {
             return response;
         };
         let request_deadline = RequestLifetime::current()

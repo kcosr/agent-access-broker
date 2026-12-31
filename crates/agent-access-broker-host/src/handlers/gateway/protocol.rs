@@ -474,7 +474,6 @@ pub(super) fn prepare_protocol_request_body(
     if agent_access_provider::host::gateway_body_is_empty_complete(&body) {
         return GatewayPreparedRequestBody::Bytes(Vec::new());
     }
-    let failure = Arc::new(AtomicU8::new(REPLAY_FAILURE_NONE));
     let progress = Arc::new(GatewayRequestUploadProgress::new());
     let stream = agent_access_provider::host::gateway_body_stream(body).filter_map(
         move |frame| async move {
@@ -485,83 +484,103 @@ pub(super) fn prepare_protocol_request_body(
             }
         },
     );
-    let stream = Box::pin(stream);
-    let state = (
-        stream,
-        failure.clone(),
-        progress.clone(),
-        limits.idle_timeout,
-        0usize,
-        limits.request_body_max_bytes,
-        false,
-        GatewayUploadOwner {
-            progress: progress.clone(),
-            _permits: permits,
-        },
-    );
-    let body = reqwest::Body::wrap_stream(stream::unfold(
-        state,
-        |(mut stream, failure, progress, idle, mut sent, cap, done, mut owner)| async move {
-            if done {
-                return None;
-            }
-            let next = match timeout(idle, stream.next()).await {
-                Ok(next) => next,
-                Err(_) => Some(Err(GatewayBodyError::IdleTimeout)),
+    let idle = limits.idle_timeout;
+    let cap = limits.request_body_max_bytes;
+    let frames = stream::unfold(
+        (Box::pin(stream), 0usize),
+        move |(mut stream, mut sent)| async move {
+            let frame = match timeout(idle, stream.next()).await {
+                Ok(next) => next?,
+                Err(_) => Err(GatewayBodyError::IdleTimeout),
             };
-            let bytes = match next {
-                None => {
-                    progress.mark_complete();
-                    return None;
-                }
-                Some(Ok(GatewayBodyFrame::Data(bytes))) => {
-                    let next_sent = sent.saturating_add(bytes.len());
-                    if next_sent > cap {
+            let bytes = match frame {
+                Ok(GatewayBodyFrame::Data(bytes)) => {
+                    sent = sent.saturating_add(bytes.len());
+                    if sent > cap {
                         Err(GatewayBodyError::TooLarge)
                     } else {
-                        sent = next_sent;
                         Ok(bytes)
                     }
                 }
-                Some(Err(error)) => Err(error),
-                Some(Ok(_)) => Err(GatewayBodyError::Read),
+                Err(error) => Err(error),
+                Ok(_) => Err(GatewayBodyError::Read),
             };
-            let done = bytes.is_err();
-            progress.bytes.store(sent as u64, Ordering::Relaxed);
-            if done {
-                owner._permits.take();
-            }
-            let bytes = bytes.map_err(|error| {
-                progress.finish_audit(Some(match error {
-                    GatewayBodyError::TooLarge => ReasonCode::GatewayRequestCapExceeded,
-                    GatewayBodyError::Timeout | GatewayBodyError::IdleTimeout => {
-                        ReasonCode::UpstreamTimeout
-                    }
-                    _ => ReasonCode::GatewayRequestBodyDenied,
-                }));
-                failure.store(
-                    match error {
-                        GatewayBodyError::TooLarge => REPLAY_FAILURE_CAP_EXCEEDED,
-                        GatewayBodyError::Timeout | GatewayBodyError::IdleTimeout => {
-                            REPLAY_FAILURE_TIMEOUT
-                        }
-                        _ => REPLAY_FAILURE_BODY_READ,
-                    },
-                    Ordering::Relaxed,
-                );
-                io::Error::other(error)
-            });
-            progress.bytes.store(sent as u64, Ordering::Relaxed);
-            progress.mark_progress();
-            Some((
-                bytes,
-                (stream, failure, progress, idle, sent, cap, done, owner),
-            ))
+            Some((bytes, (stream, sent)))
         },
-    ));
+    );
+    {
+        let mut state = progress.state.lock().unwrap();
+        state.frames = Some(Box::pin(frames));
+        state.permits = permits;
+    }
+    let body = reqwest::Body::wrap_stream(GatewayUploadOwner {
+        progress: progress.clone(),
+    });
     GatewayPreparedRequestBody::Stream {
         body,
-        failure,
+        failure: progress.failure.clone(),
         progress,
+    }
+}
+
+impl Stream for GatewayUploadOwner {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let progress = &self.progress;
+        let mut state = progress.state.lock().unwrap();
+        if std::mem::take(&mut state.expired) {
+            return Poll::Ready(Some(Err(io::Error::other("gateway upload expired"))));
+        }
+        state.reader.take();
+        let Some(frames) = &mut state.frames else {
+            return Poll::Ready(None);
+        };
+        let next = match frames.as_mut().poll_next(cx) {
+            Poll::Pending => {
+                state.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(next) => next,
+        };
+        let (result, failure) = match next {
+            Some(Ok(bytes)) => {
+                progress
+                    .bytes
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                progress.mark_progress();
+                return Poll::Ready(Some(Ok(bytes)));
+            }
+            Some(Err(error)) => {
+                let (code, reason) = match error {
+                    GatewayBodyError::TooLarge => (
+                        REPLAY_FAILURE_CAP_EXCEEDED,
+                        ReasonCode::GatewayRequestCapExceeded,
+                    ),
+                    GatewayBodyError::Timeout | GatewayBodyError::IdleTimeout => {
+                        (REPLAY_FAILURE_TIMEOUT, ReasonCode::UpstreamTimeout)
+                    }
+                    _ => (
+                        REPLAY_FAILURE_BODY_READ,
+                        ReasonCode::GatewayRequestBodyDenied,
+                    ),
+                };
+                progress.failure.store(code, Ordering::Relaxed);
+                progress.mark_progress();
+                (Some(Err(io::Error::other(error))), Some(reason))
+            }
+            None => {
+                progress.mark_complete();
+                (None, None)
+            }
+        };
+        state.frames.take();
+        progress.settle(&mut state, failure);
+        progress.stopped.cancel();
+        Poll::Ready(result)
     }
 }

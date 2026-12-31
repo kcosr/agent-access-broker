@@ -806,6 +806,12 @@ impl EarlyOrigin {
             .unwrap(),
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Keep the receive window small even on hosts with TCP autotuning.
+        if matches!(answer, EarlyAnswer::RefuseThenStall) {
+            socket2::SockRef::from(&listener)
+                .set_recv_buffer_size(8192)
+                .unwrap();
+        }
         let base_url = format!("https://{}", listener.local_addr().unwrap());
         let read = Arc::new(AtomicUsize::new(0));
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1463,4 +1469,296 @@ async fn a_push_held_by_an_upstream_that_stopped_reading_ends_at_the_lingering_d
         .expect("the client's connection is closed");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     drop(origin);
+}
+
+/// Keep frames ready so the transport stalls writing to the origin, never
+/// waiting for its next ingress frame. Far larger than both socket buffers.
+fn ready_pack() -> Body {
+    let frames = std::iter::once(Bytes::from(push_prefix("refs/heads/feature")))
+        .chain(std::iter::repeat_n(Bytes::from(vec![b'x'; 16384]), 2048))
+        .map(Ok::<_, std::io::Error>);
+    Body::from_stream(stream::iter(frames))
+}
+
+async fn check_stalled_refusal(response: axum::response::Response) {
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let answer = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(answer.as_ref(), b"upstream refused the pack\n");
+}
+
+async fn check_detached(fixture: &GatewayRouterFixture, origin: &mut EarlyOrigin) {
+    let guards = fixture._broker.state().shared_ingress.clone();
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    assert_eq!(guards.principal_in_flight_requests("gateway-user"), 0);
+    assert!(crate::handlers::gateway::detached_uploads() > 0);
+    wait_until(|| {
+        read_audit_records(&fixture.audit_path).iter().any(|r| {
+            r["action"] == "repo.push"
+                && r["providerAudit"]["gateway"]["phase"] == "failed"
+                && r["upstreamStatus"] == 413
+                && r["reasonCode"] == "gateway_request_body_denied"
+        })
+    })
+    .await;
+    origin.close();
+    wait_until(|| crate::handlers::gateway::detached_uploads() == 0).await;
+    fixture
+        ._broker
+        .runtime()
+        .shutdown_audit(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let records = require_audit_request(
+        &fixture.audit_path,
+        "stalled-refusal",
+        "gitlab_git",
+        "repo.push",
+    );
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["providerAudit"]["gateway"]["phase"], "started");
+    assert_eq!(records[1]["decision"], "error");
+    assert!(
+        records[1]["providerAudit"]["gateway"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("uncertain")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_refusal_releases_capacity_before_the_origin_closes() {
+    let mut origin = EarlyOrigin::start(EarlyAnswer::RefuseThenStall);
+    let fixture = early_origin_gateway(&origin).await;
+    let guards = fixture._broker.state().shared_ingress.clone();
+    let tracker = TaskTracker::new();
+    let tasks = ConnectionTasks::tracked_by(tracker.clone());
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(push_request_through_router(
+            "stalled-refusal",
+            &fixture.agent_token,
+            ready_pack(),
+            &tasks,
+        ))
+        .await
+        .unwrap();
+    check_stalled_refusal(response).await;
+    let answered = Instant::now();
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    tokio::time::timeout(LINGER_TIMEOUT + Duration::from_secs(2), settle(&tracker))
+        .await
+        .unwrap();
+    assert!(answered.elapsed() >= LINGER_TIMEOUT - Duration::from_secs(1));
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    assert_eq!(guards.principal_in_flight_requests("gateway-user"), 0);
+    // A second authenticated request gets through admission to Git policy.
+    let next = fixture
+        .app
+        .clone()
+        .oneshot(push_request_through_router(
+            "after-refusal",
+            &fixture.agent_token,
+            Body::from(push_prefix("refs/heads/protected")),
+            &tasks,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(next.headers()[REASON_CODE_HEADER], "git_ref_denied");
+    drop(next);
+    settle(&tracker).await;
+    check_detached(&fixture, &mut origin).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_the_connection_task_settles_a_stalled_refusal() {
+    let mut origin = EarlyOrigin::start(EarlyAnswer::RefuseThenStall);
+    let fixture = early_origin_gateway(&origin).await;
+    let tracker = TaskTracker::new();
+    let tasks = ConnectionTasks::tracked_by(tracker.clone());
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(push_request_through_router(
+            "stalled-refusal",
+            &fixture.agent_token,
+            ready_pack(),
+            &tasks,
+        ))
+        .await
+        .unwrap();
+    check_stalled_refusal(response).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fixture
+            ._broker
+            .state()
+            .shared_ingress
+            .global_in_flight_requests(),
+        1
+    );
+    tasks.cancel_for_test();
+    tokio::time::timeout(Duration::from_secs(2), settle(&tracker))
+        .await
+        .unwrap();
+    check_detached(&fixture, &mut origin).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_refusal_without_a_connection_uses_the_earlier_body_deadline() {
+    let mut origin = EarlyOrigin::start(EarlyAnswer::RefuseThenStall);
+    let fixture = early_origin_gateway_with_body_timeout(&origin, Some(2_000)).await;
+    let tasks = ConnectionTasks::tracked_by(TaskTracker::new());
+    let mut request = push_request_through_router(
+        "stalled-refusal",
+        &fixture.agent_token,
+        ready_pack(),
+        &tasks,
+    );
+    request.extensions_mut().remove::<ConnectionTasks>();
+    let response = fixture.app.clone().oneshot(request).await.unwrap();
+    check_stalled_refusal(response).await;
+    let guards = fixture._broker.state().shared_ingress.clone();
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_until(|| guards.global_in_flight_requests() == 0),
+    )
+    .await
+    .unwrap();
+    check_detached(&fixture, &mut origin).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http2_stalled_refusal_leaves_sibling_streams_usable() {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::service::TowerToHyperService;
+    let mut origin = EarlyOrigin::start(EarlyAnswer::RefuseThenStall);
+    let fixture = early_origin_gateway(&origin).await;
+    let guards = fixture._broker.state().shared_ingress.clone();
+    let tracker = TaskTracker::new();
+    let tasks = ConnectionTasks::tracked_by(tracker.clone());
+    let app = fixture
+        .app
+        .clone()
+        .layer(axum::Extension(ConnectInfo(
+            "127.0.0.1:43201".parse::<SocketAddr>().unwrap(),
+        )))
+        .layer(axum::Extension(tasks.clone()));
+    let (client, server) = tokio::io::duplex(128 * 1024);
+    let serving = tokio::spawn(async move {
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(server), TowerToHyperService::new(app))
+            .await
+    });
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .unwrap();
+    let driving = tokio::spawn(connection);
+    let mut request = push_request_through_router(
+        "stalled-refusal",
+        &fixture.agent_token,
+        ready_pack(),
+        &tasks,
+    );
+    *request.uri_mut() = format!("https://{GIT_HOST}{RECEIVE_PACK}").parse().unwrap();
+    let response = tokio::time::timeout(STEP, sender.send_request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    check_stalled_refusal(response.map(Body::new)).await;
+    let answered = Instant::now();
+    // A second stream on this same connection works both during and after cutoff.
+    for after in [false, true] {
+        if after {
+            tokio::time::timeout(LINGER_TIMEOUT + Duration::from_secs(2), settle(&tracker))
+                .await
+                .unwrap();
+            assert!(answered.elapsed() >= LINGER_TIMEOUT - Duration::from_secs(1));
+        }
+        assert_eq!(guards.global_in_flight_requests(), u32::from(!after));
+        let sibling = Request::builder()
+            .uri(format!(
+                "https://{GIT_HOST}/sip/service.git/info/refs?service=git-upload-pack"
+            ))
+            .header("host", GIT_HOST)
+            .body(Body::empty())
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), sender.send_request(sibling))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.headers()[REASON_CODE_HEADER], "gateway_auth_required");
+        axum::body::to_bytes(Body::new(reply.into_body()), 65536)
+            .await
+            .unwrap();
+    }
+    check_detached(&fixture, &mut origin).await;
+    drop(sender);
+    driving.abort();
+    serving.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_successful_responses_allow_the_whole_upload_after_five_seconds() {
+    for with_report in [false, true] {
+        let mut origin = EarlyOrigin::start(EarlyAnswer::AcceptCompleteThenRead { with_report });
+        let fixture = early_origin_gateway(&origin).await;
+        let guards = fixture._broker.state().shared_ingress.clone();
+        let (mut reader, mut writer) =
+            connect_to(fixture._broker.running().gateway_addr().unwrap()).await;
+        let pack = push_request_bytes(
+            "refs/heads/feature",
+            &gateway_basic(&fixture.agent_token),
+            1024 * 1024,
+        );
+        let head = pack.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let split = head + 128 * 1024;
+        writer.write_all(&pack[..split]).await.unwrap();
+        let (status, _, report) =
+            tokio::time::timeout(STEP, read_response_with_reason(&mut reader))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(report, if with_report { EARLY_REPORT } else { b"" });
+        tokio::time::sleep(LINGER_TIMEOUT + Duration::from_millis(300)).await;
+        assert_eq!(guards.global_in_flight_requests(), 1);
+        assert_eq!(guards.principal_in_flight_requests("gateway-user"), 1);
+        writer.write_all(&pack[split..]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), wait_until(|| origin.ended()))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "report={with_report} origin bytes={} expected={} global={} detached={}",
+                    origin.read(),
+                    pack.len() - head,
+                    guards.global_in_flight_requests(),
+                    crate::handlers::gateway::detached_uploads()
+                )
+            });
+        assert_eq!(origin.read(), pack.len() - head);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_until(|| guards.global_in_flight_requests() == 0),
+        )
+        .await
+        .expect("completed upload releases capacity");
+        assert_eq!(guards.principal_in_flight_requests("gateway-user"), 0);
+        origin.close();
+        fixture
+            ._broker
+            .runtime()
+            .shutdown_audit(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let records = require_audit_action(&fixture.audit_path, "gitlab_git", "repo.push");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1]["decision"], "allow");
+        assert_eq!(records[1]["upstreamStatus"], 200);
+    }
 }

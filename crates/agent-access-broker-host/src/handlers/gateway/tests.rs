@@ -1611,11 +1611,8 @@ async fn unsubmitted_upload_drop_preserves_final_fence_denial() {
         .unwrap();
     runtime.start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}));
     let progress = Arc::new(GatewayRequestUploadProgress::new());
-    progress.audit.lock().unwrap().lease = prepared.retain_gateway_request_body();
-    drop(GatewayUploadOwner {
-        progress,
-        _permits: None,
-    });
+    progress.state.lock().unwrap().lease = prepared.retain_gateway_request_body();
+    drop(GatewayUploadOwner { progress });
     let response = runtime
         .fail_prepared_gateway_operation(
             prepared,
@@ -4143,13 +4140,12 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
             .start_prepared_gateway_operation(&mut prepared, json!({"gateway":{"requestBytes":0}}));
         let progress = Arc::new(GatewayRequestUploadProgress::new());
         {
-            let mut audit = progress.audit.lock().unwrap();
+            let mut audit = progress.state.lock().unwrap();
             audit.lease = prepared.retain_gateway_request_body();
             audit.send = GatewayUploadSendState::Pending;
         }
         drop(GatewayUploadOwner {
             progress: progress.clone(),
-            _permits: None,
         });
         if accepted {
             progress.finish_send(false);
@@ -4177,4 +4173,50 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
                 .contains("uncertain")
         );
     }
+}
+
+#[tokio::test]
+async fn expired_uploads_stop_replay_and_keep_capacity_at_the_detached_writer_limit() {
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let guards = Arc::new(crate::ingress::guards::IngressGuards::new());
+    let open = || {
+        let limits = gateway_test_limits(1024);
+        let permits = RequestPermits {
+            _global: guards.try_global_concurrency(2).unwrap(),
+            _principal: guards.try_principal_concurrency("caller", 2).unwrap(),
+        };
+        let GatewayPreparedRequestBody::Stream { body, progress, .. } =
+            prepare_protocol_request_body(
+                protocol_body(Body::from("ready"), &limits),
+                false,
+                &limits,
+                Some(permits),
+            )
+        else {
+            panic!("expected a stream")
+        };
+        progress.finish_send(false);
+        progress.expire(&ACTIVE);
+        progress.expire(&ACTIVE);
+        assert_eq!(progress.bytes.load(Ordering::Relaxed), 0);
+        body
+    };
+    let mut detached: Vec<_> = (0..MAX_DETACHED_UPLOADS).map(|_| open()).collect();
+    assert_eq!(ACTIVE.load(Ordering::Relaxed), MAX_DETACHED_UPLOADS);
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    let mut retained = open();
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    assert_eq!(guards.principal_in_flight_requests("caller"), 1);
+    assert!(retained.frame().await.unwrap().is_err());
+    assert!(retained.frame().await.is_none());
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    drop(detached.pop());
+    let mut next = open();
+    assert_eq!(guards.global_in_flight_requests(), 1);
+    assert!(next.frame().await.unwrap().is_err());
+    assert_eq!(ACTIVE.load(Ordering::Relaxed), MAX_DETACHED_UPLOADS);
+    drop((retained, next, detached));
+    assert_eq!(guards.global_in_flight_requests(), 0);
+    assert_eq!(guards.principal_in_flight_requests("caller"), 0);
+    assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
 }
