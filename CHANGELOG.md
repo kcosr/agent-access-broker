@@ -73,6 +73,11 @@ All notable changes to this project are documented in this file.
   Clear all or browser Back/Forward.
   ([#196](https://github.com/kcosr/agent-access-broker/pull/196), [#198](https://github.com/kcosr/agent-access-broker/pull/198), [#200](https://github.com/kcosr/agent-access-broker/pull/200))
 
+- [Confluence page reads](docs/providers-confluence.md#page-properties-and-mentions)
+  show visible properties tables inside supported migrated content in Markdown
+  and text. Hidden blocks show a notice. Native ADF and storage retain them.
+  ([#210](https://github.com/kcosr/agent-access-broker/pull/210))
+
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
   checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).
   Restart in-progress attachment listings without a token. Each response

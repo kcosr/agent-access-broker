@@ -1122,6 +1122,26 @@ response, the error retains a compact `mutationStatus: "applied"`,
 uncertain-write receipts retain their own status. A response formatting failure
 does not undo the upstream operation.
 
+## Page Properties and mentions
+
+On current pages, Markdown and text show supported visible
+[Content Properties](https://support.atlassian.com/confluence-cloud/docs/insert-the-page-properties-macro/)
+(formerly Page Properties) tables, including those in a recognized migrated
+ADF document. The Broker reads the normal children first and inspects
+`nestedContent` only inside the supported `legacy-content` wrapper when the
+normal children are absent or empty. An unsupported migrated document can
+show `[unsupported legacy content]`. The Broker never executes macros or
+expands a Content Properties Report. Supported storage values include a
+status title and a date. ADF mentions use the authored text or display name.
+Storage uses the explicit link label or `[user: Name]`. A missing label
+appears as `[user]`. Treat page-supplied labels as unverified.
+
+A recognized `details` macro with Hidden enabled shows
+`[hidden page properties]`. Unclear visibility shows
+`[unsupported page properties]`. Both cases skip the contents in readable
+formats. **Hidden is a presentation setting.** Native
+`adf` and `storage` retain the original content, including hidden sections.
+
 ## Normalized rich-content write contract
 
 The following twenty actions use required canonical `content` and

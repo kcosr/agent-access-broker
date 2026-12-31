@@ -457,7 +457,7 @@ fn source_selection_and_final_result_limits_remain_independent() {
     );
     let mut budget = RenderBudget::with_limits(1, 1000);
     assert!(
-        ConfluenceBodyMap
+        ConfluenceBodyMap::Page
             .select(
                 &adf_body("too much structure"),
                 OutputContentFormat::Adf,
@@ -465,5 +465,75 @@ fn source_selection_and_final_result_limits_remain_independent() {
                 &mut budget
             )
             .is_err()
+    );
+}
+
+#[test]
+fn only_published_page_conversions_expand_nested_properties() {
+    let cfg = config();
+    let cell = |kind: &str, item: Value| json!({"type":kind,"content":[{"type":"paragraph","content":[item]}]});
+    let row = |key: &str, attrs: Value| {
+        json!({"type":"tableRow","content":[
+            cell("tableHeader", json!({"type":"text","text":key})),
+            cell("tableCell", json!({"type":"mention","attrs":attrs}))
+        ]})
+    };
+    let nested = json!({"type":"doc","version":1,"content":[
+        {"type":"bodiedExtension","attrs":{"extensionType":"com.atlassian.confluence.macro.core","extensionKey":"details"},
+        "content":[{"type":"table","content":[
+            row("Owner",json!({"id":"sample-1","text":"@Alex Example"})),
+            row("Reviewer",json!({"id":"sample-3"}))
+        ]}]}
+    ]});
+    let doc = json!({"type":"doc","version":1,"content":[
+        {"type":"extension","content":[],"attrs":{"extensionKey":"legacy-content",
+            "extensionType":"com.atlassian.confluence.migration",
+            "parameters":{"nestedContent":nested,"cxhtml":"opaque-backup"}}}
+    ]});
+    let raw = json!({"body":{"atlas_doc_format":{"representation":"atlas_doc_format","value":doc.to_string()}}});
+    for format in [OutputContentFormat::Markdown, OutputContentFormat::Text] {
+        let render =
+            |action| select(action, &cfg, raw.clone(), Some(format), None, 4096, 8192).unwrap();
+        let page = render("page.view");
+        let text = page["body"]["value"].as_str().unwrap();
+        for visible in ["Owner", "Alex Example", "Reviewer", "[user]"] {
+            assert_eq!(text.matches(visible).count(), 1, "{text}");
+        }
+        assert!(!text.contains("sample-") && !text.contains("opaque-backup"));
+        assert_eq!(render("page.draft.view")["body"]["value"], "");
+    }
+    let native = select(
+        "page.view",
+        &cfg,
+        raw,
+        Some(OutputContentFormat::Adf),
+        None,
+        4096,
+        8192,
+    )
+    .unwrap();
+    assert_eq!(native["body"]["value"], doc);
+}
+
+#[test]
+fn hidden_property_notice_is_for_current_page_conversion_only() {
+    let cfg = config();
+    let xml = r#"<ac:structured-macro ac:name="details"><ac:parameter ac:name="hidden">true</ac:parameter><ac:rich-text-body><p>Private to the report</p></ac:rich-text-body></ac:structured-macro>"#;
+    let raw = json!({"body":storage(xml)});
+    let render =
+        |action, format| select(action, &cfg, raw.clone(), Some(format), None, 4096, 8192).unwrap();
+    for format in [OutputContentFormat::Markdown, OutputContentFormat::Text] {
+        assert_eq!(
+            render("page.view", format)["body"]["value"],
+            "[hidden page properties]"
+        );
+        assert_eq!(
+            render("page.draft.view", format)["body"]["value"],
+            "Private to the report"
+        );
+    }
+    assert_eq!(
+        render("page.view", OutputContentFormat::Storage)["body"]["value"],
+        xml
     );
 }
