@@ -52,6 +52,15 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- [Confluence page reads](docs/providers-confluence.md#extracting-visible-properties)
+  can return ordered property rows with `includePageProperties` and request
+  missing names with `resolveMentions`. The CLI accepts `--include-page-properties`
+  and `--resolve-mentions`. The directory lookup needs both `page.view` and
+  `page.mentions.view` grants. An unavailable lookup leaves the page readable.
+  Page bodies, properties, names and author summaries are marked sensitive.
+  Providers can check exact product scopes on revalidated delegated access.
+  ([#211](https://github.com/kcosr/agent-access-broker/pull/211), [#212](https://github.com/kcosr/agent-access-broker/pull/212))
+
 - [SQLite recovery tools](tools/sqlite-rollback/README.md) export managed
   policy, compare an isolated backup and apply reviewed changes. Reconcile
   credentials and authentication separately before restoring traffic.
@@ -148,6 +157,11 @@ All notable changes to this project are documented in this file.
   working while a facet field is focused, and discard pending search drafts on
   Clear all or browser Back/Forward.
   ([#196](https://github.com/kcosr/agent-access-broker/pull/196), [#198](https://github.com/kcosr/agent-access-broker/pull/198), [#200](https://github.com/kcosr/agent-access-broker/pull/200))
+
+- [Confluence page reads](docs/providers-confluence.md#page-properties-and-mentions)
+  show visible properties tables inside supported migrated content in Markdown
+  and text. Hidden blocks show a notice. Native ADF and storage retain them.
+  ([#210](https://github.com/kcosr/agent-access-broker/pull/210))
 
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
   checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).

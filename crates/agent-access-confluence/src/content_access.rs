@@ -82,6 +82,7 @@ pub(crate) struct ContentProof {
 pub(crate) struct ContentOperationState {
     plan: ContentPlan,
     initial: ContentProof,
+    pub(crate) location_elapsed: Duration,
     roots: Vec<TypedResourceSelector>,
     level: ContainmentEvidenceLevel,
     route: [u8; 32],
@@ -486,6 +487,7 @@ impl ConfluenceProvider {
         let plan = self.content_plan(request.action(), request.inputs(), handle)?;
         let roots = request.containment_roots().to_vec();
         let budget = ConfluenceMetadataBudget::new(&self.config.content_access);
+        let started = tokio::time::Instant::now();
         let initial = self
             .prove_content_plan(&plan, &roots, level, &credential, &budget, false)
             .await?;
@@ -495,6 +497,7 @@ impl ConfluenceProvider {
                 ContentOperationState {
                     plan,
                     initial,
+                    location_elapsed: started.elapsed(),
                     roots,
                     level,
                     route: self.config.site().route_fingerprint(),
@@ -555,8 +558,8 @@ impl ConfluenceProvider {
         };
         let blog = |id, url_space| ContentPlan::Blog { id, url_space };
         Ok(match action {
-            "page.view" => {
-                let value = page_locator_from_inputs(inputs, &self.config)?;
+            "page.view" | "page.mentions.view" => {
+                let value = page_read::parse(action, inputs, &self.config)?.locator;
                 page(value.page_id, value.url_space, false)
             }
             "page.update" => page(parse_page_update_inputs(inputs)?.page_id, None, true),

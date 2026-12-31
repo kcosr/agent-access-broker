@@ -65,6 +65,13 @@ pub struct PresentedAccess {
 }
 
 impl PresentedAccess {
+    fn delegated(access: &DelegatedAccess) -> Self {
+        Self {
+            authorization: access.authorization(),
+            version: Some(access.version().to_owned()),
+        }
+    }
+
     /// The authorization to send with this attempt.
     pub fn authorization(&self) -> &UpstreamAuthorization {
         &self.authorization
@@ -235,12 +242,31 @@ impl AtlassianCredential {
                 let access = site_access(credential, cloud_id.as_deref())
                     .await
                     .map_err(AtlassianAccessError::Credential)?;
-                Ok(PresentedAccess {
-                    authorization: access.authorization(),
-                    version: Some(access.version().to_owned()),
-                })
+                Ok(PresentedAccess::delegated(&access))
             }
         }
+    }
+
+    /// Present an optional request only if the freshly revalidated, site-pinned
+    /// delegated access proves the exact scope. Missing proof returns `None`.
+    /// Static tokens follow their usual route and upstream permission checks.
+    pub async fn present_for_scope(
+        &self,
+        scope: &str,
+    ) -> Result<Option<PresentedAccess>, AtlassianAccessError> {
+        let Material::Delegated {
+            credential,
+            cloud_id,
+        } = &self.0
+        else {
+            return self.present().await.map(Some);
+        };
+        let access = site_access(credential, cloud_id.as_deref())
+            .await
+            .map_err(AtlassianAccessError::Credential)?;
+        Ok(access
+            .has_verified_scope(scope)
+            .then(|| PresentedAccess::delegated(&access)))
     }
 
     /// Handles a 401 answer to delegated `presented` access: marks exactly
@@ -457,10 +483,19 @@ pub fn valid_account_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':'))
 }
 
-pub(crate) fn known_account_id(id: &str) -> bool {
+/// A syntactically valid account ID other than Atlassian's placeholder identities.
+pub fn known_account_id(id: &str) -> bool {
     valid_account_id(id)
         && !id.eq_ignore_ascii_case("unknown")
         && !id.eq_ignore_ascii_case("anonymous")
+}
+
+/// Whether an upstream display name is suitable for a minimal account result.
+pub fn valid_display_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 512
+        && !name.contains('@')
+        && !name.contains(char::is_control)
 }
 
 /// Project a Jira or Confluence current-user response onto the fields an
@@ -480,12 +515,7 @@ pub fn account_result(user: &Value) -> Result<Value, ProviderError> {
     if let Some(name) = user
         .get("displayName")
         .and_then(Value::as_str)
-        .filter(|name| {
-            !name.trim().is_empty()
-                && name.len() <= 512
-                && !name.contains('@')
-                && !name.contains(char::is_control)
-        })
+        .filter(|name| valid_display_name(name))
     {
         result["displayName"] = Value::from(name);
     }

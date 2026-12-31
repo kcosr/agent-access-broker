@@ -13,6 +13,7 @@ use agent_access_confluence::{
 };
 use agent_access_core::ApiCatalog;
 use agent_access_core::mcp::{OutputSchemas, ProjectionMode, project_catalog, tool_name};
+use agent_access_core::output_schema::MAX_OUTPUT_SCHEMA_BYTES;
 use agent_access_provider::ActionIo;
 
 const PAGE_URL: &str = "https://example.atlassian.net/wiki/spaces/ENG/pages/123456/Runbook";
@@ -20,19 +21,23 @@ const BLOG_URL: &str =
     "https://example.atlassian.net/wiki/spaces/ENG/blog/2026/01/01/654321/Update";
 const SECRET: &str = "private-confluence-content-sentinel";
 
-fn provider_config() -> ConfluenceProviderConfig {
+fn provider_config(formats: &[&str]) -> ConfluenceProviderConfig {
     serde_json::from_value(json!({
         "tenant_host": "example.atlassian.net",
         "allowed_upstream_hosts": [
             "https://example.atlassian.net/wiki/api/v2/**",
             "https://example.atlassian.net/wiki/rest/api/**"
         ],
-        "content": {"page_formats": ["storage", "atlas_doc_format"]}
+        "content": {"page_formats": formats}
     }))
     .unwrap()
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_page_formats(&["storage", "atlas_doc_format"]).await
+}
+
+async fn fixture_with_page_formats(formats: &'static [&'static str]) -> Fixture {
     Fixture::start(
         |config| {
             let mut credential = config.credentials.service["fake"].clone();
@@ -58,7 +63,7 @@ async fn fixture() -> Fixture {
                 ),
                 ..Default::default()
             });
-            let provider_config = provider_config();
+            let provider_config = provider_config(formats);
             let actions = agent_access_confluence::confluence_descriptor(&provider_config)
                 .actions
                 .into_iter()
@@ -80,8 +85,8 @@ async fn fixture() -> Fixture {
         |application| {
             application.provider_fixture(
                 "confluence",
-                ProviderFixture::factory(|context| {
-                    let config = provider_config();
+                ProviderFixture::factory(move |context| {
+                    let config = provider_config(formats);
                     agent_access_provider::ServiceProvider::new(
                         agent_access_confluence::confluence_descriptor(&config),
                         Arc::new(ConfluenceProvider::with_backend_and_signing_key(
@@ -340,7 +345,7 @@ async fn confluence_plain_inputs_project_through_stdio_http_send_and_openapi() {
         .iter()
         .find(|service| service.service == "confluence")
         .unwrap();
-    assert_eq!(confluence.actions.len(), 65);
+    assert_eq!(confluence.actions.len(), 66);
     let mut uploads = Vec::new();
     for action in &confluence.actions {
         let schema = &action.input_schema;
@@ -449,6 +454,7 @@ async fn confluence_plain_inputs_project_through_stdio_http_send_and_openapi() {
 
     for (action, id) in [
         ("page.view", "pageId"),
+        ("page.mentions.view", "pageId"),
         ("attachment.list", "pageId"),
         ("blog.view", "blogId"),
         ("blog.attachment.list", "blogId"),
@@ -463,6 +469,82 @@ async fn confluence_plain_inputs_project_through_stdio_http_send_and_openapi() {
                     .unwrap()
                     .contains(&format!("Give exactly one of {id} or url."))
             );
+        }
+    }
+    let page = &catalog_action(&catalog_value, "confluence", "page.view")["inputSchema"];
+    for field in ["includePageProperties", "resolveMentions"] {
+        assert_eq!(page["properties"][field]["type"], "boolean");
+        assert!(!requires(page, field));
+    }
+    let mentions = catalog_action(&catalog_value, "confluence", "page.mentions.view");
+    assert_eq!(mentions["readOnly"], true);
+    assert_eq!(mentions["lookupRequired"], true);
+    assert_eq!(
+        mentions["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2,
+        "only the two locators, never caller-selected account IDs"
+    );
+    assert!(mentions.get("outputContentFormats").is_none());
+    for (action, companion, sensitive) in [
+        (
+            "page.view",
+            "page.mentions.view",
+            json!([
+                "/result/body",
+                "/result/pageProperties",
+                "/result/mentionResolution",
+                "/result/createdBy",
+                "/result/updatedBy"
+            ]),
+        ),
+        (
+            "page.mentions.view",
+            "page.view",
+            json!(["/result/mentionResolution"]),
+        ),
+    ] {
+        let view = catalog_action(&catalog_value, "confluence", action);
+        assert_eq!(view["companionReadActions"], json!([companion]));
+        assert_eq!(view["sensitiveOutputPointers"], sensitive);
+        let schemas = &view["resultSchemas"];
+        let bytes: usize = schemas
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|schema| serde_json::to_vec(schema).unwrap().len())
+            .sum();
+        assert!(bytes <= 8192, "{action}: {bytes} bytes");
+        assert_eq!(
+            schemas.to_string().contains("resolvedUsers"),
+            action == "page.view"
+        );
+        let operation = &openapi["paths"][format!("/v1/invoke/confluence/{action}")]["post"];
+        for variant in [operation, send_action_variant(&send, "confluence", action)] {
+            assert_eq!(
+                variant["x-agent-access-companion-read-actions"],
+                json!([companion])
+            );
+            assert_eq!(
+                variant["x-agent-access-sensitive-output-pointers"],
+                sensitive
+            );
+        }
+        let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
+        for tools in [stdio.as_slice(), http.as_slice()] {
+            let view = tool(tools, action);
+            assert_eq!(
+                view["_meta"]["agent-access/sensitive-output-pointers"],
+                sensitive
+            );
+            let output = &view["outputSchema"];
+            assert!(serde_json::to_vec(output).unwrap().len() <= MAX_OUTPUT_SCHEMA_BYTES);
+            for schema in [output, response] {
+                assert!(schema.to_string().contains("mentionResolution"));
+                assert!(!schema.to_string().contains("resolvedUsers"));
+            }
         }
     }
     let create = &catalog_action(&catalog_value, "confluence", "page.create")["inputSchema"];
@@ -488,6 +570,7 @@ async fn confluence_plain_inputs_project_through_stdio_http_send_and_openapi() {
     let send_validator = jsonschema::validator_for(&send).unwrap();
     for action in [
         "page.view",
+        "page.mentions.view",
         "attachment.list",
         "blog.view",
         "blog.attachment.list",
@@ -505,6 +588,35 @@ async fn confluence_plain_inputs_project_through_stdio_http_send_and_openapi() {
         request["inputs"] = json!({});
         assert!(!send_validator.is_valid(&request));
     }
+}
+
+#[tokio::test]
+async fn metadata_only_schema_keeps_the_raw_definition_but_never_emits_a_body() {
+    let fixture = fixture_with_page_formats(&[]).await;
+    let openapi = spec(&fixture, "openapi.json").await;
+    let session = fixture.initialize().await;
+    let listing = fixture.rpc(&session, 2, "tools/list", json!({})).await;
+    let tools = listing["result"]["tools"].as_array().unwrap();
+    let response = &openapi["paths"]["/v1/invoke/confluence/page.view"]["post"]["responses"]["200"]
+        ["content"]["application/json"]["schema"];
+    for schema in [response, &tool(tools, "page.view")["outputSchema"]] {
+        assert!(schema.to_string().contains("resolvedUsers"));
+    }
+    let called = fixture.call(
+        &session, 3, &tool_name("confluence", "page.view"),
+        json!({"inputs":{"pageId":"123456","includePageProperties":true,"resolveMentions":true}}),
+    ).await;
+    assert_eq!(called["result"]["isError"], false);
+    let result = &structured(&called)["result"];
+    assert!(result.get("body").is_none());
+    assert!(!result.to_string().contains("resolvedUsers"));
+    assert_eq!(result["pagePropertiesStatus"], "unavailable");
+    assert_eq!(result["pageProperties"], json!([]));
+    assert_eq!(result["hiddenPagePropertiesCount"], 0);
+    assert_eq!(
+        result["mentionResolution"],
+        json!({"status":"unavailable","reason":"no_body","users":[]})
+    );
 }
 
 fn assert_denial_audit(fixture: &Fixture, envelope: &Value, action: &str, inputs: &Value) {
@@ -536,7 +648,13 @@ fn assert_denial_audit(fixture: &Fixture, envelope: &Value, action: &str, inputs
             ("targetPageId", "Target page ID"),
             ("targetUrl", "Target URL"),
         ],
-        "page.view" | "attachment.list" => &[("pageId", "Page ID"), ("url", "URL")],
+        "page.view" => &[
+            ("pageId", "Page ID"),
+            ("url", "URL"),
+            ("includePageProperties", "Include page properties"),
+            ("resolveMentions", "Resolve mentions"),
+        ],
+        "page.mentions.view" | "attachment.list" => &[("pageId", "Page ID"), ("url", "URL")],
         "blog.view" | "blog.attachment.list" => &[("blogId", "Blog post ID"), ("url", "URL")],
         other => panic!("unhandled audit declaration {other}"),
     };
@@ -572,6 +690,16 @@ async fn confluence_schema_accepts_relations_that_the_provider_still_refuses() {
             "page.view",
             json!({"pageId": "123456", "url": PAGE_URL}),
             "confluence.page.view accepts pageId or url, not both",
+        ),
+        (
+            "page.mentions.view",
+            json!({}),
+            "confluence.page.mentions.view requires pageId or url",
+        ),
+        (
+            "page.mentions.view",
+            json!({"pageId": "123456", "url": PAGE_URL}),
+            "confluence.page.mentions.view accepts pageId or url, not both",
         ),
         (
             "attachment.list",
@@ -690,6 +818,9 @@ async fn confluence_retained_constraints_still_explain_input_denials() {
     let session = fixture.initialize().await;
     for (index, (action, inputs, expected)) in [
         ("page.view", json!({"pageId": 7}), "confluence.page.view inputs are invalid: inputs.pageId must be a string"),
+        ("page.view", json!({"pageId": "123456", "includePageProperties": null}), "confluence.page.view inputs are invalid: inputs.includePageProperties must be a boolean"),
+        ("page.view", json!({"pageId": "123456", "resolveMentions": 7}), "confluence.page.view inputs are invalid: inputs.resolveMentions must be a boolean"),
+        ("page.mentions.view", json!({"pageId": "123456", "accountIds": [SECRET]}), "confluence.page.mentions.view inputs are invalid: inputs.accountIds is not allowed; allowed: pageId, url"),
         ("page.move", json!({"position": "beside"}), "confluence.page.move inputs are invalid: inputs.position must be one of: before, after, append"),
         ("page.create", json!({"space": "ENG", "title": "Runbook", "contentFormat": "storage"}), "confluence.page.create inputs are invalid: inputs.content is required"),
         ("page.create", json!({"space": "ENG", "title": "Runbook", "content": SECRET}), "confluence.page.create inputs are invalid: inputs.contentFormat is required"),

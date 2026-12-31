@@ -3,7 +3,7 @@ use agent_access_provider::presentation::{
     OutputContentFormat, ResponseOptions, present_result, resolve_response_options,
 };
 
-fn assert_selected_conforms(
+pub(super) fn assert_selected_conforms(
     action: &ActionDescriptor,
     format: OutputContentFormat,
     result: &Value,

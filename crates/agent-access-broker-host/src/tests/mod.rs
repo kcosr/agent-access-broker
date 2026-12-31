@@ -76,6 +76,7 @@ mod access_key_management;
 mod access_key_resolve;
 mod access_key_types;
 mod account_usernames;
+mod confluence_page_mentions;
 mod confluence_plain_schemas;
 mod confluence_read_presentation;
 mod conformance;
