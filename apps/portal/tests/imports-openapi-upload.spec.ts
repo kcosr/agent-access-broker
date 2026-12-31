@@ -1,6 +1,6 @@
 import { expect, test, type Page, type Locator } from "@playwright/test";
 import { createHash } from "node:crypto";
-import type { ImportDefinition, ImportPreviewResult } from "../src/import-types";
+import type { ImportAuthentication, ImportDefinition, ImportPreviewResult } from "../src/import-types";
 import { ADMIN_SESSION } from "./support/command-import-api";
 import { servePortalAssets, type PortalAssets } from "./support/portal-assets";
 import { GATEWAY_BINDING } from "../unit/gateway-import.fixture";
@@ -25,6 +25,7 @@ async function mockApi(page: Page, gateway = false) {
   const api = {
     current: null as ImportPreviewResult | null,
     session: { ...ADMIN_SESSION },
+    authentication: [] as ImportAuthentication[],
     operatorEnabled: true,
     binding: { ...GATEWAY_BINDING },
     availableKinds: gateway ? ["openapi_gateway"] : ["openapi_http"],
@@ -41,7 +42,7 @@ async function mockApi(page: Page, gateway = false) {
     let result: unknown = [];
     if (pathname === "/v1/auth/session") result = api.session;
     else if (pathname === "/v1/resource-types" || pathname === "/v1/me") {
-      await route.fulfill({ json: pathname === "/v1/me" ? { principal: "admin", serviceLimits: [] } : { resourceTypes: [] } });
+      await route.fulfill({ json: pathname === "/v1/me" ? { principal: api.session.principal, serviceLimits: [] } : { resourceTypes: [] } });
       return;
     } else if (pathname === "/v1/admin/imports") {
       if (method === "POST") {
@@ -49,7 +50,7 @@ async function mockApi(page: Page, gateway = false) {
         api.created.push(definition);
         api.current = draft(definition);
         result = api.current;
-      } else result = { catalogRevision: api.current?.catalogRevision ?? 4, operatorEnabled: api.operatorEnabled, gatewayBindings: gateway ? [{ ...api.binding, available: api.binding.available && !api.current }] : [], availableKinds: api.availableKinds, commandImports: [], importAuthentication: [], services: api.current ? [api.current.service] : [] };
+      } else result = { catalogRevision: api.current?.catalogRevision ?? 4, operatorEnabled: api.operatorEnabled, gatewayBindings: gateway ? [{ ...api.binding, available: api.binding.available && !api.current }] : [], availableKinds: api.availableKinds, commandImports: [], importAuthentication: api.authentication, services: api.current ? [api.current.service] : [] };
     } else if (pathname === "/v1/admin/imports/inventory/document" && method === "PUT") {
       api.events.push("upload");
       const body = request.postDataBuffer()!;
@@ -296,6 +297,72 @@ test("new import waits for the next administrator’s settings and discards the 
   await expect(dialog.getByLabel("Display name")).toHaveValue("");
   expect(api.created).toEqual([]);
   expect(api.errors).toEqual([]);
+});
+
+test("new import keeps the selected OAuth profile but requires current approval", async ({ page }) => {
+  const api = await mockApi(page);
+  const resource = "https://tools.example.test/mcp";
+  const profile = { id: "read", scopeMode: "explicit" as const, scopes: ["metrics.read"] };
+  const registration = { id: "tools", issuer: "https://login.example.test", resource, permissionProfiles: [profile] };
+  api.authentication = [{ importKind: "mcp_http", dialectId: "tools_oauth", registrations: [registration] }];
+  api.availableKinds = ["mcp_http"];
+  await page.goto(`${assets.baseUrl}/ui/admin/catalog?import=1`);
+  const dialog = page.getByRole("dialog", { name: "Import service", exact: true });
+  await dialog.getByLabel("Service ID").fill("metrics");
+  await dialog.getByLabel("Display name").fill("Metrics");
+  await dialog.getByLabel("HTTP MCP endpoint").fill(resource);
+  await dialog.getByLabel("Personal credentials for each user").check();
+  await dialog.getByLabel("Personal authentication").selectOption("oauth");
+  await dialog.getByLabel("OAuth registration").selectOption("tools");
+  const permissions = dialog.getByLabel("Permission profile");
+  await permissions.selectOption("read");
+  const create = dialog.getByRole("button", { name: "Create draft" });
+  await expect(create).toBeEnabled();
+  registration.permissionProfiles = [];
+  await reconnect(page);
+  await expect(create).toBeDisabled();
+  await expect(permissions.locator("option:checked")).toContainText("unavailable");
+  registration.permissionProfiles = [profile];
+  await reconnect(page);
+  await expect(create).toBeEnabled();
+  await expect(permissions).toHaveValue("read");
+  await expect(dialog.getByLabel("Service ID")).toHaveValue("metrics");
+  expect(api.created).toEqual([]);
+});
+
+for (const step of ["creation", "upload"]) {
+  test(`new import ${step} is not replayed for another administrator after a CSRF refresh`, async ({ page }) => {
+    const api = await mockApi(page);
+    const dialog = await openCreate(page);
+    await dialog.getByRole("button", { name: "Upload file", exact: true }).click();
+    await dialog.getByLabel("Choose specification JSON file").setInputFiles(file());
+    let attempts = 0;
+    const endpoint = step === "creation" ? "**/v1/admin/imports" : "**/v1/admin/imports/inventory/document?*";
+    await page.route(endpoint, route => {
+      if (route.request().method() === "GET") return route.fallback();
+      attempts++;
+      api.session.principal = "another-admin";
+      return route.fulfill({ status: 403, json: { ok: false, reasonCode: "csrf_invalid", error: { message: "Refresh session" } } });
+    });
+    await dialog.getByRole("button", { name: "Create draft" }).click();
+    await expect(dialog.getByLabel("Service ID")).toHaveValue("");
+    expect(attempts).toBe(1);
+    expect(api.created).toHaveLength(step === "creation" ? 0 : 1);
+    expect(api.uploads).toEqual([]);
+  });
+}
+
+test("new import can still complete after the same administrator’s CSRF token rotates", async ({ page }) => {
+  const api = await mockApi(page);
+  const dialog = await openCreate(page);
+  await dialog.getByLabel("OpenAPI / Swagger definition URL").fill("https://docs.example.test/openapi.json");
+  await page.route("**/v1/admin/imports", route => {
+    api.session.csrfToken = "rotated";
+    return route.fulfill({ status: 403, json: { ok: false, reasonCode: "csrf_invalid", error: { message: "Refresh session" } } });
+  }, { times: 1 });
+  await dialog.getByRole("button", { name: "Create draft" }).click();
+  await expect(page).toHaveURL(/\/services\/inventory\/import$/);
+  expect(api.created).toHaveLength(1);
 });
 
 test("new import requires an available binding and explicit approval of a changed destination", async ({ page }) => {

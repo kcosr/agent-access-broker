@@ -168,9 +168,10 @@ do not support anonymous upstream execution.
    **Retry**. A settings refresh keeps the open form and selected file. If the
    operator withdraws a choice, select an approved one before creating the
    draft. If a gateway destination changes, review and select its binding again.
-   Supply a service ID,
-   display name, MCP endpoint, and execution credential bindings. The service ID,
-   upstream destination, and accepted source-to-action mappings are durable
+   Switching accounts or changing roles closes the previous form.
+   For MCP, supply a service ID, display name, endpoint and execution credential
+   bindings. The service ID, upstream destination and accepted source-to-action
+   mappings are durable
    identities. A different destination requires a new service ID. Choose
    **Create draft** to open the service’s **Import** tab.
 2. Configure a shared execution token, personal credentials, or both. Discovery

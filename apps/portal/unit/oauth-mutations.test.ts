@@ -13,7 +13,7 @@ vi.mock("../src/data/invalidation", () => ({ usePortalInvalidation: () => mocks 
 const admin = { authenticated: true, role: "admin", principal: "admin" };
 vi.mock("../src/app/session", async importOriginal => ({
   ...await importOriginal<typeof import("../src/app/session")>(),
-  useSession: () => ({ attempt: (operation: (session: object) => unknown) => operation({}), session: admin, getSession: mocks.getSession })
+  useSession: () => ({ attempt: (operation: (session: object) => unknown) => operation(admin), session: admin, getSession: mocks.getSession })
 }));
 vi.mock("../src/app/modal", () => ({ useModal: () => ({ setModal: vi.fn(), confirm: vi.fn() }) }));
 vi.mock("../src/workbench", () => ({ useToast: () => mocks.toast }));
@@ -45,7 +45,7 @@ beforeEach(() => {
 
 test("disabling a grant refreshes personal OAuth eligibility", async () => {
   await actionsFrom(usePolicyActions).setEnabled({ writable: true, version: 1, grantRef: "personal-metrics" } as PolicyGrantRecord, false);
-  expect(mocks.disableGrant).toHaveBeenCalledWith({}, "personal-metrics", 1);
+  expect(mocks.disableGrant).toHaveBeenCalledWith(admin, "personal-metrics", 1);
   expect(mocks.oauthConnections).toHaveBeenCalledOnce();
 });
 

@@ -584,6 +584,24 @@ for (const { outcome, status, reasonCode, message } of [
   });
 }
 
+test("a CSRF refresh cannot repeat a reload for a different administrator", async ({ page }) => {
+  const model = await fixture(page, "admin", false);
+  await page.goto(`${baseUrl}/ui/admin/system`);
+  await expect(page.getByText("broker-west")).toBeVisible();
+  let attempts = 0;
+  await page.route("**/v1/admin/config/reload", route => {
+    attempts++;
+    model.session.principal = "another-admin";
+    return route.fulfill({ status: 403, json: { ok: false, reasonCode: "csrf_invalid", error: { message: "Refresh session" } } });
+  });
+  await page.route("**/v1/admin/config/status", route => route.fulfill({ json: envelope({ ...config, nodeId: "broker-east" }) }));
+  await page.getByRole("button", { name: "Reload config", exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Reload config" }).click();
+  await expect(page.getByText("broker-east")).toBeVisible();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
+  expect(attempts).toBe(1);
+});
+
 test("authorization denial refreshes the session and closes stale mutation dialogs without replay", async ({ page }) => {
   const model = await fixture(page, "admin", false);
   let attempts = 0;
