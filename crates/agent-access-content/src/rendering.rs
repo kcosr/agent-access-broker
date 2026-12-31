@@ -5,9 +5,16 @@ use html5ever::{QualName, local_name, ns, parse_fragment, tendril::TendrilSink};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use thiserror::Error;
 use url::Url;
+
+mod adf_page;
+pub use adf_page::{inspect_confluence_page_adf, select_confluence_page_adf_bounded_with_budget};
+mod page;
+pub use page::ConfluencePageInspection;
+use page::{CellKind, PageState, PageTable};
 
 const MAX_ADF_RENDER_DEPTH: usize = 128;
 const MAX_ADF_RENDER_NODES: usize = 65_536;
@@ -708,6 +715,7 @@ impl<'a> GitlabTextRenderer<'a> {
         let before_work = self.budget.remaining_work_units();
         let mut renderer = StorageRenderer {
             format: OutputContentFormat::Text,
+            page: None,
             max_output_bytes: self.max_output_bytes,
             limits: RenderLimits {
                 max_depth: self.limits.max_depth.saturating_sub(self.depth),
@@ -970,6 +978,13 @@ fn is_foreign_html_root(name: &str) -> bool {
     name.eq_ignore_ascii_case("svg") || name.eq_ignore_ascii_case("math")
 }
 
+mod storage_page;
+pub use storage_page::{
+    inspect_confluence_page_storage, select_confluence_page_storage_bounded_with_budget,
+};
+#[cfg(test)]
+mod storage_page_tests;
+
 fn render_confluence_storage_with_limits_and_budget(
     source: &str,
     format: OutputContentFormat,
@@ -978,6 +993,27 @@ fn render_confluence_storage_with_limits_and_budget(
     limits: RenderLimits,
     budget: &mut RenderBudget,
 ) -> Result<String, ContentRenderError> {
+    render_storage_fragment(
+        source,
+        format,
+        max_source_bytes,
+        max_output_bytes,
+        limits,
+        budget,
+        None,
+    )
+    .map(|(value, _)| value)
+}
+
+fn render_storage_fragment(
+    source: &str,
+    format: OutputContentFormat,
+    max_source_bytes: u64,
+    max_output_bytes: u64,
+    limits: RenderLimits,
+    budget: &mut RenderBudget,
+    page: Option<PageState<'_>>,
+) -> Result<(String, Option<ConfluencePageInspection>), ContentRenderError> {
     if !matches!(
         format,
         OutputContentFormat::Markdown | OutputContentFormat::Text
@@ -985,7 +1021,7 @@ fn render_confluence_storage_with_limits_and_budget(
         return Err(ContentRenderError::UnsupportedFormat);
     }
     validate_string_source_size(source, max_source_bytes)?;
-    let source = preflight_storage_fragment(source, limits, budget)?;
+    let source = preflight_storage_fragment(source, limits, budget, page.is_some())?;
     let context = QualName::new(None, ns!(html), local_name!("div"));
     let dom = parse_fragment(
         RcDom::default(),
@@ -997,15 +1033,16 @@ fn render_confluence_storage_with_limits_and_budget(
     .one(source);
     let mut renderer = StorageRenderer {
         format,
+        page,
         max_output_bytes,
         limits,
         nodes: 0,
         work_units: 0,
         budget,
     };
-    renderer
-        .render_children_block(&dom.document, 0)
-        .map(BoundedString::into_string)
+    let output = renderer.render_children_block(&dom.document, 0)?;
+    let inspection = renderer.page.map(PageState::finish).transpose()?;
+    Ok((output.into_string(), inspection))
 }
 
 #[cfg(test)]
@@ -1030,6 +1067,7 @@ fn preflight_storage_fragment(
     source: &str,
     limits: RenderLimits,
     budget: &mut RenderBudget,
+    page: bool,
 ) -> Result<String, ContentRenderError> {
     let bytes = source.as_bytes();
     let mut output = String::with_capacity(source.len());
@@ -1110,8 +1148,18 @@ fn preflight_storage_fragment(
                 return Err(ContentRenderError::MalformedDocument);
             }
             let name = &source[name_start..name_end];
-            charge_storage_preflight(&mut nodes, &mut work_units, 0, 1, limits, budget)?;
-            if is_custom_storage_element(name) {
+            let prefix = storage_page::tag_prefix(name, page);
+            charge_storage_preflight(
+                &mut nodes,
+                &mut work_units,
+                0,
+                1 + prefix.len(),
+                limits,
+                budget,
+            )?;
+            // In a page macro a mismatched HTML close could pop the macro
+            // and move its remaining contents outside the visibility boundary.
+            if is_custom_storage_element(name) || (!prefix.is_empty() && !custom_stack.is_empty()) {
                 let open = custom_stack
                     .pop()
                     .ok_or(ContentRenderError::MalformedDocument)?;
@@ -1119,7 +1167,9 @@ fn preflight_storage_fragment(
                     return Err(ContentRenderError::MalformedDocument);
                 }
             }
-            output.push_str(&source[cursor..=end]);
+            output.push_str("</");
+            output.push_str(prefix);
+            output.push_str(&source[name_start..=end]);
             cursor = end + 1;
             continue;
         }
@@ -1138,11 +1188,12 @@ fn preflight_storage_fragment(
             before_end -= 1;
         }
         let self_closing = before_end > name_end && bytes[before_end - 1] == b'/';
+        let prefix = storage_page::tag_prefix(name, page);
         charge_storage_preflight(
             &mut nodes,
             &mut work_units,
             1,
-            attribute_work.saturating_add(1),
+            attribute_work.saturating_add(1 + prefix.len()),
             limits,
             budget,
         )?;
@@ -1168,12 +1219,14 @@ fn preflight_storage_fragment(
             cursor = close_end + 1;
             continue;
         }
+        output.push('<');
+        output.push_str(prefix);
         if self_closing && !is_html_void_element(name) {
-            output.push_str(&source[cursor..before_end - 1]);
+            output.push_str(&source[name_start..before_end - 1]);
             output.push_str(&source[before_end..=end]);
             let expansion = name
                 .len()
-                .checked_add(3)
+                .checked_add(3 + prefix.len())
                 .ok_or(ContentRenderError::WorkLimitExceeded)?;
             expansion_bytes = expansion_bytes
                 .checked_add(expansion)
@@ -1185,11 +1238,14 @@ fn preflight_storage_fragment(
                 .try_reserve(expansion)
                 .map_err(|_| ContentRenderError::WorkLimitExceeded)?;
             output.push_str("</");
+            output.push_str(prefix);
             output.push_str(name);
             output.push('>');
         } else {
-            output.push_str(&source[cursor..=end]);
-            if is_custom_storage_element(name) && !is_html_void_element(name) {
+            output.push_str(&source[name_start..=end]);
+            if (is_custom_storage_element(name) || (!prefix.is_empty() && !custom_stack.is_empty()))
+                && !is_html_void_element(name)
+            {
                 custom_stack.push(name);
                 if custom_stack.len() > limits.max_depth {
                     return Err(ContentRenderError::NestingLimitExceeded);
@@ -1400,6 +1456,27 @@ fn render_adf_with_limits(
     limits: RenderLimits,
     budget: &mut RenderBudget,
 ) -> Result<String, ContentRenderError> {
+    render_adf_document(
+        document,
+        format,
+        max_source_bytes,
+        max_output_bytes,
+        limits,
+        budget,
+        None,
+    )
+    .map(|(body, _)| body)
+}
+
+fn render_adf_document(
+    document: &Value,
+    format: OutputContentFormat,
+    max_source_bytes: u64,
+    max_output_bytes: u64,
+    limits: RenderLimits,
+    budget: &mut RenderBudget,
+    page: Option<PageState<'_>>,
+) -> Result<(String, Option<ConfluencePageInspection>), ContentRenderError> {
     validate_serialized_source_size(document, max_source_bytes)?;
 
     let root = document
@@ -1425,10 +1502,11 @@ fn render_adf_with_limits(
         nodes: 0,
         work_units: 0,
         budget,
+        page,
     };
-    renderer
-        .render_node(document, 0)
-        .map(BoundedString::into_string)
+    let value = renderer.render_node(document, 0)?.into_string();
+    let inspection = renderer.page.map(PageState::finish).transpose()?;
+    Ok((value, inspection))
 }
 
 struct AdfRenderer<'a> {
@@ -1438,6 +1516,7 @@ struct AdfRenderer<'a> {
     nodes: usize,
     work_units: usize,
     budget: &'a mut RenderBudget,
+    page: Option<PageState<'a>>,
 }
 
 impl AdfRenderer<'_> {
@@ -1459,6 +1538,21 @@ impl AdfRenderer<'_> {
         let children = optional_array(object, "content")?;
         validate_marks_shape(object.get("marks"))?;
 
+        if self.page.is_some() {
+            self.render_page_node(node_type, object, attrs, children, depth)
+        } else {
+            self.render_contents(node_type, object, attrs, children, depth)
+        }
+    }
+
+    fn render_contents(
+        &mut self,
+        node_type: &str,
+        object: &Map<String, Value>,
+        attrs: Option<&Map<String, Value>>,
+        children: Option<&[Value]>,
+        depth: usize,
+    ) -> Result<BoundedString, ContentRenderError> {
         match node_type {
             "doc" => self.render_blocks(children.unwrap_or_default(), depth),
             "paragraph" => self.render_inline(children.unwrap_or_default(), depth),
@@ -1472,6 +1566,7 @@ impl AdfRenderer<'_> {
                 children.unwrap_or_default(),
                 depth,
                 children.unwrap_or_default().len(),
+                None,
             ),
             "tableHeader" | "tableCell" => self.render_blocks(children.unwrap_or_default(), depth),
             "codeBlock" => self.render_code_block(attrs, children.unwrap_or_default(), depth),
@@ -1650,7 +1745,8 @@ impl AdfRenderer<'_> {
             }
             width = width.max(optional_array(row, "content")?.unwrap_or_default().len());
         }
-        if width == 0 {
+        let mut table = self.page.as_mut().and_then(PageState::start_table);
+        if width == 0 && table.is_none() {
             return self.empty();
         }
 
@@ -1664,9 +1760,9 @@ impl AdfRenderer<'_> {
             optional_object(row, "attrs")?;
             validate_marks_shape(row.get("marks"))?;
             let cells = optional_array(row, "content")?.unwrap_or_default();
-            let rendered = self.render_table_row(cells, depth + 1, width)?;
+            let rendered = self.render_table_row(cells, depth + 1, width, table.as_mut())?;
             output.push_joined(rendered.as_str(), "\n")?;
-            if index == 0 && self.format == OutputContentFormat::Markdown {
+            if index == 0 && self.format == OutputContentFormat::Markdown && table.is_none() {
                 let mut separator = self.empty()?;
                 separator.push_str("|")?;
                 for _ in 0..width {
@@ -1674,6 +1770,11 @@ impl AdfRenderer<'_> {
                 }
                 output.push_joined(separator.as_str(), "\n")?;
             }
+        }
+        if let Some(table) = table {
+            self.add_work(width)?;
+            let page = self.page.as_mut().expect("page table");
+            return page.end_table(table, output, self.format, self.max_output_bytes);
         }
         Ok(output)
     }
@@ -1683,7 +1784,12 @@ impl AdfRenderer<'_> {
         cells: &[Value],
         depth: usize,
         width: usize,
+        mut table: Option<&mut PageTable>,
     ) -> Result<BoundedString, ContentRenderError> {
+        if let Some(table) = table.as_mut() {
+            self.add_work(width)?;
+            table.start_row();
+        }
         let mut output = self.empty()?;
         if self.format == OutputContentFormat::Markdown {
             output.push_str("|")?;
@@ -1696,9 +1802,19 @@ impl AdfRenderer<'_> {
             }
             if let Some(cell) = cells.get(index) {
                 self.add_work(1)?;
-                let cell = self.render_node(cell, depth + 1)?;
-                output
-                    .push_flattened(cell.as_str(), self.format == OutputContentFormat::Markdown)?;
+                if table.is_some()
+                    && let Some(page) = &mut self.page
+                {
+                    page.start_cell();
+                }
+                let content = self.render_node(cell, depth + 1)?;
+                if let (Some(table), Some(page)) = (table.as_mut(), &mut self.page) {
+                    table.end_cell(adf_page::cell_kind(cell), page);
+                }
+                output.push_flattened(
+                    content.as_str(),
+                    self.format == OutputContentFormat::Markdown,
+                )?;
             }
             if self.format == OutputContentFormat::Markdown {
                 output.push_str(" |")?;
@@ -1780,6 +1896,10 @@ impl AdfRenderer<'_> {
                 output.push_normalized(text)?;
             } else if node_type == "hardBreak" {
                 output.push_str("\n")?;
+            } else if self.page.is_some() {
+                // Page code is literal. Never chase stray embedded nodes into
+                // extensions or collect their potential contacts.
+                optional_array(object, "content")?;
             } else if let Some(grandchildren) = optional_array(object, "content")? {
                 let nested = self.render_plain_descendants(grandchildren, depth + 1)?;
                 output.push_str(nested.as_str())?;
@@ -2099,6 +2219,7 @@ fn validate_string_source_size(source: &str, max_bytes: u64) -> Result<(), Conte
 
 struct StorageRenderer<'a> {
     format: OutputContentFormat,
+    page: Option<PageState<'a>>,
     max_output_bytes: u64,
     limits: RenderLimits,
     nodes: usize,
@@ -2113,11 +2234,32 @@ impl StorageRenderer<'_> {
         depth: usize,
     ) -> Result<BoundedString, ContentRenderError> {
         self.visit_node(depth)?;
+        if self.page.is_some()
+            && let NodeData::Element { name, attrs, .. } = &node.data
+        {
+            return self.render_page_element(
+                node,
+                depth,
+                storage_page::tag_name(name.local.as_ref(), true),
+                &attrs.borrow(),
+            );
+        }
+        self.render_storage_node(node, depth)
+    }
+
+    fn render_storage_node(
+        &mut self,
+        node: &Handle,
+        depth: usize,
+    ) -> Result<BoundedString, ContentRenderError> {
         match &node.data {
             NodeData::Document => self.render_children_block(node, depth),
             NodeData::Text { contents } => {
                 let mut collapsed = self.empty()?;
                 collapsed.push_collapsed_html_text(&contents.borrow())?;
+                if let Some(page) = self.page.as_mut() {
+                    page.html_text(collapsed.as_str());
+                }
                 if self.format == OutputContentFormat::Text {
                     Ok(collapsed)
                 } else {
@@ -2127,7 +2269,7 @@ impl StorageRenderer<'_> {
                 }
             }
             NodeData::Element { name, attrs, .. } => {
-                let name = name.local.as_ref();
+                let name = storage_page::tag_name(name.local.as_ref(), self.page.is_some());
                 let attrs = attrs.borrow();
                 match name {
                     "script" | "style" | "iframe" | "frame" | "frameset" | "object" | "embed"
@@ -2165,6 +2307,9 @@ impl StorageRenderer<'_> {
                     "strike" | "s" | "del" => self.render_wrapped_inline(node, depth, "~~"),
                     "code" => {
                         let plain = self.collect_plain_descendants(node, depth)?;
+                        if let Some(page) = self.page.as_mut() {
+                            page.text(plain.as_str());
+                        }
                         if self.format == OutputContentFormat::Text {
                             return Ok(plain);
                         }
@@ -2173,7 +2318,7 @@ impl StorageRenderer<'_> {
                         Ok(output)
                     }
                     "pre" => {
-                        let language = html_pre_code_language(node);
+                        let language = html_pre_code_language(node, self.page.is_some());
                         self.render_storage_code_block(node, depth, language.as_deref())
                     }
                     "blockquote" => self.render_blockquote(node, depth),
@@ -2190,6 +2335,9 @@ impl StorageRenderer<'_> {
                     }
                     "li" => self.render_html_list_item(node, depth),
                     "table" => self.render_html_table(node, depth),
+                    "th" | "td" if self.page.as_ref().is_some_and(PageState::in_cell) => {
+                        self.render_html_list_item(node, depth)
+                    }
                     "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" => {
                         self.render_children_block(node, depth)
                     }
@@ -2223,7 +2371,7 @@ impl StorageRenderer<'_> {
                     }
                     _ => {
                         if node.children.borrow().is_empty() {
-                            self.fragment("[unsupported content]")
+                            self.unsupported_storage_content()
                         } else {
                             self.render_children_block(node, depth)
                         }
@@ -2327,7 +2475,8 @@ impl StorageRenderer<'_> {
         let mut output = self.empty()?;
         let mut item_index = ordered_start.unwrap_or(1);
         for child in children.iter() {
-            if !element_named(child, "li") {
+            if !matches!(&child.data, NodeData::Element {name, ..} if storage_page::tag_name(name.local.as_ref(), self.page.is_some()) == "li")
+            {
                 self.add_work(1)?;
                 self.visit_node(depth + 1)?;
                 continue;
@@ -2376,7 +2525,8 @@ impl StorageRenderer<'_> {
         let mut previous_was_block = false;
         for child in children.iter() {
             self.add_work(1)?;
-            let block = html_list_item_child_is_block(child);
+            let block = html_list_item_child_is_block(child, self.page.is_some())
+                && !(self.page.is_some() && storage_page::is_inline(child));
             let mut rendered = self.render_node(child, depth + 1)?;
             if block {
                 rendered.trim_spaces();
@@ -2412,6 +2562,9 @@ impl StorageRenderer<'_> {
         // breaks remain meaningful code content.
         if content.as_str().ends_with('\n') {
             content.value.pop();
+        }
+        if let Some(page) = self.page.as_mut() {
+            page.text(content.as_str());
         }
         self.render_storage_code_content(content, language)
     }
@@ -2459,9 +2612,13 @@ impl StorageRenderer<'_> {
             match &child.data {
                 NodeData::Text { contents } => output.push_normalized(&contents.borrow())?,
                 NodeData::Element { name, .. }
-                    if is_active_storage_element(name.local.as_ref()) =>
+                    if is_active_storage_element(storage_page::tag_name(
+                        name.local.as_ref(),
+                        self.page.is_some(),
+                    )) || (self.page.is_some() && name.local.as_ref().contains(':')) =>
                 {
-                    // Active content is never surfaced, including from pre/code/plain traversal.
+                    // A plain text traversal cannot interpret nested macro ownership,
+                    // visibility or alternative branches. Skip these subtrees entirely.
                 }
                 NodeData::Element { name, .. } if name.local.as_ref() == "br" => {
                     output.push_str("\n")?
@@ -2644,6 +2801,9 @@ impl StorageRenderer<'_> {
         if let Some(fallback) = self.find_descendant_bounded(node, &["ac:adf-fallback"], depth)? {
             return self.render_children_block(&fallback, depth + 1);
         }
+        if self.page.is_some() {
+            return self.unsupported_storage_content();
+        }
         self.empty()
     }
 
@@ -2682,6 +2842,7 @@ impl StorageRenderer<'_> {
             }
             // A fallback cannot itself establish the extension's primary branch.
             if !element_named(child, "ac:adf-fallback")
+                && (self.page.is_none() || storage_page::is_primary_container(child))
                 && let Some(found) = self.find_adf_primary_content_bounded(child, depth + 1)?
             {
                 return Ok(Some(found));
@@ -2726,7 +2887,7 @@ impl StorageRenderer<'_> {
             };
         }
         if matches!(macro_name, "html" | "html-include" | "widget" | "iframe") {
-            return self.fragment("[unsupported content]");
+            return self.unsupported_storage_content();
         }
         if let Some(body) =
             self.find_descendant_bounded(node, &["ac:rich-text-body", "ac:plain-text-body"], depth)?
@@ -2741,13 +2902,16 @@ impl StorageRenderer<'_> {
                 return Ok(content);
             }
         }
-        self.fragment("[unsupported content]")
+        self.unsupported_storage_content()
     }
 
     fn format_plain_prose(
-        &self,
+        &mut self,
         plain: BoundedString,
     ) -> Result<BoundedString, ContentRenderError> {
+        if let Some(page) = self.page.as_mut() {
+            page.text(plain.as_str());
+        }
         if self.format == OutputContentFormat::Text {
             return Ok(plain);
         }
@@ -2761,20 +2925,25 @@ impl StorageRenderer<'_> {
         node: &Handle,
         depth: usize,
     ) -> Result<BoundedString, ContentRenderError> {
+        let mut table = self.page.as_mut().and_then(PageState::start_table);
         let rows = self.collect_table_rows_bounded(node, depth)?;
         let width = rows
             .iter()
-            .map(|row| table_cells(row).len())
+            .map(|row| table_cells(row, self.page.is_some()).len())
             .max()
             .unwrap_or(0);
-        if width == 0 {
+        if width == 0 && table.is_none() {
             return self.empty();
         }
         let mut output = self.empty()?;
         for (row_index, row) in rows.iter().enumerate() {
+            if let Some(table) = table.as_mut() {
+                self.add_work(width)?;
+                table.start_row();
+            }
             self.add_work(1)?;
             self.visit_node(depth + 1)?;
-            let cells = table_cells(row);
+            let cells = table_cells(row, self.page.is_some());
             let mut rendered_row = self.empty()?;
             if self.format == OutputContentFormat::Markdown {
                 rendered_row.push_str("|")?;
@@ -2787,7 +2956,15 @@ impl StorageRenderer<'_> {
                 }
                 if let Some(cell) = cells.get(index) {
                     self.add_work(1)?;
+                    if table.is_some()
+                        && let Some(page) = self.page.as_mut()
+                    {
+                        page.start_cell();
+                    }
                     let content = self.render_node(cell, depth + 2)?;
+                    if let (Some(table), Some(page)) = (table.as_mut(), self.page.as_mut()) {
+                        table.end_cell(storage_page::cell_kind(cell), page);
+                    }
                     rendered_row.push_flattened(
                         content.as_str(),
                         self.format == OutputContentFormat::Markdown,
@@ -2798,13 +2975,19 @@ impl StorageRenderer<'_> {
                 }
             }
             output.push_joined(rendered_row.as_str(), "\n")?;
-            if row_index == 0 && self.format == OutputContentFormat::Markdown {
+            if table.is_none() && row_index == 0 && self.format == OutputContentFormat::Markdown {
                 let mut separator = self.empty()?;
                 separator.push_str("|")?;
                 for _ in 0..width {
                     separator.push_str(" --- |")?;
                 }
                 output.push_joined(separator.as_str(), "\n")?;
+            }
+        }
+        if let Some(table) = table {
+            self.add_work(width)?;
+            if let Some(page) = self.page.as_mut() {
+                return page.end_table(table, output, self.format, self.max_output_bytes);
             }
         }
         Ok(output)
@@ -2822,7 +3005,9 @@ impl StorageRenderer<'_> {
             if names.iter().any(|name| element_named(child, name)) {
                 return Ok(Some(child.clone()));
             }
-            if let Some(found) = self.find_descendant_bounded(child, names, depth + 1)? {
+            if self.page.is_none()
+                && let Some(found) = self.find_descendant_bounded(child, names, depth + 1)?
+            {
                 return Ok(Some(found));
             }
         }
@@ -2845,7 +3030,10 @@ impl StorageRenderer<'_> {
                 let value = self.collect_plain_descendants(child, depth + 1)?;
                 return Ok((value.as_str().len() <= 32).then(|| value.into_string()));
             }
-            if let Some(found) = self.find_parameter_bounded(child, parameter_name, depth + 1)? {
+            if self.page.is_none()
+                && let Some(found) =
+                    self.find_parameter_bounded(child, parameter_name, depth + 1)?
+            {
                 return Ok(Some(found));
             }
         }
@@ -2861,14 +3049,14 @@ impl StorageRenderer<'_> {
         for child in node.children.borrow().iter() {
             self.add_work(1)?;
             self.visit_node(depth + 1)?;
-            if element_named(child, "tr") {
-                rows.push(child.clone());
-            } else if matches!(
-                &child.data,
-                NodeData::Element { name, .. }
-                    if matches!(name.local.as_ref(), "thead" | "tbody" | "tfoot")
-            ) {
-                rows.extend(self.collect_table_rows_bounded(child, depth + 1)?);
+            if let NodeData::Element { name, .. } = &child.data {
+                match storage_page::tag_name(name.local.as_ref(), self.page.is_some()) {
+                    "tr" => rows.push(child.clone()),
+                    "thead" | "tbody" | "tfoot" => {
+                        rows.extend(self.collect_table_rows_bounded(child, depth + 1)?);
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(rows)
@@ -2922,20 +3110,23 @@ fn attr_value<'a>(attrs: &'a [html5ever::Attribute], expected: &str) -> Option<&
         .map(|attr| attr.value.as_ref())
 }
 
-fn table_cells(row: &Handle) -> Vec<Handle> {
+fn table_cells(row: &Handle, page: bool) -> Vec<Handle> {
     row.children
         .borrow()
         .iter()
-        .filter(|child| element_named(child, "th") || element_named(child, "td"))
+        .filter(|child| {
+            matches!(&child.data, NodeData::Element {name, ..}
+            if matches!(storage_page::tag_name(name.local.as_ref(), page), "th" | "td"))
+        })
         .cloned()
         .collect()
 }
 
-fn html_list_item_child_is_block(node: &Handle) -> bool {
+fn html_list_item_child_is_block(node: &Handle, page: bool) -> bool {
     match &node.data {
         NodeData::Text { .. } | NodeData::Comment { .. } => false,
         NodeData::Element { name, .. } => !matches!(
-            name.local.as_ref(),
+            storage_page::tag_name(name.local.as_ref(), page),
             "a" | "abbr"
                 | "b"
                 | "br"
@@ -2958,14 +3149,14 @@ fn html_list_item_child_is_block(node: &Handle) -> bool {
     }
 }
 
-fn html_pre_code_language(node: &Handle) -> Option<String> {
+fn html_pre_code_language(node: &Handle, page: bool) -> Option<String> {
     let children = node.children.borrow();
     let mut language = None;
     for child in children.iter() {
         let NodeData::Element { name, attrs, .. } = &child.data else {
             continue;
         };
-        if name.local.as_ref() != "code" {
+        if storage_page::tag_name(name.local.as_ref(), page) != "code" {
             continue;
         }
         if language.is_some() {

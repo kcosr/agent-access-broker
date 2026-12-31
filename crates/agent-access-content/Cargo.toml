@@ -10,10 +10,12 @@ role = "helper"
 
 [dependencies]
 agent-access-provider = { path = "../agent-access-provider" }
+chrono.workspace = true
 html5ever.workspace = true
 markup5ever_rcdom.workspace = true
 pulldown-cmark.workspace = true
 regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
