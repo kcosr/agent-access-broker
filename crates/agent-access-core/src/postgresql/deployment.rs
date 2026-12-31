@@ -71,7 +71,7 @@ impl std::fmt::Display for RevisionMismatch {
         if same_settings {
             write!(
                 f,
-                "Keep configuration_revision at {approved} for local-only edits. "
+                "Use configuration_revision {approved} for local-only edits. "
             )?;
         }
         write!(

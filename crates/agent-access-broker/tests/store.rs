@@ -264,6 +264,17 @@ fn candidate_advice_is_separate_from_the_protected_report_and_admission() {
     assert!(!inspect(&["verify"], "normal").contains("Verification only"));
     let matched = inspect(&["verify", "--candidate"], "matched");
     assert!(matched.contains("Matches current approval") && matched.contains("Secret bytes"));
+    let existing = files.root.path().join("matched");
+    let failed = files.run(
+        &[
+            "verify",
+            "--candidate",
+            "--report",
+            existing.to_str().unwrap(),
+        ],
+        1,
+    );
+    assert!(!String::from_utf8_lossy(&failed.stdout).contains("Verification only"));
     let changed = inspect(
         &["--gateway-listen", "127.0.0.1:0", "verify", "--candidate"],
         "changed",

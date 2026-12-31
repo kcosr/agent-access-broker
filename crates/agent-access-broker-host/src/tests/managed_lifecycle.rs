@@ -501,6 +501,7 @@ async fn only_an_approved_reconciled_target_is_published_and_ready() {
     );
 
     let captured = install_trace_capture().start();
+    captured.run(old.scope(state.reload_from_signal())).await;
     let response = captured
         .run(admin_request(
             app.clone(),
@@ -515,8 +516,10 @@ async fn only_an_approved_reconciled_target_is_published_and_ready() {
     assert_eq!(body["reasonCode"], "config_admission_failed");
     assert_eq!(body["error"]["message"], diagnostic);
     let events = captured.take_events();
-    let failed = event_by_name_and_agent(&events, "config_reload_failed", "owner-revision");
-    assert_eq!(string_field(failed, "revisionDiagnostic"), Some(diagnostic));
+    for request in ["signal", "owner-revision"] {
+        let failed = event_by_name_and_agent(&events, "config_reload_failed", request);
+        assert_eq!(string_field(failed, "revisionDiagnostic"), Some(diagnostic));
+    }
     assert!(old.can_dispatch());
     assert_eq!(site.approval().await.configuration_revision, 1);
     assert!(

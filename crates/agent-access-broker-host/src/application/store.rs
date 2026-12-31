@@ -472,10 +472,18 @@ fn candidate_advice(report: &Inspection) -> String {
         return "Reconciliation is pending. Check the approved deployment before making changes."
             .into();
     }
+    let admitted = current.admits(target);
     if current.allowed_builds.len() == 2 {
-        return "Online shared changes are frozen during a two-build rollout.".into();
+        let status = if admitted {
+            "Matches current approval."
+        } else {
+            "Outside current approval."
+        };
+        return format!(
+            "{status} Keep shared settings and keys fixed during the two-build rollout."
+        );
     }
-    if current.admits(target) {
+    if admitted {
         return "Matches current approval. Keep both revisions for local-only edits. \
                 Secret bytes are not compared. Advance both revisions for shared secret rotation."
             .into();
@@ -483,11 +491,13 @@ fn candidate_advice(report: &Inspection) -> String {
     match current.check_reload_change(target) {
         Ok(()) => format!(
             "Passes the approval comparison. Confirm the change is reloadable and based on revision {}. \
-             The owner rechecks on authorized reload.",
+             Secret bytes are not compared. The owner rechecks on authorized reload.",
             current.configuration_revision
         ),
         Err(DeploymentError::Revision(mismatch)) => mismatch.to_string(),
-        Err(_) => "Cannot advance online. Check the build and key-set revision.".into(),
+        Err(_) => "Ineligible for a configuration reload. Check the build and key-set revision. \
+                   For upgrades, follow the release or stopped approval procedure."
+            .into(),
     }
 }
 
@@ -501,4 +511,32 @@ fn report_rows(output: Option<Output>, report: &ImportReport) -> Result<()> {
         output.publish(report)?;
     }
     Ok(())
+}
+
+#[test]
+fn candidate_advice_distinguishes_pending_and_mixed_builds() {
+    let candidate = LocalDeployment::fixture();
+    let mut report = Inspection {
+        expected: DeploymentApproval::initial(&candidate).unwrap(),
+        candidate,
+    };
+    report.expected.pending = true;
+    assert!(candidate_advice(&report).contains("Reconciliation is pending"));
+    report.expected.pending = false;
+    report
+        .expected
+        .allowed_builds
+        .push(BuildIdentity::fixture(2));
+    let matched = candidate_advice(&report);
+    assert!(matched.contains("Matches current approval") && matched.contains("two-build rollout"));
+    report.candidate.build = BuildIdentity::fixture(3);
+    let unmatched = candidate_advice(&report);
+    assert!(
+        unmatched.contains("Outside current approval") && unmatched.contains("two-build rollout")
+    );
+    report.expected.allowed_builds.pop();
+    assert!(candidate_advice(&report).contains("release or stopped approval"));
+    report.candidate.build = report.expected.allowed_builds[0].clone();
+    report.expected.key_set_revision = 2;
+    assert!(candidate_advice(&report).contains("key-set revision"));
 }

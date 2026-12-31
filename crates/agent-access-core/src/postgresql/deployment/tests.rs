@@ -28,7 +28,10 @@ fn revision_advice_requires_an_otherwise_valid_advance() {
         .check_reload_change(&candidate)
         .unwrap_err()
         .to_string();
-    assert!(stale.contains("revision 4 is stale") && stale.contains("at 5 for local-only edits"));
+    assert!(
+        stale.contains("revision 4 is stale")
+            && stale.contains("configuration_revision 5 for local-only edits")
+    );
     candidate.configuration_revision = 6;
     current.check_reload_change(&candidate).unwrap(); // An explicit advance is allowed.
     candidate.configuration_revision = 7;
