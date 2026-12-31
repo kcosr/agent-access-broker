@@ -56,11 +56,6 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- [Confluence page reads](docs/providers-confluence.md#page-properties-and-mentions)
-  show visible properties tables inside supported migrated content in Markdown
-  and text. Hidden blocks show a notice. Native ADF and storage retain them.
-  ([#210](https://github.com/kcosr/agent-access-broker/pull/210))
-
 - Release request capacity after a gateway upload is refused and its
   upstream stops reading. The [upload cutoff](docs/design.md) also applies
   to HTTP/2 and preserves the normal upload deadline on early success.
@@ -71,6 +66,11 @@ All notable changes to this project are documented in this file.
   working while a facet field is focused, and discard pending search drafts on
   Clear all or browser Back/Forward.
   ([#196](https://github.com/kcosr/agent-access-broker/pull/196), [#198](https://github.com/kcosr/agent-access-broker/pull/198), [#200](https://github.com/kcosr/agent-access-broker/pull/200))
+
+- [Confluence page reads](docs/providers-confluence.md#page-properties-and-mentions)
+  show visible properties tables inside supported migrated content in Markdown
+  and text. Hidden blocks show a notice. Native ADF and storage retain them.
+  ([#210](https://github.com/kcosr/agent-access-broker/pull/210))
 
 - Restore [Confluence](docs/providers-confluence.md) page reads and attachment
   checks using REST v2. Review the [OAuth scopes](docs/providers-confluence.md#oauth-connections).
