@@ -509,7 +509,7 @@ pub(super) fn prepare_protocol_request_body(
         },
     );
     {
-        let mut state = progress.state.lock().unwrap();
+        let mut state = progress.lock_state();
         state.frames = Some(Box::pin(frames));
         state.permits = permits;
     }
@@ -525,7 +525,7 @@ pub(super) fn prepare_protocol_request_body(
 
 impl GatewayRequestUploadProgress {
     pub(super) fn install_transfer(&self, transfer: Transfer) -> Result<(), ProviderError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         if state.transfer.is_some() {
             return Err(contract_failure());
         }
@@ -550,7 +550,7 @@ impl Stream for GatewayUploadOwner {
         use std::task::Poll;
         let progress = &self.progress;
         let _previous_reader;
-        let mut state = progress.state.lock().unwrap();
+        let mut state = progress.lock_state();
         if std::mem::take(&mut state.expired) {
             return Poll::Ready(Some(Err(io::Error::other("gateway upload expired"))));
         }
