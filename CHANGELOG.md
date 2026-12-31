@@ -6,6 +6,18 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+### Added
+
+### Changed
+
+### Fixed
+
+### Removed
+
+## [0.5.0] - 2026-12-31
+
+### Breaking Changes
+
 - **Managed access requires PostgreSQL 16 or later.** Back up the SQLite
   installation and keys. Prepare the source through migration `046` with the
   [SQLite upgrade build](docs/postgresql-commands.md#import-a-stopped-sqlite-copy).
@@ -88,10 +100,6 @@ All notable changes to this project are documented in this file.
 - Automatic PostgreSQL refresh prepares discovery schemas for imported
   services and reuses unchanged service records.
   ([#187](https://github.com/kcosr/agent-access-broker/pull/187), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
-
-### Fixed
-
-### Removed
 
 ## [0.4.0] - 2026-12-31
 
