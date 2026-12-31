@@ -31,6 +31,27 @@ test.afterAll(async () => {
 const review = (page: Page) => page.getByRole("dialog", { name: "Review discovered actions", exact: true });
 const actionRow = (page: Page, action: string) => review(page).locator(".pt-catalog-review-item").filter({ has: page.getByRole("checkbox", { name: `Accept ${action}`, exact: true }) });
 
+test("new imports retain a command draft while approval changes", async ({ page }) => {
+  const api = await mockCommandImportApi(page);
+  await page.goto(`${baseUrl}/ui/admin/catalog?import=1`);
+  const dialog = page.getByRole("dialog", { name: "Import service", exact: true });
+  await dialog.getByLabel("Import type", { exact: true }).selectOption("command");
+  const command = dialog.getByLabel("Command", { exact: true });
+  await command.selectOption("ticketing");
+  await dialog.getByLabel("Service ID", { exact: true }).fill("inventory");
+  await dialog.getByLabel("Display name", { exact: true }).fill("Inventory");
+  const create = dialog.getByRole("button", { name: "Create draft" });
+  for (const approved of [false, true]) {
+    api.commandImports = approved ? ["ticketing", "deploy-tools"] : ["deploy-tools"];
+    await page.clock.setFixedTime(new Date(await page.evaluate(() => Date.now()) + 120_000));
+    await page.evaluate(() => { window.dispatchEvent(new Event("offline")); window.dispatchEvent(new Event("online")); });
+    await expect(create).toBeEnabled({ enabled: approved });
+    await expect(command).toHaveValue("ticketing");
+    await expect(dialog.getByLabel("Service ID", { exact: true })).toHaveValue("inventory");
+  }
+  expect(api.created).toEqual([]);
+});
+
 test("new imports pick an approved command by name, with credential modes or none", async ({ page }) => {
   const api = await mockCommandImportApi(page);
   await page.goto(`${baseUrl}/ui/admin/catalog?import=1`);

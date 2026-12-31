@@ -654,9 +654,11 @@ test("System distinguishes the owner lease from a static runtime", async ({ page
 });
 
 for (const { outcome, status, reasonCode, message } of [
-  { outcome: "rejected", status: 503, reasonCode: "config_admission_failed", message: "Shared settings require revision 9" },
+  { outcome: "Rejected", status: 400, reasonCode: "config_validation_failed", message: "Configuration is invalid" },
+  { outcome: "Failed", status: 503, reasonCode: "config_admission_failed", message: "Shared settings require revision 9" },
   { outcome: "status unavailable", status: 503, reasonCode: "managed_store_unavailable", message: "Reload outcome unconfirmed" },
-  { outcome: "forbidden", status: 403, reasonCode: "admin_required", message: "Administrator access required" }
+  { outcome: "forbidden", status: 403, reasonCode: "admin_required", message: "Administrator access required" },
+  { outcome: "Applied", status: 504, reasonCode: null, message: "The broker is temporarily unavailable (HTTP 504). Check the broker or its reverse proxy." }
 ]) {
   test(`System keeps the reload error and refreshes status only for an authorized attempt (${outcome})`, async ({ page }) => {
     await fixture(page, "admin", false);
@@ -666,19 +668,22 @@ for (const { outcome, status, reasonCode, message } of [
 
     let attempts = 0;
     let refreshes = 0;
-    await page.route("**/v1/admin/config/reload", (route) => {
+    await page.route("**/v1/admin/config/reload", route => {
       attempts++;
-      return route.fulfill({ status, json: { ok: false, reasonCode, error: { message } } });
+      // A proxy timeout can hide a successful reload.
+      return route.fulfill(status === 504 ? { status, body: "" } : { status, json: { ok: false, reasonCode, error: { message } } });
     });
-    await page.route("**/v1/admin/config/status", (route) => {
+    await page.route("**/v1/admin/config/status", route => {
       refreshes++;
+      const generation = outcome === "Applied" ? 2 : 1;
       const lastReloadAttempt = {
-        trigger: "admin_http", attemptedAt: storage.sampledAt, decision: "error", reasonCode,
-        previousGeneration: 1, activeGeneration: 1, message
+        trigger: "admin_http", attemptedAt: storage.sampledAt, reasonCode,
+        decision: outcome === "Applied" ? "allow" : outcome === "Rejected" ? "deny" : "error",
+        previousGeneration: 1, activeGeneration: generation, message: outcome === "Applied" ? null : message
       };
       return route.fulfill(outcome === "status unavailable"
         ? { status: 503, json: { ok: false, error: { message: "Status unavailable" } } }
-        : { json: envelope({ ...config, lastReloadAttempt }) });
+        : { json: envelope({ ...config, generation, lastReloadAttempt }) });
     });
     await page.getByRole("button", { name: "Reload config", exact: true }).click();
     const dialog = page.getByRole("alertdialog");
@@ -689,13 +694,31 @@ for (const { outcome, status, reasonCode, message } of [
       await expect(page.getByRole("alert")).toContainText("Status unavailable");
       await expect(page.getByRole("region", { name: "PostgreSQL ownership" })).toHaveCount(0);
     } else {
-      await expect(lastReload).toContainText(outcome === "forbidden" ? "No reload attempts" : message);
+      await expect(lastReload).toContainText(outcome === "forbidden" ? "No reload attempts" : outcome);
+      if (outcome === "Rejected" || outcome === "Failed") await expect(lastReload).toContainText(message);
     }
-    if (outcome === "rejected") await expect(lastReload).toContainText("Failed");
     expect(refreshes).toBe(outcome === "forbidden" ? 0 : 1);
     expect(attempts).toBe(1);
   });
 }
+
+test("a CSRF refresh cannot repeat a reload for a different administrator", async ({ page }) => {
+  const model = await fixture(page, "admin", false);
+  await page.goto(`${baseUrl}/ui/admin/system`);
+  await expect(page.getByText("broker-west")).toBeVisible();
+  let attempts = 0;
+  await page.route("**/v1/admin/config/reload", route => {
+    attempts++;
+    model.session.principal = "another-admin";
+    return route.fulfill({ status: 403, json: { ok: false, reasonCode: "csrf_invalid", error: { message: "Refresh session" } } });
+  });
+  await page.route("**/v1/admin/config/status", route => route.fulfill({ json: envelope({ ...config, nodeId: "broker-east" }) }));
+  await page.getByRole("button", { name: "Reload config", exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Reload config" }).click();
+  await expect(page.getByText("broker-east")).toBeVisible();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
+  expect(attempts).toBe(1);
+});
 
 test("authorization denial refreshes the session and closes stale mutation dialogs without replay", async ({ page }) => {
   const model = await fixture(page, "admin", false);

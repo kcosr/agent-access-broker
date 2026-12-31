@@ -30,6 +30,11 @@ See the [operator guide](../operator-guide.md) and
 [administrator reference](../administrator-guide.md) for deployment and initial
 administrator setup.
 
+If the portal reports temporary unavailability (HTTP 502, 503 or 504), check
+the Broker and reverse proxy. Use **Retry** to reconnect when service resumes.
+The portal keeps your session and does not resubmit an interrupted change.
+Check whether the change took effect before submitting it again.
+
 ## Search and jump with Ctrl+K / ⌘K
 
 Open the search button in the top bar or press **Ctrl+K** (**⌘K** on macOS).

@@ -48,12 +48,24 @@ for (const status of [502, 503, 504]) {
   });
 }
 
-test("structured 503 errors preserve the server's reason and identifiers", async () => {
-  const body = { ok: false, reasonCode: "managed_store_outcome_unknown", brokerRequestId: "fixture",
-    error: { message: "The commit result is unknown" } };
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(body, { status: 503 })));
+test.each([
+  [401, "identity_required"],
+  [502, "upstream_connection_failed"],
+  [503, "managed_store_unavailable"],
+  [503, "managed_store_outcome_unknown"],
+  [504, "operation_timeout"]
+] as const)("structured %i errors preserve the server's reason and identifiers", async (status, reasonCode) => {
+  const body = { ok: false, reasonCode, requestId: "client", brokerRequestId: "fixture", error: { message: "Broker error" } };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(body, { status })));
   await expect(brokerApi.session()).rejects.toMatchObject({
-    status: 503, reasonCode: body.reasonCode, brokerRequestId: "fixture", message: body.error.message
+    status, reasonCode, requestId: "client", brokerRequestId: "fixture", message: body.error.message
+  });
+});
+
+test.each([401, 500])("malformed %i errors stay unreadable with their original status", async status => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("<html>private</html>", { status })));
+  await expect(brokerApi.session()).rejects.toMatchObject({
+    status, message: `The broker returned an unreadable response (HTTP ${status}). Check the broker or its reverse proxy.`
   });
 });
 

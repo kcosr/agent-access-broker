@@ -29,8 +29,8 @@ export type ImportEditorProps = {
   commandImports?: string[];
   /** Operator-approved gateway identities; unavailable entries cannot create a new import. */
   gatewayBindings?: ImportGatewayBinding[];
-  /** Imports are enabled by operator configuration (new imports only). */
-  operatorEnabled?: boolean;
+  /** Loading, unavailable or disabled operator settings prevent creation. */
+  creationBlocker?: ReactNode;
   onClose: () => void;
   onSave: (definition: ImportDefinition, confirmAffectedGrants: boolean, document?: OpenApiDocumentFile) => Promise<unknown>;
   frame?: EditorFrame;
@@ -160,7 +160,7 @@ export function ImportEditor(props: ImportEditorProps) {
     <Field label="Import type" hint={old ? "The import type is fixed after creation." : undefined}>
       <Select value={family} disabled={disabled || Boolean(old)} onChange={(event) => setKind(event.target.value === "openapi" ? availableKinds.includes(OPENAPI_ACTIONS_KIND) ? OPENAPI_ACTIONS_KIND : OPENAPI_GATEWAY_KIND : event.target.value)}>
         {!kind ? <option value="">No import types enabled</option> : null}
-        {kind && !families.includes(family) ? <option value={family} disabled>{isOpenApiImport(kind) ? "OpenAPI / Swagger" : kind} (unavailable)</option> : null}
+        {kind && !families.includes(family) ? <option value={family} disabled>{isOpenApiImport(kind) ? "OpenAPI / Swagger" : adapterLabel(kind)} (unavailable)</option> : null}
         {families.map((value) => (
           <option key={value} value={value}>
             {value === "openapi" ? "OpenAPI / Swagger" : adapterLabel(value)}
@@ -179,7 +179,7 @@ function McpImportForm({
   data,
   authentication: groups,
   availableKinds,
-  operatorEnabled = true,
+  creationBlocker,
   onClose,
   onSave,
   frame = modalFrame,
@@ -241,7 +241,7 @@ function McpImportForm({
   const shown = save.attempted ? issues : {};
   const blocked =
     !kind ||
-    (!old && (!operatorEnabled || !availableKinds.includes(kind))) ||
+    (!old && (Boolean(creationBlocker) || !availableKinds.includes(kind))) ||
     (!shared && !personal) ||
     (Boolean(authError) && !retainedMissingRegistration) ||
     (discovery === "execution" && !shared) ||
@@ -264,11 +264,7 @@ function McpImportForm({
 
   const body = (
     <div className="wb-form-stack pt-catalog-form" onChange={() => setConfirmed(false)}>
-      {!old && !operatorEnabled ? (
-        <Banner tone="warning" slim>
-          Imports are disabled by operator configuration.
-        </Banner>
-      ) : null}
+      {creationBlocker}
       {kindPicker(busy)}
       <div className="pt-catalog-row">
         <Field label="Service ID" hint={old ? "Fixed after creation." : "Lowercase; used in grants and agent calls."} error={shown.name}>
@@ -435,7 +431,7 @@ function McpImportForm({
     title: data ? "Edit imported service" : "Import service",
     body,
     footer: <EditorFooter onClose={onClose} pending={busy} disabled={blocked} editing={Boolean(data)} />,
-    onSubmit: () => void save.submit(issues, definition, confirmed),
+    onSubmit: () => !blocked && !busy && void save.submit(issues, definition, confirmed),
     onClose,
     pending: busy
   });
@@ -445,7 +441,7 @@ function OpenApiImportForm({
   data,
   availableKinds,
   gatewayBindings = [],
-  operatorEnabled = true,
+  creationBlocker,
   onClose,
   onSave,
   frame = modalFrame,
@@ -474,6 +470,7 @@ function OpenApiImportForm({
   const save = useSave(onSave, onClose);
   const busy = save.pending;
   const binding = gatewayBindings.find((candidate) => candidate.service === name);
+  const destinationChanged = !old && binding && binding.endpoint !== endpoint;
   const anonymous = authentication === "anonymous";
 
   const schemes = openApiSecuritySchemes(data?.preview?.manifest);
@@ -484,13 +481,13 @@ function OpenApiImportForm({
   const unknownNewScheme = !anonymous && Boolean(securityScheme && !selectedScheme && securityScheme !== old?.connectionSettings.securityScheme);
 
   const issues = commonIssues({ creating: !old, name, label, endpoint, requests, windowSeconds }, "API base URL");
-  if (gateway && !old && (!binding || !binding.available)) issues.binding = "Select an unused, approved gateway binding.";
+  if (gateway && !old && (!binding?.available || destinationChanged)) issues.binding = "Select an unused, approved gateway binding.";
   if (source === "url" && mutable && !isUrl(definitionUrl)) issues.definitionUrl = "Enter the OpenAPI / Swagger definition URL as an http(s) URL.";
   if (source === "url" && mutable && documentAuth === "raw_header" && !documentHeader.trim()) issues.documentHeader = "Enter the header that carries the discovery token.";
   if (source === "upload" && !old && !documentFile.selected) issues.documentFile = "Choose a JSON specification file.";
   if (source === "upload" && !old && (documentFile.reading || documentFile.error)) issues.documentFile = documentFile.error ?? "Wait for the specification file to finish loading.";
   const shown = save.attempted ? issues : {};
-  const blocked = (!old && (!operatorEnabled || !availableKinds.includes(kind))) || (!anonymous && !shared && !personal) || Boolean(issues.binding) || unknownNewScheme || (affected.length > 0 && !confirmed) || (source === "upload" && !old && (documentFile.reading || Boolean(documentFile.error)));
+  const blocked = (!old && (Boolean(creationBlocker) || !availableKinds.includes(kind))) || (!anonymous && !shared && !personal) || Boolean(issues.binding) || unknownNewScheme || (affected.length > 0 && !confirmed) || (source === "upload" && !old && (documentFile.reading || Boolean(documentFile.error)));
 
   function definition(): ImportDefinition {
     const draft = { source, definitionUrl, definitionAuthKind: documentAuth, definitionAuthHeader: documentHeader, securityScheme };
@@ -509,11 +506,7 @@ function OpenApiImportForm({
 
   const body = (
     <div className="wb-form-stack pt-catalog-form" onChange={() => setConfirmed(false)}>
-      {!old && !operatorEnabled ? (
-        <Banner tone="warning" slim>
-          Imports are disabled by operator configuration.
-        </Banner>
-      ) : null}
+      {creationBlocker}
       {kindPicker(busy)}
       <Field label="Exposure" hint={old ? "Fixed after creation. Create a separate service to use the other mode." : "Choose how clients use this API. This cannot change after creation."}>
         <Select value={kind} disabled={busy || Boolean(old)} onChange={(event) => { if (isOpenApiImport(event.target.value)) onKind(event.target.value); }}>
@@ -523,13 +516,13 @@ function OpenApiImportForm({
       {gateway ? <>
         <Banner tone="info" slim>{GATEWAY_AUTHORITY_NOTICE}</Banner>
         <Field label="Approved gateway binding" hint="The operator reserves the service ID, gateway hosts and upstream API base URL." error={shown.binding}>
-          <Select value={name} disabled={busy || Boolean(old)} onChange={(event) => {
+          <Select value={destinationChanged ? "" : name} disabled={busy || Boolean(old)} onChange={(event) => {
             const selected = gatewayBindings.find((candidate) => candidate.service === event.target.value && candidate.available);
             setName(selected?.service ?? "");
             setEndpoint(selected?.endpoint ?? "");
           }}>
-            <option value="">Select an approved binding</option>
-            {old && !binding ? <option value={old.service}>{old.service} (binding unavailable)</option> : null}
+            <option value="">{destinationChanged ? "Destination changed. Select a binding again." : "Select an approved binding"}</option>
+            {name && !binding ? <option value={name} disabled={!old}>{name} (binding unavailable)</option> : null}
             {gatewayBindings.map((candidate) => <option key={candidate.service} value={candidate.service} disabled={!candidate.available && candidate.service !== old?.service} title={!old && !candidate.available ? candidate.unavailableReason ?? "Unavailable" : undefined}>{candidate.service} · {candidate.brokerHosts.join(", ")}{!candidate.available && candidate.service !== old?.service ? " (unavailable)" : ""}</option>)}
           </Select>
         </Field>
@@ -658,7 +651,7 @@ function OpenApiImportForm({
     title: data ? "Edit imported service" : "Import service",
     body,
     footer: <EditorFooter onClose={onClose} pending={busy} disabled={blocked} editing={Boolean(data)} />,
-    onSubmit: () => void save.submit(issues, definition, confirmed, source === "upload" && !old ? documentFile.selected ?? undefined : undefined),
+    onSubmit: () => !blocked && !busy && void save.submit(issues, definition, confirmed, source === "upload" && !old ? documentFile.selected ?? undefined : undefined),
     onClose,
     pending: busy
   });
@@ -674,7 +667,7 @@ function CommandImportForm({
   data,
   availableKinds,
   commandImports = [],
-  operatorEnabled = true,
+  creationBlocker,
   onClose,
   onSave,
   frame = modalFrame,
@@ -710,7 +703,7 @@ function CommandImportForm({
     if (!command) issues.command = "Choose an approved command.";
   }
   const shown = save.attempted ? issues : {};
-  const blocked = (!old && (!operatorEnabled || !availableKinds.includes(COMMAND_KIND) || !commandImports.length || !approved)) || (affected.length > 0 && !confirmed);
+  const blocked = (!old && (Boolean(creationBlocker) || !availableKinds.includes(COMMAND_KIND) || !commandImports.length || !approved)) || (affected.length > 0 && !confirmed);
   const modes = accepted ? accepted.credential : undefined;
   // The credential the manifest declares, once a discovery has read it: the
   // accepted one, else the pending preview's; null declares none.
@@ -733,11 +726,8 @@ function CommandImportForm({
 
   const body = (
     <div className="wb-form-stack pt-catalog-form" onChange={() => setConfirmed(false)}>
-      {!old && !operatorEnabled ? (
-        <Banner tone="warning" slim>
-          Imports are disabled by operator configuration.
-        </Banner>
-      ) : !old && !commandImports.length ? (
+      {creationBlocker}
+      {!old && !commandImports.length ? (
         <Banner tone="warning" slim title="No approved commands">
           An operator approves each command in Broker configuration under <span className="wb-mono">[command_imports.&lt;name&gt;]</span>, then reloads.
         </Banner>
@@ -754,7 +744,7 @@ function CommandImportForm({
           }}
         >
           {!old ? <option value="">{commandImports.length ? "Select an approved command" : "No approved commands"}</option> : null}
-          {command && !approved ? <option value={command}>{command} (no longer approved)</option> : null}
+          {command && !approved ? <option value={command} disabled={!old}>{command} (no longer approved)</option> : null}
           {commandImports.map((value) => (
             <option key={value} value={value}>
               {value}
@@ -826,7 +816,7 @@ function CommandImportForm({
     title: data ? "Edit imported service" : "Import service",
     body,
     footer: <EditorFooter onClose={onClose} pending={busy} disabled={blocked} editing={Boolean(data)} />,
-    onSubmit: () => void save.submit(issues, definition, confirmed),
+    onSubmit: () => !blocked && !busy && void save.submit(issues, definition, confirmed),
     onClose,
     pending: busy
   });

@@ -17,10 +17,15 @@ export function useRuntimeActions() {
 
   return useMemo(() => {
     async function reload() {
-      const status = await attempt((current) => brokerApi.adminConfigReload(current)).catch((error: unknown) => {
+      const status = await attempt((current) => {
+        // A CSRF refresh may have switched accounts since confirmation.
+        if (viewerKey(current) !== viewer) throw new Error("The signed-in account changed. Review System again.");
+        return brokerApi.adminConfigReload(current);
+      }).catch((error: unknown) => {
         // A failed reload can still update Last reload. Keep the original error in the dialog.
         const authFailure = isSessionFailure(error) || (error instanceof ApiError && error.status === 403);
-        if (!authFailure && viewerKey(getSession()) === viewer) invalidate.runtime();
+        const current = getSession();
+        if (!authFailure && !current.passwordChangeRequired && viewerKey(current) === viewer) invalidate.runtime();
         throw error;
       });
       await invalidate.session();

@@ -309,9 +309,11 @@ For the full sequence, see
    operator using the [recovery guide](../operator-guide.md#writer-health-and-recovery).
 5. After an operator prepares a validated configuration change, use
    **Reload config** and inspect **Last reload** for **Applied**, **Rejected**
-   or **Failed**. The page requests fresh status after a reload error.
-   If status is unavailable or the outcome is uncertain, check the approved
-   revision before retrying.
+   or **Failed**. If the request fails and you still have administrator access,
+   the portal keeps the error in the dialog and requests fresh status. After a
+   timeout, close the dialog and use **Refresh** to check **Generation** and
+   **Last reload**. If status is unavailable or the outcome is uncertain,
+   check the approved revision before retrying.
    When the new configuration narrows or removes a registered
    [application](../applications.md#registering-an-application), the reload
    notice names each application whose tokens it ended and why. If that step
