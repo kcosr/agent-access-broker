@@ -498,3 +498,179 @@ fn storage_visibility_boundaries_cannot_be_crossed_by_html_repairs() {
         Some(ContentRenderError::NestingLimitExceeded)
     );
 }
+
+#[test]
+fn inline_comment_markers_are_transparent_in_code_and_prose() {
+    let marker = r#"<ac:inline-comment-marker ac:ref="x">foo</ac:inline-comment-marker>"#;
+    let source = format!("<code>{marker}</code><pre>{marker}</pre><p>A{marker}B</p>");
+    assert_eq!(text(&source), "foo\n\nfoo\n\nAfooB");
+    assert_eq!(markdown(&source), "`foo`\n\n```\nfoo\n```\n\nAfooB");
+    let nested = format!(
+        r#"<code><ac:inline-comment-marker ac:ref="secret">foo<ac:parameter>secret</ac:parameter><ac:adf-fallback>secret</ac:adf-fallback>{PRIVATE_USER}<ac:macro ac:name="details"><ac:rich-text-body>secret</ac:rich-text-body></ac:macro></ac:inline-comment-marker></code>"#
+    );
+    assert_eq!(text(&nested), "foo");
+    assert!(inspect(&nested).candidates.is_empty());
+}
+
+fn page_link(label: &str) -> String {
+    format!(
+        r#"<ac:link><ri:page ri:content-title="X"/><ac:link-body>{label}</ac:link-body></ac:link>"#
+    )
+}
+
+#[test]
+fn inline_comment_labels_suppress_directory_resolution() {
+    let source = details(
+        "",
+        &single(
+            r#"<ac:link><ri:user ri:account-id="account-local"/><ac:link-body><ac:inline-comment-marker ac:ref="x">Label</ac:inline-comment-marker></ac:link-body></ac:link>"#,
+        ),
+    );
+    assert!(inspect(&source).candidates.is_empty());
+    assert_eq!(text(&source), "Owner | Label");
+    assert_eq!(
+        properties(&source)[0]["rows"][0],
+        json!({
+            "key":"Owner", "value":"Label", "mentions":[{"accountId":"account-local","label":"Label","displayName":null}]
+        })
+    );
+    let hints = BTreeMap::from([("account-local".into(), "Override".into())]);
+    assert_eq!(
+        select(&source, OutputContentFormat::Text, &hints),
+        Err(ContentRenderError::MalformedDocument)
+    );
+}
+
+#[test]
+fn rich_link_labels_keep_safe_inline_formatting_and_ignore_inert_namespaces() {
+    let marker = r#"<ac:inline-comment-marker ac:ref="x">Label</ac:inline-comment-marker>"#;
+    assert_eq!(text(&page_link(marker)), "Label");
+    let label = format!(
+        r#"<strong>{marker}</strong> <em>value</em><br/><code>abc</code><span><ri:attachment ri:filename="secret"/>{PRIVATE_USER}<ac:parameter>secret</ac:parameter><ac:adf-fallback>secret</ac:adf-fallback><ac:structured-macro ac:name="details"><ac:rich-text-body>secret {PRIVATE_USER}</ac:rich-text-body></ac:structured-macro><ac:link>{PRIVATE_USER}<ac:link-body>secret</ac:link-body></ac:link><script>secret</script><object>secret</object></span>"#
+    );
+    let source = page_link(&label);
+    assert_eq!(markdown(&source), "**Label** _value_\n`abc`");
+    assert_eq!(text(&source), "Label value\nabc");
+    let wrapped = details("", &single(&source));
+    assert!(inspect(&wrapped).candidates.is_empty());
+    assert_eq!(
+        properties(&wrapped)[0]["rows"][0],
+        json!({"key":"Owner","value":"Label value\nabc","mentions":[]})
+    );
+}
+
+#[test]
+fn image_link_labels_keep_only_the_direct_readable_image() {
+    let source = page_link(r#"<ac:image><ri:attachment ri:filename="a.png"/></ac:image>"#);
+    assert_eq!(text(&source), "[image: a.png]");
+    assert_eq!(markdown(&source), r#"[image: a\.png]"#);
+    assert_eq!(
+        properties(&details("", &single(&source)))[0]["rows"][0]["value"],
+        "[image: a.png]"
+    );
+    let source = page_link(
+        r#"<ac:image ac:alt="visible"><ac:parameter><ri:attachment ri:filename="secret"/></ac:parameter><ac:adf-fallback><ri:attachment ri:filename="secret"/></ac:adf-fallback></ac:image>"#,
+    );
+    assert_eq!(text(&source), "[image: visible]");
+}
+
+#[test]
+fn blank_labels_fall_through_to_the_target_without_recording_whitespace() {
+    for label in [
+        "",
+        "  ",
+        "<em> </em>",
+        "<code> </code>",
+        "<ac:parameter>secret</ac:parameter>",
+        "<ac:adf-fallback>secret</ac:adf-fallback>",
+    ] {
+        let source = page_link(label);
+        assert_eq!(text(&source), "[link: X]");
+        assert_eq!(markdown(&source), "[link: X]");
+        assert_eq!(
+            properties(&details("", &single(&format!("a{source}b"))))[0]["rows"][0]["value"],
+            "a[link: X]b"
+        );
+    }
+    let source = r#"<ac:link><ri:attachment ri:filename="a.png"/><ac:plain-text-link-body><![CDATA[  ]]></ac:plain-text-link-body></ac:link>"#;
+    assert_eq!(text(source), "[attachment: a.png]");
+}
+
+#[test]
+fn many_empty_paragraphs_fit_page_work_limits() {
+    let mut source = "<p></p>".repeat(65_535);
+    assert_eq!(text(&source), "");
+    source.push_str("<p></p>");
+    assert_eq!(
+        select(&source, OutputContentFormat::Text, &BTreeMap::new()),
+        Err(ContentRenderError::NodeLimitExceeded)
+    );
+}
+
+#[test]
+fn parser_prefix_does_not_create_or_strip_html_control_tags() {
+    for reserved in [
+        "script",
+        "style",
+        "iframe",
+        "frame",
+        "frameset",
+        "object",
+        "embed",
+        "template",
+        "noscript",
+        "form",
+        "input",
+        "button",
+        "select",
+        "option",
+        "textarea",
+        "title",
+        "xmp",
+        "noembed",
+        "noframes",
+        "plaintext",
+        "svg",
+        "math",
+        "area",
+        "base",
+        "br",
+        "col",
+        "hr",
+        "img",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    ] {
+        assert_eq!(storage_page::tag_name(reserved, true), reserved);
+        let suffix = &reserved[1..];
+        let prefixed = format!("{}{suffix}", storage_page::tag_prefix(suffix, true));
+        assert_ne!(prefixed, reserved);
+        assert_eq!(storage_page::tag_name(&prefixed, true), suffix);
+    }
+    let original = r#"<zstrong>plain</zstrong><zri:user ri:account-id="account-unknown"/><x-ri:user ri:account-id="account-unknown"/>"#;
+    assert!(!markdown(original).contains("**"));
+    assert!(inspect(original).candidates.is_empty());
+}
+
+#[test]
+fn inline_cell_rule_separates_its_neighboring_blocks() {
+    let source = details("", &single("A<hr/>B"));
+    assert_eq!(properties(&source)[0]["rows"][0]["value"], "A\n—\nB");
+}
+
+#[test]
+fn storage_mention_display_names_use_normalized_line_endings() {
+    let source = details(
+        "",
+        &single(
+            r#"<ri:user ri:account-id="account-local" ri:display-name="One&#13;&#10;Two&#13;Three"/>"#,
+        ),
+    );
+    let row = &properties(&source)[0]["rows"][0];
+    assert_eq!(row["value"], "@One\nTwo\nThree");
+    assert_eq!(row["mentions"][0]["label"], row["value"]);
+}

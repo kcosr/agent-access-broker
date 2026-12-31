@@ -123,16 +123,31 @@ impl Cell {
 
     fn mention(&mut self, id: Option<&str>, label: Option<&str>) {
         self.flags.non_key = true;
-        let display = label.unwrap_or(MISSING_USER);
-        self.append(display);
         if self.flags.limited || self.mentions.len() >= MAX_MENTIONS {
             self.flags.limited = true;
             return;
         }
+        // Normalize the label once, before recording byte offsets. The
+        // metadata and cell value must agree with the plain-text renderer.
+        let label = if let Some(label) = label {
+            let mut value = BoundedString::from_str("", MAX_VALUE as u64).expect("empty cell");
+            if value.push_normalized(label).is_err() {
+                self.flags.limited = true;
+                return;
+            }
+            Some(value.into_string())
+        } else {
+            None
+        };
+        let display = label.as_deref().unwrap_or(MISSING_USER);
+        self.append(display);
+        if self.flags.limited {
+            return;
+        }
         self.mentions.push(Mention {
             id: id.map(str::to_owned),
-            label: label.map(str::to_owned),
             offset: self.text.len() - display.len(),
+            label,
         });
     }
 
