@@ -1063,6 +1063,59 @@ test("pending search debounce merges across unrelated edits and invalidates on c
   expect(new URL(page.url()).searchParams.has("q")).toBe(false);
 });
 
+/**
+ * Opens the first record and goes Back before React commits the open, optionally typing a draft in
+ * between. The first load is already a POP entry, so the rendered location never changes. React
+ * schedules transitions over a MessagePort; holding its messages until popstate fixes the order.
+ */
+async function openThenBackBeforeCommit(page: Page, draft?: { field: Locator; text: string }) {
+  await rowLinks(page).first().evaluate(async (link: HTMLElement, { field, text }) => {
+    const post = MessagePort.prototype.postMessage;
+    const held: (() => void)[] = [];
+    MessagePort.prototype.postMessage = function (this: MessagePort, ...args: unknown[]) {
+      held.push(() => Reflect.apply(post, this, args));
+    };
+    try {
+      const returned = new Promise((resolve) => window.addEventListener("popstate", resolve, { once: true }));
+      link.click();
+      if (field) {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      window.history.back();
+      await returned;
+    } finally {
+      MessagePort.prototype.postMessage = post;
+      for (const release of held) release();
+    }
+  }, { field: draft ? await draft.field.elementHandle() : null, text: draft?.text ?? "" });
+  await expect(page).toHaveURL(/\/ui\/admin\/audit$/);
+}
+
+test("Back before React commits an opened record keeps the next search", async ({ page }) => {
+  const { requests } = await fixture(page);
+  await openThenBackBeforeCommit(page);
+  const search = page.getByRole("searchbox", { name: "Search", exact: true });
+  await search.fill("after-back");
+  await expect(page).toHaveURL(/q=after-back/);
+  await expect(search).toHaveValue("after-back");
+  await expect.poll(() => requests.at(-1)?.searchParams.get("q")).toBe("after-back");
+});
+
+test("Back before React commits an opened record clears a facet draft", async ({ page }) => {
+  const { requests } = await fixture(page);
+  const action = page.getByRole("combobox", { name: "Action", exact: true });
+  await action.click();
+  await openThenBackBeforeCommit(page, { field: action, text: "tokens" });
+  await expect(action).toHaveValue("");
+
+  // Leaving the field afterwards must not apply the discarded draft.
+  await action.focus();
+  await page.getByRole("searchbox", { name: "Search", exact: true }).click();
+  await expect(page).toHaveURL(/\/ui\/admin\/audit$/);
+  expect(requests.some((request) => request.searchParams.has("action"))).toBe(false);
+});
+
 test("adjacent service change drops known incompatible action and keeps manual historical action", async ({ page }) => {
   await fixture(page, { extraHistory: true });
   const action = page.getByRole("combobox", { name: "Action", exact: true });

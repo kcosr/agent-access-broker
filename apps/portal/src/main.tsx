@@ -7,7 +7,7 @@ import { applyStoredTheme } from "./workbench";
 import "./styles.css";
 import "./workbench/styles/index.css";
 import { THEME_KEY } from "./app/theme";
-import { LiveLocationProvider } from "./app/live-location";
+import { LiveLocationProvider, type LiveLocationSource } from "./app/live-location";
 import { createPortalRouter } from "./app/router";
 
 applyStoredTheme(THEME_KEY);
@@ -21,22 +21,26 @@ const queryClient = new QueryClient({
 const router = createPortalRouter();
 let popSeq = 0;
 let lastRouterLocation = router.state.location;
+// Subscribes first, so every later subscriber reads the updated count.
 router.subscribe((state) => {
   if (state.historyAction === "POP" && state.location !== lastRouterLocation) {
     popSeq += 1;
   }
   lastRouterLocation = state.location;
 });
-const getLiveLocation = () => ({
-  location: router.state.location,
-  historyAction: router.state.historyAction,
-  popSeq
-});
+const liveLocation: LiveLocationSource = {
+  getLocation: () => ({
+    location: router.state.location,
+    historyAction: router.state.historyAction,
+    popSeq
+  }),
+  subscribe: (onChange) => router.subscribe(onChange)
+};
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <LiveLocationProvider getLocation={getLiveLocation}>
+      <LiveLocationProvider source={liveLocation}>
         <RouterProvider router={router} />
       </LiveLocationProvider>
     </QueryClientProvider>
