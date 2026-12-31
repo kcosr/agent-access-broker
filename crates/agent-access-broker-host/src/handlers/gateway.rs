@@ -38,8 +38,8 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
@@ -187,24 +187,82 @@ struct GatewayForwardOwnership {
 struct GatewayDisposalAudit(Arc<GatewayDisposalAuditInner>);
 
 #[derive(Default)]
-struct GatewayDisposalAuditInner(Mutex<Option<GatewayRequestBodyAudit>>);
+struct GatewayDisposalAuditInner {
+    upload: std::sync::OnceLock<Arc<GatewayRequestUploadProgress>>,
+}
 
 impl Drop for GatewayDisposalAuditInner {
     fn drop(&mut self) {
-        if let Some(audit) = self.0.get_mut().unwrap().take() {
-            audit.complete(None);
+        // Also runs if the handler or the connection task is cancelled.
+        if let Some(upload) = self.upload.get() {
+            upload.expire(&DETACHED_UPLOADS);
         }
     }
 }
 
 struct GatewayUploadOwner {
     progress: Arc<GatewayRequestUploadProgress>,
-    _permits: Option<RequestPermits>,
 }
 
 impl Drop for GatewayUploadOwner {
     fn drop(&mut self) {
-        self.progress.abandon_upload();
+        let mut state = self.progress.lock_state();
+        let detached = state.detached.take();
+        state.expired = false;
+        if state.frames.is_none() && state.lease.is_none() {
+            let permits = state.permits.take();
+            drop(state);
+            drop((permits, detached));
+            return;
+        }
+        // A connect/TLS failure can drop the body before the send result
+        // proves that processing was impossible. Defer only that decision.
+        if state.send == GatewayUploadSendState::Pending {
+            state.abandoned = true;
+            let frames = state.frames.take();
+            let reader = state.reader.take();
+            drop(state);
+            drop((frames, reader));
+            self.progress.stopped.cancel();
+        } else {
+            let failure = (state.send == GatewayUploadSendState::Completed)
+                .then_some(ReasonCode::UpstreamProtocolFailed);
+            self.progress.settle(state, failure, None);
+        }
+        drop(detached);
+    }
+}
+
+// reqwest may still own a writer blocked on bytes it already accepted.
+// Bound those writers across all listeners, runtime reloads and principals.
+const MAX_DETACHED_UPLOADS: usize = 16;
+static DETACHED_UPLOADS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn detached_uploads() -> usize {
+    DETACHED_UPLOADS.load(Ordering::Relaxed)
+}
+
+struct DetachedUpload(&'static AtomicUsize);
+
+impl DetachedUpload {
+    fn reserve(count: &'static AtomicUsize) -> Option<Self> {
+        count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_DETACHED_UPLOADS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+impl Drop for DetachedUpload {
+    fn drop(&mut self) {
+        let active = self.0.fetch_sub(1, Ordering::Relaxed) - 1;
+        tracing::info!(
+            detached_uploads = active,
+            "expired gateway upload writer released"
+        );
     }
 }
 
@@ -218,10 +276,20 @@ enum GatewayUploadSendState {
 }
 
 #[derive(Default)]
-struct GatewayUploadAuditState {
+struct GatewayUploadState {
+    // The exact authority used for this attempt, released even when the
+    // HTTP client is blocked and never polls its body again.
+    transfer: Option<Transfer>,
     lease: Option<GatewayRequestBodyAudit>,
+    disposal: Option<GatewayRequestBodyAudit>,
     send: GatewayUploadSendState,
     abandoned: bool,
+    permits: Option<RequestPermits>,
+    frames:
+        Option<stream::BoxStream<'static, Result<Bytes, agent_access_provider::GatewayBodyError>>>,
+    reader: Option<std::task::Waker>,
+    expired: bool,
+    detached: Option<DetachedUpload>,
 }
 
 struct GatewayRequestUploadProgress {
@@ -229,10 +297,9 @@ struct GatewayRequestUploadProgress {
     started: AtomicBool,
     complete: AtomicBool,
     bytes: Arc<AtomicU64>,
-    audit: Mutex<GatewayUploadAuditState>,
-    // The HTTP client polls its request body on its own task. Capture the
-    // exact authority used to start this send before handing the body off.
-    transfer: OnceLock<Transfer>,
+    state: Mutex<GatewayUploadState>,
+    stopped: tokio_util::sync::CancellationToken,
+    failure: Arc<AtomicU8>,
 }
 
 enum GatewaySendError<E> {
@@ -249,9 +316,18 @@ impl GatewayRequestUploadProgress {
             started: AtomicBool::new(false),
             complete: AtomicBool::new(false),
             bytes: Arc::new(AtomicU64::new(0)),
-            audit: Mutex::new(GatewayUploadAuditState::default()),
-            transfer: OnceLock::new(),
+            state: Mutex::new(GatewayUploadState::default()),
+            stopped: tokio_util::sync::CancellationToken::new(),
+            failure: Arc::new(AtomicU8::new(REPLAY_FAILURE_NONE)),
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, GatewayUploadState> {
+        // A frame poll may panic with this lock held. Cleanup must still
+        // settle the upload without a second panic during unwinding.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn mark_progress(&self) {
@@ -262,65 +338,119 @@ impl GatewayRequestUploadProgress {
     fn mark_complete(&self) {
         self.complete.store(true, Ordering::Relaxed);
         self.mark_progress();
-        self.finish_audit(None);
     }
 
-    fn finish_audit(&self, failure: Option<ReasonCode>) {
-        let audit = self.audit.lock().unwrap().lease.take();
-        self.finish_audit_lease(audit, failure);
-    }
-
-    fn finish_audit_lease(
-        &self,
-        audit: Option<GatewayRequestBodyAudit>,
-        failure: Option<ReasonCode>,
-    ) {
-        if let Some(audit) = audit {
-            let bytes = Some(self.bytes.load(Ordering::Relaxed));
-            match failure {
-                Some(reason) => audit.fail(reason, bytes),
-                None => audit.complete(bytes),
+    // The stream includes any inspected frames awaiting replay. Serialize a
+    // single synchronous poll with expiry so even buffered frames are fenced.
+    fn expire(&self, count: &'static AtomicUsize) {
+        let mut state = self.lock_state();
+        let disposal = state.disposal.take();
+        if state.frames.is_none() {
+            drop(state);
+            if let Some(disposal) = disposal {
+                disposal.complete(None);
             }
+            return;
+        }
+        // Cancellation before headers is not a refused upload. Keep a live
+        // writer charged, even if the send unwinds immediately afterwards.
+        let pending = state.send == GatewayUploadSendState::Pending;
+        state.expired = true;
+        state.detached = (!pending).then(|| DetachedUpload::reserve(count)).flatten();
+        let detached = state.detached.is_some();
+        let failure = match state.send {
+            _ if state
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| !transfer.can_continue()) =>
+            {
+                Some(ReasonCode::ManagedStoreUnavailable)
+            }
+            GatewayUploadSendState::Pending => Some(ReasonCode::UpstreamProtocolFailed),
+            GatewayUploadSendState::Completed => Some(ReasonCode::GatewayRequestBodyDenied),
+            _ => None,
+        };
+        self.settle(state, failure, disposal);
+        let active = count.load(Ordering::Relaxed);
+        if pending {
+            tracing::debug!(
+                detached_uploads = active,
+                "gateway send cancelled before headers"
+            );
+        } else if detached {
+            tracing::info!(
+                detached_uploads = active,
+                limit = MAX_DETACHED_UPLOADS,
+                "gateway upload expired with a live upstream writer"
+            );
+        } else {
+            tracing::warn!(
+                detached_uploads = active,
+                limit = MAX_DETACHED_UPLOADS,
+                "gateway upload expired at writer limit, retaining capacity"
+            );
         }
     }
 
-    fn abandon_upload(&self) {
-        let (lease, failure) = {
-            let mut audit = self.audit.lock().unwrap();
-            audit.abandoned = true;
-            match audit.send {
-                // The transport can drop its body before returning a connect/TLS
-                // failure. Defer that lease until the send result proves whether
-                // processing was impossible; body polling alone is not proof.
-                GatewayUploadSendState::Pending => return,
-                GatewayUploadSendState::NotSubmitted
-                | GatewayUploadSendState::KnownNotProcessed => (audit.lease.take(), None),
-                GatewayUploadSendState::Completed => {
-                    (audit.lease.take(), Some(ReasonCode::UpstreamProtocolFailed))
-                }
-            }
+    fn settle(
+        &self,
+        mut state: std::sync::MutexGuard<'_, GatewayUploadState>,
+        failure: Option<ReasonCode>,
+        disposal: Option<GatewayRequestBodyAudit>,
+    ) {
+        let frames = state.frames.take();
+        let reader = state.reader.take();
+        let lease = state.lease.take();
+        // Capacity bounds sockets at the cap. Once the body is fenced,
+        // even a charged writer must not pin a retiring PostgreSQL term.
+        let transfer = state.transfer.take();
+        let permits = if state.expired && state.detached.is_none() {
+            // A cancelled send or a writer at the cap keeps its charge.
+            // Hold a clone through audit submission in case the writer drops.
+            state.permits.clone()
+        } else {
+            state.permits.take()
         };
-        self.finish_audit_lease(lease, failure);
+        let bytes = Some(self.bytes.load(Ordering::Relaxed));
+        drop(state);
+
+        // Body handover, audit submission, permit release and wakers may
+        // all enter other subsystems. Only move ownership under the lock.
+        let stopped = frames.is_some();
+        drop(frames);
+        if let Some(disposal) = disposal {
+            disposal.complete(None);
+        }
+        if let Some(lease) = lease {
+            match failure {
+                Some(reason) => lease.fail(reason, bytes),
+                None => lease.complete(bytes),
+            }
+        }
+        drop(permits);
+        drop(transfer);
+        if stopped {
+            self.stopped.cancel();
+        }
+        if let Some(reader) = reader {
+            reader.wake();
+        }
     }
 
     fn finish_send(&self, known_not_processed: bool) {
-        let lease = {
-            let mut audit = self.audit.lock().unwrap();
-            audit.send = if known_not_processed {
-                GatewayUploadSendState::KnownNotProcessed
-            } else {
-                GatewayUploadSendState::Completed
-            };
-            if known_not_processed || audit.abandoned {
-                audit.lease.take()
-            } else {
-                None
-            }
+        let mut state = self.lock_state();
+        state.send = if known_not_processed {
+            GatewayUploadSendState::KnownNotProcessed
+        } else {
+            GatewayUploadSendState::Completed
         };
-        self.finish_audit_lease(
-            lease,
-            (!known_not_processed).then_some(ReasonCode::UpstreamProtocolFailed),
-        );
+        if known_not_processed || state.abandoned {
+            self.settle(
+                state,
+                (!known_not_processed).then_some(ReasonCode::UpstreamProtocolFailed),
+                None,
+            );
+        }
     }
 
     async fn wait_for_send_idle_timeout(
@@ -349,20 +479,19 @@ impl GatewayRequestUploadProgress {
 
 impl Drop for GatewayRequestUploadProgress {
     fn drop(&mut self) {
-        let audit = self.audit.get_mut().unwrap();
-        if let Some(lease) = audit.lease.take() {
-            let bytes = Some(self.bytes.load(Ordering::Relaxed));
-            if matches!(
-                audit.send,
-                GatewayUploadSendState::NotSubmitted | GatewayUploadSendState::KnownNotProcessed
-            ) {
-                lease.complete(bytes);
-            } else {
-                // Cancellation while awaiting a send result supplies no proof
-                // of non-processing, even if the body had not yet been polled.
-                lease.fail(ReasonCode::UpstreamProtocolFailed, bytes);
-            }
+        let mut state = self.lock_state();
+        if state.lease.is_none() && state.disposal.is_none() {
+            return;
         }
+        let disposal = state.disposal.take();
+        // Cancellation while awaiting a send result supplies no proof of
+        // non-processing, even if the body had not yet been polled.
+        let failure = matches!(
+            state.send,
+            GatewayUploadSendState::Pending | GatewayUploadSendState::Completed
+        )
+        .then_some(ReasonCode::UpstreamProtocolFailed);
+        self.settle(state, failure, disposal);
     }
 }
 
@@ -610,7 +739,21 @@ pub(crate) async fn gateway_dispatch(
     // Submit its terminal record before dropping the admission permits
     // and the PostgreSQL ownership registration.
     let owner = agent_access_core::postgresql::ownership::Permit::current();
-    unread.linger_gateway(response, (disposal, permits, owner))
+    if let Some(upload) = disposal.0.upload.get().cloned()
+        && !upload.stopped.is_cancelled()
+    {
+        // The connection task also observes term interruption while the
+        // outbound writer has stopped polling for frames.
+        let transfer = upload.lock_state().transfer.clone();
+        unread.linger_upload(
+            response,
+            (disposal, permits, owner),
+            async move { upload.stopped.cancelled().await },
+            async move { gateway_transfer_interrupted(transfer.as_ref()).await },
+        )
+    } else {
+        unread.linger_gateway(response, (disposal, permits, owner))
+    }
 }
 
 async fn gateway_dispatch_admitted(
@@ -1520,9 +1663,11 @@ async fn forward_prepared_gateway(
         }
     };
     if let Some(progress) = &upload_progress {
-        progress.audit.lock().unwrap().lease = prepared.retain_gateway_request_body();
+        let mut state = progress.lock_state();
+        state.lease = prepared.retain_gateway_request_body();
         if let Some(disposal) = &disposal {
-            *disposal.0.0.lock().unwrap() = prepared.retain_gateway_request_body();
+            state.disposal = prepared.retain_gateway_request_body();
+            assert!(disposal.0.upload.set(progress.clone()).is_ok());
         }
     }
     let started = Instant::now();
@@ -1764,10 +1909,7 @@ async fn send_gateway_upstream(
     if let Some(progress) = &upload_progress
         && let Some(transfer) = &transfer
     {
-        progress
-            .transfer
-            .set(transfer.clone())
-            .map_err(|_| contract_failure())?;
+        progress.install_transfer(transfer.clone())?;
     }
     if transfer
         .as_ref()
@@ -1780,7 +1922,7 @@ async fn send_gateway_upstream(
         .with_audit(audit.value()));
     }
     if let Some(progress) = &upload_progress {
-        progress.audit.lock().unwrap().send = GatewayUploadSendState::Pending;
+        progress.lock_state().send = GatewayUploadSendState::Pending;
     }
     let result = tokio::select! {
         biased;

@@ -3376,14 +3376,26 @@ body still held, such as a pack an upstream request that refused it early or
 failed is still sending, is awaited within the same deadline and discarded
 once that holder drops it unfinished; one that ends while held releases the
 wait at once, and one still held at the deadline is stopped there, so its
-holder reads and forwards nothing more. A successful response leaves a held
-body to its holder, as for an upstream that answers before it has read the
-whole pack; that response keeps the request's permits until it ends. The task
-holds the request's global and per-principal concurrency permits until it
-ends, never past that deadline; graceful shutdown waits for it and forced
-shutdown cancels it. A remainder beyond those bounds,
-or a body that already failed, still closes the connection unread. Refusals
-before admission never read the body. HTTP MCP retains its independent intake admission.
+holder can supply no more frames. Gateway uploads use the same cutoff on
+HTTP/2, where only the affected stream ends. An early successful response
+leaves the upload on its original request and idle budgets. Concurrency
+permits cover upload and bounded disposal independently of response delivery.
+Graceful shutdown waits for disposal and forced shutdown cancels it.
+A remainder beyond those bounds, or a body that already failed, still closes
+the HTTP/1 connection unread. Refusals before admission never read the body.
+HTTP MCP retains its independent intake admission.
+
+A stalled upstream writer can outlive an expired upload. The Broker drops
+the remaining request body and fails the upload audit at cutoff. The
+transport may still write bytes it has already accepted or hold its socket
+until the peer or network closes it. Up to 16 such writers per process may
+release request capacity early. At that limit further expired uploads keep
+their permits until the writer drops. Structured logs report the active
+count as `detached_uploads`. A send cancelled before response headers keeps
+its permits until the writer drops and does not count toward the 16 detached
+slots. Even at the limit, expiry releases the PostgreSQL transfer registration
+so the stalled writer cannot block role retirement.
+
 Local-password hashes run outside PostgreSQL transactions with two login/change jobs and one reserved administrative job per
 store, plus a fresh account/password-state check before commit.
 

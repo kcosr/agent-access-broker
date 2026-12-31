@@ -360,10 +360,16 @@ async fn admit_body_inner(
             }
             match tokio::time::timeout_at(frame_deadline, body.frame()).await {
                 Ok(Some(frame)) => {
-                    if frame.is_err() || body.is_end_stream() {
+                    let ended = body.is_end_stream();
+                    if frame.is_err() || ended {
                         body_permits.clear();
                     }
-                    Some((frame, Some((body, body_permits))))
+                    // After an early gateway response Hyper may already be
+                    // waiting for the next HTTP/1 request head. Honor a
+                    // definitive end on this frame without waiting for
+                    // another channel poll to report EOF.
+                    let remaining = (!(gateway && ended)).then_some((body, body_permits));
+                    Some((frame, remaining))
                 }
                 Ok(None) => None,
                 Err(_) => {

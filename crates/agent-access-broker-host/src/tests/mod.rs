@@ -18195,12 +18195,33 @@ async fn test_gateway_router_with_config<F>(
 where
     F: FnOnce(&mut BrokerConfig),
 {
+    let audit_path = temp_path("gateway.audit.jsonl");
+    let mut config = git_gateway_config(&audit_path, allow_push, grant_actions);
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
+    configure(&mut config);
+    let agent_token = issue_gateway_token(&config, &database.store()).await;
+
+    let broker = TestBroker::start_with(
+        TestBroker::config_builder(&config)
+            .gateway_listener()
+            .expect("loopback gateway listener"),
+    )
+    .await;
+    GatewayRouterFixture {
+        app: broker.gateway_app(),
+        _broker: broker,
+        agent_token,
+        audit_path,
+    }
+}
+
+fn git_gateway_config(audit_path: &Path, allow_push: bool, grant_actions: &[&str]) -> BrokerConfig {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let service_token_path = temp_path("gateway-service-token");
     let hash_key_path = temp_path("gateway-hash-key");
 
-    let audit_path = temp_path("gateway.audit.jsonl");
     std::fs::write(&service_token_path, "git-service-token").unwrap();
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([17_u8; 32])).unwrap();
 
@@ -18218,8 +18239,6 @@ where
         }],
         groups: vec![],
     };
-    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
-    database.configure(&mut config, false);
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
         default_agent_invoke_ttl: None,
@@ -18257,9 +18276,13 @@ where
         credential_mode: "service".to_string(),
         priority: None,
     });
-    configure(&mut config);
+    config
+}
 
-    let store = database.store();
+async fn issue_gateway_token(
+    config: &BrokerConfig,
+    store: &agent_access_core::ManagedStore,
+) -> String {
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -18296,20 +18319,7 @@ where
         )
         .await
         .unwrap();
-    drop(store);
-
-    let broker = TestBroker::start_with(
-        TestBroker::config_builder(&config)
-            .gateway_listener()
-            .expect("loopback gateway listener"),
-    )
-    .await;
-    GatewayRouterFixture {
-        app: broker.gateway_app(),
-        _broker: broker,
-        agent_token: issued.token,
-        audit_path,
-    }
+    issued.token
 }
 
 fn test_git_gateway_config() -> agent_access_core::GatewayConfig {
