@@ -99,6 +99,8 @@ All notable changes to this project are documented in this file.
 
 - Development builds now use the same optimized password hashing and bundled
   SQLite dependencies as tests, speeding up portal tests that launch a local Broker.
+  ([#205](https://github.com/kcosr/agent-access-broker/pull/205))
+
 - PostgreSQL reload errors, logs and
   [candidate verification](docs/postgresql-commands.md#verify-a-deployment)
   explain configuration revision mismatches and the next required revision.
