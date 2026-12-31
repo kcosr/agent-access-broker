@@ -2613,6 +2613,19 @@ impl StorageRenderer<'_> {
         node: &Handle,
         depth: usize,
     ) -> Result<BoundedString, ContentRenderError> {
+        let code_links = self.page.is_some()
+            && !self.in_link_label
+            && matches!(&node.data, NodeData::Element { name, .. }
+                if matches!(storage_page::tag_name(name.local.as_ref(), true), "code" | "pre"));
+        self.collect_plain_text(node, depth, code_links)
+    }
+
+    fn collect_plain_text(
+        &mut self,
+        node: &Handle,
+        depth: usize,
+        code_links: bool,
+    ) -> Result<BoundedString, ContentRenderError> {
         let children = node.children.borrow();
         let mut output = self.empty()?;
         for child in children.iter() {
@@ -2620,6 +2633,23 @@ impl StorageRenderer<'_> {
             self.visit_node(depth + 1)?;
             match &child.data {
                 NodeData::Text { contents } => output.push_normalized(&contents.borrow())?,
+                NodeData::Element { name, .. }
+                    if code_links && name.local.as_ref() == "ac:link" =>
+                {
+                    // Code keeps a link's direct label as literal text. Ignore
+                    // the target and never follow nested links or user references.
+                    for label in child.children.borrow().iter() {
+                        self.add_work(1)?;
+                        self.visit_node(depth + 2)?;
+                        if element_named(label, "ac:link-body")
+                            || element_named(label, "ac:plain-text-link-body")
+                        {
+                            let text = self.collect_plain_text(label, depth + 2, false)?;
+                            output.push_str(text.as_str())?;
+                            break;
+                        }
+                    }
+                }
                 NodeData::Element { name, .. }
                     if is_active_storage_element(storage_page::tag_name(
                         name.local.as_ref(),
@@ -2634,7 +2664,7 @@ impl StorageRenderer<'_> {
                     output.push_str("\n")?
                 }
                 NodeData::Element { .. } | NodeData::Document => {
-                    let nested = self.collect_plain_descendants(child, depth + 1)?;
+                    let nested = self.collect_plain_text(child, depth + 1, code_links)?;
                     output.push_str(nested.as_str())?;
                 }
                 NodeData::Comment { .. } => {}
