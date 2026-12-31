@@ -22,10 +22,13 @@ All notable changes to this project are documented in this file.
 ### Added
 
 - [Confluence page reads](docs/providers-confluence.md#extracting-visible-properties)
-  can return ordered property rows and labeled mentions with
-  `includePageProperties`. The CLI accepts `--include-page-properties`.
-  Page bodies, properties and author summaries are marked sensitive.
-  ([#211](https://github.com/kcosr/agent-access-broker/pull/211))
+  can return ordered property rows with `includePageProperties` and request
+  missing names with `resolveMentions`. The CLI accepts `--include-page-properties`
+  and `--resolve-mentions`. The directory lookup needs both `page.view` and
+  `page.mentions.view` grants. An unavailable lookup leaves the page readable.
+  Page bodies, properties, names and author summaries are marked sensitive.
+  Providers can check exact product scopes on revalidated delegated access.
+  ([#211](https://github.com/kcosr/agent-access-broker/pull/211), [#212](https://github.com/kcosr/agent-access-broker/pull/212))
 
 - [Provider SDK](docs/provider-sdk.md#the-admitted-request) authors can use
   `ProviderInvocation::output_content_format()` to choose an upstream source

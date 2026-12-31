@@ -65,6 +65,13 @@ pub struct PresentedAccess {
 }
 
 impl PresentedAccess {
+    fn delegated(access: &DelegatedAccess) -> Self {
+        Self {
+            authorization: access.authorization(),
+            version: Some(access.version().to_owned()),
+        }
+    }
+
     /// The authorization to send with this attempt.
     pub fn authorization(&self) -> &UpstreamAuthorization {
         &self.authorization
@@ -235,12 +242,31 @@ impl AtlassianCredential {
                 let access = site_access(credential, cloud_id.as_deref())
                     .await
                     .map_err(AtlassianAccessError::Credential)?;
-                Ok(PresentedAccess {
-                    authorization: access.authorization(),
-                    version: Some(access.version().to_owned()),
-                })
+                Ok(PresentedAccess::delegated(&access))
             }
         }
+    }
+
+    /// Present an optional request only if the freshly revalidated, site-pinned
+    /// delegated access proves the exact scope. Missing proof returns `None`.
+    /// Static tokens follow their usual route and upstream permission checks.
+    pub async fn present_for_scope(
+        &self,
+        scope: &str,
+    ) -> Result<Option<PresentedAccess>, AtlassianAccessError> {
+        let Material::Delegated {
+            credential,
+            cloud_id,
+        } = &self.0
+        else {
+            return self.present().await.map(Some);
+        };
+        let access = site_access(credential, cloud_id.as_deref())
+            .await
+            .map_err(AtlassianAccessError::Credential)?;
+        Ok(access
+            .has_verified_scope(scope)
+            .then(|| PresentedAccess::delegated(&access)))
     }
 
     /// Handles a 401 answer to delegated `presented` access: marks exactly

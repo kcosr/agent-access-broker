@@ -229,6 +229,14 @@ actions and exposes typed wrappers for supported services.
   `comment.view`. Metadata listing stays independently usable. Keep comment
   pages bounded, preserve full bodies and reply parent IDs, and report exact
   continuation after any whole-comment byte-budget cut.
+- Confluence current pages share one visible-source traversal for readable
+  output, properties and missing-label candidates. Keep native bodies intact.
+  Inline `resolveMentions` is best effort. Skip the lookup without a proof for
+  `page.mentions.view`. Direct reads require `page.view` before reading a body.
+  Verify the directory scope against the same delegated access used for the
+  single optional send. A directory HTTP 401 must leave the lease alone.
+  Preserve mandatory access failures and the final location check. Keep
+  page content, profile data and conversion hints out of audit records.
 - Use Jira's dedicated worklog endpoints with confirmed numeric issue IDs.
   Keep list metadata and notes independently grantable. Validate every entry
   against the issue, including any rows withheld by the body budget. Do not

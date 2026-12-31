@@ -1,6 +1,7 @@
 //! Configured Confluence body selection. Provider results retain their semantic
 //! metadata; shared finalization replaces each declared body after authorization.
 use super::ConfluenceContentConfig;
+use agent_access_atlassian::{known_account_id, valid_display_name};
 use agent_access_content::{
     select_confluence_adf_bounded_with_budget, select_confluence_page_adf_bounded_with_budget,
     select_confluence_page_storage_bounded_with_budget,
@@ -9,6 +10,7 @@ use agent_access_content::{
 };
 use agent_access_provider::presentation::*;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 const ALL_FORMATS: &[OutputContentFormat] = &[
     OutputContentFormat::Markdown,
@@ -179,6 +181,33 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
         let source = source.as_object().ok_or(RenderError)?;
         let adf = representation(source, "atlas_doc_format")?;
         let storage = representation(source, "storage")?;
+        let mut names = BTreeMap::new();
+        if let Some(users) = source.get("resolvedUsers") {
+            if !matches!(self, Self::Page)
+                || !matches!(
+                    format,
+                    OutputContentFormat::Markdown | OutputContentFormat::Text
+                )
+                || adf.is_some() == storage.is_some()
+            {
+                return Err(RenderError);
+            }
+            let users = users.as_array().ok_or(RenderError)?;
+            if !(1..=super::MAX_DIRECTORY_USERS).contains(&users.len()) {
+                return Err(RenderError);
+            }
+            for user in users {
+                let id = user["accountId"].as_str().ok_or(RenderError)?;
+                let name = user["displayName"].as_str().ok_or(RenderError)?;
+                if user.as_object().ok_or(RenderError)?.len() != 2
+                    || !known_account_id(id)
+                    || !valid_display_name(name)
+                    || names.insert(id.to_owned(), name.to_owned()).is_some()
+                {
+                    return Err(RenderError);
+                }
+            }
+        }
         let use_adf = match format {
             OutputContentFormat::Markdown | OutputContentFormat::Text => adf.is_some(),
             OutputContentFormat::Adf => true,
@@ -196,7 +225,7 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
                             max_body_bytes,
                             max_body_bytes,
                             budget,
-                            &Default::default(),
+                            &names,
                         ),
                         Self::Other => select_confluence_adf_bounded_with_budget(
                             source,
@@ -223,7 +252,7 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
                             max_body_bytes,
                             max_body_bytes,
                             budget,
-                            &Default::default(),
+                            &names,
                         ),
                         Self::Other => select_confluence_storage_bounded_with_budget(
                             source,
