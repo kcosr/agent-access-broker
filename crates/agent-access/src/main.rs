@@ -2716,8 +2716,19 @@ enum ConfluencePageCommand {
         page_id: Option<String>,
         #[arg(long)]
         page_url: Option<String>,
+        /// Include ordered rows and mentions from visible Page Properties tables.
+        #[arg(long)]
+        include_page_properties: bool,
+        /// Try to fill missing mention names when page.mentions.view is authorized.
+        #[arg(long)]
+        resolve_mentions: bool,
         #[command(flatten)]
         response: OutputContentArgs,
+    },
+    /// Look up unlabeled mentions on a current page.
+    Mentions {
+        #[command(subcommand)]
+        command: ConfluencePageMentionsCommand,
     },
     Search {
         /// CQL filter and/or ordering; empty browses the authorized content scope.
@@ -2833,6 +2844,18 @@ enum ConfluencePageCommand {
         expect_title: Option<String>,
         #[arg(long)]
         expect_attachment_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfluencePageMentionsCommand {
+    /// Return names for unlabeled mentions. Requires page.view and page.mentions.view.
+    View {
+        /// Current page ID. Give this argument or --page-url.
+        page_id: Option<String>,
+        /// Locate the current page by its browser URL.
+        #[arg(long)]
+        page_url: Option<String>,
     },
 }
 
@@ -5628,22 +5651,39 @@ async fn run_confluence_command(ctx: &CliContext<'_>, command: &ConfluenceComman
             ConfluencePageCommand::View {
                 page_id,
                 page_url,
+                include_page_properties,
+                resolve_mentions,
                 response,
             } => {
-                let inputs = match (page_id.as_deref(), page_url.as_deref()) {
-                    (Some(page_id), None) => serde_json::json!({ "pageId": page_id }),
-                    (None, Some(url)) => serde_json::json!({ "url": url }),
-                    _ => require_cli_input(Err(anyhow::anyhow!(
-                        "confluence page view requires exactly one page id or --page-url"
-                    ))),
-                };
+                let mut inputs = confluence_page_argument_locator_inputs(
+                    page_id.as_deref(),
+                    page_url.as_deref(),
+                    "confluence page view",
+                );
+                if *include_page_properties {
+                    inputs.insert("includePageProperties".into(), serde_json::json!(true));
+                }
+                if *resolve_mentions {
+                    inputs.insert("resolveMentions".into(), serde_json::json!(true));
+                }
                 run_typed_invoke_value(
                     ctx,
                     "confluence.page.view",
-                    inputs,
+                    inputs.into(),
                     response.output_content_format,
                 )
                 .await
+            }
+            ConfluencePageCommand::Mentions {
+                command: ConfluencePageMentionsCommand::View { page_id, page_url },
+            } => {
+                let inputs = confluence_page_argument_locator_inputs(
+                    page_id.as_deref(),
+                    page_url.as_deref(),
+                    "confluence page mentions view",
+                );
+                run_typed_invoke_value(ctx, "confluence.page.mentions.view", inputs.into(), None)
+                    .await
             }
             ConfluencePageCommand::Search {
                 cql,
@@ -20329,6 +20369,48 @@ upload_spool_dir = "upload-spool"
     }
 
     #[test]
+    fn confluence_page_options_are_scoped_to_current_page_reads() {
+        let flags = ["--include-page-properties", "--resolve-mentions"];
+        for command in [
+            &["confluence", "page", "view"][..],
+            &["confluence", "page", "draft", "view"][..],
+            &["confluence", "blog", "view"][..],
+            &["confluence", "page", "mentions", "view"][..],
+        ] {
+            let help = cli_help(command);
+            for flag in flags {
+                assert_eq!(
+                    help.contains(flag),
+                    command == ["confluence", "page", "view"],
+                    "{command:?} {flag}"
+                );
+            }
+        }
+        for option in [
+            "--include-page-properties",
+            "--resolve-mentions",
+            "--output-content-format",
+            "--account-id",
+        ] {
+            let error = Cli::try_parse_from([
+                "agent-access",
+                "confluence",
+                "page",
+                "mentions",
+                "view",
+                "123456",
+                option,
+            ])
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
     fn confluence_read_flags_follow_the_compiled_capability_matrix() {
         let embedded = [
             &["confluence", "page", "view"][..],
@@ -20368,6 +20450,7 @@ upload_spool_dir = "upload-spool"
         }
 
         for command in [
+            &["confluence", "page", "mentions", "view"][..],
             &["confluence", "page", "create"][..],
             &["confluence", "blog", "update"][..],
             &["confluence", "page", "draft", "publish"][..],

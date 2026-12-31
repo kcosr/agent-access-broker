@@ -107,6 +107,13 @@ async fn microsoft_linked_grant_is_bound_to_owner_service_and_presented_version_
         let rejection = held.mark_rejected(version);
         tokio::pin!(rejection);
         assert!(futures_util::poll!(&mut rejection).is_pending());
+        // Suppress proof on both leases immediately, even while durable
+        // rejection is unconfirmed and the snapshot still has this version.
+        assert!(!held.access().has_verified_scope("records.read"));
+        assert!(!credential.access().has_verified_scope("records.read"));
+        let (settling, marker) = manager.candidate(lease.clone()).unwrap();
+        assert!(marker.rejected());
+        assert!(settling.verified_scopes.is_empty());
         assert!(guard.check().is_err());
         assert!(rejection.await.is_err());
         assert!(credential.revalidate().await.is_err());
@@ -289,14 +296,19 @@ async fn a_refresh_authorizes_only_the_new_presentation_even_before_the_next_sna
                 .await
         };
         let held = check(before.version()).await.unwrap();
+        assert!(before.has_verified_scope("records.read"));
         credential.mark_rejected(before.version()).await.unwrap();
+        assert!(!credential.access().has_verified_scope("records.read"));
         let after = credential.recover_after_unauthorized().await.unwrap();
         assert_ne!(before.version(), after.version());
+        assert!(after.has_verified_scope("records.read"));
+        assert!(!after.has_verified_scope("offline_access"));
         assert!(held.check().is_err());
         assert!(check(before.version()).await.is_err());
         let renewed = check(after.version()).await.unwrap();
         // An out-of-order 401 for the earlier request cannot invalidate it.
         credential.mark_rejected(before.version()).await.unwrap();
+        assert_eq!(credential.access(), after);
         renewed.check().unwrap();
     })
     .await;
@@ -750,8 +762,15 @@ async fn warm_metadata_cache_eliminates_repeat_decrypts_and_rejects_wrong_ring()
             ManagedOAuthLease::from_selected(manager.clone(), "oauth_stub".into(), lease.clone())
                 .await
                 .unwrap();
-        credential.revalidate().await.unwrap();
-        assert_eq!(credential.access().subject_id(), Some("alice"));
+        let access = credential
+            .clone()
+            .revalidated_access_for("workspace-one", "records-api")
+            .await
+            .unwrap();
+        assert_eq!(access.subject_id(), Some("alice"));
+        assert_eq!(access.version(), lease.access_version());
+        assert!(access.has_verified_scope("records.read"));
+        assert!(!access.has_verified_scope("offline_access"));
         let guard = manager
             .check_dispatch_access(
                 "user",
@@ -819,6 +838,7 @@ async fn warm_acquire_bypasses_refresh_mutex_while_preserving_concurrent_rejecti
         .await
         .expect("warm snapshot acquire must not block on refresh mutex")
         .unwrap();
+        assert_eq!(lease.verified_scopes.as_ref(), &["records.read"]);
         drop(held);
 
         // Concurrent rejection still marks the version and forces join + refresh.

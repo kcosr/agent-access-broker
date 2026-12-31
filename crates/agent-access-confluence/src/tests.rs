@@ -15,6 +15,7 @@ mod documentation;
 mod download_media_policy;
 mod execution_matrix;
 mod output_content;
+mod page_properties;
 mod personal_spaces;
 mod plain_inputs;
 mod result_schemas;
@@ -6435,7 +6436,7 @@ fn locator_rejects_untrusted_or_ambiguous_url_shapes() {
         "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456&foo=bar",
         "https://example.atlassian.net/wiki/x/abcd",
     ] {
-        let error = page_locator_from_inputs(&json!({ "url": url }), &config).unwrap_err();
+        let error = page_read::parse("page.view", &json!({ "url": url }), &config).unwrap_err();
         assert_eq!(error.reason_code(), ReasonCode::LocatorInvalid);
     }
 }

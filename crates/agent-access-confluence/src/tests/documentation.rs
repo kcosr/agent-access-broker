@@ -138,6 +138,35 @@ fn contains_placeholder(value: &Value) -> bool {
 }
 
 #[test]
+fn documentation_explains_page_options_even_without_a_body() {
+    for config in configurations() {
+        let descriptor = config.descriptor();
+        let action = descriptor.action("page.view").unwrap();
+        let documentation = action.documentation.as_ref().unwrap();
+        let properties = documentation["pageProperties"].as_str().unwrap();
+        assert!(properties.contains("includePageProperties"));
+        assert!(properties.contains("pagePropertiesStatus"));
+        assert_eq!(
+            properties.contains("bodies are disabled"),
+            action.presentation.is_none()
+        );
+        let resolution = documentation["mentionResolution"].as_str().unwrap();
+        assert!(resolution.contains("resolveMentions"));
+        assert!(resolution.contains("no_body"));
+        assert!(
+            documentation["scope"]
+                .as_str()
+                .unwrap()
+                .contains("page.mentions.view")
+        );
+        let direct = descriptor.action("page.mentions.view").unwrap();
+        let guidance = direct.documentation.as_ref().unwrap();
+        assert!(guidance["scope"].as_str().unwrap().contains("page.view"));
+        assert!(direct.presentation.is_none());
+    }
+}
+
+#[test]
 fn documentation_omits_invalid_tenant_urls_before_config_validation() {
     let limits = ProviderLimits::default();
     let context = ValidationContext::new(
@@ -234,7 +263,7 @@ fn parse_example(
             )
             .map(|_| ())
         }
-        "page.view" => page_locator_from_inputs(inputs, config).map(|_| ()),
+        "page.view" | "page.mentions.view" => page_read::parse(action, inputs, config).map(|_| ()),
         "page.create" => parse_page_create_inputs(inputs, config).map(|_| ()),
         "page.update" => parse_page_update_inputs(inputs).map(|_| ()),
         "page.move" => parse_page_move_inputs(inputs, config).map(|_| ()),

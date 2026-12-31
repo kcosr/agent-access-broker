@@ -22,12 +22,21 @@ pub(super) fn with_guidance(
         .get(&action.action)
         .and_then(Value::as_object)
         .expect("documentation for each native action");
+    let metadata_only_page = action.action == "page.view" && action.presentation.is_none();
     let mut fields = Map::new();
     for (key, value) in additions {
         let value = if key == "presentation" && action.presentation.is_none() {
             // Page and comment reads stay available when their content sources
             // are disabled, but then have no exact output selector.
             json!("The configured action returns structured JSON metadata without a rich body.")
+        } else if metadata_only_page && key == "pageProperties" {
+            json!(
+                "Page bodies are disabled. Requesting includePageProperties returns pagePropertiesStatus unavailable, an empty pageProperties array and hiddenPagePropertiesCount zero."
+            )
+        } else if metadata_only_page && key == "mentionResolution" {
+            json!(
+                "Page bodies are disabled. Requesting resolveMentions returns mentionResolution with status unavailable, reason no_body and empty users. No directory request is made."
+            )
         } else if EXAMPLE_KEYS.contains(&key.as_str()) {
             let examples = value
                 .as_array()

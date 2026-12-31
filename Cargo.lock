@@ -278,10 +278,12 @@ name = "agent-access-content"
 version = "0.3.0"
 dependencies = [
  "agent-access-provider",
+ "chrono",
  "html5ever",
  "markup5ever_rcdom",
  "pulldown-cmark",
  "regex",
+ "serde",
  "serde_json",
  "thiserror 2.0.18",
  "url",

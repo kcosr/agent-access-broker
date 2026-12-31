@@ -355,6 +355,7 @@ impl DelegatedLease for ManagedOAuthLease {
                 return Err(self.error(error.clone()));
             }
             state.revision += 1;
+            state.current.verified_scopes = Arc::default();
             let writer = state.version.reject(state.current.expires_at());
             state.rejection = Some(OAuthError::CommitUnknown);
             (state.current.clone(), state.version.clone(), writer)
@@ -394,14 +395,23 @@ impl DelegatedLease for ManagedOAuthLease {
     }
 
     fn access(&self) -> DelegatedAccess {
-        let lease = self.state.lock().expect("OAuth lease").current.clone();
+        let lease = {
+            let state = self.state.lock().expect("OAuth lease");
+            let mut lease = state.current.clone();
+            // A peer can reject the shared version without changing this lease.
+            if state.rejection.is_some() || state.version.rejected() {
+                lease.verified_scopes = Arc::default();
+            }
+            lease
+        };
         let access = DelegatedAccess::new(
             lease.token,
             lease.target,
             lease.audience,
             lease.access_version,
             lease.expires_at,
-        );
+        )
+        .with_verified_scopes(lease.verified_scopes);
         match lease.connection.subject {
             Some(subject) => access.with_subject_id(subject),
             None => access,

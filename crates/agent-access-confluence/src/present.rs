@@ -1,12 +1,16 @@
 //! Configured Confluence body selection. Provider results retain their semantic
 //! metadata; shared finalization replaces each declared body after authorization.
 use super::ConfluenceContentConfig;
+use agent_access_atlassian::{known_account_id, valid_display_name};
 use agent_access_content::{
-    select_confluence_adf_bounded_with_budget, select_confluence_storage_bounded_with_budget,
-    validate_confluence_adf_bounded_with_budget, validate_confluence_storage_bounded_with_budget,
+    select_confluence_adf_bounded_with_budget, select_confluence_page_adf_bounded_with_budget,
+    select_confluence_page_storage_bounded_with_budget,
+    select_confluence_storage_bounded_with_budget, validate_confluence_adf_bounded_with_budget,
+    validate_confluence_storage_bounded_with_budget,
 };
 use agent_access_provider::presentation::*;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 const ALL_FORMATS: &[OutputContentFormat] = &[
     OutputContentFormat::Markdown,
@@ -25,27 +29,28 @@ const STORAGE_FORMATS: &[OutputContentFormat] = &[
     OutputContentFormat::Storage,
 ];
 
-const PAGE_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(&[], "body", &ConfluenceBodyMap).optional()];
+const PAGE_BODY: &[EmbeddedBody] =
+    &[EmbeddedBody::new(&[], "body", &ConfluenceBodyMap::Page).optional()];
 const BLOG_BODY: &[EmbeddedBody] =
     &[EmbeddedBody::new(&[], "body", &ConfluenceBlogStorage).optional()];
-const DRAFT_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(&[], "body", &ConfluenceBodyMap)];
+const DRAFT_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(&[], "body", &ConfluenceBodyMap::Other)];
 // Reads may lose their configured source on reload. Provider construction still
 // requires the configured source; optional metadata is for clients of old catalogs.
 const COMMENT_READ_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(
     &[BodyPathSegment::Field("comment")],
     "body",
-    &ConfluenceBodyMap,
+    &ConfluenceBodyMap::Other,
 )
 .optional()];
 const COMMENT_WRITE_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(
     &[BodyPathSegment::Field("comment")],
     "body",
-    &ConfluenceBodyMap,
+    &ConfluenceBodyMap::Other,
 )];
 const COMMENT_BODIES: &[EmbeddedBody] = &[EmbeddedBody::new(
     &[BodyPathSegment::Field("comments"), BodyPathSegment::Each],
     "body",
-    &ConfluenceBodyMap,
+    &ConfluenceBodyMap::Other,
 )
 .optional()];
 
@@ -155,7 +160,12 @@ pub(super) fn page_body_format(
     }
 }
 
-struct ConfluenceBodyMap;
+// Draft and comment bodies retain the general purpose conversion rules.
+enum ConfluenceBodyMap {
+    Page,
+    Other,
+}
+
 impl EmbeddedBodyCodec for ConfluenceBodyMap {
     fn supported_formats(&self) -> &'static [OutputContentFormat] {
         ALL_FORMATS
@@ -171,6 +181,33 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
         let source = source.as_object().ok_or(RenderError)?;
         let adf = representation(source, "atlas_doc_format")?;
         let storage = representation(source, "storage")?;
+        let mut names = BTreeMap::new();
+        if let Some(users) = source.get("resolvedUsers") {
+            if !matches!(self, Self::Page)
+                || !matches!(
+                    format,
+                    OutputContentFormat::Markdown | OutputContentFormat::Text
+                )
+                || adf.is_some() == storage.is_some()
+            {
+                return Err(RenderError);
+            }
+            let users = users.as_array().ok_or(RenderError)?;
+            if !(1..=super::MAX_DIRECTORY_USERS).contains(&users.len()) {
+                return Err(RenderError);
+            }
+            for user in users {
+                let id = user["accountId"].as_str().ok_or(RenderError)?;
+                let name = user["displayName"].as_str().ok_or(RenderError)?;
+                if user.as_object().ok_or(RenderError)?.len() != 2
+                    || !known_account_id(id)
+                    || !valid_display_name(name)
+                    || names.insert(id.to_owned(), name.to_owned()).is_some()
+                {
+                    return Err(RenderError);
+                }
+            }
+        }
         let use_adf = match format {
             OutputContentFormat::Markdown | OutputContentFormat::Text => adf.is_some(),
             OutputContentFormat::Adf => true,
@@ -181,13 +218,23 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
         if let Some(source) = adf {
             if use_adf {
                 selected = Some(
-                    select_confluence_adf_bounded_with_budget(
-                        source,
-                        format,
-                        max_body_bytes,
-                        max_body_bytes,
-                        budget,
-                    )
+                    match self {
+                        Self::Page => select_confluence_page_adf_bounded_with_budget(
+                            source,
+                            format,
+                            max_body_bytes,
+                            max_body_bytes,
+                            budget,
+                            &names,
+                        ),
+                        Self::Other => select_confluence_adf_bounded_with_budget(
+                            source,
+                            format,
+                            max_body_bytes,
+                            max_body_bytes,
+                            budget,
+                        ),
+                    }
                     .map_err(|_| RenderError)?,
                 );
             } else {
@@ -198,13 +245,23 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
         if let Some(source) = storage {
             if !use_adf {
                 selected = Some(
-                    select_confluence_storage_bounded_with_budget(
-                        source,
-                        format,
-                        max_body_bytes,
-                        max_body_bytes,
-                        budget,
-                    )
+                    match self {
+                        Self::Page => select_confluence_page_storage_bounded_with_budget(
+                            source,
+                            format,
+                            max_body_bytes,
+                            max_body_bytes,
+                            budget,
+                            &names,
+                        ),
+                        Self::Other => select_confluence_storage_bounded_with_budget(
+                            source,
+                            format,
+                            max_body_bytes,
+                            max_body_bytes,
+                            budget,
+                        ),
+                    }
                     .map_err(|_| RenderError)?,
                 );
             } else {

@@ -605,6 +605,22 @@ requires user read access (`read:confluence-user` for classic scopes).
 Changing the profile's scopes changes the registration, so every person
 reconnects.
 
+**Optional Confluence mention lookup.** Keep the existing profile for page
+reads, local Page Properties extraction and embedded labels. To enable
+[directory lookup](providers-confluence.md#granting-mention-resolution), first
+approve `read:user:confluence` in the Atlassian app and explicitly request it
+in the selected Broker profile. Plan reconnection for **everyone using that
+registration**, including Jira users when shared. Until reconnection, ordinary
+reads can fail under the changed registration. Then grant `page.mentions.view`
+only to trusted readers alongside `page.view`. Confluence still controls site
+and profile visibility.
+
+The Broker skips the directory request without validated access to that exact
+scope on the selected site. An otherwise valid connection with a profile
+omitting this scope can continue reading pages. If a profile requires the scope
+and the connection no longer satisfies the profile, normal connection checks
+still fail.
+
 ### Jira and Confluence through OAuth
 
 - **Route.** OAuth always reaches the site through the gateway,
@@ -625,6 +641,11 @@ reconnects.
   the request, writes and uploads included, because the 401 applied nothing. A
   second 401 fails as `credential_invalid`, asking the person to reconnect
   Atlassian.
+- **Confluence directory exception.** A 401 on the single `users-bulk` POST
+  gives `insufficient_permissions` for mention resolution. That response
+  does not reject, renew or invalidate the shared access or trigger a replay.
+  The mandatory page location check still revalidates access and retains the
+  normal recovery rules.
 - **Writes.** A connection failure before a write keeps its own reason and
   carries no receipt. One that stops a read-back after Atlassian accepted the
   write reports `mutation_verification_failed` with an `applied_unverified`

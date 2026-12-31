@@ -2,6 +2,7 @@
 //! before the first catalog, service lookup, or invocation.
 use super::*;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::future::Future;
 use std::io::{Read, Write};
 use tokio::net::TcpListener;
 
@@ -25,7 +26,11 @@ type Calls = Arc<Mutex<Vec<(String, &'static str)>>>;
 
 // The providers pin HTTPS and the default port. Accept their CONNECTs
 // locally, then act as the tenant using the test CA and native fixture leaf.
-fn serve(mut socket: std::net::TcpStream, tls: Arc<rustls::ServerConfig>, calls: Calls) {
+fn receive(
+    mut socket: std::net::TcpStream,
+    tls: Arc<rustls::ServerConfig>,
+    calls: Calls,
+) -> (impl Write + Send, String) {
     socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -48,14 +53,13 @@ fn serve(mut socket: std::net::TcpStream, tls: Arc<rustls::ServerConfig>, calls:
     let request = headers(&mut stream);
 
     let body = match authority {
-        "localhost:443" => atlassian::respond(&request, &calls),
+        "localhost:443" => atlassian::respond(&request, &mut stream, &calls),
         "example.environment.api.powerplatform.com:443" => {
             teams::respond(&request, &mut stream, &calls)
         }
         _ => panic!("unexpected authority {authority}"),
     };
-    write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
-    stream.flush().unwrap();
+    (stream, body)
 }
 
 struct Tenant {
@@ -64,7 +68,18 @@ struct Tenant {
 }
 
 impl Tenant {
-    async fn run<F: std::future::Future>(&self, operation: F) -> F::Output {
+    async fn run<F: Future>(&self, operation: F) -> F::Output {
+        self.run_with_hook(operation, |_| std::future::ready(()))
+            .await
+    }
+
+    // Advance managed state between receiving a request and returning its
+    // body. The provider cannot start its next dispatch until the hook finishes.
+    async fn run_with_hook<F: Future, H: Future<Output = ()>>(
+        &self,
+        operation: F,
+        before_reply: impl Fn(&str) -> H,
+    ) -> F::Output {
         let tls = Arc::new(
             rustls::ServerConfig::builder()
                 .with_no_client_auth()
@@ -87,9 +102,21 @@ impl Tenant {
                 let socket = self.listener.accept().await.unwrap().0.into_std().unwrap();
                 let tls = tls.clone();
                 let calls = self.calls.clone();
-                tokio::task::spawn_blocking(move || serve(socket, tls, calls))
-                    .await
-                    .unwrap();
+                let (mut stream, body) =
+                    tokio::task::spawn_blocking(move || receive(socket, tls, calls))
+                        .await
+                        .unwrap();
+                let hook = {
+                    let calls = self.calls.lock().unwrap();
+                    before_reply(&calls.last().unwrap().0)
+                };
+                hook.await;
+                tokio::task::spawn_blocking(move || {
+                    write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+                    stream.flush().unwrap();
+                })
+                .await
+                .unwrap();
             }
         };
         tokio::select! {

@@ -37,7 +37,13 @@ async fn start() -> RunningBroker {
     .unwrap();
     let mut document: toml::Value = toml::from_str(&confluence_document(
         application.directory(),
-        &["page.view", "page.create", "page.move", "attachment.add"],
+        &[
+            "page.view",
+            "page.mentions.view",
+            "page.create",
+            "page.move",
+            "attachment.add",
+        ],
     ))
     .unwrap();
     document["identity"] = toml::from_str(&format!(
@@ -123,6 +129,23 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
                 .contains("Give exactly one of pageId or url.")
         );
     }
+    assert_eq!(
+        schema["properties"]["includePageProperties"]["type"],
+        "boolean"
+    );
+    assert_eq!(schema["properties"]["resolveMentions"]["type"], "boolean");
+    let pointers = tool["_meta"]["agent-access/sensitive-output-pointers"]
+        .as_array()
+        .unwrap();
+    for path in [
+        "/result/body",
+        "/result/pageProperties",
+        "/result/mentionResolution",
+        "/result/createdBy",
+        "/result/updatedBy",
+    ] {
+        assert!(pointers.contains(&json!(path)), "{path}");
+    }
     let upload = tools
         .iter()
         .find(|tool| tool["_meta"]["agent-access/action"] == "attachment.add")
@@ -196,6 +219,44 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
             "123456"
         );
     }
+    let properties = mcp.request("tools/call", json!({
+        "name": name, "arguments": {"inputs": {"url": PAGE_URL, "includePageProperties": true, "resolveMentions": true}}
+    })).await;
+    let metadata = &properties["result"]["structuredContent"]["result"];
+    assert_eq!(metadata["pagePropertiesStatus"], "unavailable");
+    assert_eq!(metadata["pageProperties"], json!([]));
+    assert_eq!(metadata["hiddenPagePropertiesCount"], 0);
+    assert!(metadata.get("body").is_none());
+    let no_body = json!({"status":"unavailable","reason":"no_body","users":[]});
+    assert_eq!(metadata["mentionResolution"], no_body);
+    let direct = tools
+        .iter()
+        .find(|tool| tool["_meta"]["agent-access/action"] == "page.mentions.view")
+        .unwrap();
+    assert_eq!(
+        direct["_meta"]["agent-access/sensitive-output-pointers"],
+        json!(["/result/mentionResolution"])
+    );
+    assert!(
+        direct["inputSchema"]["properties"]
+            .get("outputContentFormat")
+            .is_none()
+    );
+    let response = mcp
+        .request(
+            "tools/call",
+            json!({
+                "name": direct["name"], "arguments": {"inputs": {"pageId":"123456"}}
+            }),
+        )
+        .await;
+    assert_eq!(
+        response["result"]["structuredContent"]["result"],
+        json!({
+            "id": "123456", "version": 1, "mentionResolution": no_body
+        })
+    );
+
     let request_file = broker.directory().join("page-inputs.json");
     std::fs::write(&request_file, json!({"url": PAGE_URL}).to_string()).unwrap();
     let from_file = mcp

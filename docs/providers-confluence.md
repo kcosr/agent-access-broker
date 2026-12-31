@@ -22,13 +22,15 @@ accepts. The provider enforces those relationships and returns field-specific
 messages when they fail. A request passing the published schema can still be
 refused by provider validation.
 
-`page.view`, `attachment.list` and `page.move` require exactly one of `pageId`
-or `url`; `blog.view` and `blog.attachment.list` require exactly one of `blogId`
-or `url`. `page.move` independently requires exactly one of `targetPageId` or
-`targetUrl`. For `page.create` and `page.draft.create`, parent placement is
-optional; supply typed `parent: {"kind":"page"|"folder","id":"…"}` or
-`parentUrl`, never both. Other actions use the
-fields advertised by their schemas. Optional locator fields retain their
+`page.view`, `page.mentions.view`, `attachment.list` and `page.move` require
+exactly one of `pageId` or `url`. Only `page.view` accepts the independent
+boolean inputs `includePageProperties` and `resolveMentions`. Both default to
+false and reject null. `blog.view` and `blog.attachment.list` require exactly
+one of `blogId` or `url`. `page.move` independently requires exactly one of
+`targetPageId` or `targetUrl`. For `page.create` and `page.draft.create`,
+parent placement is optional. Supply typed `parent: {"kind":"page"|"folder","id":"…"}`
+or `parentUrl`, never both. Other actions use the fields advertised by their
+schemas. Optional locator fields retain their
 existing null-as-absent behavior.
 
 Content schemas reflect each action's effective formats: strings for text-only
@@ -218,6 +220,10 @@ document one service-account token holding both products' scopes.
   asking the person to reconnect Atlassian. A connection that cannot be
   refreshed fails with its own reason, such as `concurrency_limited` while
   another refresh runs.
+- **Directory exception.** A 401 from the optional `users-bulk` request alone
+  gives `insufficient_permissions` for mention resolution. The Broker never
+  rejects or renews access on this response and never replays this request.
+  The mandatory page location check still runs with normal 401 recovery.
 - **Writes.** A connection failure before a write keeps its own reason and
   carries no receipt; in an attachment batch, before any upload applied, the
   batch fails with it. One that stops a read-back after Confluence accepted
@@ -239,6 +245,7 @@ its space. The Broker checks location even for attachment and comment actions.
 | `space.list` | `read:space:confluence` |
 | `search`, `blog.search` | `search:confluence` plus content reads when the Broker checks individual results against content grants, exclusions or token restrictions |
 | `page.view`, `blog.view`, `page.draft.view`, `blog.draft.view` | Content reads |
+| `page.mentions.view` and `page.view` with `resolveMentions` | Content reads plus `read:user:confluence` for the optional directory request |
 | `verify`, `blog.verify`, `page.draft.verify`, `blog.draft.verify` | Content reads plus `read:attachment:confluence` when checking `expectAttachmentId` |
 | `page.create`, `page.draft.create` | `read:space:confluence`, `write:page:confluence` and the parent's read scope (`read:page:confluence` for a page or the default homepage, `read:folder:confluence` for a folder) |
 | `blog.create`, `blog.draft.create` | `read:space:confluence`, `write:page:confluence` |
@@ -334,6 +341,9 @@ Typed CLI examples:
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --output-content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --output-content-format adf
+agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --include-page-properties
+agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --include-page-properties --resolve-mentions
+agent-access --url http://127.0.0.1:8787 confluence page mentions view 123456789
 agent-access --url http://127.0.0.1:8787 confluence page view --page-url 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789'
 agent-access --url http://127.0.0.1:8787 confluence page create --space ENG --title 'Deploy Runbook' --content-file page.md --content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page create --space ENG --title 'Child Runbook' --parent-kind page --parent-id 123456789 --content-file child.storage.html --content-format storage
@@ -352,6 +362,9 @@ Generic invoke uses canonical action names and compact JSON inputs:
 ```bash
 agent-access invoke confluence.page.view --input-json '{"pageId":"123456789"}'
 agent-access invoke confluence.page.view --input-json '{"pageId":"123456789"}' --output-content-format markdown
+agent-access invoke confluence.page.view --input-json '{"pageId":"123456789","includePageProperties":true}'
+agent-access invoke confluence.page.view --input-json '{"pageId":"123456789","resolveMentions":true}'
+agent-access invoke confluence.page.mentions.view --input-json '{"pageId":"123456789"}'
 agent-access invoke confluence.page.view --input-json '{"url":"https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789"}'
 agent-access invoke confluence.search --input-json '{"query":{"type":"text","value":"runbook"},"spaces":["ENG"],"maxResults":10}'
 agent-access invoke confluence.page.update --input-file confluence-page-update.json
@@ -582,6 +595,7 @@ Comment actions follow below.
 | `account.view` | none | no |
 | `space.list` | `space` | no |
 | `page.view` | `page_location` | yes |
+| `page.mentions.view` | `page_location` plus `page.view` on the same page | yes |
 | `search` | `page_location` | no |
 | `page.create` | `page_destination` | lookup-backed; parent lookup when supplied |
 | `page.update` | `page_location` | yes |
@@ -1100,16 +1114,18 @@ preserves namespaced `ac:` and `ri:` elements and handles standard text,
 headings, lists, tables, safe links, image alternative text, task/layout
 containers, readable Confluence references, and code/noformat macros. Scripts,
 styles, frames, objects, embeds, templates, forms, inputs, active HTML/widget/
-include macros, macro parameters, and opaque internal identifiers are
-suppressed. Valid unknown containers keep safe textual descendants; valid
-unknown leaves use a fixed placeholder. Conversion makes no additional provider
-call and does not follow links or pagination. It runs after current content
-location has been rechecked against the admitted grants.
+include macros, arbitrary macro parameters and opaque internal identifiers are
+suppressed. Current page reads recognize the specific parameters described in
+[Page Properties and mentions](#page-properties-and-mentions).
+Valid unknown containers keep safe textual descendants. Valid unknown leaves
+use a fixed placeholder. Conversion makes no provider calls and follows no
+links or pagination. The Broker can measure output locally before the final
+location check. It releases content only after rechecking the admitted grants.
 
 All declared returned sources and selected bodies are bounded by
 `providers.confluence.content.max_body_bytes`. Source parsing, depth, work,
 aggregate bodies, final serialized JSON and transport limits also apply.
-Malformed content or overflow produces the fixed sanitized
+A malformed source or body overflow produces the fixed sanitized
 `upstream_protocol_failed`/502 response. A read whose Markdown conversion
 exceeds its limit may be invoked manually with exact `adf` or `storage` when
 supported; native selection still validates and bounds the source. No automatic
@@ -1121,6 +1137,162 @@ response, the error retains a compact `mutationStatus: "applied"`,
 `retrySafe: false` receipt and says the operation must not be repeated. Earlier
 uncertain-write receipts retain their own status. A response formatting failure
 does not undo the upstream operation.
+
+## Page Properties and mentions
+
+On current pages, Markdown and text show supported visible
+[Content Properties](https://support.atlassian.com/confluence-cloud/docs/insert-the-page-properties-macro/)
+(formerly Page Properties) tables, including those in a recognized migrated
+ADF document. The Broker reads the normal children first and inspects
+`nestedContent` only inside the supported `legacy-content` wrapper when the
+normal children are absent or empty. An unsupported migrated document can
+show `[unsupported legacy content]`. The Broker never executes macros or
+expands a Content Properties Report. Supported storage values include a
+status title and a date. ADF mentions use the authored text or display name.
+Storage uses the explicit link label or `[user: Name]`. A missing label
+appears as `[user]`. Treat page-supplied labels as unverified.
+
+A recognized `details` macro with Hidden enabled shows
+`[hidden page properties]`. Unclear visibility shows
+`[unsupported page properties]`. Both cases skip the contents in readable
+formats and structured rows. **Hidden is a presentation setting.** Native
+`adf` and `storage` retain the original content, including hidden sections.
+
+### Extracting visible properties
+
+Set `includePageProperties` to `true` on `page.view` to extract rows from
+the same source as the selected body. The default is false. The option needs
+only page read access and makes no additional Confluence requests. For example,
+a response can include these fields alongside `body`.
+
+```json
+{
+  "pagePropertiesStatus": "complete",
+  "hiddenPagePropertiesCount": 0,
+  "pageProperties": [
+    {
+      "id": "contacts",
+      "orientation": "vertical",
+      "rows": [
+        {
+          "key": "Owner",
+          "value": "@Alex Example",
+          "mentions": [
+            {"accountId": "account-1", "label": "@Alex Example", "displayName": null}
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+Each entry describes one visible properties macro with usable pairs. Its
+`id` is the authored properties ID or null. Vertical tables have a key on the
+left and a value on the right. Horizontal tables have a header row above one
+row of values. The arrays preserve document order, repeated keys and repeated
+mentions. Values use plain text regardless of the selected format. A mention
+can have a null `accountId` or `label`. The local read leaves `displayName` null.
+Use account IDs to distinguish people with the same label.
+
+Check `pagePropertiesStatus` before interpreting empty arrays.
+
+| Status | Meaning |
+| --- | --- |
+| `complete` | The selected source was inspected for supported visible properties. There may be none. |
+| `partial` | A relevant region was unsupported or ambiguous. Use the available rows and check the body for other information. |
+| `limited` | A cap stopped collection. Only complete entries within budget are returned. |
+| `unavailable` | No body was available. The array is empty and the hidden count is zero. |
+
+The hidden count covers observed skipped blocks and can be a lower bound on
+incomplete reads. Limits are 32 visible macros, 256 pairs, 512 mentions and
+128 KiB of serialized properties, with up to 256 bytes per properties ID,
+512 per key and 16 KiB per value. A tight budget can omit the entire optional
+group. Treat missing requested fields as unavailable. The page itself
+remains subject to the normal validation and size limits.
+
+### Resolving missing names
+
+Set `resolveMentions` to `true` on `page.view` to request display names for
+visible mentions without usable labels. It works with or without
+`includePageProperties`. Only recognized mentions in the selected body can
+supply account IDs. Hidden or ambiguous properties, ordinary text, authors
+and special mentions supply none. A directory match fills in missing names
+in Markdown, text and any requested property values. The original `label`
+stays intact, including null. Match `mentionResolution.users` to accounts in
+native ADF or storage by `accountId`. Both native formats and the page's
+author summaries remain unchanged.
+
+For only the mapping, `page.mentions.view` reads a current page and returns
+`id`, `version` and `mentionResolution`. It takes just the page locator and
+has no body selector. It reads ADF when enabled, otherwise storage if enabled.
+Compare versions before joining with a separate read. Each invocation observes
+one page version. Directory data can change independently.
+
+```json
+{
+  "id": "123456789",
+  "version": 7,
+  "mentionResolution": {
+    "status": "partial",
+    "reason": "unresolved",
+    "users": [{"accountId": "account-2", "displayName": "Sam Example"}]
+  }
+}
+```
+
+`users` contains each accepted account once in order of first request.
+Resolution covers only eligible missing labels in the inspected source.
+Missing names do not prove that an account is absent.
+
+| Status | Meaning |
+| --- | --- |
+| `not_needed` | There were no eligible missing labels. No directory request was made. |
+| `complete` | Every eligible account resolved. |
+| `partial` | Some names resolved. The reason is `unresolved` or `limited`. |
+| `unavailable` | No names were returned. Check `reason` for `no_body`, `insufficient_permissions`, `unresolved`, `limited`, `timeout`, `rate_limited` or `upstream_unavailable`. |
+
+A missing or disabled source yields `no_body`. When lookup is needed but
+permission is missing, `page.view` keeps the authorized page and any local
+properties. Affected users remain `[user]` with null directory names. The
+same applies on a directory outage. A tight response size or time budget can
+omit the optional `mentionResolution` on a page read. Treat this as unavailable.
+
+### Granting mention resolution
+
+Grant `page.mentions.view` alongside `page.view` only to readers trusted
+with the selected credential's profile visibility. Page editors can insert
+arbitrary account IDs into mentions. A resolved name does not verify a
+person's role or identity. Prefer `per_user` execution. Review the directory
+access of any `service` credential before allowing it.
+
+Use the same resources, scope shape and credential mode for both actions.
+The Broker checks both against the admitted page location, including token
+restrictions. A space or exact-page grant may lack the ancestry evidence
+needed to prove a subtree grant. The Broker does no extra ancestry lookup
+for this option. `page.view` skips lookup without the companion proof.
+A direct `page.mentions.view` always requires both grants. Missing
+`page.view` proof denies the direct request with `service_action_denied`
+before reading the body, even when no profile request would be needed.
+
+The Broker uses the page's execution credential for at most one
+[Confluence bulk user request](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-user/)
+to `POST /wiki/api/v2/users-bulk`. The service's upstream allowlist must
+cover that path on the selected site or OAuth gateway. A Broker routing
+refusal withholds the result. Atlassian requires site access and
+profile visibility. OAuth also needs an explicitly requested and validated
+`read:user:confluence` scope for this site. See
+[Atlassian scopes](oauth.md#atlassian-scopes) before changing a registration.
+With a static token, Confluence checks permission on the request. The
+Broker sends at most 100 distinct IDs and limits the request to 16 KiB and
+the decoded response to 512 KiB. It never follows pagination or caches names
+between requests. A directory 401, 403 or 404 gives `insufficient_permissions`.
+
+The final location and credential checks still apply after lookup. If
+the page read fails, access is revoked, the page moves outside the admitted
+location or the invocation times out, the Broker withholds the entire result.
+Treat page bodies, author data, properties and resolution results as sensitive.
+The CLI marks file receipts accordingly.
 
 ## Normalized rich-content write contract
 

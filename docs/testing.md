@@ -527,6 +527,17 @@ message. Host `tests::jira_plain_schemas`, `tests::confluence_plain_schemas`,
 `tests::gitlab_plain_schemas` and `tests::cloudbees_plain_schemas` check
 projections through stdio MCP, HTTP MCP, JSON send and OpenAPI, and confirm that
 providers still refuse invalid relationships accepted by published schemas.
+
+For Confluence page reading, use synthetic storage and ADF bodies. The content
+tests cover migrated documents, visibility, table shapes and rendering limits.
+The provider's `tests::page_properties` checks the selected format, bounded
+property groups and directory results. `backend::directory` exercises the
+single bulk request, access checks and response limits. Host
+`tests::confluence_page_mentions` and OAuth fixtures check companion grants,
+missing consent, HTTP denials and final location checks. The CLI
+`confluence_smoke::page_properties` tests drive the page options and direct
+read. These tests use local services and require no tenant credentials.
+
 The `confluence_smoke::plain_inputs` CLI fixture also drives real stdio MCP,
 generic invocation and JSON send, including omitted inputs, locator alternatives,
 nullable locators and local request files. The `gitlab_smoke::plain_inputs`

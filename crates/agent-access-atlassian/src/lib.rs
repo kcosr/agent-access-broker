@@ -13,7 +13,8 @@ mod oauth;
 pub use access::{
     ACCOUNT_ID_BYTES, ACCOUNT_ID_PATTERN, AtlassianAccessError, AtlassianCredential,
     AtlassianDownloadError, AtlassianWriteVerification, PresentedAccess, account_result,
-    first_write_access_failure, is_delegated_access_failure, is_transfer_refusal, valid_account_id,
+    first_write_access_failure, is_delegated_access_failure, is_transfer_refusal, known_account_id,
+    valid_account_id, valid_display_name,
 };
 pub use oauth::{ATLASSIAN_OAUTH_AUDIENCE, ATLASSIAN_OAUTH_DIALECT};
 

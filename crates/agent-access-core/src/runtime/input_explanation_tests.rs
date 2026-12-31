@@ -1096,7 +1096,7 @@ fn native_documentation_preserves_every_spec_and_tool_projection() {
         );
     }
     assert_eq!(cases, native_schemas().len());
-    assert_eq!(unique.len(), 251);
+    assert_eq!(unique.len(), 252);
     println!(
         "largest native MCP action detail including HTTP framing reserve: {} bytes ({})",
         largest_detail.0, largest_detail.1
@@ -1128,6 +1128,14 @@ fn native_schema_cases_cover_optional_actions_and_content_formats() {
             .iter()
             .any(|case| case.key() == ("default", "confluence", "page.create"))
     );
+    for configuration in ["default", "all-enabled"] {
+        let page = schema(configuration, "confluence", "page.view");
+        let direct = schema(configuration, "confluence", "page.mentions.view");
+        for flag in ["includePageProperties", "resolveMentions"] {
+            assert_eq!(page["properties"][flag]["type"], "boolean");
+            assert!(direct["properties"].get(flag).is_none());
+        }
+    }
     assert_eq!(
         schema("pages-object-only", "confluence", "page.create")["properties"]["contentFormat"]["enum"],
         json!(["atlas_doc_format"])
