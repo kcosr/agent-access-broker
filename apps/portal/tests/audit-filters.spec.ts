@@ -1049,6 +1049,18 @@ test("pending search debounce merges across unrelated edits and invalidates on c
   await expect(search).toHaveValue("");
   await page.waitForTimeout(600);
   expect(new URL(page.url()).searchParams.has("q")).toBe(false);
+
+  // Rapid PUSH -> search draft -> POP back to the same history key before React commits the PUSH:
+  // still invalidates the draft even though location.key returns to its previous value.
+  await rowLinks(page).first().evaluate((link: HTMLElement, input: HTMLInputElement) => {
+    link.click();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "same-key-draft");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    window.history.back();
+  }, await search.elementHandle());
+  await expect(search).toHaveValue("");
+  await page.waitForTimeout(600);
+  expect(new URL(page.url()).searchParams.has("q")).toBe(false);
 });
 
 test("adjacent service change drops known incompatible action and keeps manual historical action", async ({ page }) => {

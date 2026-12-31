@@ -19,7 +19,19 @@ const queryClient = new QueryClient({
 });
 
 const router = createPortalRouter();
-const getLiveLocation = () => ({ location: router.state.location, historyAction: router.state.historyAction });
+let popSeq = 0;
+let lastRouterLocation = router.state.location;
+router.subscribe((state) => {
+  if (state.historyAction === "POP" && state.location !== lastRouterLocation) {
+    popSeq += 1;
+  }
+  lastRouterLocation = state.location;
+});
+const getLiveLocation = () => ({
+  location: router.state.location,
+  historyAction: router.state.historyAction,
+  popSeq
+});
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
