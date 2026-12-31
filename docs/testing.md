@@ -540,8 +540,14 @@ replacement, deletion, deny-pattern and mixed-repository cases assert Git exit
 status and unchanged origin refs. Signatures are opaque to Broker; the fixture
 does not test signature verification. Git configuration, tokens,
 repositories, and certificate trust are isolated from the user's environment.
-Run it with `cargo test --locked -p agent-access-broker --test git_http_gateway`;
-the ordinary locked Rust suite includes it. Its ignored `git_http_gateway_child`
+The workspace suite includes this test in the Broker assembly. A Host-only
+test run omits it. To run it separately, use
+`cargo test --locked -p agent-access-broker --test git_http_gateway`.
+This command builds the Broker executable with test support. Run
+`cargo build --locked -p agent-access-broker` before using that executable
+as a normal development build.
+
+The ignored `git_http_gateway_child`
 test is invoked by the parent with isolated proxy settings, as with the outbound
 TLS child fixture below. This fixture uses real Git smart HTTP, not a live GitLab
 deployment or an external ingress proxy.
