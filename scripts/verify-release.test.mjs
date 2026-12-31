@@ -157,14 +157,17 @@ test("nextest preflight records a supported version and explains missing or old 
   }
 });
 
-test("the Unix signal gate rejects a successful zero-match run or an ignored parent", () => {
+test("the Unix signal gate requires exactly the named parent across workspace libraries", () => {
+  const empty = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.00s\n";
   const summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.01s\n";
-  assert.doesNotThrow(() => assertUnixSignalTestExecuted(`running 1 test\ntest lifecycle::tests::unix_signal_smoke_in_isolated_child_processes ... ok\n${summary}`));
+  const parent = `running 1 test\ntest lifecycle::tests::unix_signal_smoke_in_isolated_child_processes ... ok\n${summary}`;
+  assert.doesNotThrow(() => assertUnixSignalTestExecuted(parent));
+  assert.doesNotThrow(() => assertUnixSignalTestExecuted(empty + parent + empty));
   for (const output of [
-    "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.00s\n",
-    "running 1 test\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 32 filtered out; finished in 0.00s\n",
-    "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.01s\n",
-    `${summary}${summary}`, "",
+    "", empty + empty, summary, parent.replace(summary, empty), parent.replace("isolated", "other"),
+    parent + parent, parent + summary, parent + "test other ... ok\n",
+    parent + empty.replace("0 ignored", "1 ignored"), parent.replace("0 measured", "1 measured"),
+    parent.replace("... ok", "... ignored"), parent + empty.replace("ok. 0 passed; 0 failed", "FAILED. 0 passed; 1 failed"),
   ]) assert.throws(() => assertUnixSignalTestExecuted(output), /exactly one passing parent test/);
 });
 
@@ -275,8 +278,10 @@ test("qualification uses required native/browser gates and fresh paths without p
   assert.deepEqual(doctests.command.slice(0, 2), ["cargo", "test"]);
   for (const flag of ["--workspace", "--doc", "--no-fail-fast"]) assert.ok(doctests.command.includes(flag));
   const signals = plan.find((entry) => entry.id === "unix-signals");
-  assert.deepEqual(signals.command.slice(-4), ["--", "--ignored", "--exact", "--color=never"]);
-  assert.ok(signals.command.includes("lifecycle::tests::unix_signal_smoke_in_isolated_child_processes"));
+  assert.deepEqual(signals.command.slice(-7), [
+    "--workspace", "--lib", "lifecycle::tests::unix_signal_smoke_in_isolated_child_processes",
+    "--", "--ignored", "--exact", "--color=never",
+  ]);
   const boundaries = plan.find((entry) => entry.id === "crate-boundaries");
   assert.deepEqual(boundaries.command, [process.execPath, "scripts/check-crate-boundaries.mjs"]);
   assert.equal(boundaries.cargo, true);

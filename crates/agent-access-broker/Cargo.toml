@@ -33,6 +33,10 @@ agent-access-core = { path = "../agent-access-core" }
 base64.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

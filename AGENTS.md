@@ -1359,7 +1359,7 @@ cargo run --locked -p agent-access -- --config agent-access.sample.toml config v
 On Unix, also run the isolated real-signal parent fixture explicitly:
 
 ```bash
-cargo test --locked -p agent-access-broker-host --lib lifecycle::tests::unix_signal_smoke_in_isolated_child_processes -- --ignored --exact
+cargo test --locked --workspace --lib lifecycle::tests::unix_signal_smoke_in_isolated_child_processes -- --ignored --exact
 ```
 
 It requires no live credentials and starts its own guarded child fixtures; do

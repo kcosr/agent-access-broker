@@ -118,8 +118,10 @@ dependencies = [
  "agent-access-sonarqube",
  "agent-access-teams",
  "base64 0.22.1",
+ "libc",
  "reqwest",
  "rusqlite",
+ "rustls",
  "serde_json",
  "tempfile",
  "tokio",
@@ -131,7 +133,6 @@ version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "agent-access-atlassian",
- "agent-access-broker-host",
  "agent-access-cloudbees-ci",
  "agent-access-command-import",
  "agent-access-confluence",
