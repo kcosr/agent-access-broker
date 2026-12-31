@@ -1,7 +1,7 @@
 //! Real Git smart-HTTP regression coverage. Requires `git` (including http-backend)
 //! and `ssh-keygen` for an isolated signed-tag fixture.
 //! All repositories, credentials, configuration, listeners, and TLS trust are test-owned.
-#[path = "support/postgresql.rs"]
+#[path = "../../agent-access-broker-host/tests/support/postgresql.rs"]
 mod postgresql;
 use agent_access_broker_host::test_support::IsolatedBroker;
 use agent_access_broker_host::{AssemblyIdentity, BrokerComposition};
