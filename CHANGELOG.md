@@ -53,6 +53,7 @@ All notable changes to this project are documented in this file.
 - Release request capacity after a gateway upload is refused and its
   upstream stops reading. The [upload cutoff](docs/design.md) also applies
   to HTTP/2 and preserves the normal upload deadline on early success.
+  ([#203](https://github.com/kcosr/agent-access-broker/pull/203))
 
 - Preserve rapid consecutive filter, search, and open-record changes in the
   portal Audit, Activity, and principal activity views, keep Clear filters
