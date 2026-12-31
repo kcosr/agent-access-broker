@@ -245,6 +245,36 @@ fn source_preflight_runs_disconnected_and_import_preserves_the_source() {
 }
 
 #[test]
+fn candidate_advice_is_separate_from_the_protected_report_and_admission() {
+    let db = Database::new_blocking();
+    let files = Files::new();
+    files.write(&db, Some(ID), 1);
+    files.run(&["init"], 0);
+    let inspect = |args: &[&str], name: &str| {
+        let path = files.root.path().join(name);
+        let mut command = args.to_vec();
+        command.extend(["--report", path.to_str().unwrap()]);
+        let output = files.run(&command, 0);
+        let report = private_json(&path);
+        assert_eq!(report.as_object().unwrap().len(), 2);
+        assert_eq!(report["expected"]["configuration_revision"], 1);
+        assert_eq!(report["candidate"]["configuration_revision"], 1);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(!inspect(&["verify"], "normal").contains("Verification only"));
+    let matched = inspect(&["verify", "--candidate"], "matched");
+    assert!(matched.contains("Matches current approval") && matched.contains("Secret bytes"));
+    let changed = inspect(
+        &["--gateway-listen", "127.0.0.1:0", "verify", "--candidate"],
+        "changed",
+    );
+    assert!(changed.contains("candidate admitted = false"));
+    assert!(changed.contains("differ from approved revision 1"));
+    assert!(changed.contains("set configuration_revision to 2"));
+    files.run(&["verify"], 0);
+}
+
+#[test]
 fn offline_approval_is_bound_to_both_the_predecessor_and_measured_candidate() {
     let db = Database::new_blocking();
     let files = Files::new();
@@ -257,7 +287,8 @@ fn offline_approval_is_bound_to_both_the_predecessor_and_measured_candidate() {
     files.write(&db, Some(ID), 2);
     files.run(&["verify"], 1);
     files.run(&["verify", "--candidate"], 2);
-    files.run(&["verify", "--candidate", "--report", report], 0);
+    let verified = files.run(&["verify", "--candidate", "--report", report], 0);
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("Passes the approval comparison"));
     let staged = private_json(&plan);
     assert_eq!(staged["expected"]["configuration_revision"], 1);
     assert_eq!(staged["candidate"]["configuration_revision"], 2);

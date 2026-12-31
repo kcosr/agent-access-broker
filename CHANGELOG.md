@@ -97,6 +97,11 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- PostgreSQL reload errors, logs and
+  [candidate verification](docs/postgresql-commands.md#verify-a-deployment)
+  explain configuration revision mismatches and the next required revision.
+  **Admin > System** refreshes status after a failed reload.
+
 - [Admin > System](docs/portal-guide/admin-maintenance.md#check-configuration-status)
   shows the Broker node ID and policy generation alongside the configuration
   generation. The page waits for the current viewer's status before displaying

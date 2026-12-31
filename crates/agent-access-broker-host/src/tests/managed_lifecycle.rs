@@ -491,12 +491,32 @@ async fn only_an_approved_reconciled_target_is_published_and_ready() {
     let denied = broker.running().reload().await.unwrap();
     assert!(!denied.is_success(), "{denied:?}");
     assert_eq!(denied.reason_code(), Some("config_admission_failed"));
-    assert!(
-        denied
-            .message()
-            .unwrap()
-            .contains("deployment approval refused")
+    let diagnostic = denied.message().unwrap();
+    assert!(diagnostic.contains("differ from approved revision 1"));
+    assert!(diagnostic.contains("candidate also uses revision 1"));
+    assert!(diagnostic.contains("set configuration_revision to 2"));
+    assert_eq!(
+        status(&app).await["lastReloadAttempt"]["message"],
+        diagnostic
     );
+
+    let captured = install_trace_capture().start();
+    let response = captured
+        .run(admin_request(
+            app.clone(),
+            Method::POST,
+            "/v1/admin/config/reload",
+            Some("owner-revision"),
+            Some("admin-token"),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response_json(response).await;
+    assert_eq!(body["reasonCode"], "config_admission_failed");
+    assert_eq!(body["error"]["message"], diagnostic);
+    let events = captured.take_events();
+    let failed = event_by_name_and_agent(&events, "config_reload_failed", "owner-revision");
+    assert_eq!(string_field(failed, "revisionDiagnostic"), Some(diagnostic));
     assert!(old.can_dispatch());
     assert_eq!(site.approval().await.configuration_revision, 1);
     assert!(

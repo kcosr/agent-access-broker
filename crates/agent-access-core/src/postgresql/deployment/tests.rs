@@ -14,6 +14,68 @@ fn patch(expected: &DeploymentApproval, candidate: &LocalDeployment) -> ReleaseA
 }
 
 #[test]
+fn revision_advice_requires_an_otherwise_valid_advance() {
+    let running = LocalDeployment {
+        configuration_revision: 5,
+        key_set_revision: 2,
+        ..LocalDeployment::fixture()
+    };
+    let current = DeploymentApproval::initial(&running).unwrap();
+    assert!(current.admits(&running));
+    let mut candidate = running.clone();
+    candidate.configuration_revision = 4;
+    let stale = current
+        .check_reload_change(&candidate)
+        .unwrap_err()
+        .to_string();
+    assert!(stale.contains("revision 4 is stale") && stale.contains("at 5 for local-only edits"));
+    candidate.configuration_revision = 6;
+    current.check_reload_change(&candidate).unwrap(); // An explicit advance is allowed.
+    candidate.configuration_revision = 7;
+    candidate.settings_digest = [2; 32];
+    let skipped = current
+        .check_reload_change(&candidate)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        skipped.contains("differ from approved revision 5")
+            && skipped.contains("revision 7 skips revision 6")
+    );
+
+    let no_advice = |state: &DeploymentApproval, target: &LocalDeployment| {
+        assert!(matches!(
+            state.check_reload_change(target),
+            Err(DeploymentError::Mismatch | DeploymentError::Invalid)
+        ));
+    };
+    let mut other = candidate.clone();
+    other.key_set_revision = 1;
+    no_advice(&current, &other);
+    other = candidate.clone();
+    other.configuration_revision = 0;
+    no_advice(&current, &other);
+    other = candidate.clone();
+    other.deployment_id = Uuid::new_v4();
+    no_advice(&current, &other);
+    assert!(matches!(
+        current.reload_target(&other, &candidate, true),
+        Err(DeploymentError::Mismatch)
+    ));
+    other = candidate.clone();
+    other.build = BuildIdentity::fixture(2);
+    no_advice(&current, &other);
+    let mut state = current.clone();
+    state.allowed_builds.push(other.build);
+    no_advice(&state, &candidate);
+    state = current.clone();
+    state.pending = true;
+    no_advice(&state, &candidate);
+    state = current;
+    state.configuration_revision = i64::MAX;
+    no_advice(&state, &candidate);
+}
+
+#[test]
 fn exact_qualified_builds_keep_identical_settings_until_retired() {
     let old = LocalDeployment::fixture();
     let patched = LocalDeployment {

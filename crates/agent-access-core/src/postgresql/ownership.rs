@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    deployment::{DeploymentApproval, DeploymentError, LocalDeployment},
+    deployment::{DeploymentApproval, DeploymentError, LocalDeployment, RevisionMismatch},
     driver::{DriverError, Transaction},
     schema::{self, SchemaError},
 };
@@ -109,6 +109,8 @@ pub enum OwnershipError {
     Replaced,
     #[error("managed deployment is not eligible")]
     Ineligible,
+    #[error("{0}")]
+    Revision(RevisionMismatch),
     #[error("managed ownership records are invalid")]
     Invalid,
     #[error("managed runtime did not retire cleanly")]
@@ -119,6 +121,7 @@ impl From<DeploymentError> for OwnershipError {
     fn from(error: DeploymentError) -> Self {
         match error {
             DeploymentError::Driver(error) => Self::Driver(error),
+            DeploymentError::Revision(mismatch) => Self::Revision(mismatch),
             _ => Self::Ineligible,
         }
     }
@@ -138,7 +141,9 @@ impl From<OwnershipError> for DriverError {
         match error {
             OwnershipError::Driver(error) => error,
             OwnershipError::Closed => Self::unavailable(),
-            OwnershipError::Replaced | OwnershipError::Ineligible => Self::replaced(),
+            OwnershipError::Replaced | OwnershipError::Ineligible | OwnershipError::Revision(_) => {
+                Self::replaced()
+            }
             OwnershipError::Invalid | OwnershipError::IncompleteDrain => Self::failed(),
         }
     }

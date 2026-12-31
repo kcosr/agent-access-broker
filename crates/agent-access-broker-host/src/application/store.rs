@@ -10,8 +10,8 @@ use agent_access_core::{
     postgresql::{
         config::PostgresqlTls,
         deployment::{
-            BuildIdentity, DeploymentApproval, LocalDeployment, ReleaseAction, ReleaseApproval,
-            RuntimeInputs,
+            BuildIdentity, DeploymentApproval, DeploymentError, LocalDeployment, ReleaseAction,
+            ReleaseApproval, RuntimeInputs,
         },
         driver::Driver,
         import::{self, ImportReport},
@@ -382,13 +382,17 @@ impl Pending {
                     "candidate admitted = {admitted}, reconciliation pending = {}",
                     current.pending
                 );
-                Ok(Completed::Inspection(
+                let Some(output) = output else {
+                    return Ok(Completed::Done);
+                };
+                Ok(Completed::Inspection {
                     output,
-                    Box::new(Inspection {
+                    report: Box::new(Inspection {
                         expected: current,
                         candidate: target,
                     }),
-                ))
+                    candidate,
+                })
             }
             Self::Approve(expected) => {
                 ensure!(
@@ -429,7 +433,11 @@ impl Pending {
 enum Completed {
     Done,
     Import(Option<Output>, ImportReport),
-    Inspection(Option<Output>, Box<Inspection>),
+    Inspection {
+        output: Output,
+        report: Box<Inspection>,
+        candidate: bool,
+    },
     Plan(Box<ReleaseApproval>, Output),
 }
 
@@ -438,14 +446,48 @@ impl Completed {
         match self {
             Self::Done => {}
             Self::Import(output, report) => report_rows(output, &report)?,
-            Self::Inspection(Some(output), report) => output.publish(&report)?,
-            Self::Inspection(None, _) => {}
+            Self::Inspection {
+                output,
+                report,
+                candidate,
+            } => {
+                output.publish(&report)?;
+                if candidate {
+                    println!("Verification only. {}", candidate_advice(&report));
+                }
+            }
             Self::Plan(request, output) => {
                 output.publish(&request)?;
                 println!("release request prepared. Signal the active Broker to apply it");
             }
         }
         Ok(())
+    }
+}
+
+fn candidate_advice(report: &Inspection) -> String {
+    let current = &report.expected;
+    let target = &report.candidate;
+    if current.pending {
+        return "Reconciliation is pending. Check the approved deployment before making changes."
+            .into();
+    }
+    if current.allowed_builds.len() == 2 {
+        return "Online shared changes are frozen during a two-build rollout.".into();
+    }
+    if current.admits(target) {
+        return "Matches current approval. Keep both revisions for local-only edits. \
+                Secret bytes are not compared. Advance both revisions for shared secret rotation."
+            .into();
+    }
+    match current.check_reload_change(target) {
+        Ok(()) => format!(
+            "Passes the approval comparison. Confirm the change is reloadable and based on revision {}. \
+             The owner rechecks on authorized reload.",
+            current.configuration_revision
+        ),
+        Err(DeploymentError::Revision(mismatch)) => mismatch.to_string(),
+        Err(_) => "Cannot advance online. Check the build and key-set revision.".into(),
     }
 }
 

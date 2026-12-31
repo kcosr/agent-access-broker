@@ -262,6 +262,14 @@ unapproved target. Add `--candidate` with `--report` for an explicit staging
 check. In that mode a successful check with `candidate admitted = false`
 allows review only. It never makes the candidate eligible to serve.
 
+After writing the candidate report, the command prints a comparison with
+current approval. Use the service environment and put the same listener
+flags as `serve` between `store` and `verify`. This measures the staged files.
+It cannot check a running standby, prove a change is reloadable or detect
+different secret bytes at the same version. The active owner checks again
+on reload. See [managed configuration changes](configuration.md#managed-configuration-changes)
+for the restart and stopped approval procedures.
+
 Reports and requests use new files up to 4 MiB and never overwrite
 existing paths. Keep them in operator-controlled directories. On Unix
 the user reading an approval must own the regular file. Use mode `0600`
