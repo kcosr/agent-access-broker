@@ -674,3 +674,25 @@ fn storage_mention_display_names_use_normalized_line_endings() {
     assert_eq!(row["value"], "@One\nTwo\nThree");
     assert_eq!(row["mentions"][0]["label"], row["value"]);
 }
+
+#[test]
+fn code_preserves_direct_link_text_without_interpreting_the_target() {
+    for (tag, expected) in [("code", "`foo`"), ("pre", "```\nfoo\n```")] {
+        for body in ["ac:link-body", "ac:plain-text-link-body"] {
+            let link = format!(
+                r#"<ac:link><ri:page ri:content-title="X"/><{body}>foo</{body}></ac:link>"#
+            );
+            let source = format!("<{tag}>{link}</{tag}>");
+            assert_eq!(text(&source), "foo");
+            assert_eq!(markdown(&source), expected);
+            let nested = format!(
+                r#"<{tag}><span><ac:link>{PRIVATE_USER}<ac:parameter>secret</ac:parameter><{body}>foo{PRIVATE_USER}<ac:adf-fallback>secret</ac:adf-fallback>{link}</{body}></ac:link></span></{tag}>"#
+            );
+            assert_eq!(text(&nested), "foo");
+            assert_eq!(markdown(&nested), expected);
+            let page = details("", &single(&nested));
+            assert!(inspect(&page).candidates.is_empty());
+            assert_eq!(properties(&page)[0]["rows"][0]["value"], "foo");
+        }
+    }
+}
