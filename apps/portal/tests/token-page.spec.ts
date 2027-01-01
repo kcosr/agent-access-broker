@@ -49,6 +49,8 @@ async function fixture(page: Page, role: PrincipalRole = "user", selfServiceEnab
     records: [] as unknown[],
     errors: [] as string[],
     issueWait: Promise.resolve(),
+    tokenAccessReads: 0,
+    tokenWarningDue: false,
     optionReads: 0,
     sessionReads: 0
   };
@@ -102,13 +104,17 @@ async function fixture(page: Page, role: PrincipalRole = "user", selfServiceEnab
     else if (pathname === "/v1/me") {
       const enriched = new URL(request.url()).searchParams.get("include") === "access";
       const token = model.issued.find(item => item.pathname === "/v1/tokens");
-      const access = enriched ? ownerAccess(model.session.principal!, {
-        notifications: token ? [{
-          id: "just-issued", code: "agent_token_expiring", severity: "warning",
-          message: `${token.body.name} expires in one hour.`, deadline: new Date(Date.now() + 3_600_000).toISOString(),
+      if (enriched && token) model.tokenAccessReads++;
+      const due = model.tokenWarningDue;
+      const access = enriched ? ownerAccess(model.session.principal!, token ? {
+        asOf: due ? "2035-01-01T12:30:00Z" : "2035-01-01T12:00:00Z",
+        nextChangeAt: due ? "2035-01-01T13:00:00Z" : "2035-01-01T12:30:00Z",
+        notifications: due ? [{
+          id: "token-warning", code: "agent_token_expiring", severity: "warning",
+          message: `${token.body.name} expires in 30 minutes.`, deadline: "2035-01-01T13:00:00Z",
           services: [], servicesTruncated: false, action: { label: "Review token", href: "/ui/tokens?token=tok_created" }
         }] : []
-      }) : undefined;
+      } : {}) : undefined;
       return route.fulfill({ json: { serviceLimits: [], access } });
     }
     else if (pathname === "/v1/admin/config/status") result = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: stamp.createdAt, configHash: "fixture" };
@@ -164,6 +170,7 @@ test("incomplete boundaries never request a preview, while names do not refetch 
 });
 
 test("empty selected resources and live empty groups remain valid previews and issue exact restrictions", async ({ page }) => {
+  await page.clock.install();
   const model = await fixture(page);
   await page.goto(`${baseUrl}/ui/tokens/new`);
   await restrict(page);
@@ -176,7 +183,8 @@ test("empty selected resources and live empty groups remain valid previews and i
   await expect.poll(() => model.previews.at(-1)?.serviceRestrictions?.jira?.resources).toEqual({ resourceIds: [], resourceGroupIds: ["empty-group"] });
   await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("empty-is-valid");
   await editor(page).getByRole("button", { name: "Issue token", exact: true }).click();
-  await expect(page.locator(".pt-reminder-banner")).toContainText("empty-is-valid expires in one hour.");
+  await expect.poll(() => model.tokenAccessReads).toBeGreaterThan(0);
+  await expect(page.locator(".pt-reminder-banner")).toHaveCount(0);
   await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
   expect(model.issued).toEqual([{
     pathname: "/v1/tokens",
@@ -188,6 +196,12 @@ test("empty selected resources and live empty groups remain valid previews and i
   await expect(page).toHaveURL(/\/ui\/tokens\?token=tok_created$/);
   expect(page.url()).not.toContain(rawToken);
   expect(await page.evaluate(() => JSON.stringify({ local: localStorage, session: sessionStorage, history: history.state }))).not.toContain(rawToken);
+  // The initial empty summary must still schedule the server's next transition.
+  await page.clock.fastForward(29 * 60_000);
+  await expect(page.locator(".pt-reminder-banner")).toHaveCount(0);
+  model.tokenWarningDue = true;
+  await page.clock.fastForward(61_000);
+  await expect(page.locator(".pt-reminder-banner")).toContainText("empty-is-valid expires in 30 minutes.");
   expect(model.invalidPreviews).toEqual([]);
   expect(model.errors).toEqual([]);
 });

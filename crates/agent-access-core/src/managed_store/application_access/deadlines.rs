@@ -167,7 +167,8 @@ impl ManagedStore {
         let result = async {
             let rows = tx.records(
                 "SELECT a.application_id, g.grant_id, g.client_id, g.rotates, g.last_used_at,
-                        t.expires_at, t.application_access_id IS NOT NULL, a.enabled, p.kind = 'user'
+                        t.expires_at, t.application_access_id IS NOT NULL, a.enabled, p.kind = 'user',
+                        t.created_at
                  FROM main.broker_tokens t
                  JOIN main.principals p ON p.principal_id = t.principal_id
                  LEFT JOIN main.application_access a ON a.access_id = t.application_access_id
@@ -180,7 +181,7 @@ impl ManagedStore {
                 bind![principal, token_id, class.as_str()],
             ).await?;
             let row = rows.first().ok_or(ManagedStoreError::BrokerTokenNotFound)?;
-            let expires_at = row.get::<Option<String>>(5)?.as_deref().map(token_expiry).transpose()?;
+            let expires_at = row.get::<Option<String>>(5)?.as_deref().map(token_time).transpose()?;
             if expires_at.is_some_and(|at| at <= as_of) {
                 return Err(ManagedStoreError::BrokerTokenExpired);
             }
@@ -197,6 +198,7 @@ impl ManagedStore {
             };
             Ok((CallerTokenDeadline {
                 token_id: token_id.to_owned(),
+                created_at: token_time(&row.get::<String>(9)?)?,
                 expires_at,
                 application,
                 grant,

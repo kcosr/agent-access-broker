@@ -123,7 +123,12 @@ async fn collect_owner(report: &mut Report<'_>, context: &DiscoveryContext) {
         match runtime.owner_agent_deadlines(principal, now).await {
             Ok(tokens) => {
                 for token in tokens {
-                    report.manual_token(&token.token_id, &token.name, token.expires_at);
+                    report.manual_token(
+                        &token.token_id,
+                        &token.name,
+                        token.created_at,
+                        token.expires_at,
+                    );
                 }
             }
             Err(_) => report.incomplete(AccessSource::AgentTokens),

@@ -44,6 +44,7 @@ async fn owner_agent_deadlines_batch_live_personal_metadata_only() {
         })
         .await;
     assert_eq!(facts.len(), 294);
+    assert!(facts.iter().all(|item| item.created_at == now - Duration::hours(53)));
     assert!(
         facts
             .iter()

@@ -34,6 +34,7 @@ fn first_loss(
     Ok(Some(KeyDeadline {
         key_id: record.key_id,
         name: record.name,
+        created_at: stored_time(&record.created_at)?,
         whole_key: record.expires_at.as_deref().map(stored_time).transpose()? == Some(expires_at),
         all_uses_end: affected_types.len() == active.len(),
         affected_types,

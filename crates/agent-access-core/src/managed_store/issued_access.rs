@@ -12,6 +12,7 @@ pub(super) const DEADLINE_BATCH: usize = 256;
 pub struct AgentDeadline {
     pub token_id: String,
     pub name: String,
+    pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -20,6 +21,7 @@ pub struct KeyDeadline {
     pub key_id: String,
     pub name: String,
     pub affected_types: Vec<String>,
+    pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub whole_key: bool,
     pub all_uses_end: bool,
@@ -42,6 +44,7 @@ pub struct GrantDeadline {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallerTokenDeadline {
     pub token_id: String,
+    pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub application: bool,
     pub grant: Option<GrantDeadline>,
@@ -121,10 +124,10 @@ impl BrokerRuntime {
     }
 }
 
-pub(super) fn token_expiry(value: &str) -> Result<DateTime<Utc>, ManagedStoreError> {
+pub(super) fn token_time(value: &str) -> Result<DateTime<Utc>, ManagedStoreError> {
     DateTime::parse_from_rfc3339(value)
         .map(|time| time.to_utc())
-        .map_err(|_| ManagedStoreError::SchemaInvalid("invalid Broker token expiration".into()))
+        .map_err(|_| ManagedStoreError::SchemaInvalid("invalid Broker token timestamp".into()))
 }
 
 impl ManagedStore {
@@ -142,7 +145,7 @@ impl ManagedStore {
             loop {
                 let rows = tx
                     .records(
-                        "SELECT token_id, name, expires_at FROM main.broker_tokens
+                        "SELECT token_id, name, created_at, expires_at FROM main.broker_tokens
                      WHERE principal_id = $1 AND token_class = 'agent_invoke'
                        AND application_access_id IS NULL AND application_grant_id IS NULL
                        AND revoked_at IS NULL AND paused_at IS NULL AND paused_by IS NULL
@@ -152,11 +155,12 @@ impl ManagedStore {
                     .await?;
                 for row in &rows {
                     after = row.get(0)?;
-                    let expires_at = token_expiry(&row.get::<String>(2)?)?;
+                    let expires_at = token_time(&row.get::<String>(3)?)?;
                     if expires_at > as_of {
                         deadlines.push(AgentDeadline {
                             token_id: after.clone(),
                             name: row.get(1)?,
+                            created_at: token_time(&row.get::<String>(2)?)?,
                             expires_at,
                         });
                     }

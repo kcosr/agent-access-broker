@@ -6,7 +6,7 @@ mod application_access;
 pub use application_access::*;
 mod issued_access;
 pub use issued_access::{AgentDeadline, CallerTokenDeadline, GrantDeadline, KeyDeadline};
-use issued_access::{DEADLINE_BATCH, token_expiry};
+use issued_access::{DEADLINE_BATCH, token_time};
 mod access_key_types;
 mod connection_credentials;
 mod credential_expiration;

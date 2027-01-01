@@ -1972,6 +1972,8 @@ fn issue_body(name: &str, access_key_types: &[&str], lifetime_seconds: u64) -> O
 
 #[tokio::test]
 async fn owner_access_keeps_personal_keys_when_credential_self_service_is_disabled() {
+    use agent_access_core::access::timestamp;
+    use chrono::{DateTime, TimeDelta, Utc};
     let (m, _config) = reloadable(|config| {
         config.providers.insert(
             serde_json::from_value::<agent_access_jira::JiraProviderConfig>(json!({
@@ -1993,16 +1995,18 @@ async fn owner_access_keeps_personal_keys_when_credential_self_service_is_disabl
     })
     .await;
     m.set_name("alice", "alice", "owner-name").await;
-    m.alice_ok(
-        Method::POST,
-        "/v1/access-keys",
-        "owner-key",
-        issue_body("Laptop key", &["inference"], 3600),
-    )
-    .await;
+    let key = m
+        .alice_ok(
+            Method::POST,
+            "/v1/access-keys",
+            "owner-key",
+            issue_body("Laptop key", &["inference"], 3600),
+        )
+        .await;
     let runtime = m.fixture.state.current().runtime.clone();
-    let deadline = (chrono::Utc::now() + chrono::TimeDelta::days(2)).to_rfc3339();
-    m.store
+    let deadline = (Utc::now() + TimeDelta::days(2)).to_rfc3339();
+    let agent = m
+        .store
         .issue_broker_token(
             runtime.broker_token_hasher().unwrap(),
             agent_access_core::BrokerTokenIssueRequest {
@@ -2053,6 +2057,64 @@ async fn owner_access_keeps_personal_keys_when_credential_self_service_is_disabl
         assert_eq!(summary["status"], "complete");
         summary
     };
+    // The provider cutoff is already within a week, but both issued items
+    // are new. The key's midpoint is the next account transition.
+    let fresh = owner().await;
+    assert_eq!(fresh["notificationCount"], 1);
+    assert_eq!(fresh["notifications"][0]["code"], "credential_expiring");
+    let created = key["record"]["createdAt"]
+        .as_str()
+        .unwrap()
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    assert_eq!(
+        fresh["nextChangeAt"],
+        timestamp(created + TimeDelta::minutes(30))
+    );
+    let caller = m
+        .fixture
+        .token_request(&agent.token, "/v1/me?include=access")
+        .await;
+    assert_eq!(caller.status(), StatusCode::OK);
+    let access = response_json(caller).await["access"].clone();
+    let issued = agent.record.created_at.parse::<DateTime<Utc>>().unwrap();
+    let end = agent
+        .record
+        .expires_at
+        .as_ref()
+        .unwrap()
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    assert_eq!(access["nextChangeAt"], timestamp(end - (end - issued) / 2));
+    assert!(
+        !access["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "agent_token_expiring")
+    );
+
+    // Move the fixture's issuance dates back to put both deadlines in
+    // their warning windows without waiting or changing their expirations.
+    let db = m.store.pg_client().await;
+    db.execute(
+        "UPDATE access_keys SET created_at=$1 WHERE key_id=$2",
+        &[
+            &timestamp(created - TimeDelta::hours(2)),
+            &key["record"]["keyId"].as_str().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE broker_tokens SET created_at=$1 WHERE token_id=$2",
+        &[
+            &timestamp(issued - TimeDelta::days(3)),
+            &agent.record.token_id,
+        ],
+    )
+    .await
+    .unwrap();
     let before = owner().await;
     assert_eq!(before["credentialSummary"]["total"], 1);
     let notices = before["notifications"].as_array().unwrap();

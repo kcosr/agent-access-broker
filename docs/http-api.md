@@ -3116,10 +3116,17 @@ authorized scope. A changed deadline, replacement or escalation creates a
 new occurrence. Clients can use IDs to avoid announcing the same reminder
 again on each refresh.
 
-Warnings begin 168 hours before a personal token cutoff, an issued agent
-token ends, or a key loses access. A short lifetime can warn immediately.
-Expired personal credentials require replacement. Normal OAuth access
-token rotation stays quiet. The Broker reports actionable reconnect and
+For issued agent tokens and personal access keys, the warning window is
+half the time from issuance to the deadline, capped at 168 hours. The key
+deadline is the earliest loss of an active type or the key's own expiry.
+After a type ends, the next window still uses the original issue time.
+The window includes its start and ends at the deadline. Both boundaries
+contribute to `nextChangeAt`, even when the current list is empty.
+
+Warnings for a personal credential supplied to the Broker begin 168 hours
+before its saved cutoff. Expired personal credentials require replacement.
+Normal OAuth access token rotation stays quiet. The Broker reports
+actionable reconnect and
 Microsoft sign-in requirements. Application renewal warnings use the
 grant's idle deadline when its idle limit exceeds a week. Lapsed grants
 raise a reminder only while a live issued credential remains.

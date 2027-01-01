@@ -111,15 +111,20 @@ impl<'a> Report<'a> {
         }
     }
 
-    fn approaching(&mut self, at: DateTime<Utc>) -> bool {
+    fn approaching(&mut self, at: DateTime<Utc>, issued_at: Option<DateTime<Utc>>) -> bool {
         if at <= self.now {
             return false;
         }
+        // Only Broker-issued items have a known lifetime. Use the same
+        // window for the warning and for the client's next scheduled read.
+        let window = issued_at.map_or(REMINDER_WINDOW, |start| {
+            ((at - start) / 2).clamp(TimeDelta::zero(), REMINDER_WINDOW)
+        });
         self.transition(at);
-        if let Some(start) = at.checked_sub_signed(REMINDER_WINDOW) {
+        if let Some(start) = at.checked_sub_signed(window) {
             self.transition(start);
         }
-        at - self.now <= REMINDER_WINDOW
+        at - self.now <= window
     }
 
     // Include neither service aliases outside the requested view nor volatile
@@ -227,7 +232,7 @@ impl<'a> Report<'a> {
             let mut credential = fact.credential.clone();
             let at = instant(&credential.expires_at);
             if let Some(deadline) = at {
-                self.approaching(deadline);
+                self.approaching(deadline, None);
                 credential =
                     PersonalCredential::from_deadline(credential.state, at, false, self.now);
             }
@@ -351,15 +356,21 @@ impl<'a> Report<'a> {
         } else if invocation {
             self.result.profile.authentication = Authentication::AgentToken;
             if let Some(end) = token.expires_at {
-                self.manual_token(&token.token_id, "Your Broker token", end);
+                self.manual_token(&token.token_id, "Your Broker token", token.created_at, end);
             }
         } else if let Some(end) = token.expires_at {
             self.transition(end);
         }
     }
 
-    pub(super) fn manual_token(&mut self, id: &str, name: &str, end: DateTime<Utc>) {
-        if !self.approaching(end) {
+    pub(super) fn manual_token(
+        &mut self,
+        id: &str,
+        name: &str,
+        created_at: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) {
+        if !self.approaching(end, Some(created_at)) {
             return;
         }
         let mut href = "/ui/tokens".to_owned();
@@ -383,7 +394,7 @@ impl<'a> Report<'a> {
     }
 
     pub(super) fn key(&mut self, key: KeyDeadline) {
-        if !self.approaching(key.expires_at) {
+        if !self.approaching(key.expires_at, Some(key.created_at)) {
             return;
         }
         let name = label(&key.name);
@@ -455,7 +466,7 @@ impl<'a> Report<'a> {
             } else if grant.short_idle {
                 self.transition(end);
             }
-            if grant.short_idle || (end != self.now && !self.approaching(end)) {
+            if grant.short_idle || (end != self.now && !self.approaching(end, None)) {
                 return;
             }
             (

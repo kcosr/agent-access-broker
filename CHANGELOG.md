@@ -16,8 +16,10 @@ All notable changes to this project are documented in this file.
 ### Added
 
 - My access keeps the most urgent expiration or sign-in reminder visible
-  while it applies. Set a cutoff when saving a credential. Agents can check
-  their own access with `agent-access auth status --access`, `broker_whoami` or the
+  while it applies. Agent tokens and personal keys warn for the final half
+  of their lifetime, up to seven days. Set a cutoff when saving a credential.
+  Agents can check their own access with `agent-access auth status --access`,
+  `broker_whoami` or the
   [account API](docs/http-api.md#access-summary).
   ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
 

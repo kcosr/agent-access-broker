@@ -5030,6 +5030,7 @@ async fn owner_key_deadlines_follow_usable_types_and_ignore_unrelated_history() 
         .unwrap();
     assert_eq!(facts.len(), 1);
     assert_eq!(facts[0].affected_types, ["packages"]);
+    assert_eq!(facts[0].created_at, created);
     assert_eq!(facts[0].expires_at, created + Duration::days(1));
     assert!(!facts[0].whole_key && !facts[0].all_uses_end);
     let next = store
@@ -5038,6 +5039,7 @@ async fn owner_key_deadlines_follow_usable_types_and_ignore_unrelated_history() 
         .unwrap();
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].affected_types, ["inference"]);
+    assert_eq!(next[0].created_at, created);
     assert_eq!(next[0].expires_at, created + Duration::days(7));
     assert!(next[0].all_uses_end && !next[0].whole_key);
     let tied = AccessKeyTypes::for_test([

@@ -84,11 +84,16 @@ You can't dismiss it. Open the suggested action or choose **Review** to
 see the full list under **Account > Access reminders**. If part of the
 list couldn't load, use **Retry** before assuming everything is up to date.
 
-The Broker warns seven days before a saved cutoff, an agent token expires,
-or a personal access key loses a type or expires. Shorter lifetimes give
-you a warning as soon as the token or key is issued. A shared credential
-such as Atlassian appears once for Jira and Confluence. For a Broker token
-or key, update the programs that use it before revoking the old one.
+For an agent token or personal access key, the Broker warns you halfway
+through its lifetime or seven days before it expires, whichever comes later.
+A two-hour token gives you one hour of warning. A 30-day token gives you
+seven days. If a key loses a type earlier, the Broker uses the time from
+issuance to that loss. Update the programs that use the token or key before
+revoking it.
+
+For a credential you supply, the Broker warns you seven days before the
+saved cutoff. A shared credential such as Atlassian appears once for Jira
+and Confluence.
 
 If a sign-in needs attention, follow its link to reconnect or sign in again.
 Routine OAuth renewals happen in the background. The Broker cannot predict

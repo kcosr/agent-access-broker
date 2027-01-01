@@ -6,10 +6,14 @@ fn at(raw: &str) -> DateTime<Utc> {
 }
 
 fn report(scope: AccessScope, service: Option<&str>) -> Report<'static> {
+    report_at(scope, service, at("2027-01-04T12:00:00Z"))
+}
+
+fn report_at(scope: AccessScope, service: Option<&str>, now: DateTime<Utc>) -> Report<'static> {
     let mut identity = IdentityContext::anonymous();
     identity.principal = "alice".into();
     identity.authenticated = true;
-    Report::new(None, &identity, scope, service, at("2027-01-04T12:00:00Z"))
+    Report::new(None, &identity, scope, service, now)
 }
 
 fn fact(service: &str, end: &str) -> UpstreamFact {
@@ -44,6 +48,7 @@ fn service_scope_precedes_counts_timing_and_opaque_occurrences() {
         r.presented_token(
             CallerTokenDeadline {
                 application: true,
+                created_at: at("2027-01-04T12:00:00Z"),
                 expires_at: Some(at("2027-01-04T20:00:00Z")),
                 token_id: "issued-id".to_owned(),
                 grant: None,
@@ -78,6 +83,97 @@ fn service_scope_precedes_counts_timing_and_opaque_occurrences() {
 }
 
 #[test]
+fn issued_token_timing_matches_for_owner_and_caller() {
+    let created = at("2027-01-04T12:00:00Z");
+    let tick = TimeDelta::nanoseconds(1);
+    for (lifetime, warning) in [
+        (TimeDelta::hours(2), TimeDelta::hours(1)),
+        (TimeDelta::days(7), TimeDelta::hours(84)),
+        (TimeDelta::days(14) - tick, TimeDelta::days(7) - tick),
+        (TimeDelta::days(14), TimeDelta::days(7)),
+        (TimeDelta::days(90), TimeDelta::days(7)),
+    ] {
+        let end = created + lifetime;
+        let start = end - warning;
+        for (now, visible, next) in [
+            (created, false, Some(start)),
+            (start - tick, false, Some(start)),
+            (start, true, Some(end)),
+            (end - tick, true, Some(end)),
+            (end, false, None),
+        ] {
+            let mut owner = report_at(AccessScope::Account, None, now);
+            owner.manual_token("token", "Laptop", created, end);
+            let mut caller = report_at(AccessScope::Caller, None, now);
+            caller.presented_token(
+                CallerTokenDeadline {
+                    token_id: "token".into(),
+                    created_at: created,
+                    expires_at: Some(end),
+                    application: false,
+                    grant: None,
+                },
+                true,
+            );
+            for view in [owner.finish(), caller.finish()] {
+                assert_eq!(view.next_change_at, next.map(timestamp));
+                assert_eq!(view.notification_count, usize::from(visible));
+                if visible {
+                    assert_eq!(
+                        view.notifications[0].code,
+                        NotificationCode::AgentTokenExpiring
+                    );
+                    assert_eq!(view.notifications[0].deadline, Some(timestamp(end)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn key_uses_original_issuance_for_each_loss_of_access() {
+    let created = at("2027-01-04T12:00:00Z");
+    let first_loss = created + TimeDelta::hours(2);
+    let expiry = created + TimeDelta::hours(8);
+    let key_at = |now| {
+        let mut owner = report_at(AccessScope::Account, None, now);
+        let whole_key = now >= first_loss;
+        owner.key(KeyDeadline {
+            key_id: "key".into(),
+            name: "Laptop".into(),
+            created_at: created,
+            expires_at: if whole_key { expiry } else { first_loss },
+            affected_types: vec!["Inference".into()],
+            whole_key,
+            all_uses_end: whole_key,
+        });
+        owner.finish()
+    };
+    for (now, start, end, code) in [
+        (
+            created,
+            created + TimeDelta::hours(1),
+            first_loss,
+            NotificationCode::KeyTypeExpiring,
+        ),
+        (
+            first_loss,
+            created + TimeDelta::hours(4),
+            expiry,
+            NotificationCode::AccessKeyExpiring,
+        ),
+    ] {
+        let quiet = key_at(now);
+        assert!(quiet.notifications.is_empty());
+        assert_eq!(quiet.next_change_at, Some(timestamp(start)));
+        let warning = key_at(start);
+        assert_eq!(warning.notifications[0].code, code);
+        assert_eq!(warning.next_change_at, Some(timestamp(end)));
+    }
+    assert!(key_at(expiry).notifications.is_empty());
+}
+
+#[test]
 fn reminders_and_counts_group_before_truncation() {
     let mut r = report(AccessScope::Account, None);
     let end = "2027-01-11T12:00:00Z";
@@ -87,7 +183,12 @@ fn reminders_and_counts_group_before_truncation() {
         fact("jira", end),
     ]);
     for i in 0..105 {
-        r.manual_token(&i.to_string(), "Laptop", at(end));
+        r.manual_token(
+            &i.to_string(),
+            "Laptop",
+            at(end) - TimeDelta::days(30),
+            at(end),
+        );
     }
     let result = r.finish();
     assert_eq!(result.credential_summary.total, 1);
@@ -98,7 +199,7 @@ fn reminders_and_counts_group_before_truncation() {
 
     let mut r = report(AccessScope::Account, None);
     r.upstream([fact("jira", "2027-01-04T12:00:00Z")]);
-    r.manual_token("expired", "Old token", r.now);
+    r.manual_token("expired", "Old token", r.now - TimeDelta::hours(2), r.now);
     assert_eq!(r.result.notifications.len(), 1);
     assert_eq!(
         r.result.notifications[0].code,
