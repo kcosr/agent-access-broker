@@ -201,7 +201,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let profiles = vec!["token".to_string()];
+        let profiles = ["token".to_owned()];
         let requests = (0..65)
             .map(|i| {
                 (

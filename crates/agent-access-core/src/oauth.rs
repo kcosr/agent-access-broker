@@ -3486,7 +3486,15 @@ pub(crate) mod tests {
             );
             assert!(!first.generation.is_empty());
             assert_eq!(facts["second"].generation, first.generation);
-            assert_eq!(facts["second"].availability, first.availability);
+            // Cooldown durations are sampled per consumer and can tick over.
+            assert_eq!(
+                facts["second"]
+                    .availability
+                    .as_ref()
+                    .err()
+                    .map(OAuthError::code),
+                first.availability.as_ref().err().map(OAuthError::code)
+            );
             assert_eq!(
                 facts["misconfigured"].availability,
                 Err(OAuthError::Configuration)

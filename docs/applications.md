@@ -680,12 +680,17 @@ agent-access admin principals application-access delete alice ACCESS_ID --expect
 
 The portal shows installed applications' sign-ins in the person's
 **Account** and the administrator's **Access paths**. Each sign-in shows its
-creation and last-use times, recorded MCP address when present, and
-whether it has **Lapsed**. A listed sign-in can show its registered client
+creation and last-use times, recorded MCP address when present, renewal
+deadline when known and whether it has **Lapsed**. A listed sign-in can show its registered client
 address. The **Unlisted applications** row shows each program's exact ID
 under **Client ID (not verified)** and stays named while switched off.
 Choose **Remove** next to a sign-in and confirm to end it. Confidential
-clients have access-wide controls in the portal. The JSON list includes
+clients have access-wide controls and a read-only renewal status in Account.
+The `refreshIdleDeadline` for each grant follows its most recent successful
+exchange or renewal. Viewing the deadline does not move it. For idle limits
+longer than a week, the Broker warns seven days in advance. After lapse,
+a reminder remains only while an issued token or application key is live.
+The JSON list includes
 `clientId` for every unlisted sign-in and for listed sign-ins with a
 registered client address. See
 [access and grant fields](http-api.md#application-access).

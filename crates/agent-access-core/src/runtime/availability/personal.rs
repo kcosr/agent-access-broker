@@ -118,14 +118,19 @@ impl BrokerRuntime {
                         return false;
                     }
                     let name = &action.action;
-                    if action.lookup.before_policy() {
+                    let personal_lookup = if action.lookup.before_policy() {
                         match self.plan_pre_scope_lookup(snapshot, identity, context, service, name)
                         {
-                            PreScopeLookupPlan::UsePerUserCredential => return true,
+                            PreScopeLookupPlan::UsePerUserCredential => true,
                             PreScopeLookupPlan::NoCandidateGrant => return false,
-                            PreScopeLookupPlan::UseSharedLookupCredential => {}
+                            PreScopeLookupPlan::UseSharedLookupCredential => false,
                         }
-                    }
+                    } else {
+                        false
+                    };
+                    // A personal pre-scope lookup is needed for either
+                    // winning execution mode, but only in an eligible region.
+                    let needs_personal = |mode: &str| personal_lookup || mode == "per_user";
                     if self.action_containment_scope(service, name).is_some() {
                         return self.containment_has_access(
                             snapshot,
@@ -134,14 +139,14 @@ impl BrokerRuntime {
                             service,
                             name,
                             token,
-                            |mode| mode == "per_user",
+                            needs_personal,
                         );
                     }
                     if action.resource_scope.is_none() {
                         return self
                             .scope_free_action_modes(snapshot, identity, context, service, name)
                             .iter()
-                            .any(|mode| mode == "per_user");
+                            .any(|mode| needs_personal(mode));
                     }
                     if action.supplemental_to.is_some() {
                         return self
@@ -152,7 +157,7 @@ impl BrokerRuntime {
                                 service,
                                 name,
                                 token,
-                                |mode| mode == "per_user",
+                                needs_personal,
                             )
                             .is_ok_and(|regions| !regions.is_empty());
                     }
@@ -164,7 +169,7 @@ impl BrokerRuntime {
                             service,
                             name,
                             token,
-                            |mode| mode == "per_user",
+                            needs_personal,
                         )
                         .is_empty()
                 })
@@ -317,7 +322,9 @@ impl BrokerRuntime {
             for (&connection, services) in &consumers {
                 // The connection and the principal kind uniquely determine
                 // the profile list. Imported contracts are per connection.
-                let service = services[0];
+                let Some((&service, aliases)) = services.split_first() else {
+                    continue;
+                };
                 let Some((_, crate::Selection::Token(profiles))) =
                     self.personal_selection(service, identity)
                 else {
@@ -335,7 +342,7 @@ impl BrokerRuntime {
                     requirement,
                 };
                 if !owner_view
-                    && services[1..]
+                    && aliases
                         .iter()
                         .all(|alias| self.snapshot_registration(alias, identity))
                     && let Some(inspected) = self

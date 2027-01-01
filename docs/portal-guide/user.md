@@ -429,7 +429,7 @@ An operator can list the application or allow unlisted applications.
    application.
 4. To review or end access later, open **Account settings > Applications**.
    An installed application's sign-ins show their creation and last-use times,
-   live token counts, addresses when recorded and a **Lapsed** badge when
+   live token counts, addresses and renewal deadlines when known, and a **Lapsed** badge when
    renewal is no longer possible. **Unlisted applications** groups unlisted
    sign-ins and shows the exact **Client ID (not verified)** for each one.
    Choose **Remove** beside one sign-in and confirm **Remove sign-in** to

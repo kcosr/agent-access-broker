@@ -594,7 +594,10 @@ registered client address. **Unlisted applications** groups your unlisted
 sign-ins and labels the client ID of each one **Client ID (not verified)**.
 The row stays visible while your sign-ins are retained, even when your
 operator switches unlisted applications off and their tokens stop working.
-A **Lapsed** sign-in can no longer renew. It stays listed while any of its
+When a **Renewal deadline** appears, use the application before that time
+so it can renew your access. Reading this page does not renew a sign-in.
+A **Lapsed** sign-in can no longer renew. Sign in through the application
+again to resume access. An installed sign-in stays listed while any of its
 Broker tokens are unexpired and unrevoked. Use the client ID, recorded MCP
 address or times to find the sign-in you want to stop. Choose **Remove**
 next to it and confirm. Its refresh token and Broker tokens end, and your
