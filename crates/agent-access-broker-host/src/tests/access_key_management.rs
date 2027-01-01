@@ -2094,14 +2094,20 @@ async fn owner_access_keeps_personal_keys_when_credential_self_service_is_disabl
             .any(|n| n["code"] == "agent_token_expiring")
     );
 
-    // Move the fixture's issuance dates back to put both deadlines in
-    // their warning windows without waiting or changing their expirations.
+    // Key issuance is immutable. Seed a second, older key in its warning
+    // window and keep the fresh key quiet alongside it.
     let db = m.store.pg_client().await;
     db.execute(
-        "UPDATE access_keys SET created_at=$1 WHERE key_id=$2",
+        "WITH older AS (
+           INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,
+                                   username_incarnation,created_at,created_by,expires_at)
+           SELECT 'ak_older',repeat('0',43),principal_id,'Older key','administrator',
+                  incarnation,$1,'admin',$2 FROM account_usernames WHERE principal_id='alice'
+           RETURNING key_id)
+         INSERT INTO access_key_type_links SELECT key_id,'inference',0 FROM older",
         &[
             &timestamp(created - TimeDelta::hours(2)),
-            &key["record"]["keyId"].as_str().unwrap(),
+            &timestamp(created + TimeDelta::hours(1)),
         ],
     )
     .await
@@ -2120,6 +2126,12 @@ async fn owner_access_keeps_personal_keys_when_credential_self_service_is_disabl
     let notices = before["notifications"].as_array().unwrap();
     assert_eq!(notices.len(), 3);
     assert_eq!(notices[0]["code"], "access_key_expiring");
+    assert!(
+        notices[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Older key")
+    );
     assert!(notices.iter().any(|n| n["code"] == "agent_token_expiring"));
     assert!(notices.iter().any(|n| n["code"] == "credential_expiring"));
 
@@ -2146,7 +2158,7 @@ async fn owner_access_keeps_personal_keys_when_credential_self_service_is_disabl
     let keys = m
         .alice_ok(Method::GET, "/v1/access-keys", "owner-keys", None)
         .await;
-    assert_eq!(keys["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
