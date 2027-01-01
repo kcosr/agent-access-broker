@@ -230,6 +230,7 @@ test.describe("a person's access keys", () => {
     await expect(row(page, "laptop-models")).toBeVisible();
     await expect(main(page, "Access keys").getByRole("link", { name: "Issue access key" })).toHaveCount(0);
     await expect(page.locator(".pt-reminder-banner")).toContainText("laptop-models loses Model inference");
+    await expect(page.locator(".pt-reminder-banner").getByRole("link")).toHaveAttribute("href", "/ui/keys");
     await row(page, "laptop-models").getByRole("link", { name: "laptop-models" }).click();
     const details = page.getByRole("complementary", { name: "Access key laptop-models" });
     await expect(details).toContainText("Model inference access ends");

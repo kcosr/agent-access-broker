@@ -3126,9 +3126,9 @@ contribute to `nextChangeAt`, even when the current list is empty.
 Warnings for a personal credential supplied to the Broker begin 168 hours
 before its saved cutoff. Expired personal credentials require replacement.
 Normal OAuth access token rotation stays quiet. The Broker reports
-actionable reconnect and
-Microsoft sign-in requirements. Application renewal warnings use the
-grant's idle deadline when its idle limit exceeds a week. Lapsed grants
+actionable reconnect and Microsoft sign-in requirements. Application
+renewal warnings use the grant's idle deadline when its idle limit
+exceeds a week. Lapsed grants
 raise a reminder only while a live issued credential remains.
 
 ### Compact service summaries
