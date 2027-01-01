@@ -834,12 +834,13 @@ async fn management_bearer_reports_its_own_expiration_without_owner_reminders() 
                 name: "Manage own credentials".into(),
                 token_class: agent_access_core::BrokerTokenClass::UserManage,
                 scopes: json!({}),
-                expires_at: Some(deadline.clone()),
+                expires_at: Some(deadline),
                 created_by: "test".into(),
             },
         )
         .await
         .unwrap();
+    let deadline = issued.record.expires_at.expect("finite management token");
     let response = fixture
         .token_request(&issued.token, "/v1/me?include=access")
         .await;
