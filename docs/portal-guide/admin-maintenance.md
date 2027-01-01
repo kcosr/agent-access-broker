@@ -114,6 +114,11 @@ Review the breadth of the delegation before saving it. Use the
    accepts several token types for the account, choose one in **Token type**
    before entering the fields it asks for; a replacement starts on the stored
    token's type, and choosing another replaces the token with one of that type.
+   Choose **Unknown** when the expiration isn't known or **No expiration**
+   if the provider issued an undated token. Choose **Expires on** to stop use
+   at the provider's deadline or earlier. Any change requires all token fields
+   and resets verification. The owner sees the cutoff and can replace the
+   credential if authorized. Service accounts have no personal reminder banner.
    Delete unused rows by ID.
    A person's OAuth connections show their current status and connected account,
    one row per registration, with the services using it. Administrators can

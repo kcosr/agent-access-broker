@@ -167,7 +167,7 @@ async fn warm_admission_reads_current_grant_times_and_registration() {
             .grant_deadlines("alice", &applications, now)
             .await
             .unwrap(),
-        [before.clone()]
+        std::slice::from_ref(&before)
     );
     rotate(&store, token.refresh_token.as_deref().unwrap()).await;
     local(&store, &token).await;

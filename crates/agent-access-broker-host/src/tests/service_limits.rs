@@ -735,6 +735,27 @@ async fn me_lists_visible_service_limits_under_toml_authority_without_override_m
     let alice = response_json(alice).await;
     assert_eq!(alice["principal"], "alice");
     assert_eq!(alice["authenticated"], true);
+    assert!(alice.get("access").is_none());
+    let access = authed_json_request(
+        fixture.app.clone(),
+        Method::GET,
+        "/v1/me?include=access",
+        "static-access",
+        "Authorization",
+        format!("Bearer {ALICE}"),
+        None,
+    )
+    .await;
+    assert_eq!(access.status(), StatusCode::OK);
+    assert_eq!(access.headers()["cache-control"], "private, no-store");
+    let mut enriched = response_json(access).await;
+    let view = enriched.as_object_mut().unwrap().remove("access").unwrap();
+    assert_eq!(alice, enriched);
+    assert_eq!(view["scope"], "caller");
+    assert_eq!(view["profile"]["principal"], "alice");
+    assert_eq!(view["profile"]["authentication"], "other");
+    assert_eq!(view["credentials"], json!([]));
+    assert_eq!(view["notifications"], json!([]));
     assert_eq!(
         alice["serviceLimits"],
         json!([{"service":"fake","requests":3,"windowSeconds":90}])
@@ -768,6 +789,72 @@ async fn me_lists_visible_service_limits_under_toml_authority_without_override_m
 }
 
 #[tokio::test]
+async fn anonymous_identity_cannot_opt_into_access() {
+    let fixture = limit_fixture(|config| config.identity.mode = "optional".into()).await;
+    let request = async |uri: &'static str| {
+        fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .extension(ConnectInfo(
+                        "127.0.0.1:43100".parse::<SocketAddr>().unwrap(),
+                    ))
+                    .header(REQUEST_ID_HEADER, "access-anonymous")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let plain = request("/v1/me").await;
+    assert_eq!(plain.status(), StatusCode::OK);
+    assert_eq!(response_json(plain).await["authenticated"], false);
+    let response = request("/v1/me?include=access").await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = response_json(response).await;
+    assert_eq!(body["reasonCode"], "identity_required");
+    assert!(body.get("access").is_none());
+}
+
+#[tokio::test]
+async fn management_bearer_reports_its_own_expiration_without_owner_reminders() {
+    let fixture = browser_rate_fixture(fake_limit_of_two()).await;
+    let runtime = fixture.state.current().runtime.clone();
+    let deadline =
+        agent_access_core::access::timestamp(chrono::Utc::now() + chrono::TimeDelta::hours(2));
+    let issued = runtime
+        .managed_store()
+        .unwrap()
+        .issue_broker_token(
+            runtime.broker_token_hasher().unwrap(),
+            agent_access_core::BrokerTokenIssueRequest {
+                principal_id: "alice".into(),
+                name: "Manage own credentials".into(),
+                token_class: agent_access_core::BrokerTokenClass::UserManage,
+                scopes: json!({}),
+                expires_at: Some(deadline.clone()),
+                created_by: "test".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let response = fixture
+        .token_request(&issued.token, "/v1/me?include=access")
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    let access = &body["access"];
+    assert_eq!(access["scope"], "caller");
+    assert_eq!(access["profile"]["expiresAt"], deadline);
+    assert_eq!(access["nextChangeAt"], deadline);
+    assert_eq!(access["credentials"], json!([]));
+    assert_eq!(access["notificationCount"], 0);
+    assert_eq!(access["notifications"], json!([]));
+}
+
+#[tokio::test]
 async fn me_service_limits_follow_the_request_execution_context_without_requiring_one() {
     let fixture = limit_fixture(|config| {
         set_fake_limit(config, 2, "1m");
@@ -792,6 +879,22 @@ async fn me_service_limits_follow_the_request_execution_context_without_requirin
     }
     let invalid = me(&fixture.app, ALICE, Some("unknown-context")).await;
     assert_denied(invalid, StatusCode::FORBIDDEN, "execution_context_invalid").await;
+    let enriched = authed_json_request(
+        fixture.app.clone(),
+        Method::GET,
+        "/v1/me?include=access",
+        "no-context-access",
+        "Authorization",
+        format!("Bearer {ALICE}"),
+        None,
+    )
+    .await;
+    assert_eq!(enriched.status(), StatusCode::OK);
+    let enriched = response_json(enriched).await;
+    assert_eq!(enriched["serviceLimits"], json!([]));
+    assert_eq!(enriched["access"]["status"], "partial");
+    assert_eq!(enriched["access"]["incompleteSources"], json!(["context"]));
+    assert_eq!(enriched["access"]["credentialSummary"]["total"], 0);
     let services = authed_json_request(
         fixture.app.clone(),
         Method::GET,
@@ -840,4 +943,26 @@ async fn me_reflects_managed_overrides_for_sessions_and_tokens() {
     let admin = response_json(fixture.token_request(&fixture.admin_token, "/v1/me").await).await;
     assert_eq!(admin["principal"], "admin");
     assert_eq!(admin["serviceLimits"], json!([]));
+
+    for uri in [
+        "/v1/me?include=access&service=fake",
+        "/v1/me?include=access&include=access",
+        "/v1/me?include=access&principal=admin",
+        "/v1/me?include=access&%FF=bad",
+        "/v1/me?include=other",
+        "/v1/me?service=fake",
+    ] {
+        let invalid = fixture.browser_request(Method::GET, uri, None).await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST, "{uri}");
+        assert!(response_json(invalid).await.get("access").is_none());
+    }
+    let hidden = fixture
+        .token_request(
+            &fixture.agent_tokens[0],
+            "/v1/me?include=access&service=hidden",
+        )
+        .await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(response_json(hidden).await.get("access").is_none());
+    assert_eq!(fixture.state.shared_invocations.key_count(), 0);
 }

@@ -1045,10 +1045,21 @@ fn discovery_route_specs() -> Vec<HttpRouteSpec> {
                 RouteParamSpec {
                     name: "service".into(),
                     required: false,
-                    schema: json!({"type":"string","minLength":1,"description":"Narrow the caller access read to one visible service. Requires include=access. Unavailable on browser account reads."}),
+                    schema: {
+                        let mut schema = service_name_schema();
+                        schema["description"] = json!(
+                            "Narrow the caller access read to one visible service. Requires include=access. Unavailable on browser account reads."
+                        );
+                        schema
+                    },
                 },
             ],
-            ..get_route("/v1/me", "me", RouteAccess::Authenticated, ResponseKind::RawJson)
+            ..get_route(
+                "/v1/me",
+                "me",
+                RouteAccess::Authenticated,
+                ResponseKind::RawJson,
+            )
         },
         get_route(
             "/v1/broker/status",
@@ -1175,8 +1186,14 @@ fn route_response_schema(route: &HttpRouteSpec, resource_type_ids: &[String]) ->
         },"required":["identity","services"]}),
         "me" => json!({
             "type":"object",
-            "description":"Resolved identity, account details and service limits, with optional caller-scoped access status.",
-            "properties":{"access":crate::output_schema::access_summary_schema(false)}
+            "description":"Resolved identity, account details and service limits, with optional access status for the admitted viewer.",
+            "required":["principal","authenticated","serviceLimits"],
+            "properties":{
+                "principal":{"type":"string"},
+                "authenticated":{"type":"boolean"},
+                "serviceLimits":{"type":"array","items":caller_service_limit_schema()},
+                "access":crate::output_schema::access_summary_schema(false)
+            }
         }),
         "resource_types.list" => json!({
             "type":"object","additionalProperties":false,"required":["resourceTypes"],
@@ -3681,10 +3698,16 @@ fn service_limit_put_body_schema() -> Value {
     })
 }
 
-fn effective_service_limit_schema() -> Value {
+fn caller_service_limit_schema() -> Value {
     let mut schema = service_limit_put_body_schema();
-    schema["required"] = json!(["service", "requests", "windowSeconds", "source"]);
+    schema["required"] = json!(["service", "requests", "windowSeconds"]);
     schema["properties"]["service"] = service_name_schema();
+    schema
+}
+
+fn effective_service_limit_schema() -> Value {
+    let mut schema = caller_service_limit_schema();
+    schema["required"] = json!(["service", "requests", "windowSeconds", "source"]);
     schema["properties"]["source"] = json!({
         "type": "string",
         "enum": ["principal", "service", "default"],

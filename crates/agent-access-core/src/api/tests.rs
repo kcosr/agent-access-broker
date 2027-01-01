@@ -3224,7 +3224,22 @@ fn only_admin_service_limits_document_sources_in_response_schemas() {
         let route_json = &catalog_json["routes"][index];
         if matches!(route.operation.as_str(), "me" | "services.describe") {
             assert!(route_json.get("resultSchema").is_none());
-            assert_eq!(response, &json!({"type": ["object", "array"]}));
+            assert_eq!(response["type"], "object");
+            if route.operation == "me" {
+                let validator = jsonschema::validator_for(response).unwrap();
+                let mut me = json!({
+                    "principal":"alice","authenticated":true,
+                    "serviceLimits":[{"service":"fake","requests":10,"windowSeconds":60}]
+                });
+                assert!(validator.is_valid(&me));
+                me["serviceLimits"][0]["source"] = json!("principal");
+                assert!(!validator.is_valid(&me));
+                assert_eq!(response["properties"]["access"]["type"], "object");
+            } else {
+                let fields = &response["properties"];
+                assert!(fields["limits"]["properties"].get("source").is_none());
+                assert_eq!(fields["personalCredential"]["type"], "object");
+            }
             continue;
         }
         let result = &route_json["resultSchema"];

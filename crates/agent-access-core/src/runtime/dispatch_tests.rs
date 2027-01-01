@@ -236,6 +236,47 @@ async fn snapshot_first_invocation_and_git_require_no_live_identity_material_or_
 }
 
 #[tokio::test]
+async fn snapshot_git_cutoff_between_start_and_handoff_refuses_the_transfer() {
+    let server = MockServer::start().await;
+    let (runtime, token) = managed_runtime(&server, "per_user").await;
+    let store = runtime.managed_store().unwrap();
+    let cutoff = chrono::Utc::now() + chrono::Duration::seconds(10);
+    store_git_material_with_metadata(
+        &runtime,
+        "git_transport",
+        "git-bearer-token",
+        json!({"expiresAt": cutoff.to_rfc3339()}),
+    )
+    .await;
+    store.activate_request_snapshot().await;
+    store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(async {
+            let git = prepare_git(&runtime, &token).await;
+            assert!(store.snapshot_principal("agent-one"));
+            let attempt = runtime
+                .start_gateway_transfer(&git, None)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Advance the admission clock only after the guarded start.
+            // The owner remains valid and nobody has replaced the credential.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(11)).await;
+            assert!(attempt.transfer.can_dispatch());
+            assert_eq!(
+                attempt.into_transfer().err().unwrap().reason_code(),
+                ReasonCode::CredentialExpired
+            );
+            tokio::time::resume();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn live_native_and_git_sends_keep_their_selection_through_handoff() {
     let server = MockServer::start().await;
     let (runtime, token) = managed_runtime(&server, "per_user").await;

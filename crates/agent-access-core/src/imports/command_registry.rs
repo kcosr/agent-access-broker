@@ -609,6 +609,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::Instant;
 
+    impl LiveCommandProcess {
+        pub(crate) fn test_selected_material(&mut self) -> &mut CredentialMaterialFence {
+            self.permit
+                .as_mut()
+                .unwrap()
+                .personal_material
+                .as_mut()
+                .unwrap()
+        }
+    }
+
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(30)
     }

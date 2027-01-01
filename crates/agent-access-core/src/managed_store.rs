@@ -5541,7 +5541,8 @@ impl ManagedStore {
         service: &str,
         name: &str,
         accepted_profiles: &[String],
-    ) -> Result<(crate::imports::CommandCredential, CredentialMaterialFence), ManagedStoreError> {
+    ) -> Result<(crate::imports::CommandCredential, CredentialMaterialFence), ManagedStoreError>
+    {
         self.use_personal_credential(
             owner_principal_id,
             service,

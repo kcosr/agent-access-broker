@@ -3105,6 +3105,25 @@ stub server. Coverage includes both provisioning paths, private file delivery,
 metadata filtering, issuance caps, ownership denials, pagination, and uncertain
 mutation results. It creates no live GitLab accounts or credentials.
 
+## Credential expiration and access reminders
+
+The workspace tests exercise the opt-in identity read, both MCP transports
+and personal credential discovery. The host's `atlassian_connections`
+fixture compares a browser owner with a Jira-only caller sharing the same
+credential. `service_limits` covers anonymous, static and management callers,
+missing context and unchanged invocation charges. `access_key_management`
+checks key visibility when credential self-service is disabled.
+
+The host report tests use fixed UTC instants for reminder boundaries, stable
+IDs, hidden services, truncation and sign-in renewal. Core tests cover live
+and warm PostgreSQL selection, replacement during transfer or command
+launch, invalid saved metadata and the stopped SQLite import.
+
+Portal unit tests cover calendar transitions, long timers and retry behavior.
+Playwright covers the banner, Account list, key and token issuance, mobile
+layout and the credential form. The live token-type and application fixtures
+exercise the Broker. The reminder timing scenarios use controlled API responses.
+
 ## Prepared stdio discovery
 
 - `cargo test --locked -p agent-access --bin agent-access mcp::` checks bounded

@@ -242,7 +242,13 @@ mod tests {
                 .filter(|action| action_eligible(action, mode))
                 .count();
             let definitions = registry.definitions();
-            assert_eq!(definitions.len(), expected + 5, "{mode:?}");
+            let helpers = agent_access_core::mcp::helper_definitions(mode, OutputSchemas::Off);
+            assert_eq!(definitions.len(), expected + helpers.len(), "{mode:?}");
+            assert!(
+                definitions
+                    .iter()
+                    .any(|tool| tool["name"] == "broker_whoami")
+            );
             assert_eq!(
                 schema_free
                     .iter()

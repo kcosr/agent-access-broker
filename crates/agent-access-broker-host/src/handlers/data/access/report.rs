@@ -234,7 +234,15 @@ impl<'a> Report<'a> {
             let name = if self.owner() || services.len() == 1 {
                 label(&fact.label)
             } else {
-                "Shared service".into()
+                // Only authorized consumer names can reach a caller. The
+                // connection label belongs to the owner projection.
+                let first = label(&bindings[0].label);
+                let last = label(&bindings[bindings.len() - 1].label);
+                if services.len() == 2 {
+                    format!("{first} and {last}")
+                } else {
+                    format!("{first} and {} other services", services.len() - 1)
+                }
             };
             let cause = if fact.invalid {
                 Some((

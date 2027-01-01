@@ -959,6 +959,15 @@ async fn ensure_agent_principal(store: &ManagedStore) {
 }
 
 async fn store_git_material(runtime: &BrokerRuntime, connection: &str, profile: &str) {
+    store_git_material_with_metadata(runtime, connection, profile, json!({})).await;
+}
+
+async fn store_git_material_with_metadata(
+    runtime: &BrokerRuntime,
+    connection: &str,
+    profile: &str,
+    metadata: Value,
+) {
     let store = runtime.managed_store().unwrap();
     let basic = matches!(
         profile,
@@ -982,7 +991,7 @@ async fn store_git_material(runtime: &BrokerRuntime, connection: &str, profile: 
                 profile: profile.into(),
                 credential_kind: credential_kind.into(),
                 secret,
-                metadata: json!({}),
+                metadata,
                 actor: "admin".into(),
             },
             crate::CredentialManagementPurpose::Administrative,

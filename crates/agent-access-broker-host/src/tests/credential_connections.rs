@@ -566,15 +566,41 @@ async fn invalid_ambiguous_or_secretless_expiration_writes_leave_the_saved_versi
         (&fixture.alice, fixture.connection()),
         (&fixture.admin, fixture.admin_connection("alice")),
     ] {
-        for raw in [
-            r#"{"metadata":{"neverExpires":true}}"#,
-            r#"{"secret":{"token":"private-value"},"metadata":{"neverExpires":true}}"#,
-            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"expiresAt":null,"expires\u0041t":"2099-01-01T00:00:00Z"}}"#,
-            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":false,"neverExpires":true}}"#,
-            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":true},"metadata":{}}"#,
-            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":true,"expiresAt":null}}"#,
-            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"expiresAt":false}}"#,
-            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":false}}"#,
+        let structural = StatusCode::UNPROCESSABLE_ENTITY;
+        let invalid = StatusCode::BAD_REQUEST;
+        for (expected, raw) in [
+            (structural, r#"[null,"private-value",{}]"#),
+            (structural, r#"{"metadata":{"neverExpires":true}}"#),
+            (structural, r#"{"secret":{},"private-value":true}"#),
+            (structural, r#"{"secret":{},"metadata":[]}"#),
+            (
+                structural,
+                r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"expiresAt":null,"expires\u0041t":"2099-01-01T00:00:00Z"}}"#,
+            ),
+            (
+                structural,
+                r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":false,"neverExpires":true}}"#,
+            ),
+            (
+                structural,
+                r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":true},"metadata":{}}"#,
+            ),
+            (
+                invalid,
+                r#"{"secret":{"token":"private-value"},"metadata":{"neverExpires":true}}"#,
+            ),
+            (
+                invalid,
+                r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":true,"expiresAt":null}}"#,
+            ),
+            (
+                invalid,
+                r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"expiresAt":false}}"#,
+            ),
+            (
+                invalid,
+                r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":false}}"#,
+            ),
         ] {
             let response = authed_json_request(
                 fixture.app.clone(),
@@ -586,7 +612,7 @@ async fn invalid_ambiguous_or_secretless_expiration_writes_leave_the_saved_versi
                 Some(raw),
             )
             .await;
-            assert!(response.status().is_client_error());
+            assert_eq!(response.status(), expected, "{path} {raw}");
             let error = response_json(response).await;
             assert!(!error.to_string().contains("private-value"));
             assert_eq!(error["reasonCode"], "input_invalid");

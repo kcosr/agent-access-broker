@@ -3092,7 +3092,7 @@ account inventory. A caller can add `&service=jira` to select a visible
 service. This narrows service limits, dependencies, counts, notices and
 transition times. An invisible service returns 404. A service selector on
 an account read or an invalid, repeated or unsupported option returns 400.
-Anonymous callers cannot opt in. Responses use `Cache-Control: no-store`.
+Anonymous callers cannot opt in. Responses use `Cache-Control: private, no-store`.
 
 Clients can read the same caller data through `agent-access auth status --access`
 or the `broker_whoami` MCP helper. Reminders are read on demand. Clients

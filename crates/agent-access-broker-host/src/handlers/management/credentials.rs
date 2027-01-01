@@ -478,10 +478,8 @@ pub(super) async fn put_connection_credential(
 ) -> axum::response::Response {
     let purpose = context.credential_purpose;
     let target = request.audit_target();
-    let admitted = match admit(&context, operation, &request, Operation::Put).await {
-        Ok(admitted) => admitted,
-        Err(response) => return *response,
-    };
+    // Keep the JSON extractor's rejection status even if this connection is
+    // not configured. No connection or credential lookup is needed to reject it.
     let body = match body {
         Ok(axum::Json(ObjectOnly(body))) => body,
         Err(error) => {
@@ -496,6 +494,10 @@ pub(super) async fn put_connection_credential(
             )
             .await;
         }
+    };
+    let admitted = match admit(&context, operation, &request, Operation::Put).await {
+        Ok(admitted) => admitted,
+        Err(response) => return *response,
     };
     let (profile, credential_kind) = match admitted.choose(body.profile.as_deref()) {
         Ok(profile) => (profile.profile.clone(), profile.credential_kind.to_string()),

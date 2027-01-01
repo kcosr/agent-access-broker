@@ -341,6 +341,40 @@ async fn material_fence_final_check_enforces_expiry_without_locking_the_store() 
 }
 
 #[tokio::test]
+async fn material_fence_cutoff_after_registration_prevents_command_spawn() {
+    struct Control;
+    impl crate::imports::CommandProcessControl for Control {
+        fn request_kill(&self) {}
+    }
+
+    let (_temp, store, _ring, _metadata, mut fence) = material_fence_fixture().await;
+    let cutoff = Utc::now() + chrono::Duration::minutes(5);
+    fence.expires_at = Some(cutoff);
+    let registry = crate::imports::CommandRegistry::new().with_store(Some(store));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut live = registry
+        .acquire("selected", 1, deadline)
+        .await
+        .unwrap()
+        .authorize_launch(deadline)
+        .await
+        .unwrap()
+        .bind_personal_material(Some(fence))
+        .unwrap()
+        .register(Arc::new(Control))
+        .unwrap();
+    assert!(live.can_spawn());
+    assert_eq!(live.test_selected_material().expires_at, Some(cutoff));
+
+    // The supervisor uses UTC. Move only the retained cutoff to now so
+    // neither the process budget nor the ownership lease needs to elapse.
+    live.test_selected_material().expires_at = Some(Utc::now());
+    assert!(!live.can_spawn());
+    live.test_selected_material().expires_at = Some(cutoff);
+    assert!(live.can_spawn());
+}
+
+#[tokio::test]
 async fn material_fence_weak_registry_drops_completed_material_versions() {
     let (_temp, store, ring, _metadata, fence) = material_fence_fixture().await;
     drop(fence);

@@ -41,12 +41,15 @@ fn service_scope_precedes_counts_timing_and_opaque_occurrences() {
             facts.push(fact("confluence", "2027-01-11T12:15:00Z"));
         }
         r.upstream(facts);
-        r.presented_token(CallerTokenDeadline {
-            application: true,
-            expires_at: Some(at("2027-01-04T20:00:00Z")),
-            token_id: "issued-id".to_owned(),
-            grant: None,
-        }, true);
+        r.presented_token(
+            CallerTokenDeadline {
+                application: true,
+                expires_at: Some(at("2027-01-04T20:00:00Z")),
+                token_id: "issued-id".to_owned(),
+                grant: None,
+            },
+            true,
+        );
         r.finish()
     };
     let quiet = scoped("2027-01-11T13:00:00Z", "v1", true);

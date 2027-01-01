@@ -50,8 +50,12 @@ fn stdio_count_and_byte_cuts_include_the_envelope_and_use_the_actual_offset() {
     assert_eq!(items.len(), 100);
     let cursor = cursor.unwrap();
     let last = page(&all, Some(&cursor), usize::MAX).unwrap();
-    let one = last.len().unwrap();
-    assert_eq!(read_page(last), (items[..1].to_vec(), None));
+    // The page size need not be a multiple of the number of helpers.
+    let (expected, end) = read_page(page(&all[100..], None, usize::MAX).unwrap());
+    assert!(end.is_none());
+    assert_eq!(expected.len(), 1);
+    assert_eq!(read_page(last), (expected, None));
+    let one = page(&all[..1], None, usize::MAX).unwrap().len().unwrap();
     assert_eq!(read_page(page(&all[..1], None, one).unwrap()).0.len(), 1);
     assert_eq!(page(&all[..1], None, one - 1).err().unwrap().0, TOO_LARGE.0);
     let single = envelope(
