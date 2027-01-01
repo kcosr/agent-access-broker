@@ -692,10 +692,6 @@
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
-.pt-reminder-compact {
-  padding: 4px var(--wb-pane-x);
-  border-bottom: 1px solid var(--wb-border);
-}
 .pt-reminders {
   display: grid;
   margin: 0;

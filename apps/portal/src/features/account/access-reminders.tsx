@@ -26,30 +26,19 @@ export function AccessBanner() {
   const first = owner?.access?.notifications[0];
   if (!owner || (!first && !owner.incomplete)) return null;
   const count = owner.access?.notificationCount ?? 0;
-  const action = count === 1 && first && !narrow && !owner.collapsed ? reminderAction(first.action) : null;
-  const label = `${count} access ${count === 1 ? "reminder" : "reminders"}`;
-  if (owner.collapsed) {
-    return (
-      <div className="pt-reminder-compact">
-        <Button size="sm" icon="alert" href={ROUTE.account}>Review {label}</Button>
-      </div>
-    );
-  }
+  const action = count === 1 && first && !narrow ? reminderAction(first.action) : null;
   return (
     <Banner
       slim
       className="pt-reminder-banner"
       tone={first?.severity === "error" ? "danger" : first ? "warning" : "neutral"}
       actions={first ? (
-        <>
-          <Button size="sm" href={action?.href ?? ROUTE.account}>{action?.label ?? "Review"}</Button>
-          {owner.collapse ? <Button size="sm" variant="ghost" onClick={owner.collapse}>Collapse</Button> : null}
-        </>
+        <Button size="sm" href={action?.href ?? ROUTE.account}>{action?.label ?? "Review"}</Button>
       ) : null}
     >
       {first ? (
         <div className="pt-reminder-summary">
-          {count > 1 ? <strong>{label} · </strong> : null}
+          {count > 1 ? <strong>{count} access reminders · </strong> : null}
           {first.message}
         </div>
       ) : null}

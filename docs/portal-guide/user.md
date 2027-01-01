@@ -62,10 +62,10 @@ independent of your administrative role and invocation grants.
 
 ## 2. Inspect your permissions before issuing a token
 
-When **My access** shows a reminder, open the suggested action or choose
-**Review** to see **Account > Access reminders**. You can collapse upcoming
-warnings for the visit. Expired credentials and sign-ins that need action
-stay visible. See [when reminders appear](../end-user-guide.md#check-your-access-reminders).
+The most urgent reminder stays visible in **My access** while it applies.
+Open the suggested action or choose **Review** to see the full list under
+**Account > Access reminders**. Reviewing the list leaves active reminders
+in place. See [when reminders appear](../end-user-guide.md#check-your-access-reminders).
 
 1. Open **My access > Access**.
 2. Find the service your agent needs. Review the available actions, resources,

@@ -15,9 +15,9 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- Review upcoming expirations and sign-ins that need attention in My access.
-  Set a cutoff when saving a credential. Agents can check their own access
-  with `agent-access auth status --access`, `broker_whoami` or the
+- My access keeps the most urgent expiration or sign-in reminder visible
+  while it applies. Set a cutoff when saving a credential. Agents can check
+  their own access with `agent-access auth status --access`, `broker_whoami` or the
   [account API](docs/http-api.md#access-summary).
   ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
 

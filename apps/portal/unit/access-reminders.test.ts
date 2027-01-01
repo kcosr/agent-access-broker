@@ -1,17 +1,10 @@
 import { describe, expect, test, vi } from "vitest";
-import { AccessRefreshSchedule, accessDelay, reminderAction, scheduleAccessRefresh, warningKey } from "../src/lib/access-reminders";
+import { AccessRefreshSchedule, accessDelay, reminderAction, scheduleAccessRefresh } from "../src/lib/access-reminders";
 import { expirationEntry, localInstants, savedExpiration, UNKNOWN_EXPIRATION } from "../src/lib/expiration";
-import type { AccessReminder, AccountAccess } from "../src/types";
 
-const first: AccessReminder = {
-  id: "first", severity: "warning", code: "credential_expiring", deadline: "2027-01-08T01:00:00Z",
-  message: "Review this credential.", services: ["jira"], servicesTruncated: false, action: null
-};
-const second = { ...first, id: "second" };
-const summary: AccountAccess = {
-  asOf: "2027-01-01T12:00:00Z", nextChangeAt: "2027-01-08T01:00:00Z", scope: "account",
-  profile: { principal: "alex", authentication: "browser_session" }, status: "complete", notificationCount: 2, notifications: [first, second]
-};
+const summary = {
+  asOf: "2027-01-01T12:00:00Z", nextChangeAt: "2027-01-08T01:00:00Z", status: "complete"
+} as const;
 
 describe("credential expiration", () => {
   test("undated choices have distinct metadata and malformed stored dates require attention", () => {
@@ -34,15 +27,6 @@ describe("credential expiration", () => {
 });
 
 describe("owner access reminders", () => {
-  test("collapse is insensitive to order and expands for new occurrences, errors or incomplete reads", () => {
-    const key = warningKey(summary);
-    expect(key).toBeTruthy();
-    expect(warningKey({ ...summary, notifications: [second, first] })).toBe(key);
-    expect(warningKey({ ...summary, notifications: [second, { ...first, id: "replacement" }] })).not.toBe(key);
-    expect(warningKey({ ...summary, notifications: [{ ...first, severity: "error" }] })).toBeNull();
-    expect(warningKey({ ...summary, status: "partial" })).toBeNull();
-  });
-
   test("only owner destinations and the intended selectors are accepted", () => {
     for (const href of ["/ui/keys", "/ui/credentials?credential=oauth%3Agitlab", "/ui/tokens?token=1224", "/ui/account#applications", "/ui/account#profile"]) {
       expect(reminderAction({ href, label: "Review" })?.href).toBe(href);

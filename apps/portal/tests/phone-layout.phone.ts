@@ -390,7 +390,9 @@ for (const colorScheme of ["light", "dark"] as const) {
     }) }));
     await page.goto(`${baseUrl}/ui/credentials`);
     const banner = page.locator(".pt-reminder-banner");
-    await expectTappable(banner.getByRole("button", { name: "Collapse" }));
+    await expect(banner).toContainText(notice.message);
+    await expect(banner.getByRole("button")).toHaveCount(0);
+    await expect(banner.getByRole("link")).toHaveCount(1);
     const review = banner.getByRole("link", { name: "Review", exact: true });
     await expectTappable(review);
     await expect(page.locator(".pt-credential-name time")).toBeVisible();

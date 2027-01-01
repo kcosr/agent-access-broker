@@ -3113,7 +3113,8 @@ A notification has an opaque occurrence `id`, `code`, `severity`, plain-text
 a portal `href` and `label`. Each list of affected `services` contains at
 most eight visible names. `servicesTruncated` reports overflow within the
 authorized scope. A changed deadline, replacement or escalation creates a
-new occurrence. IDs are suitable for collapsing reminders during a visit.
+new occurrence. Clients can use IDs to avoid announcing the same reminder
+again on each refresh.
 
 Warnings begin 168 hours before a personal token cutoff, an issued agent
 token ends, or a key loses access. A short lifetime can warn immediately.

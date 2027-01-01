@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useOwnAccountDetails, useQueryAccess } from "../data/queries";
-import { AccessRefreshSchedule, scheduleAccessRefresh, warningKey } from "../lib/access-reminders";
+import { AccessRefreshSchedule, scheduleAccessRefresh } from "../lib/access-reminders";
 import { portalQueryKeys } from "../lib/portal-queries";
 import type { AccountAccess } from "../types";
 
@@ -10,8 +10,6 @@ type OwnerAccess = {
   access: AccountAccess | undefined;
   clock: number | undefined;
   incomplete: boolean;
-  collapsed: boolean;
-  collapse: (() => void) | null;
 };
 
 const OwnerContext = createContext<OwnerAccess | null>(null);
@@ -28,10 +26,6 @@ export function OwnerAccessProvider({ children }: { children: ReactNode }) {
   const asOf = Date.parse(access?.asOf ?? "");
   const clock = Number.isFinite(asOf) ? asOf : undefined;
   const incomplete = !query.isPending && access?.status !== "complete";
-  const key = warningKey(access);
-  const [collapsedKey, setCollapsedKey] = useState<string | null>(null);
-  const collapsed = Boolean(key && key === collapsedKey);
-  useEffect(() => { if (!collapsed) setCollapsedKey(null); }, [collapsed]);
 
   // Only active, permitted projections are refetched. A boundary can expire
   // a credential, end a key type or change a sign-in even with no banner.
@@ -108,7 +102,7 @@ export function OwnerAccessProvider({ children }: { children: ReactNode }) {
   }, [access]);
 
   return (
-    <OwnerContext.Provider value={{ account, access, clock, incomplete, collapsed, collapse: key ? () => setCollapsedKey(key) : null }}>
+    <OwnerContext.Provider value={{ account, access, clock, incomplete }}>
       <div className="wb-sr-only" role="status" aria-atomic="true">{announcement ? <span key={announcement.id}>{announcement.text}</span> : null}</div>
       {children}
     </OwnerContext.Provider>

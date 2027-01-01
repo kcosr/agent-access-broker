@@ -10,12 +10,6 @@ export function reminderAction(action: AccessReminder["action"]) {
   return null;
 }
 
-/** Keep the server's urgency order. The collapse choice covers only this set of warnings. */
-export function warningKey(access: AccountAccess | undefined) {
-  if (!access?.notifications.length || access.status !== "complete" || access.notifications.some(item => item.severity === "error")) return null;
-  return JSON.stringify([access.notificationCount, access.notifications.map(item => item.id).sort()]);
-}
-
 /** Timer durations are measured from the response clock, independent of client clock skew. */
 export function accessDelay(access: Pick<AccountAccess, "asOf" | "nextChangeAt">) {
   if (!access.nextChangeAt) return null;

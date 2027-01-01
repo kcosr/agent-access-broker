@@ -79,11 +79,10 @@ Microsoft-only users change their password at Microsoft.
 
 ## Check your access reminders
 
-**My access** shows the most urgent reminder as you move between pages.
-Choose **Review** to see the list under **Account > Access reminders**.
-You can collapse warnings for this visit. A new reminder or an expired
-credential brings the banner back. If part of the list couldn't load, use
-**Retry** before assuming everything is up to date.
+**My access** keeps the most urgent reminder visible while it applies.
+You can't dismiss it. Open the suggested action or choose **Review** to
+see the full list under **Account > Access reminders**. If part of the
+list couldn't load, use **Retry** before assuming everything is up to date.
 
 The Broker warns seven days before a saved cutoff, an agent token expires,
 or a personal access key loses a type or expires. Shorter lifetimes give

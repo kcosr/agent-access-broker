@@ -792,7 +792,7 @@ test.describe("full replacement and local cutoff", () => {
     });
     const banner = page.locator(".pt-reminder-banner");
     await expect(banner).toContainText("GitLab expired.");
-    await expect(banner.getByText("Collapse")).toHaveCount(0);
+    await expect(banner.getByRole("button")).toHaveCount(0);
     await expect(statusCell(page, "GitLab")).toContainText("Expired");
     await banner.getByRole("link", { name: "Review credential" }).click();
     const drawer = page.getByRole("complementary", { name: "GitLab credential" });
@@ -834,14 +834,17 @@ test.describe("full replacement and local cutoff", () => {
   });
 });
 
-test("one banner collapses across routes and reopens on escalation without losing typed values", async ({ page }) => {
+test("warnings stay visible across navigation and reload, and escalation preserves the draft", async ({ page }) => {
   let access = ownerAccess("viewer", { notifications: [warning, keyWarning] });
   const { errors } = await fixture(page, "user", "/ui/credentials", accessLists(() => access));
   const banner = page.locator(".pt-reminder-banner");
   await expect(banner).toContainText("2 access reminders");
-  await banner.getByRole("button", { name: "Collapse" }).click();
-  const compact = page.getByRole("link", { name: "Review 2 access reminders" });
-  await compact.click();
+  await expect(banner).toContainText(warning.message);
+  await expect(banner.getByRole("button")).toHaveCount(0);
+  await expect(banner.getByRole("link")).toHaveCount(1);
+  await page.reload();
+  await expect(banner).toContainText(warning.message);
+  await banner.getByRole("link", { name: "Review", exact: true }).click();
   const review = page.getByRole("region", { name: "Access reminders", exact: true });
   await expect(review.getByRole("listitem")).toHaveCount(2);
   await expect(review).toContainText("gitlab, gitlab_git");
@@ -849,15 +852,15 @@ test("one banner collapses across routes and reopens on escalation without losin
   await expect(review).toContainText("Laptop loses Inference access");
   await expect(review.getByRole("link", { name: "Review keys" })).toHaveAttribute("href", "/ui/keys");
   await expect(banner).toHaveCount(0);
-  await expect(compact).toHaveCount(0);
   await review.getByRole("link", { name: "Review credential" }).click();
-  await expect(compact).toBeVisible();
+  await expect(banner).toContainText("2 access reminders");
+  await expect(banner).toContainText(warning.message);
   const tokenInput = page.getByLabel("GitLab bearer token", { exact: true });
   await tokenInput.fill("synthetic-draft");
   access = ownerAccess("viewer", { notifications: [{ ...warning, severity: "error", message: "Reconnect your account." }] });
   await returnToPortal(page);
   await expect(banner).toContainText("Reconnect your account.");
-  await expect(banner.getByRole("button", { name: "Collapse" })).toHaveCount(0);
+  await expect(banner.getByRole("button")).toHaveCount(0);
   await expect(tokenInput).toHaveValue("synthetic-draft");
   await expect(tokenInput).toBeFocused();
   expect(errors).toEqual([]);
@@ -873,6 +876,8 @@ test("a foreground boundary refreshes credential status and a failed read remove
   });
   const banner = page.locator(".pt-reminder-banner");
   await expect(banner).toContainText(warning.message);
+  await expect(banner.getByRole("link", { name: "Review credential" })).toBeVisible();
+  await expect(banner.getByRole("button")).toHaveCount(0);
   await expect(row(page, "GitLab")).toContainText("Expires soon");
   stored.expiration = "expired";
   access = ownerAccess("viewer", { notifications: [{ ...warning, id: "expired", severity: "error", message: "GitLab stopped working." }] });
