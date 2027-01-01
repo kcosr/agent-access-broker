@@ -11,6 +11,7 @@ All notable changes to this project are documented in this file.
   discovery. [Check stored expiration dates](docs/postgresql-commands.md#check-credential-dates-before-upgrading)
   before upgrading or importing SQLite. Credentials with invalid dates now
   require replacement.
+  ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
 
 ### Added
 
@@ -18,6 +19,7 @@ All notable changes to this project are documented in this file.
   Set a cutoff when saving a credential. Agents can check their own access
   with `agent-access auth status --access`, `broker_whoami` or the
   [account API](docs/http-api.md#access-summary).
+  ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
 
 ### Changed
 
@@ -26,6 +28,7 @@ All notable changes to this project are documented in this file.
 - Native, Git and command operations recheck the selected personal credential
   immediately before handoff. A queued operation stops if its credential
   expired, changed or was removed.
+  ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
 
 ### Removed
 
