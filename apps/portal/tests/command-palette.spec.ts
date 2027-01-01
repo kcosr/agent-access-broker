@@ -161,6 +161,7 @@ test("overflow results expand with the keyboard and reset for a new query", asyn
   await expect(section.getByRole("option", { name: /Portfolio 8/ })).toHaveCount(0);
   await keyboardSelect(page, palette, more);
   await expect(palette).toBeVisible();
+  await expect(section.getByRole("option", { name: /Portfolio 7/ })).toHaveAttribute("aria-selected", "true");
   await expect(section.getByRole("option", { name: /Portfolio 8/ })).toBeVisible();
   await search(page, "portfolio-1");
   await search(page, "portfolio");
@@ -217,6 +218,34 @@ for (const method of ["keyboard", "pointer"] as const) {
     expect(model.errors).toEqual([]);
   });
 }
+
+test("Enter opens the highlighted credential when earlier catalog results arrive", async ({ page }) => {
+  const model = await fixture(page);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/v1/admin/policy/catalog", async (route) => {
+    await held;
+    await route.fallback();
+  });
+  try {
+    const palette = await search(page, "jira");
+    const chosen = palette.getByRole("group", { name: "Your credentials" }).getByRole("option", { name: /Jira/ });
+    await expect(chosen).toBeVisible();
+    await expect(palette.getByRole("option", { name: /engineering-read/ })).toHaveAttribute("aria-selected", "true");
+    await page.keyboard.press("ArrowDown");
+    await expect(chosen).toHaveAttribute("aria-selected", "true");
+
+    release();
+    await expect(palette.getByRole("group", { name: "Services", exact: true }).getByRole("option", { name: /Jira/ })).toBeVisible();
+    await expect(chosen).toHaveAttribute("aria-selected", "true");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("complementary", { name: /Jira/ })).toBeVisible();
+    expect(new URL(page.url()).searchParams.get("credential")).toBe("work-account");
+    expect(model.errors).toEqual([]);
+  } finally {
+    release();
+  }
+});
 
 test("actions, draft imports, own credentials and audit search have usable destinations", async ({ page }) => {
   const model = await fixture(page);
@@ -310,6 +339,8 @@ test("empty search announces no results through the persistent live region", asy
   const liveStatus = palette.getByRole("status");
   await expect(liveStatus).toHaveText(/\d+ results\./);
   const statusNode = await liveStatus.elementHandle();
+  await palette.getByRole("combobox").fill("credential-123");
+  await expect(liveStatus).toHaveText("1 result.");
   await palette.getByRole("combobox").fill("no-matching-fixture-entity");
   await expect(liveStatus).toHaveCount(1);
   await expect(liveStatus).toHaveText("No results");

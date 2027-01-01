@@ -21,6 +21,7 @@ import type { IconName } from "./Icon";
 import { Spinner } from "./Spinner";
 
 export interface PaletteItem {
+  /** Stable within a source, so keyboard selection follows asynchronous results. */
   id: string;
   label: string;
   /** Custom non-interactive label content; label remains the searchable, accessible text. */
@@ -138,9 +139,16 @@ function PaletteSurface({
     onQueryChange?.(next);
   };
   const scope = step?.id ?? "";
-  const [index, setIndex] = useState(0);
+  const [highlight, setHighlight] = useState<{
+    source: string;
+    id: string;
+    control: PaletteOption["control"];
+    index: number;
+  } | null>(null);
   const [remote, setRemote] = useState<Record<string, Remote>>({});
-  const retrySources = useRef(new Map<string, () => void>());
+  const searches = useRef(
+    new Map<string, { cancel: () => void; retry: () => void }>(),
+  );
   const [expanded, setExpanded] = useState<{
     query: string;
     scope: string;
@@ -167,24 +175,40 @@ function PaletteSurface({
   useEffect(() => {
     sourcesRef.current = sources;
   });
+  // A query or step change invalidates the whole result set. Adding a source to
+  // this query must not restart a sibling request or erase a finished group.
   useEffect(() => {
+    const requests = searches.current;
+    setRemote((previous) => (Object.keys(previous).length ? {} : previous));
+    return () => {
+      for (const request of requests.values()) request.cancel();
+      requests.clear();
+    };
+  }, [q, scope, debounceMs]);
+  useEffect(() => {
+    const requests = searches.current;
     const active = sourcesRef.current.filter(
       (s) =>
         s.search &&
         q.length >= (s.minQuery ?? 1) &&
         (q || s.showWhenEmpty !== false),
     );
-    const controllers = new Map<string, AbortController>();
-    const timers = new Map<string, ReturnType<typeof setTimeout>>();
-    const retries = new Map<string, () => void>();
-    setRemote({});
+    const ids = new Set(active.map((source) => source.id));
+    for (const [id, request] of requests) {
+      if (ids.has(id)) continue;
+      request.cancel();
+      requests.delete(id);
+      setRemote((previous) => {
+        const next = { ...previous };
+        delete next[id];
+        return next;
+      });
+    }
     const start = (id: string) => {
       const source = sourcesRef.current.find((s) => s.id === id);
       if (!source?.search) return;
-      controllers.get(id)?.abort();
-      clearTimeout(timers.get(id));
+      requests.get(id)?.cancel();
       const ctrl = new AbortController();
-      controllers.set(id, ctrl);
       setRemote((prev) => ({
         ...prev,
         [id]: {
@@ -198,54 +222,52 @@ function PaletteSurface({
         },
       }));
       const search = source.search;
-      timers.set(
-        id,
-        setTimeout(() => {
-          // Promise wrapping also reports synchronous failures from source adapters.
-          Promise.resolve()
-            .then(() => search(q, ctrl.signal))
-            .then(
-              (items) => {
-                if (ctrl.signal.aborted) return;
-                setRemote((prev) => ({
-                  ...prev,
-                  [id]: { query: q, scope, items, loading: false },
-                }));
-              },
-              () => {
-                if (ctrl.signal.aborted) return;
-                setRemote((prev) => ({
-                  ...prev,
-                  [id]: {
-                    query: q,
-                    scope,
-                    items:
-                      prev[id]?.query === q && prev[id]?.scope === scope
-                        ? prev[id]!.items
-                        : [],
-                    loading: false,
-                    error: `Could not search ${source.title}. Try again.`,
-                  },
-                }));
-              },
-            );
-        }, debounceMs),
-      );
+      const timer = setTimeout(() => {
+        // Promise wrapping also reports synchronous failures from source adapters.
+        Promise.resolve()
+          .then(() => search(q, ctrl.signal))
+          .then(
+            (items) => {
+              if (ctrl.signal.aborted) return;
+              setRemote((prev) => ({
+                ...prev,
+                [id]: { query: q, scope, items, loading: false },
+              }));
+            },
+            () => {
+              if (ctrl.signal.aborted) return;
+              setRemote((prev) => ({
+                ...prev,
+                [id]: {
+                  query: q,
+                  scope,
+                  items:
+                    prev[id]?.query === q && prev[id]?.scope === scope
+                      ? prev[id]!.items
+                      : [],
+                  loading: false,
+                  error: `Could not search ${source.title}. Try again.`,
+                },
+              }));
+            },
+          );
+      }, debounceMs);
+      requests.set(id, {
+        cancel() {
+          clearTimeout(timer);
+          ctrl.abort();
+        },
+        retry: () => start(id),
+      });
     };
-    for (const source of active) {
-      retries.set(source.id, () => start(source.id));
-      start(source.id);
+    for (const id of ids) {
+      if (!requests.has(id)) start(id);
     }
-    retrySources.current = retries;
-    return () => {
-      for (const timer of timers.values()) clearTimeout(timer);
-      for (const controller of controllers.values()) controller.abort();
-      retrySources.current = new Map();
-    };
   }, [q, scope, searchKey, debounceMs]);
 
   const sections = useMemo(() => {
     const out: Section[] = [];
+    let offset = 0;
     for (const s of sources) {
       if (!q && s.showWhenEmpty === false) continue;
       const limit = Math.max(1, s.limit ?? (q ? 6 : 5));
@@ -272,12 +294,20 @@ function PaletteSurface({
         ...(showAll ? items : items.slice(0, limit)),
       ];
       if (!showAll && items.length > limit) {
+        const revealed = items[visible.length]!;
+        const index = offset + visible.length;
         visible.push({
           id: `palette-expand-${s.id}`,
           label: `Show all ${items.length} ${s.title}`,
           keepOpen: true,
           control: "expand",
-          onSelect: () =>
+          onSelect: () => {
+            setHighlight({
+              source: s.id,
+              id: revealed.id,
+              control: undefined,
+              index,
+            });
             setExpanded((previous) => ({
               query: q,
               scope,
@@ -287,7 +317,8 @@ function PaletteSurface({
                   : []),
                 s.id,
               ],
-            })),
+            }));
+          },
         });
       }
       if (!loading && ((s.error && s.onRetry) || remoteError)) {
@@ -300,19 +331,45 @@ function PaletteSurface({
           onSelect: () => {
             // An external query and remote search can fail independently.
             // Retry only the failed operations, including both when needed.
-            if (remoteError) retrySources.current.get(s.id)?.();
+            if (remoteError) searches.current.get(s.id)?.retry();
             if (s.error) s.onRetry?.();
           },
         });
       }
+      offset += visible.length;
       if (visible.length || loading || error)
         out.push({ source: s, items: visible, loading, error });
     }
     return out;
   }, [sources, q, scope, remote, expanded]);
 
-  const flat = sections.flatMap((s) => s.items);
-  const cur = Math.min(index, Math.max(0, flat.length - 1));
+  // Until the user moves, prefer the first result. After that, earlier groups may
+  // finish loading without changing what Enter opens. An expanded "Show all"
+  // row leaves its position to the first result it revealed.
+  const flat = sections.flatMap(({ source, items }) =>
+    items.map((item) => ({ source: source.id, item })),
+  );
+  const select = (index: number) => {
+    const row = flat[index];
+    if (!row) return;
+    const {
+      source,
+      item: { id, control },
+    } = row;
+    setHighlight({ source, id, control, index });
+  };
+  const found = highlight
+    ? flat.findIndex(
+        ({ source, item }) =>
+          source === highlight.source &&
+          item.id === highlight.id &&
+          item.control === highlight.control,
+      )
+    : -1;
+  const cur =
+    found >= 0
+      ? found
+      : Math.min(highlight?.index ?? 0, Math.max(0, flat.length - 1));
   const loading = sections.some((section) => section.loading);
   const feedback = sections
     .flatMap((section) => [
@@ -320,12 +377,17 @@ function PaletteSurface({
       ...(section.error ? [section.error] : []),
     ])
     .join(" ");
-  const resultCount = flat.filter((item) => !item.control).length;
+  const resultCount = flat.filter(({ item }) => !item.control).length;
   const announcement =
-    feedback || (resultCount ? `${resultCount} results.` : emptyText);
+    feedback ||
+    (resultCount === 1
+      ? "1 result."
+      : resultCount
+        ? `${resultCount} results.`
+        : emptyText);
 
   useEffect(() => {
-    setIndex(0);
+    setHighlight(null);
     setExpanded({ query: q, scope, sources: [] });
   }, [q, scope]);
   useEffect(() => {
@@ -368,13 +430,13 @@ function PaletteSurface({
     const n = Math.max(1, flat.length);
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setIndex((cur + 1) % n);
+      select((cur + 1) % n);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setIndex((cur - 1 + n) % n);
+      select((cur - 1 + n) % n);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      run(flat[cur]);
+      run(flat[cur]?.item);
     }
   };
 
@@ -482,7 +544,7 @@ function PaletteSurface({
                       }
                       className="wb-palette-item"
                       onMouseMove={() => {
-                        if (i !== cur) setIndex(i);
+                        if (i !== cur || !highlight) select(i);
                       }}
                       onMouseDown={(event) => {
                         // Internal actions keep the palette open: retain typing and arrow-key focus.

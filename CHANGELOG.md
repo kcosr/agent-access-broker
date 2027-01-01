@@ -29,6 +29,10 @@ All notable changes to this project are documented in this file.
   immediately before handoff. A queued operation stops if its credential
   expired, changed or was removed.
   ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
+- The portal command palette keeps the highlighted result selected when
+  earlier groups finish loading. Show all selects the first newly visible
+  result.
+  ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
 
 ### Removed
 
