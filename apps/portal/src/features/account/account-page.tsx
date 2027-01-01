@@ -50,7 +50,7 @@ export function AccountPage() {
   const membership = session.signInMethods?.microsoft === "active" ? owner?.account.membership : null;
   const keys = useOwnAccessKeysNav(!locked);
   useAccountAnchor("profile", !locked);
-  const microsoftGroups = membership ? ownMicrosoftMembershipStatus(membership) : null;
+  const microsoftGroups = membership ? ownMicrosoftMembershipStatus(membership, owner?.clock) : null;
   return (
     <PortalPage>
       <Main

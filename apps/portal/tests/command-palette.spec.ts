@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import type { PrincipalRole } from "../src/types";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
 import { portalDist } from "./support/binaries";
+import { ownerAccess } from "./support/owner-access";
 
 // Deterministic browser contracts for search, navigation, asynchronous states,
 // and capability gates. The real-store regression lives in portal.spec.ts.
@@ -26,7 +27,7 @@ const grant = { grantRef: "engineering-read", grantId: "engineering-read", writa
 const consumers = [{ service: "jira", displayName: "Jira", credentialVerificationSupported: true, credentialVerificationInputs: [] }];
 const personal = { profile: "personal", label: null, credentialKind: "bearer", inputSchema: { connection: "work-account", profile: "personal", credentialKind: "bearer", fields: [] } };
 const target = { connection: "work-account", displayName: "Jira", consumers, otherConsumers: 0, tokenProfiles: [personal] };
-const credential = { credentialId: "credential-123", ownerPrincipal: "viewer", ownerKind: "user", connection: target.connection, profile: "personal", label: null, credentialKind: "bearer", metadata: {}, status: "active", ...stamp };
+const credential = { credentialId: "credential-123", ownerPrincipal: "viewer", ownerKind: "user", connection: target.connection, profile: "personal", label: null, credentialKind: "bearer", metadata: {}, expiration: "unknown", status: "active", ...stamp };
 const credentialList = { connections: [{ connection: target.connection, displayName: "Jira", method: "token", consumers, otherConsumers: 0, tokenProfiles: [personal], registration: null, credential }], retained: [] };
 const draftImport = { definition: { service: "metrics-draft", displayName: "Metrics draft", adapterKind: "mcp_http", endpoint: "https://metrics.example.test/mcp", executionBindings: [], connectionSettings: {}, discovery: { kind: "anonymous" }, transportAuth: false }, status: "draft", version: 1, actions: [], slotVersions: {}, credentialInputs: {}, ...stamp };
 
@@ -59,7 +60,7 @@ async function fixture(page: Page, role: PrincipalRole = "admin", selfServiceEna
     let result: unknown = [];
     if (pathname === "/v1/auth/session") result = session;
     else if (pathname === "/v1/resource-types") result = { resourceTypes: RESOURCE_TYPES };
-    else if (pathname === "/v1/me") result = { serviceLimits: [] };
+    else if (pathname === "/v1/me") return route.fulfill({ json: { serviceLimits: [], access: new URL(route.request().url()).searchParams.has("include") ? ownerAccess(session.principal) : undefined } });
     else if (pathname === "/v1/admin/config/status") result = config;
     else if (pathname === "/v1/admin/principals") result = [principal];
     else if (pathname === "/v1/admin/groups") result = [userGroup];

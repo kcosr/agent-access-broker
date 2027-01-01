@@ -202,6 +202,7 @@ function TokenEditor({ subject, options, ttlPolicy, services, returnTo, header, 
       setModal({ type: "reveal", token: issued.token, record: issued.record, principalId: subject.principalId, options, viewerPrincipal });
       if (mounted.current) latestBlocker.current.reset?.();
       invalidate.console();
+      if (subject.principalId === viewerPrincipal) invalidate.ownAccount();
       if (subject.administered) invalidate.admin();
       navigate(tokenListPath(subject, issued.record.tokenId), { replace: true });
     } catch (failure) {

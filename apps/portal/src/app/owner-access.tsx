@@ -1,13 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useOwnAccountDetails, useQueryAccess } from "../data/queries";
-import { accessDelay, scheduleAccessRefresh, warningKey } from "../lib/access-reminders";
+import { AccessRefreshSchedule, scheduleAccessRefresh, warningKey } from "../lib/access-reminders";
 import { portalQueryKeys } from "../lib/portal-queries";
 import type { AccountAccess } from "../types";
 
 type OwnerAccess = {
   account: ReturnType<typeof useOwnAccountDetails>;
   access: AccountAccess | undefined;
+  clock: number | undefined;
   incomplete: boolean;
   collapsed: boolean;
   collapse: (() => void) | null;
@@ -24,6 +25,8 @@ export function OwnerAccessProvider({ children }: { children: ReactNode }) {
   const { query } = account;
   const result = query.isError ? undefined : query.data?.access;
   const access = result?.status === "unavailable" ? undefined : result;
+  const asOf = Date.parse(access?.asOf ?? "");
+  const clock = Number.isFinite(asOf) ? asOf : undefined;
   const incomplete = !query.isPending && access?.status !== "complete";
   const key = warningKey(access);
   const [collapsedKey, setCollapsedKey] = useState<string | null>(null);
@@ -34,31 +37,48 @@ export function OwnerAccessProvider({ children }: { children: ReactNode }) {
   // a credential, end a key type or change a sign-in even with no banner.
   const refresh = useCallback(() => {
     if (document.visibilityState !== "visible") return;
+    void client.invalidateQueries({ queryKey: portalQueryKeys.me(viewer) }, { cancelRefetch: false });
+    // A retry of an incomplete summary must not repeatedly fetch every list.
+    if (incomplete) return;
     for (const queryKey of [
-      portalQueryKeys.me(viewer), portalQueryKeys.consoleSelf(viewer), portalQueryKeys.oauthConnections(viewer),
+      portalQueryKeys.consoleSelf(viewer), portalQueryKeys.oauthConnections(viewer),
       portalQueryKeys.accessKeysRoot(viewer), portalQueryKeys.applicationAccess(viewer)
     ]) void client.invalidateQueries({ queryKey }, { cancelRefetch: false });
-  }, [client, viewer]);
+  }, [client, viewer, incomplete]);
 
+  const [schedule] = useState(() => new AccessRefreshSchedule());
+  const receivedAt = query.isError ? query.errorUpdatedAt : query.dataUpdatedAt;
   useEffect(() => {
+    if (!query.isPending) schedule.observe(access, receivedAt);
+  }, [schedule, access, receivedAt, query.isPending]);
+  useEffect(() => {
+    if (query.isPending || query.isFetching) return;
     let cancel: (() => void) | undefined;
-    const delay = access && accessDelay(access);
-    if (delay != null && !query.isFetching && document.visibilityState === "visible") {
-      const elapsed = Math.max(0, Date.now() - query.dataUpdatedAt);
-      cancel = scheduleAccessRefresh(Math.max(1_000, delay - elapsed), refresh);
+    function arm() {
+      const remaining = schedule.remaining(Date.now());
+      if (remaining !== null && document.visibilityState === "visible") {
+        cancel = scheduleAccessRefresh(remaining, request);
+      }
+    }
+    function request() {
+      if (document.visibilityState !== "visible") return;
+      cancel?.();
+      if (schedule.claim(Date.now())) refresh();
+      else arm();
     }
     const visibility = () => {
       cancel?.();
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible") request();
     };
+    arm();
     document.addEventListener("visibilitychange", visibility);
-    window.addEventListener("focus", refresh);
+    window.addEventListener("focus", request);
     return () => {
       cancel?.();
       document.removeEventListener("visibilitychange", visibility);
-      window.removeEventListener("focus", refresh);
+      window.removeEventListener("focus", request);
     };
-  }, [access, query.dataUpdatedAt, query.isFetching, refresh]);
+  }, [schedule, access, receivedAt, query.isPending, query.isFetching, refresh]);
 
   // Preserve one live region across route changes. Announce only newly
   // observed issues, including a warning that has escalated to an error.
@@ -88,7 +108,7 @@ export function OwnerAccessProvider({ children }: { children: ReactNode }) {
   }, [access]);
 
   return (
-    <OwnerContext.Provider value={{ account, access, incomplete, collapsed, collapse: key ? () => setCollapsedKey(key) : null }}>
+    <OwnerContext.Provider value={{ account, access, clock, incomplete, collapsed, collapse: key ? () => setCollapsedKey(key) : null }}>
       <div className="wb-sr-only" role="status" aria-atomic="true">{announcement ? <span key={announcement.id}>{announcement.text}</span> : null}</div>
       {children}
     </OwnerContext.Provider>

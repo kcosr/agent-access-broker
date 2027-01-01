@@ -822,7 +822,7 @@ function CredentialForm({
   const [error, setError] = useState<string | null>(null);
   const [expiration, setExpiration] = useState(UNKNOWN_EXPIRATION);
   const owner = useOwnerAccess();
-  const skew = owner?.access ? Date.parse(owner.access.asOf) - owner.account.query.dataUpdatedAt : 0;
+  const skew = owner?.clock !== undefined ? owner.clock - owner.account.query.dataUpdatedAt : 0;
   const now = Date.now() + skew;
   const ready = tokenFormReady(type, values) && Boolean(expirationEntry(expiration, now).metadata);
   const typeError = choosing && !type && typeTouched ? "Choose a token type." : undefined;

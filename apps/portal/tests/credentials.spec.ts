@@ -879,6 +879,7 @@ test("a foreground boundary refreshes credential status and a failed read remove
   await page.clock.fastForward(3_000);
   await expect(banner).toContainText("GitLab stopped working.");
   await expect(statusCell(page, "GitLab")).toContainText("Expired");
+  await page.clock.fastForward(1_100);
   await page.route("**/v1/me?include=access", route => route.fulfill({ status: 503, json: { ok: false } }), { times: 1 });
   await returnToPortal(page);
   await expect(banner).toContainText("Some access information is unavailable");

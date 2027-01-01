@@ -8,10 +8,10 @@ export function SavedExpiration({ credential }: { credential: CredentialState })
   if (state === "never") return <span>No expiration</span>;
   if (state === "unknown") return <span className="wb-muted">Unknown</span>;
   const date = credential.metadata.expiresAt;
-  if (state === "invalid" || typeof date !== "string") return <Badge tone="warning">Check expiration</Badge>;
+  if (state === "invalid" || typeof date !== "string") return <Badge tone="danger">Invalid expiration</Badge>;
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
-      {state === "expired" ? <Badge tone="danger">Expired</Badge> : state === "expiring_soon" ? <Badge tone="warning">Expires soon</Badge> : null}
+      {state === "expired" ? <Badge tone="danger">Expired</Badge> : state === "expiring_soon" && credential.status === "active" ? <Badge tone="warning">Expires soon</Badge> : null}
       <time dateTime={date}>{localDeadline(date)}</time>
     </span>
   );

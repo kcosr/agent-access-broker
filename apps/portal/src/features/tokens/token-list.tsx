@@ -81,8 +81,7 @@ const SELF_EXCLUSIVE: readonly string[] = [];
 
 /** Rows, filters, drawer, and actions for one principal's agent tokens. */
 export function useTokenList(subject: AccountSubject) {
-  const clock = useOwnerAccess()?.access?.asOf;
-  const now = clock ? Date.parse(clock) : undefined;
+  const now = useOwnerAccess()?.clock;
   const { session } = useSession();
   const data = useConsoleData(subject);
   const options = useAgentTokenOptions(subject);
@@ -357,8 +356,7 @@ function AgentTokenDrawer({
   onPause: (paused: boolean) => void;
   onRevoke: () => void;
 }) {
-  const clock = useOwnerAccess()?.access?.asOf;
-  const status = tokenStatus(record, clock ? Date.parse(clock) : undefined);
+  const status = tokenStatus(record, useOwnerAccess()?.clock);
   const live = writable && (status === "Active" || status === "Paused");
   return (
     <Drawer

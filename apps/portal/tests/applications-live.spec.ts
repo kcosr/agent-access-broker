@@ -1021,7 +1021,8 @@ test("a listed installed application shows its HTTPS return host and Account rem
     await expect(item.getByText(ASSISTANT.clientAddress!, { exact: true })).toBeVisible();
     await expect(item).toContainText("Created");
     await expect(item).toContainText("Last used");
-    await expect(item.locator("time[datetime]")).toHaveCount(2);
+    await expect(item).toContainText("Renewal deadline");
+    await expect(item.locator("time[datetime]")).toHaveCount(3);
   }
   await expect(list).not.toContainText("outputSchemas=on");
 
@@ -1177,7 +1178,8 @@ test("unlisted programs sign in over MCP and each sign-in can be removed from Ac
       await expect(item.getByText(resource, { exact: true })).toBeVisible();
       await expect(item).toContainText("Client ID (not verified)");
       await expect(item).not.toContainText("Client address");
-      await expect(item.locator("time[datetime]")).toHaveCount(2);
+      await expect(item).toContainText("Renewal deadline");
+      await expect(item.locator("time[datetime]")).toHaveCount(3);
     }
     const [first, last] = clients;
     await removeSignIn(page, list, clientId(first.client), false);

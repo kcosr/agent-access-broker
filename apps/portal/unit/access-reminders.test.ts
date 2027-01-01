@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import { accessDelay, reminderAction, scheduleAccessRefresh, warningKey } from "../src/lib/access-reminders";
+import { AccessRefreshSchedule, accessDelay, reminderAction, scheduleAccessRefresh, warningKey } from "../src/lib/access-reminders";
 import { expirationEntry, localInstants, savedExpiration, UNKNOWN_EXPIRATION } from "../src/lib/expiration";
 import type { AccessReminder, AccountAccess } from "../src/types";
 
@@ -73,5 +73,50 @@ describe("owner access reminders", () => {
       vi.unstubAllGlobals();
       vi.useRealTimers();
     }
+  });
+
+  test("focus and visibility within a second share a refresh without losing the next boundary", () => {
+    const schedule = new AccessRefreshSchedule();
+    schedule.observe({ ...summary, nextChangeAt: "2027-01-01T12:00:05Z" }, 100);
+    expect(schedule.claim(200)).toBe(true);
+    expect(schedule.claim(1_199)).toBe(false);
+    expect(schedule.remaining(1_199)).toBe(3_901);
+    expect(schedule.claim(1_200)).toBe(true);
+    schedule.observe({ ...summary, asOf: "2027-01-01T12:00:01Z", nextChangeAt: "2027-01-01T12:00:05Z" }, 1_200);
+    expect(schedule.remaining(1_200)).toBe(4_000);
+    expect(schedule.claim(2_200)).toBe(true);
+  });
+
+  test("failure, partial and unavailable responses back off to one minute and a complete read resets the delay", () => {
+    const schedule = new AccessRefreshSchedule();
+    let now = 10;
+    for (const delay of [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]) {
+      const result = delay === 2_000 ? undefined : { ...summary, status: delay === 4_000 ? "partial" as const : "unavailable" as const };
+      schedule.observe(result, now);
+      expect(schedule.remaining(now)).toBe(delay);
+      expect(schedule.claim(now + delay - 1)).toBe(false);
+      now += delay;
+      expect(schedule.claim(now)).toBe(true);
+    }
+    schedule.observe({ ...summary, nextChangeAt: null }, now);
+    expect(schedule.remaining(now)).toBeNull();
+    schedule.observe(undefined, now);
+    expect(schedule.remaining(now)).toBe(2_000);
+    // Manual Retry bypasses the automatic gate.
+    schedule.observe(summary, now + 100);
+    expect(schedule.claim(now + 1_000)).toBe(true);
+  });
+
+  test("a repeated, unadvanced boundary backs off until the server moves forward", () => {
+    const schedule = new AccessRefreshSchedule();
+    const stuck = { ...summary, nextChangeAt: "2027-01-01T12:00:00.001Z" };
+    schedule.observe(stuck, 0);
+    expect(schedule.remaining(0)).toBe(1_000);
+    schedule.observe(stuck, 1_000);
+    expect(schedule.remaining(1_000)).toBe(2_000);
+    schedule.observe(stuck, 3_000);
+    expect(schedule.remaining(3_000)).toBe(4_000);
+    schedule.observe({ ...summary, asOf: "2027-01-01T12:00:01Z", nextChangeAt: "2027-01-01T12:00:02Z" }, 7_000);
+    expect(schedule.remaining(7_000)).toBe(1_000);
   });
 });

@@ -4,6 +4,7 @@ import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
 import { independentEffectiveAccess } from "../unit/access.fixture";
 import { COMMAND_RESOURCE_TYPES } from "../unit/command-import.fixture";
 import { servePortalAssets, type PortalAssets } from "./support/portal-assets";
+import { ownerAccess } from "./support/owner-access";
 
 // These exercise portal contracts against explicit API fixtures. The real-service
 // self/admin issuance and MCP reveal assertions remain in portal.spec.ts.
@@ -98,7 +99,18 @@ async function fixture(page: Page, role: PrincipalRole = "user", selfServiceEnab
     else if (pathname.endsWith("/application-access")) result = { access: [] };
     else if (pathname === "/v1/admin/policy/catalog") result = { services: [], subjects: { users: [], groups: [], anonymous: false }, resources: [], resourceGroups: [], executionContexts: { allowedValues: ["internal", "external"], defaultContext: "internal" } };
     else if (pathname === "/v1/admin/policy/status") result = { policyGeneration: 1, writable: true, authority: "managed", counts: { active: 0, disabled: 0, deleted: 0 }, managementScope: { kind: "global" } };
-    else if (pathname === "/v1/me") result = { serviceLimits: [] };
+    else if (pathname === "/v1/me") {
+      const enriched = new URL(request.url()).searchParams.get("include") === "access";
+      const token = model.issued.find(item => item.pathname === "/v1/tokens");
+      const access = enriched ? ownerAccess(model.session.principal!, {
+        notifications: token ? [{
+          id: "just-issued", code: "agent_token_expiring", severity: "warning",
+          message: `${token.body.name} expires in one hour.`, deadline: new Date(Date.now() + 3_600_000).toISOString(),
+          services: [], servicesTruncated: false, action: { label: "Review token", href: "/ui/tokens?token=tok_created" }
+        }] : []
+      }) : undefined;
+      return route.fulfill({ json: { serviceLimits: [], access } });
+    }
     else if (pathname === "/v1/admin/config/status") result = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: stamp.createdAt, configHash: "fixture" };
     else if (pathname.endsWith("/audit/options")) result = { services: [] };
     else if (pathname.endsWith("/audit/events")) result = { records: [], nextCursor: null };
@@ -164,6 +176,7 @@ test("empty selected resources and live empty groups remain valid previews and i
   await expect.poll(() => model.previews.at(-1)?.serviceRestrictions?.jira?.resources).toEqual({ resourceIds: [], resourceGroupIds: ["empty-group"] });
   await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("empty-is-valid");
   await editor(page).getByRole("button", { name: "Issue token", exact: true }).click();
+  await expect(page.locator(".pt-reminder-banner")).toContainText("empty-is-valid expires in one hour.");
   await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
   expect(model.issued).toEqual([{
     pathname: "/v1/tokens",
