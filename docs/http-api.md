@@ -3090,7 +3090,8 @@ Other identities get `scope: "caller"` for their own authentication and
 selected personal dependencies. A management bearer alone never gets an
 account inventory. A caller can add `&service=jira` to select a visible
 service. This narrows service limits, dependencies, counts, notices and
-transition times. An invisible service returns 404. A service selector on
+transition times. Hidden and missing services both return the discovery
+denial, HTTP 403 `service_action_denied`. A service selector on
 an account read or an invalid, repeated or unsupported option returns 400.
 Anonymous callers cannot opt in. Responses use `Cache-Control: private, no-store`.
 

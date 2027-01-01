@@ -963,7 +963,9 @@ async fn me_reflects_managed_overrides_for_sessions_and_tokens() {
             "/v1/me?include=access&service=hidden",
         )
         .await;
-    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
-    assert!(response_json(hidden).await.get("access").is_none());
+    assert_eq!(hidden.status(), StatusCode::FORBIDDEN);
+    let denied = response_json(hidden).await;
+    assert_eq!(denied["reasonCode"], "service_action_denied");
+    assert!(denied.get("access").is_none());
     assert_eq!(fixture.state.shared_invocations.key_count(), 0);
 }
