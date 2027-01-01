@@ -11,6 +11,7 @@ fn command_record(
     kind: Option<ImportedCredentialKind>,
 ) -> ImportedServiceRecord {
     ImportedServiceRecord {
+        execution_version: 1,
         gateway_routes: None,
         document: None,
         definition: ImportedServiceDefinition {

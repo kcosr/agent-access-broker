@@ -9,6 +9,7 @@ use agent_access_confluence::{
     ConfluenceProviderConfig,
 };
 use agent_access_conformance::ConformanceConfig;
+use agent_access_core::postgresql::audit::AuditPostgresqlConfig;
 use agent_access_core::{
     AccessKeyTypeConfig, AccountUsernamesConfig, AggregateInvocationLimitConfig, ApplicationConfig,
     ApplicationMcpConfig, AttributionConfig, AuditConfig, AuditDurability, BrokerConfig,
@@ -116,6 +117,7 @@ pub(super) fn render_config(config: &BrokerConfig) -> Table {
         usernames,
         local_socket,
         managed_store,
+        postgresql,
         credential_encryption,
         management,
         broker_tokens,
@@ -159,6 +161,7 @@ pub(super) fn render_config(config: &BrokerConfig) -> Table {
             "managed_store",
             managed_store.as_ref().map(managed_store_value),
         )
+        .opt("postgresql", postgresql.as_ref().map(postgresql_value))
         .opt(
             "credential_encryption",
             credential_encryption
@@ -188,12 +191,25 @@ fn deployment_value(deployment: &DeploymentConfig) -> Value {
         allow_production_anonymous,
         enable_fake_service,
         node_id,
+        route_check,
     } = deployment;
     Fields::default()
         .put("environment", environment.as_str())
         .put("allow_production_anonymous", *allow_production_anonymous)
         .put("enable_fake_service", *enable_fake_service)
         .opt("node_id", node_id.clone())
+        .opt(
+            "route_check",
+            route_check.as_ref().map(|check| {
+                let agent_access_core::postgresql::config::RouteCheckConfig { proxy_peers } = check;
+                Fields::default()
+                    .put(
+                        "proxy_peers",
+                        tables(proxy_peers, |ip| Value::String(ip.to_string())),
+                    )
+                    .value()
+            }),
+        )
         .value()
 }
 
@@ -639,19 +655,108 @@ fn oauth_value(oauth: &OAuthConfig) -> Value {
 fn managed_store_value(store: &ManagedStoreConfig) -> Value {
     let ManagedStoreConfig {
         kind,
-        path,
+        deployment_id,
+        configuration_revision,
+        key_set_revision,
         require_registered_principal_for_invocation,
-        auto_migrate,
     } = store;
     Fields::default()
         .put("type", kind.as_str())
-        .put("path", path.as_str())
+        .opt("deployment_id", deployment_id.map(|id| id.to_string()))
+        .int("configuration_revision", *configuration_revision)
+        .int("key_set_revision", *key_set_revision)
         .put(
             "require_registered_principal_for_invocation",
             *require_registered_principal_for_invocation,
         )
-        .put("auto_migrate", *auto_migrate)
         .value()
+}
+
+fn postgresql_value(config: &agent_access_core::postgresql::config::PostgresqlConfig) -> Value {
+    use agent_access_core::postgresql::config::PostgresqlConfig;
+    let PostgresqlConfig {
+        host,
+        port,
+        database,
+        user,
+        tls,
+        ca_file,
+        client_cert_file,
+        client_key_file,
+        password_file,
+        request_snapshot_poll_interval,
+        request_snapshot_refresh_interval,
+        request_snapshot_max_age,
+        policy_max_age,
+        max_data_connections,
+        fixture: _,
+    } = config;
+    postgresql_connection(&AuditPostgresqlConfig {
+        host: host.clone(),
+        port: *port,
+        database: database.clone(),
+        user: user.clone(),
+        tls: *tls,
+        ca_file: ca_file.clone(),
+        client_cert_file: client_cert_file.clone(),
+        client_key_file: client_key_file.clone(),
+        password_file: password_file.clone(),
+    })
+    .put(
+        "request_snapshot_poll_interval",
+        format!("{}s", request_snapshot_poll_interval.as_secs()),
+    )
+    .put(
+        "request_snapshot_refresh_interval",
+        format!("{}s", request_snapshot_refresh_interval.as_secs()),
+    )
+    .put(
+        "request_snapshot_max_age",
+        format!("{}s", request_snapshot_max_age.as_secs()),
+    )
+    .opt(
+        "policy_max_age",
+        policy_max_age.map(|age| format!("{}s", age.as_secs())),
+    )
+    .int("max_data_connections", *max_data_connections)
+    .value()
+}
+
+fn postgresql_connection(config: &AuditPostgresqlConfig) -> Fields {
+    use agent_access_core::postgresql::config::PostgresqlTls;
+    let AuditPostgresqlConfig {
+        host,
+        port,
+        database,
+        user,
+        tls,
+        ca_file,
+        client_cert_file,
+        client_key_file,
+        password_file,
+    } = config;
+    let path = |p: &std::path::PathBuf| {
+        p.to_str()
+            .expect("test database file path is UTF-8")
+            .to_owned()
+    };
+    Fields::default()
+        .put("host", host.as_str())
+        .int("port", *port)
+        .put("database", database.as_str())
+        .put("user", user.as_str())
+        .put(
+            "tls",
+            match tls {
+                PostgresqlTls::Verify => "verify",
+                PostgresqlTls::On => "on",
+                PostgresqlTls::Off => "off",
+            },
+        )
+        .opt("ca_file", ca_file.as_ref().map(path))
+        .opt("client_cert_file", client_cert_file.as_ref().map(path))
+        .opt("client_key_file", client_key_file.as_ref().map(path))
+        .opt("password_file", password_file.as_ref().map(path))
 }
 
 fn credential_encryption_value(encryption: &CredentialEncryptionConfig) -> Value {
@@ -1198,21 +1303,60 @@ fn audit_value(audit: &AuditConfig) -> Value {
         queue_capacity,
         terminal_queue_capacity,
         durability,
+        store_id,
+        postgresql,
     } = audit;
+    let fields = Fields::default()
+        .put("type", kind.as_str())
+        .int("retention_days", *retention_days)
+        .int("queue_capacity", *queue_capacity)
+        .opt_int("terminal_queue_capacity", *terminal_queue_capacity);
+    if *kind == agent_access_core::AuditStoreType::Postgresql {
+        return fields
+            .opt("store_id", store_id.map(|id| id.to_string()))
+            .opt(
+                "postgresql",
+                postgresql
+                    .as_ref()
+                    .map(|db| postgresql_connection(db).value()),
+            )
+            .value();
+    }
     let durability = match durability {
         AuditDurability::Write => "write",
         AuditDurability::SyncData => "sync_data",
         AuditDurability::SyncAll => "sync_all",
     };
-    Fields::default()
-        .put("type", kind.as_str())
+    fields
         .put("path", path.as_str())
         .opt_int("rotate_bytes", *rotate_bytes)
-        .int("retention_days", *retention_days)
-        .int("queue_capacity", *queue_capacity)
-        .opt_int("terminal_queue_capacity", *terminal_queue_capacity)
         .put("durability", durability)
         .value()
+}
+
+#[test]
+fn postgresql_audit_fixture_round_trips_without_local_settings() {
+    let audit: AuditConfig = toml::from_str(
+        r#"
+type = "postgresql"
+store_id = "f51d97a9-1569-44b8-a885-ed41f382a410"
+terminal_queue_capacity = 3
+[postgresql]
+host = "audit.example.test"
+port = 6432
+database = "events"
+user = "audit_writer"
+ca_file = "/test/ca.pem"
+password_file = "/test/password"
+"#,
+    )
+    .unwrap();
+    let rendered = audit_value(&audit);
+    for field in ["path", "rotate_bytes", "durability"] {
+        assert!(rendered.get(field).is_none());
+    }
+    let parsed: AuditConfig = rendered.try_into().unwrap();
+    assert_eq!(parsed, audit);
 }
 
 fn providers_value(providers: &ProvidersConfig) -> Value {

@@ -523,6 +523,23 @@ pub(super) fn prepare_protocol_request_body(
     }
 }
 
+impl GatewayRequestUploadProgress {
+    pub(super) fn install_transfer(&self, transfer: Transfer) -> Result<(), ProviderError> {
+        let mut state = self.lock_state();
+        if state.transfer.is_some() {
+            return Err(contract_failure());
+        }
+        let frames = state.frames.take().ok_or_else(contract_failure)?;
+        state.transfer = Some(transfer.clone());
+        // Wake a pending body read on suspension. The interrupt future and
+        // its registration are dropped with the frame stream at cutoff.
+        state.frames = Some(Box::pin(
+            frames.take_until(async move { transfer.cancelled().await }),
+        ));
+        Ok(())
+    }
+}
+
 impl Stream for GatewayUploadOwner {
     type Item = io::Result<Bytes>;
 
@@ -548,6 +565,16 @@ impl Stream for GatewayUploadOwner {
             }
             Poll::Ready(next) => next,
         };
+        // take_until ends the stream on suspension. Also fence a ready
+        // frame racing suspension before exposing it to the HTTP client.
+        if state
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| !transfer.can_continue())
+        {
+            progress.settle(state, Some(ReasonCode::ManagedStoreUnavailable), None);
+            return Poll::Ready(Some(Err(io::Error::other("gateway transfer interrupted"))));
+        }
         let (result, failure) = match next {
             Some(Ok(bytes)) => {
                 progress

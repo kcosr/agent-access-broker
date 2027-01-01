@@ -1,7 +1,6 @@
 use super::*;
 use crate::AccessKeyType;
 use serde_json::json;
-use tempfile::TempDir;
 
 fn access_key_type(id: &str, self_service: bool) -> AccessKeyType {
     AccessKeyType {
@@ -23,24 +22,10 @@ fn configured() -> AccessKeyTypes {
     ])
 }
 
-fn store() -> (TempDir, ManagedStore) {
-    let temp = TempDir::new().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: temp.path().join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+async fn store() -> ManagedStore {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
     for (id, kind) in [
         ("usr-alice", "user"),
         ("usr-bob", "user"),
@@ -63,12 +48,13 @@ fn store() -> (TempDir, ManagedStore) {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
     }
-    (temp, store)
+    store
 }
 
-fn group(store: &ManagedStore, id: &str, members: &[&str]) {
+async fn group(store: &ManagedStore, id: &str, members: &[&str]) {
     store
         .create_group(
             GroupWriteRequest {
@@ -81,9 +67,10 @@ fn group(store: &ManagedStore, id: &str, members: &[&str]) {
             },
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     for member in members {
-        store.add_group(member, id, "admin").unwrap();
+        store.add_group(member, id, "admin").await.unwrap();
     }
 }
 
@@ -93,13 +80,14 @@ fn ids(values: &[&str]) -> Vec<String> {
 
 /// Each configured access key type's decision for `principal`: whether it is
 /// allowed, where that comes from and the contributing groups.
-fn decisions(
+async fn decisions(
     store: &ManagedStore,
     configured: &AccessKeyTypes,
     principal: &str,
 ) -> Vec<(String, bool, AccessKeyTypeSource, Vec<String>)> {
     store
         .access_key_type_policy(configured, principal)
+        .await
         .unwrap()
         .access_key_types
         .into_iter()
@@ -123,77 +111,82 @@ fn row(
     (access_key_type.to_string(), allowed, source, ids(groups))
 }
 
-fn patch_principal(
+async fn patch_principal(
     store: &ManagedStore,
     principal: &str,
     setting: &PrincipalAccessKeyTypes,
     configured: &AccessKeyTypes,
 ) -> Result<PrincipalAccessChange, ManagedStoreError> {
-    store.patch_principal_access_with_access_key_types(
-        PrincipalAccessPatchRequest {
-            principal_id: principal.into(),
-            role: None,
-            self_service_enabled: None,
-            agent_token_issuance: None,
-            actor: "admin".into(),
-        },
-        Some(AccessKeyTypesWrite {
-            setting,
-            configured,
-        }),
-        &test_execution_contexts(),
-    )
+    store
+        .patch_principal_access_with_access_key_types(
+            PrincipalAccessPatchRequest {
+                principal_id: principal.into(),
+                role: None,
+                self_service_enabled: None,
+                agent_token_issuance: None,
+                actor: "admin".into(),
+            },
+            Some(AccessKeyTypesWrite {
+                setting,
+                configured,
+            }),
+            &test_execution_contexts(),
+        )
+        .await
 }
 
-fn patch_group(
+async fn patch_group(
     store: &ManagedStore,
     group: &str,
     setting: &GroupAccessKeyTypes,
     configured: &AccessKeyTypes,
 ) -> Result<GroupMutationResult, ManagedStoreError> {
-    store.patch_group_with_access(
-        GroupPatchRequest {
-            group_id: group.into(),
-            display_name: None,
-            description: None,
-            status: None,
-            auto_enroll_new_microsoft_users: None,
-            agent_token_issuance: None,
-            updated_by: "admin".into(),
-        },
-        Some(AccessKeyTypesWrite {
-            setting,
-            configured,
-        }),
-        &test_execution_contexts(),
-    )
+    store
+        .patch_group_with_access(
+            GroupPatchRequest {
+                group_id: group.into(),
+                display_name: None,
+                description: None,
+                status: None,
+                auto_enroll_new_microsoft_users: None,
+                agent_token_issuance: None,
+                updated_by: "admin".into(),
+            },
+            Some(AccessKeyTypesWrite {
+                setting,
+                configured,
+            }),
+            &test_execution_contexts(),
+        )
+        .await
 }
 
 use AccessKeyTypeSource::{Account, Groups, None as Nowhere};
 
-#[test]
-fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() {
-    let (_temp, store) = store();
+#[tokio::test]
+async fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() {
+    let store = store().await;
     let configured = configured();
     // A new account says nothing and a new group allows nothing: no
     // access key type switches itself on.
     assert_eq!(
-        store.principal_access_key_types("usr-alice").unwrap(),
+        store.principal_access_key_types("usr-alice").await.unwrap(),
         PrincipalAccessKeyTypes::default()
     );
     assert_eq!(
-        decisions(&store, &configured, "usr-alice"),
+        decisions(&store, &configured, "usr-alice").await,
         [
             row("batch", false, Nowhere, &[]),
             row("inference", false, Nowhere, &[]),
             row("packages", false, Nowhere, &[]),
         ]
     );
-    group(&store, "platform", &["usr-alice"]);
-    group(&store, "research", &["usr-alice", "usr-bob"]);
-    assert!(store.group_access_key_types().unwrap().is_empty());
+    group(&store, "platform", &["usr-alice"]).await;
+    group(&store, "research", &["usr-alice", "usr-bob"]).await;
+    assert!(store.group_access_key_types().await.unwrap().is_empty());
     assert!(
         decisions(&store, &configured, "usr-alice")
+            .await
             .iter()
             .all(|decision| !decision.1)
     );
@@ -205,6 +198,7 @@ fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() 
         &GroupAccessKeyTypes::new(ids(&["packages", "inference"])).unwrap(),
         &configured,
     )
+    .await
     .unwrap();
     assert_eq!(
         change.access_key_types,
@@ -214,11 +208,11 @@ fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() 
         })
     );
     assert_eq!(
-        store.group_access_key_types().unwrap()["platform"].allow,
+        store.group_access_key_types().await.unwrap()["platform"].allow,
         ["inference", "packages"]
     );
     assert_eq!(
-        decisions(&store, &configured, "usr-alice"),
+        decisions(&store, &configured, "usr-alice").await,
         [
             row("batch", false, Nowhere, &[]),
             row("inference", true, Groups, &["platform"]),
@@ -228,6 +222,7 @@ fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() 
     // Bob is not in that group.
     assert!(
         decisions(&store, &configured, "usr-bob")
+            .await
             .iter()
             .all(|decision| !decision.1)
     );
@@ -238,20 +233,23 @@ fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() 
         &GroupAccessKeyTypes::new(ids(&["inference"])).unwrap(),
         &configured,
     )
+    .await
     .unwrap();
     assert_eq!(
-        decisions(&store, &configured, "usr-alice")[1],
+        decisions(&store, &configured, "usr-alice").await[1],
         row("inference", true, Groups, &["platform", "research"])
     );
     assert_eq!(
-        decisions(&store, &configured, "usr-bob")[1],
+        decisions(&store, &configured, "usr-bob").await[1],
         row("inference", true, Groups, &["research"])
     );
 
     // The account overrides one access key type at a time: a denial and an
     // allowance of its own, with the third still inherited.
     let setting = PrincipalAccessKeyTypes::new(ids(&["batch"]), ids(&["packages"])).unwrap();
-    let change = patch_principal(&store, "usr-alice", &setting, &configured).unwrap();
+    let change = patch_principal(&store, "usr-alice", &setting, &configured)
+        .await
+        .unwrap();
     assert_eq!(
         change.access_key_types,
         Some(AccessKeyTypesChange {
@@ -260,11 +258,11 @@ fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() 
         })
     );
     assert_eq!(
-        store.principal_access_key_types("usr-alice").unwrap(),
+        store.principal_access_key_types("usr-alice").await.unwrap(),
         setting
     );
     assert_eq!(
-        decisions(&store, &configured, "usr-alice"),
+        decisions(&store, &configured, "usr-alice").await,
         [
             row("batch", true, Account, &[]),
             row("inference", true, Groups, &["platform", "research"]),
@@ -272,8 +270,10 @@ fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() 
         ]
     );
     // The same setting again writes nothing.
-    let before = store.principal("usr-alice").unwrap();
-    let unchanged = patch_principal(&store, "usr-alice", &setting, &configured).unwrap();
+    let before = store.principal("usr-alice").await.unwrap();
+    let unchanged = patch_principal(&store, "usr-alice", &setting, &configured)
+        .await
+        .unwrap();
     assert_eq!(
         unchanged.access_key_types,
         Some(AccessKeyTypesChange {
@@ -298,21 +298,25 @@ fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() 
             },
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     assert_eq!(
-        decisions(&store, &configured, "usr-alice")[1],
+        decisions(&store, &configured, "usr-alice").await[1],
         row("inference", true, Groups, &["research"])
     );
-    store.remove_group("usr-alice", "research").unwrap();
+    store.remove_group("usr-alice", "research").await.unwrap();
     assert_eq!(
-        decisions(&store, &configured, "usr-alice"),
+        decisions(&store, &configured, "usr-alice").await,
         [
             row("batch", true, Account, &[]),
             row("inference", false, Nowhere, &[]),
             row("packages", false, Account, &[]),
         ]
     );
-    store.add_group("usr-alice", "research", "admin").unwrap();
+    store
+        .add_group("usr-alice", "research", "admin")
+        .await
+        .unwrap();
 
     // A service account has the same setting.
     patch_principal(
@@ -321,28 +325,29 @@ fn each_access_key_type_is_decided_alone_by_the_account_or_else_by_its_groups() 
         &PrincipalAccessKeyTypes::new(ids(&["batch"]), Vec::new()).unwrap(),
         &configured,
     )
+    .await
     .unwrap();
     assert_eq!(
-        decisions(&store, &configured, "robot")[0],
+        decisions(&store, &configured, "robot").await[0],
         row("batch", true, Account, &[])
     );
     // An access key type the configuration no longer defines has no decision.
     let fewer = AccessKeyTypes::for_test([access_key_type("inference", true)]);
     assert_eq!(
-        decisions(&store, &fewer, "usr-alice"),
+        decisions(&store, &fewer, "usr-alice").await,
         [row("inference", true, Groups, &["research"])]
     );
     assert!(matches!(
-        store.access_key_type_policy(&configured, "missing"),
+        store.access_key_type_policy(&configured, "missing").await,
         Err(ManagedStoreError::PrincipalNotFound)
     ));
 }
 
-#[test]
-fn a_setting_is_a_complete_object_of_configured_access_key_types() {
-    let (_temp, store) = store();
+#[tokio::test]
+async fn a_setting_is_a_complete_object_of_configured_access_key_types() {
+    let store = store().await;
     let configured = configured();
-    group(&store, "platform", &[]);
+    group(&store, "platform", &[]).await;
     // The two lists are disjoint, hold each ID once and only valid IDs.
     for (allow, deny) in [
         (vec!["inference"], vec!["inference"]),
@@ -422,7 +427,7 @@ fn a_setting_is_a_complete_object_of_configured_access_key_types() {
         PrincipalAccessKeyTypes::new(ids(&["inference"]), ids(&["telemetry"])).unwrap(),
     ] {
         assert!(matches!(
-            patch_principal(&store, "usr-alice", &setting, &configured),
+            patch_principal(&store, "usr-alice", &setting, &configured).await,
             Err(ManagedStoreError::InputInvalid(message)) if message.contains("not configured")
         ));
     }
@@ -432,11 +437,11 @@ fn a_setting_is_a_complete_object_of_configured_access_key_types() {
             "platform",
             &GroupAccessKeyTypes::new(ids(&["telemetry"])).unwrap(),
             &configured
-        ),
+        ).await,
         Err(ManagedStoreError::InputInvalid(message)) if message.contains("not configured")
     ));
     assert_eq!(
-        store.principal_access_key_types("usr-alice").unwrap(),
+        store.principal_access_key_types("usr-alice").await.unwrap(),
         PrincipalAccessKeyTypes::default()
     );
     // A group can be created with its setting; without one it allows nothing.
@@ -456,10 +461,11 @@ fn a_setting_is_a_complete_object_of_configured_access_key_types() {
             }),
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     assert_eq!(created.access_key_types.unwrap().current.allow, ["batch"]);
     assert_eq!(
-        store.group_access_key_types().unwrap()["builders"].allow,
+        store.group_access_key_types().await.unwrap()["builders"].allow,
         ["batch"]
     );
     // An access change alone is a complete patch.
@@ -475,25 +481,31 @@ fn a_setting_is_a_complete_object_of_configured_access_key_types() {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .is_err()
     );
 }
 
-#[test]
-fn startup_refuses_a_saved_reference_to_an_access_key_type_that_is_not_configured() {
-    let (_temp, store) = store();
+#[tokio::test]
+async fn startup_refuses_a_saved_reference_to_an_access_key_type_that_is_not_configured() {
+    let store = store().await;
     let configured = configured();
-    group(&store, "platform", &[]);
-    store.set_principal_access_key_types_for_test(
-        "usr-alice",
-        &["inference"],
-        &["batch"],
-        &configured,
-    );
-    store.set_group_access_key_types_for_test("platform", &["packages"], &configured);
+    group(&store, "platform", &[]).await;
+    store
+        .set_principal_access_key_types_for_test(
+            "usr-alice",
+            &["inference"],
+            &["batch"],
+            &configured,
+        )
+        .await;
+    store
+        .set_group_access_key_types_for_test("platform", &["packages"], &configured)
+        .await;
     assert_eq!(
         store
             .access_key_types_still_referenced(&configured)
+            .await
             .unwrap(),
         []
     );
@@ -523,7 +535,10 @@ fn startup_refuses_a_saved_reference_to_an_access_key_type_that_is_not_configure
         ),
     ] {
         let fewer = AccessKeyTypes::for_test(remaining.iter().map(|id| access_key_type(id, true)));
-        let referenced = store.access_key_types_still_referenced(&fewer).unwrap();
+        let referenced = store
+            .access_key_types_still_referenced(&fewer)
+            .await
+            .unwrap();
         assert_eq!(
             referenced,
             [AccessKeyTypeStillReferenced {
@@ -568,12 +583,16 @@ fn startup_refuses_a_saved_reference_to_an_access_key_type_that_is_not_configure
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
-        store.set_principal_access_key_types_for_test(&id, &["inference"], &[], &configured);
+        store
+            .set_principal_access_key_types_for_test(&id, &["inference"], &[], &configured)
+            .await;
     }
     let only_packages = AccessKeyTypes::for_test([access_key_type("packages", true)]);
     let referenced = store
         .access_key_types_still_referenced(&only_packages)
+        .await
         .unwrap();
     assert_eq!(
         referenced
@@ -597,12 +616,14 @@ fn startup_refuses_a_saved_reference_to_an_access_key_type_that_is_not_configure
          administrator guide"
     );
     for index in 0..11 {
-        store.set_principal_access_key_types_for_test(
-            &format!("usr-extra-{index:02}"),
-            &[],
-            &[],
-            &configured,
-        );
+        store
+            .set_principal_access_key_types_for_test(
+                &format!("usr-extra-{index:02}"),
+                &[],
+                &[],
+                &configured,
+            )
+            .await;
     }
     // A disabled group's references are checked too.
     store
@@ -618,6 +639,7 @@ fn startup_refuses_a_saved_reference_to_an_access_key_type_that_is_not_configure
             },
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     let without_packages = AccessKeyTypes::for_test([
         access_key_type("inference", true),
@@ -626,41 +648,43 @@ fn startup_refuses_a_saved_reference_to_an_access_key_type_that_is_not_configure
     assert_eq!(
         store
             .access_key_types_still_referenced(&without_packages)
+            .await
             .unwrap()[0]
             .group_settings,
         1
     );
     // Removing the references first lets the access key type go.
-    store.set_group_access_key_types_for_test("platform", &[], &configured);
+    store
+        .set_group_access_key_types_for_test("platform", &[], &configured)
+        .await;
     assert_eq!(
         store
             .access_key_types_still_referenced(&without_packages)
+            .await
             .unwrap(),
         []
     );
     // The rows go with their owner.
-    store.set_group_access_key_types_for_test("platform", &["packages"], &configured);
-    let count = |table: &str| -> i64 {
-        store
-            .connection
-            .lock()
-            .unwrap()
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
-            .unwrap()
-    };
-    assert_eq!(count("principal_access_key_types"), 2);
-    assert_eq!(count("group_access_key_types"), 1);
     store
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch(
+        .set_group_access_key_types_for_test("platform", &["packages"], &configured)
+        .await;
+    let client = store.pg_client().await;
+    let count = async |table: &str| -> i64 {
+        client
+            .query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .await
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(count("principal_access_key_types").await, 2);
+    assert_eq!(count("group_access_key_types").await, 1);
+    client
+        .batch_execute(
             "DELETE FROM principals WHERE principal_id = 'usr-alice';
              DELETE FROM groups WHERE group_id = 'platform';",
         )
+        .await
         .unwrap();
-    assert_eq!(count("principal_access_key_types"), 0);
-    assert_eq!(count("group_access_key_types"), 0);
+    assert_eq!(count("principal_access_key_types").await, 0);
+    assert_eq!(count("group_access_key_types").await, 0);
 }

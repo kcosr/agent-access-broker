@@ -94,6 +94,13 @@ impl TestBroker {
         IsolatedBroker::new(BrokerComposition::from_registry(registry), test_identity())
             .expect("fixture directory")
             .config_document(ConfigDoc::from_config(config).render())
+            .with_managed_fixture(
+                config
+                    .postgresql
+                    .as_ref()
+                    .and_then(|endpoint| endpoint.fixture.as_ref())
+                    .map(|fixture| fixture.handle()),
+            )
     }
 
     /// Starts on the document of a configuration built in Rust.

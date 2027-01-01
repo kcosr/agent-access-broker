@@ -113,6 +113,7 @@ mod tests {
     use serde_json::json;
     fn record() -> ImportedServiceRecord {
         ImportedServiceRecord {
+            execution_version: 1,
             gateway_routes: None,
             document: None,
             definition: ImportedServiceDefinition {

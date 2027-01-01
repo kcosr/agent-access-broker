@@ -27,6 +27,10 @@ static BACKEND: BackendRegistration = BackendRegistration::new(
 #[serde(deny_unknown_fields)]
 struct FixtureConfig;
 impl BackendConfig for FixtureConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }
@@ -177,8 +181,8 @@ fn config() -> BrokerConfig {
     )];
     config
 }
-fn runtime() -> BrokerRuntime {
-    let mut runtime = BrokerRuntime::new(config()).unwrap();
+async fn runtime() -> BrokerRuntime {
+    let mut runtime = BrokerRuntime::new(config()).await.unwrap();
     let mut credentials = (*runtime.effective_credentials).clone();
     credentials.per_user.insert(
         SERVICE.into(),
@@ -234,9 +238,9 @@ fn token() -> ParsedAgentInvokeTokenCaveats<'static> {
         },
     }
 }
-#[test]
-fn exact_resources_prove_each_companion_without_expanding_source_authority() {
-    let runtime = runtime();
+#[tokio::test]
+async fn exact_resources_prove_each_companion_without_expanding_source_authority() {
+    let runtime = runtime().await;
     let mut config = config();
     let snapshot = PolicySnapshot::from_config(&config, 1);
     assert_eq!(
@@ -301,9 +305,9 @@ fn exact_resources_prove_each_companion_without_expanding_source_authority() {
         names([LIST])
     );
 }
-#[test]
-fn winning_mode_and_scope_precedence_never_fall_back() {
-    let runtime = runtime();
+#[tokio::test]
+async fn winning_mode_and_scope_precedence_never_fall_back() {
+    let runtime = runtime().await;
     let mut config = config();
     config
         .policy
@@ -346,9 +350,9 @@ fn winning_mode_and_scope_precedence_never_fall_back() {
         names([BODY])
     );
 }
-#[test]
-fn caller_ceilings_and_snapshot_apply_to_every_direct_companion() {
-    let runtime = runtime();
+#[tokio::test]
+async fn caller_ceilings_and_snapshot_apply_to_every_direct_companion() {
+    let runtime = runtime().await;
     let config = config();
     let snapshot = PolicySnapshot::from_config(&config, 1);
     let mut ceiling = token();
@@ -452,9 +456,9 @@ fn caller_ceilings_and_snapshot_apply_to_every_direct_companion() {
         names([LIST, BODY])
     );
 }
-#[test]
-fn direct_proofs_survive_an_unavailable_or_denied_sibling_in_either_order() {
-    let runtime = runtime();
+#[tokio::test]
+async fn direct_proofs_survive_an_unavailable_or_denied_sibling_in_either_order() {
+    let runtime = runtime().await;
     let mut config = config();
     config
         .policy
@@ -496,9 +500,9 @@ fn direct_proofs_survive_an_unavailable_or_denied_sibling_in_either_order() {
     }
 }
 
-#[test]
-fn proofs_follow_only_the_declared_direct_set() {
-    let runtime = runtime();
+#[tokio::test]
+async fn proofs_follow_only_the_declared_direct_set() {
+    let runtime = runtime().await;
     let mut config = config();
     config.policy.grants[0].actions = vec![VIEW.into(), LIST.into()];
     let snapshot = PolicySnapshot::from_config(&config, 1);
@@ -531,7 +535,7 @@ async fn real_admission_proves_optional_reads_and_preserves_plain_access() {
                 .actions
                 .retain(|action| action != BODY);
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         for action in [VIEW, LIST] {
             for include in [false, true] {
                 let response = runtime

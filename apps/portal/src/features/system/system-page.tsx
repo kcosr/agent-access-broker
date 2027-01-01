@@ -1,11 +1,12 @@
 import { AdminButton } from "../../components/admin-access";
-// Admin › System (gear): runtime facts, the last reload attempt, and reload.
+import type { ManagedStorageStatus } from "../../types";
 import { formatBytes, formatDurationMs } from "../../lib/helpers";
 import {
   Badge,
   Button,
   EmptyState,
   ErrorState,
+  formatDateTime,
   KeyValue,
   Main,
   SettingsPage,
@@ -21,13 +22,66 @@ import { PortalPage } from "../../app/top-bar";
 import { useConfigStatus } from "../../data/queries";
 import { useRuntimeActions } from "../../mutations/runtime";
 
+// These ages are measured at sample time. Keep seconds visible near an expiry boundary.
+function sampleAge(ms: number) {
+  if (ms < 1000) return formatDurationMs(ms);
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}m` + (seconds % 60 ? ` ${seconds % 60}s` : "");
+}
+
+function requestCache(cache: ManagedStorageStatus["requestSnapshot"]) {
+  if (cache.state === "absent") return "No snapshot · Using live lookups";
+  const age = `Full read ${sampleAge(cache.fullReadAgeMs)} before sample`;
+  if (cache.state === "expired") return <><Badge tone="warning">Expired</Badge> {age} · Using live lookups</>;
+  const { dirtyKeys } = cache;
+  if (!dirtyKeys) return `Present · ${age}`;
+  return `Present · ${age} · ${dirtyKeys} ${dirtyKeys === 1 ? "key uses" : "keys use"} live lookups`;
+}
+
+function StorageStatus({ storage }: { storage: ManagedStorageStatus }) {
+  const { sampledAt, requestSnapshot, dataPool, policyConfirmation: policy } = storage;
+  const warning = policy?.state === "delayed" ? "Check delayed" : policy?.state === "expired" ? "Expired" : null;
+  return (
+    <SettingsSection
+      title="PostgreSQL cache and connections"
+      description={<>Sampled on this broker · <time dateTime={sampledAt}>{formatDateTime(sampledAt, { seconds: true })}</time></>}
+    >
+      <KeyValue
+        labelWidth={170}
+        className="max-sm:grid-cols-1 max-sm:gap-y-1 max-sm:[&>dd]:mb-1"
+        items={[
+          { label: "Request cache", value: requestCache(requestSnapshot) },
+          {
+            label: "Ordinary data pool",
+            value: `${dataPool.size} of ${dataPool.maxSize} allocated · ${dataPool.available} available · ${dataPool.waiting} waiting (approx.)`
+          },
+          policy && {
+            label: "Policy and imports",
+            value: (
+              <>
+                {warning && <><Badge tone={policy.available ? "warning" : "danger"}>{warning}</Badge>{" "}</>}
+                {policy.ageMs === null ? "Awaiting confirmation" : `Last confirmed ${sampleAge(policy.ageMs)} before sample`}
+                {policy.maxAgeMs !== null && ` · Limit ${sampleAge(policy.maxAgeMs)}`}
+                {!policy.available && <>{" "}<strong>New requests requiring this policy are refused.</strong></>}
+              </>
+            )
+          }
+        ]}
+      />
+    </SettingsSection>
+  );
+}
+
 export function SystemPage() {
   const config = useConfigStatus();
   const runtime = useRuntimeActions();
   const loading = config.isPending || config.isPlaceholderData;
   const status = loading ? undefined : config.data;
+  const ownership = status?.ownership;
   const attempt = status?.lastReloadAttempt;
-  const delivery = status?.audit?.delivery;
+  const audit = status?.audit;
+  const delivery = audit?.delivery;
   return (
     <PortalPage>
       <Main
@@ -73,7 +127,28 @@ export function SystemPage() {
                   ]}
                 />
               </SettingsSection>
-              {delivery ? (
+              {ownership ? (
+                <SettingsSection
+                  title="PostgreSQL ownership"
+                  description="The broker serving this request held the lease when you loaded this page. Refresh to check again."
+                  actions={<StatePill tone="success">Serving</StatePill>}
+                >
+                  <KeyValue
+                    labelWidth={170}
+                    items={[
+                      { label: "Lease generation", value: ownership.generation },
+                      { label: "Last renewal", value: `${formatDurationMs(ownership.lastRenewalAgeMs)} before refresh` },
+                      { label: "Approved revision", value: ownership.approvedConfigurationRevision },
+                      { label: "Applied revision", value: ownership.appliedConfigurationRevision },
+                      { label: "Key set revision", value: ownership.keySetRevision },
+                      { label: "Admission revision", value: ownership.admissionRevision },
+                      { label: "Reconciliation", value: ownership.reconciliation === "complete" ? "Complete" : "Pending" }
+                    ]}
+                  />
+                </SettingsSection>
+              ) : null}
+              {status.managedStorage ? <StorageStatus storage={status.managedStorage} /> : null}
+              {audit && delivery ? (
                 <SettingsSection
                   title="Audit delivery"
                   description="Records can arrive late or be lost even when the broker is ready. Refresh to check again."
@@ -82,6 +157,7 @@ export function SystemPage() {
                   <KeyValue
                     labelWidth={160}
                     items={[
+                      { label: "Destination", value: { sqlite: "SQLite", jsonl: "JSONL", postgresql: "PostgreSQL" }[audit.type] },
                       { label: "Last success", value: delivery.lastSuccessAt ? <Time value={delivery.lastSuccessAt} format="datetime" /> : "None" },
                       { label: "Pending", value: `${delivery.pending} (${formatBytes(delivery.pendingBytes)})` },
                       { label: "Oldest pending", value: delivery.oldestPendingMs === null ? "None" : formatDurationMs(delivery.oldestPendingMs) },

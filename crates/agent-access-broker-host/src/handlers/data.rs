@@ -204,10 +204,11 @@ async fn me_account(
         .runtime
         .microsoft_oidc()
         .is_some_and(|config| config.membership_renewal());
-    tokio::task::spawn_blocking(move || {
+    crate::state::spawn_with_permit(async move {
         let microsoft_membership =
             store
-                .microsoft_membership(&principal)?
+                .microsoft_membership(&principal)
+                .await?
                 .map(|membership| MeMicrosoftMembership {
                     directory: store.microsoft_directory_enabled(),
                     renewal_enabled,
@@ -220,10 +221,10 @@ async fn me_account(
                 });
         Ok(MeAccount {
             system_attention: Some(
-                management_enabled && store.active_admin_principal_count()? == 0,
+                management_enabled && store.active_admin_principal_count().await? == 0,
             ),
             microsoft_membership,
-            account_username_notice: store.account_username_notice(&principal)?,
+            account_username_notice: store.account_username_notice(&principal).await?,
         })
     })
     .await
@@ -453,44 +454,61 @@ async fn services_response(
                     .into_response();
                 }
             };
-            discovery_blocking(&state, context, request_id.clone(), move |context| {
-                let selection = match context.snapshot.runtime.discovery_selection() {
-                    Ok(selection) => selection,
-                    Err(error) => {
-                        return discovery_selection_error(request_id, String::new(), error);
-                    }
-                };
-                services_document(&context, &selection, view)
-                    .and_then(super::spec::json_body)
-                    .map(|response| retain_discovery_permits(response, context._permits))
-                    .unwrap_or_else(|| {
-                        envelope_response(discovery_unavailable_envelope(request_id))
-                            .into_response()
-                    })
-            })
+            discovery_response(
+                &state,
+                context,
+                request_id.clone(),
+                move |context| async move {
+                    let selection = match context.snapshot.runtime.discovery_selection() {
+                        Ok(selection) => selection,
+                        Err(error) => {
+                            return discovery_selection_error(
+                                request_id,
+                                String::new(),
+                                String::new(),
+                                error,
+                            );
+                        }
+                    };
+                    services_document(&context, &selection, view)
+                        .await
+                        .and_then(super::spec::json_body)
+                        .map(|response| retain_discovery_permits(response, context._permits))
+                        .unwrap_or_else(|| {
+                            envelope_response(discovery_unavailable_envelope(request_id))
+                                .into_response()
+                        })
+                },
+            )
             .await
         }
         Err(response) => *response,
     }
 }
 
-fn discovery_selection_error(
+/// Confirmation can expire between context admission and the worker's
+/// selection. Keep that failure distinct from a retired catalog denial.
+pub(super) fn discovery_selection_error(
     request_id: String,
     service: String,
+    action: String,
     error: ProviderError,
 ) -> axum::response::Response {
-    envelope_response(discovery_error_envelope(
+    let broker_request_id = new_broker_request_id();
+    observability::record_broker_request_id(&broker_request_id);
+    let mut response = discovery_error_envelope(
         request_id,
-        new_broker_request_id(),
+        broker_request_id,
         service,
-        String::new(),
+        action,
         error.reason_code(),
         &error.message,
-    ))
-    .into_response()
+    );
+    response.envelope.decision = error.decision();
+    envelope_response(response).into_response()
 }
 
-fn services_document(
+async fn services_document(
     context: &DiscoveryContext,
     selection: &agent_access_core::DiscoverySelection<'_>,
     view: ServicesView,
@@ -500,7 +518,9 @@ fn services_document(
     if let ServicesView::Summary { service, prefix } = view {
         // As in HTTP MCP's services_list, project names directly from the
         // caller's selection, without materializing capabilities or schemas.
-        let mut services = selection.services(&context.identity, execution, service.as_deref());
+        let mut services = selection
+            .services(&context.identity, execution, service.as_deref())
+            .await;
         if let Some(prefix) = prefix {
             services.retain(|entry| entry.descriptor.service.starts_with(&prefix));
         }
@@ -515,7 +535,7 @@ fn services_document(
         document.literal("]}");
         return Some(document);
     }
-    let services = selection.services(&context.identity, execution, None);
+    let services = selection.services(&context.identity, execution, None).await;
     let include_identity = matches!(view, ServicesView::Capabilities);
     if include_identity {
         document.literal("{\"identity\":");
@@ -593,7 +613,7 @@ fn service_detail_no_store(mut response: axum::response::Response) -> axum::resp
 
 /// A managed publication may have landed after the admission rebind. Resolve
 /// limits against the runtime that supplied these capabilities.
-pub(crate) fn select_service_detail(
+pub(crate) async fn select_service_detail(
     runtime: &BrokerRuntime,
     identity: &IdentityContext,
     context: &ExecutionContext,
@@ -604,10 +624,15 @@ pub(crate) fn select_service_detail(
         Box::new(discovery_selection_error(
             request_id.clone(),
             service.to_owned(),
+            String::new(),
             error,
         ))
     })?;
-    let Some(selected) = selection.services(identity, context, Some(service)).pop() else {
+    let Some(selected) = selection
+        .services(identity, context, Some(service))
+        .await
+        .pop()
+    else {
         let denied = not_found_envelope(request_id, new_broker_request_id(), service.to_owned());
         return Err(Box::new(envelope_response(denied).into_response()));
     };
@@ -643,7 +668,7 @@ async fn service_detail_response(
     let context_request_id = request_id.clone();
     let context_service = service.clone();
     let span = tracing::Span::current();
-    let context = tokio::spawn(tracing::Instrument::instrument(
+    let context = crate::state::spawn_with_permit(tracing::Instrument::instrument(
         async move {
             renewal
                 .scope(lifetime.scope(REQUEST_PERMIT.scope(
@@ -698,7 +723,7 @@ async fn service_detail_response(
     let permits = context._permits.clone();
     let owner = state.reloadable.clone();
     let selection_request_id = request_id.clone();
-    let static_detail = tokio::task::spawn_blocking(move || {
+    let static_detail = crate::state::spawn_with_permit(async move {
         let mut context = context;
         context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
         let (runtime, capabilities) = select_service_detail(
@@ -710,17 +735,17 @@ async fn service_detail_response(
                 .expect("governed discovery resolves an execution context"),
             &service,
             selection_request_id,
-        )?;
+        )
+        .await?;
         Ok::<_, Box<axum::response::Response>>((context, service, runtime, capabilities))
     })
     .await;
     let response = match static_detail {
         Ok(Ok((context, service, runtime, capabilities))) => {
             let state = state.clone();
-            // Managed limit reads also contain a noncancelable store worker.
             // Keep the admitted context alive until that read finishes if the
             // enclosing route deadline or client drops this result receiver.
-            let live_detail = tokio::spawn(async move {
+            let live_detail = crate::state::spawn_with_permit(async move {
                 let _permits = context._permits;
                 super::discovery_limits::service_detail(
                     &state,
@@ -860,95 +885,106 @@ async fn service_discovery_response(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    discovery_blocking(&state, context, request_id.clone(), move |context| {
-        let _permits = context._permits;
-        let invalid = |message: &str| {
-            envelope_response(input_error_envelope(
-                request_id.clone(),
-                new_broker_request_id(),
-                message,
-            ))
-            .into_response()
-        };
-        let selection = match context.snapshot.runtime.discovery_selection() {
-            Ok(selection) => selection,
-            Err(error) => return discovery_selection_error(request_id, service, error),
-        };
-        let execution_context = context
-            .execution_context
-            .as_ref()
-            .expect("discovery context");
-        let discovery = if resource_access {
-            selection.service_discovery(&context.identity, execution_context, &service)
-        } else {
-            selection.agent_service_discovery(&context.identity, execution_context, &service)
-        };
-        let Some(discovery) = discovery else {
-            return envelope_response(not_found_envelope(
-                request_id,
-                new_broker_request_id(),
-                service,
-            ))
-            .into_response();
-        };
-        let fields = match discovery_query_fields(query.as_deref(), resource_access) {
-            Ok(fields) => fields,
-            Err(message) => return invalid(message),
-        };
-        let resource_type = match fields
-            .get("resourceType")
-            .map(|value| agent_access_provider::ResourceType::new(value.clone()))
-            .transpose()
-        {
-            Ok(resource_type) => resource_type,
-            Err(_) => return invalid("resourceType is invalid"),
-        };
-        let result = if resource_access {
-            let limit = match fields
-                .get("limit")
-                .map(|value| value.parse::<usize>())
+    discovery_response(
+        &state,
+        context,
+        request_id.clone(),
+        move |context| async move {
+            let _permits = context._permits;
+            let invalid = |message: &str| {
+                envelope_response(input_error_envelope(
+                    request_id.clone(),
+                    new_broker_request_id(),
+                    message,
+                ))
+                .into_response()
+            };
+            let selection = match context.snapshot.runtime.discovery_selection() {
+                Ok(selection) => selection,
+                Err(error) => {
+                    return discovery_selection_error(request_id, service, String::new(), error);
+                }
+            };
+            let execution_context = context
+                .execution_context
+                .as_ref()
+                .expect("discovery context");
+            let discovery = if resource_access {
+                selection
+                    .service_discovery(&context.identity, execution_context, &service)
+                    .await
+            } else {
+                selection
+                    .agent_service_discovery(&context.identity, execution_context, &service)
+                    .await
+            };
+            let Some(discovery) = discovery else {
+                return envelope_response(not_found_envelope(
+                    request_id,
+                    new_broker_request_id(),
+                    service,
+                ))
+                .into_response();
+            };
+            let fields = match discovery_query_fields(query.as_deref(), resource_access) {
+                Ok(fields) => fields,
+                Err(message) => return invalid(message),
+            };
+            let resource_type = match fields
+                .get("resourceType")
+                .map(|value| agent_access_provider::ResourceType::new(value.clone()))
                 .transpose()
             {
-                Ok(limit) => limit,
-                Err(_) => return invalid("limit must be an integer between 1 and 100"),
+                Ok(resource_type) => resource_type,
+                Err(_) => return invalid("resourceType is invalid"),
             };
-            discovery
-                .resource_access(&ResourceAccessQuery {
-                    action: fields.get("action").cloned(),
-                    resource_type,
-                    prefix: fields.get("prefix").cloned(),
-                    limit,
-                    cursor: fields.get("cursor").cloned(),
-                })
-                .map(|result| {
-                    bounded_resource_access_response(
-                        &result,
-                        &request_id,
-                        &service,
-                        agent_access_core::RESOURCE_ACCESS_MAX_RESPONSE_BYTES,
+            let result = if resource_access {
+                let limit = match fields
+                    .get("limit")
+                    .map(|value| value.parse::<usize>())
+                    .transpose()
+                {
+                    Ok(limit) => limit,
+                    Err(_) => return invalid("limit must be an integer between 1 and 100"),
+                };
+                discovery
+                    .resource_access(&ResourceAccessQuery {
+                        action: fields.get("action").cloned(),
+                        resource_type,
+                        prefix: fields.get("prefix").cloned(),
+                        limit,
+                        cursor: fields.get("cursor").cloned(),
+                    })
+                    .map(|result| {
+                        bounded_resource_access_response(
+                            &result,
+                            &request_id,
+                            &service,
+                            agent_access_core::RESOURCE_ACCESS_MAX_RESPONSE_BYTES,
+                        )
+                    })
+            } else {
+                discovery
+                    .actions(
+                        fields.get("resource").map(String::as_str),
+                        resource_type.as_ref(),
+                        fields.get("prefix").map(String::as_str),
                     )
-                })
-        } else {
-            discovery
-                .actions(
-                    fields.get("resource").map(String::as_str),
-                    resource_type.as_ref(),
-                    fields.get("prefix").map(String::as_str),
+                    .map(|result| Json(result).into_response())
+            };
+            match result {
+                Ok(response) => response,
+                Err("resource_access_too_complex") if resource_access => envelope_response(
+                    crate::handlers::common::resource_access_too_complex_envelope(
+                        request_id.clone(),
+                        service.clone(),
+                    ),
                 )
-                .map(|result| Json(result).into_response())
-        };
-        match result {
-            Ok(response) => response,
-            Err("resource_access_too_complex") if resource_access => envelope_response(
-                crate::handlers::common::resource_access_too_complex_envelope(
-                    request_id.clone(),
-                    service.clone(),
-                ),
-            )
-            .into_response(),
-            Err(message) => invalid(message),
-        }
-    })
+                .into_response(),
+                Err(message) => invalid(message),
+            }
+        },
+    )
     .await
 }
 
@@ -980,18 +1016,17 @@ fn bounded_resource_access_response(
     }
 }
 
-/// File reads and credential decryption must not block async HTTP workers. The
-/// closure owns request permits until all local discovery work has completed.
-async fn discovery_blocking(
+/// Keep the request permits until the admitted discovery work finishes.
+async fn discovery_response<F: Future<Output = axum::response::Response> + Send + 'static>(
     state: &AppState,
     mut context: DiscoveryContext,
     request_id: String,
-    work: impl FnOnce(DiscoveryContext) -> axum::response::Response + Send + 'static,
+    work: impl FnOnce(DiscoveryContext) -> F + Send + 'static,
 ) -> axum::response::Response {
     let owner = state.reloadable.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::state::spawn_with_permit(async move {
         context.snapshot = crate::admission::after_wait(&owner, context.snapshot, None);
-        work(context)
+        work(context).await
     })
     .await
     .unwrap_or_else(|_| {
@@ -1312,6 +1347,7 @@ async fn discovery_context_with_capacity(
         && let Err(error) = snapshot
             .runtime
             .admit_agent_invoke_execution_context(&identity, execution_context)
+            .and_then(|()| snapshot.runtime.require_policy())
     {
         let broker_request_id = new_broker_request_id();
         observability::record_broker_request_id(&broker_request_id);
@@ -1772,18 +1808,16 @@ async fn invoke_admitted(
         permits,
     } = admitted;
 
-    let (raw_result_action, exports_secrets) = {
-        let service = snapshot
-            .runtime
-            .service_descriptor(&context.operation.service);
-        let action = service
-            .as_ref()
-            .and_then(|s| s.action(&context.operation.action));
-        (
-            action_supports_raw_result(action),
-            action_exports_secrets(action),
-        )
-    };
+    // Keep the admitted descriptor by reference through completion. The
+    // delivery marker requires positive evidence of a non-secret action.
+    let service = snapshot
+        .runtime
+        .service_descriptor(&context.operation.service);
+    let action = service
+        .as_ref()
+        .and_then(|s| s.action(&context.operation.action));
+    let raw_result_action = action_supports_raw_result(action);
+    let exports_secrets = action_exports_secrets(action);
     if raw_result_requested && !raw_result_action {
         let response = snapshot
             .runtime
@@ -1858,10 +1892,7 @@ async fn invoke_admitted(
                 .await;
                 return raw_result_response(response, permits, exports_secrets).await;
             }
-            snapshot
-                .runtime
-                .invoke_required_stream(context, request)
-                .await
+            Box::pin(snapshot.runtime.invoke_required_stream(context, request)).await
         }
         ParsedInvokeRequest::Json(request) => {
             let response = invoke_admitted_json(
@@ -1875,10 +1906,13 @@ async fn invoke_admitted(
                 agent_access_core::InvocationControl::default(),
             )
             .await;
-            return json_invoke_response(response, exports_secrets);
+            return completed_invocation(response, action);
         }
         ParsedInvokeRequest::Multipart(request) => {
-            invoke_multipart_after_metadata(state, &snapshot, context, request).await
+            Box::pin(invoke_multipart_after_metadata(
+                state, &snapshot, context, request,
+            ))
+            .await
         }
     };
     if raw_result_requested {
@@ -1887,7 +1921,26 @@ async fn invoke_admitted(
             .into_response();
     }
     let _permits = permits;
-    json_invoke_response(response, exports_secrets)
+    completed_invocation(response, action)
+}
+
+/// Only a finalized, fully serialized invocation with a known non-secret
+/// descriptor may finish delivery after its admission is lost. A size
+/// hint, response status or MIME type is not evidence of completion.
+#[derive(Clone, Copy)]
+pub(crate) struct CompletedInvocation;
+
+fn completed_invocation(
+    result: agent_access_core::BrokerResponse<Value>,
+    descriptor: Option<&agent_access_provider::ActionDescriptor>,
+) -> axum::response::Response {
+    let exports_secrets = action_exports_secrets(descriptor);
+    let completed = descriptor.is_some() && !exports_secrets && result.stream.is_none();
+    let mut response = json_invoke_response(result, exports_secrets);
+    if completed {
+        response.extensions_mut().insert(CompletedInvocation);
+    }
+    response
 }
 
 /// Responses from actions that deliberately export secrets are never cached.
@@ -2524,6 +2577,44 @@ mod tests {
     use agent_access_provider::ActionDescriptor;
     use serde_json::json;
 
+    async fn response_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_selection_preserves_policy_failure_and_catalog_retirement() {
+        use agent_access_provider::{ProviderError, ReasonCode};
+        use axum::http::StatusCode;
+
+        for (error, status, decision) in [
+            (
+                ProviderError::error(ReasonCode::ManagedStoreUnavailable, "unconfirmed"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "error",
+            ),
+            (
+                ProviderError::deny(ReasonCode::VersionConflict, "retired"),
+                StatusCode::CONFLICT,
+                "deny",
+            ),
+        ] {
+            let code = error.reason_code();
+            let response = super::discovery_selection_error(
+                "request".into(),
+                "spec".into(),
+                "catalog".into(),
+                error,
+            );
+            assert_eq!(response.status(), status);
+            let body = response_json(response).await;
+            assert_eq!(body["decision"], decision);
+            assert_eq!(body["reasonCode"], code.as_str());
+        }
+    }
+
     #[test]
     fn strict_discovery_query_decodes_each_key_and_value_once() {
         assert!(matches!(
@@ -2551,12 +2642,6 @@ mod tests {
     #[tokio::test]
     async fn resource_access_aggregate_limit_preserves_complete_results_or_returns_no_partial_body()
     {
-        async fn response_json(response: axum::response::Response) -> serde_json::Value {
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            serde_json::from_slice(&bytes).unwrap()
-        }
         let value = json!({"access":[
             {"action":"page.view","scope":"location","projectionStatus":"too_complex","reasonCode":"resource_access_too_complex"},
             {"action":"space.list","scope":"resource","coverage":[{"selector":{"kind":"exact","value":"ENG"},"restricted":false}]}

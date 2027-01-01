@@ -186,8 +186,12 @@ identity, protected state directories, encryption keys, and administrator access
 The sample grants no provider access; administrators add integrations and grants
 explicitly. Local demos and the general samples are development configurations.
 
-Run one broker per managed-store, audit, and upload-spool state set. Back up both
-the managed and audit stores together with the keys needed to restore them.
+For managed access, [initialize PostgreSQL or import an existing SQLite
+store](docs/postgresql-commands.md). Run a single Broker or add
+[warm standbys](docs/availability.md) behind a readiness check. Keep the
+upload spool private to each host. Choose [shared PostgreSQL audit
+history](docs/postgresql-audit.md) or local SQLite or JSONL files. Protect
+managed and audit backups separately along with their recovery keys.
 Deploy matching broker, CLI, and portal versions, and follow the
 [upgrade and rollback procedure](docs/operator-guide.md#upgrade-and-rollback)
 and [changelog](CHANGELOG.md) when changing a deployment.
@@ -204,6 +208,9 @@ and [changelog](CHANGELOG.md) when changing a deployment.
 | [Provider SDK](docs/provider-sdk.md) | Writing native integrations |
 | [Downstream assembly](docs/downstream-assembly.md) | Building a custom Broker distribution |
 | [Database](docs/database.md) | Storage, encryption, migrations, and keys |
+| [PostgreSQL operations](docs/postgresql-commands.md) | Managed access provisioning, SQLite import, verification and upgrades |
+| [PostgreSQL audit history](docs/postgresql-audit.md) | Separate roles, shared history, delivery checks and retention |
+| [Availability](docs/availability.md) | Single-host operation, standby routing, takeover and client recovery |
 | [Providers](docs/providers.md) | Provider capabilities and individual contracts |
 | [OAuth](docs/oauth.md) | Delegated connections to upstream services |
 | [Applications](docs/applications.md) | Listed and unlisted clients, approvals, and sign-in removal |

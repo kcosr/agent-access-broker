@@ -1,57 +1,90 @@
-fn prepared_writer(credential: ImportCredential) -> PreparedImportWriter {
-    PreparedImportWriter {
-        principal: "admin".into(),
-        credential,
+fn import_writer(store: &ManagedStore, actor: Option<DeferredPolicyActor>) -> ManagedStore {
+    let mut writer = store.clone();
+    writer.deferred_writer = Some(Arc::new(DeferredPolicyWriter {
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-        unconfirmed: None,
-        discovery_usage: None,
-    }
+        actor,
+    }));
+    writer
 }
 
-#[test]
-fn prepared_import_checks_deadline_actor_and_generation_before_effects() {
-    let (_temp, _config, store, _ring) = fixture();
-    let commit = |writer, generation| {
-        store
-            .for_import_writer(writer, Arc::default(), generation)
-            .create_imported_service(definition(), "admin", accept)
-    };
-    let mut expired = prepared_writer(ImportCredential::Classless);
-    expired.deadline = tokio::time::Instant::now();
+#[tokio::test]
+async fn prepared_import_checks_deadline_actor_and_generation_before_effects() {
+    let (_temp, _config, store, _ring) = fixture().await;
+    let mut expired = import_writer(&store, None);
+    Arc::get_mut(expired.deferred_writer.as_mut().unwrap())
+        .unwrap()
+        .deadline = tokio::time::Instant::now();
     assert!(matches!(
-        commit(expired, None),
+        expired
+            .create_imported_service(definition(), "admin", accept)
+            .await,
         Err(ManagedStoreError::Unavailable(_))
     ));
-    let stale = prepared_writer(ImportCredential::Classless);
-    let generation = store.policy_revision().unwrap().generation + 1;
+    let token = store
+        .issue_broker_token(
+            &test_token_hasher(),
+            BrokerTokenIssueRequest {
+                principal_id: "admin".into(),
+                name: "prepared import".into(),
+                token_class: BrokerTokenClass::Admin,
+                scopes: json!({}),
+                expires_at: None,
+                created_by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let writer = import_writer(
+        &store,
+        Some(DeferredPolicyActor {
+            principal: "admin".into(),
+            token_id: token.record.token_id,
+            token_class: BrokerTokenClass::Admin,
+            browser_session: false,
+            scope: PolicyWriteScope::Global,
+        }),
+    );
     assert!(matches!(
-        commit(stale, Some(generation)),
-        Err(ManagedStoreError::VersionConflict)
-    ));
-    let mut wrong_actor = prepared_writer(ImportCredential::Classless);
-    wrong_actor.principal = "other".into();
-    assert!(matches!(
-        commit(wrong_actor, None),
+        writer
+            .create_imported_service(definition(), "other", accept)
+            .await,
         Err(ManagedStoreError::RightMissing)
     ));
     assert_eq!(
-        store.imported_catalog().unwrap(),
+        store.imported_catalog().await.unwrap(),
         ImportedCatalog::default()
     );
-    commit(prepared_writer(ImportCredential::Classless), None).unwrap();
+    let created = writer
+        .create_imported_service(definition(), "admin", accept)
+        .await
+        .unwrap();
+    store.install_test_versions(
+        store.policy_revision().await.unwrap().generation + 1,
+        created.catalog.revision,
+    );
+    assert!(matches!(
+        writer
+            .update_imported_service(update(&created.catalog), accept)
+            .await,
+        Err(ManagedStoreError::VersionConflict)
+    ));
+    assert_eq!(store.imported_catalog().await.unwrap(), *created.catalog);
 }
 
-#[test]
-fn prepared_import_requires_a_matching_active_session_and_login_method() {
-    let (_temp, _config, store, _ring) = fixture();
+#[tokio::test]
+async fn prepared_import_requires_a_matching_active_session_and_login_method() {
+    let (_temp, _config, store, _ring) = fixture().await;
+    let tx = store.test_writer().await;
     let method = insert_microsoft_login_method_tx(
-        &store.connection.lock().unwrap(),
+        &tx,
         "admin",
         "synthetic-subject",
         &normalized_now_string(),
         "admin",
     )
+    .await
     .unwrap();
+    tx.commit().await.unwrap();
     let issued = store
         .issue_browser_session(
             &test_token_hasher(),
@@ -64,18 +97,34 @@ fn prepared_import_requires_a_matching_active_session_and_login_method() {
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap();
-    let commit = |credential| {
-        store
-            .for_import_writer(prepared_writer(credential), Arc::default(), None)
-            .create_imported_service(definition(), "admin", accept)
+    let writer = |token_class, browser_session| {
+        import_writer(
+            &store,
+            Some(DeferredPolicyActor {
+                principal: "admin".into(),
+                token_id: issued.record.token_id.clone(),
+                token_class,
+                browser_session,
+                scope: PolicyWriteScope::Global,
+            }),
+        )
     };
-    let id = issued.record.token_id;
     assert!(matches!(
-        commit(ImportCredential::AdminToken(id.clone())),
+        writer(BrokerTokenClass::Admin, false)
+            .create_imported_service(definition(), "admin", accept)
+            .await,
         Err(ManagedStoreError::BrokerTokenNotFound)
     ));
-    let session = || ImportCredential::BrowserSession(id.clone());
+    assert!(matches!(
+        writer(BrokerTokenClass::UserManage, false)
+            .create_imported_service(definition(), "admin", accept)
+            .await,
+        Err(ManagedStoreError::BrokerTokenClassDenied)
+    ));
+    let session = writer(BrokerTokenClass::UserManage, true);
+    let db = store.pg_client().await;
     for (refuse, restore) in [
         (
             "UPDATE browser_sessions SET password_change_required=1",
@@ -86,48 +135,130 @@ fn prepared_import_requires_a_matching_active_session_and_login_method() {
             "UPDATE principal_login_methods SET status='active'",
         ),
     ] {
-        store
-            .connection
-            .lock()
-            .unwrap()
-            .execute(refuse, [])
-            .unwrap();
+        db.batch_execute(refuse).await.unwrap();
         assert!(matches!(
-            commit(session()),
+            session
+                .create_imported_service(definition(), "admin", accept)
+                .await,
             Err(ManagedStoreError::BrokerTokenRevoked)
         ));
         assert_eq!(
-            store.imported_catalog().unwrap(),
+            store.imported_catalog().await.unwrap(),
             ImportedCatalog::default()
         );
-        store
-            .connection
-            .lock()
-            .unwrap()
-            .execute(restore, [])
-            .unwrap();
+        db.batch_execute(restore).await.unwrap();
     }
-    commit(session()).unwrap();
+    session
+        .create_imported_service(definition(), "admin", accept)
+        .await
+        .unwrap();
+}
+
+/// The confirmation response carries classification details, even when
+/// preparation also failed. It must never commit an empty mutation receipt.
+#[tokio::test]
+async fn prepared_import_confirmation_refusal_rolls_back_without_a_receipt() {
+    let (_temp, _config, store, _ring) = fixture().await;
+    let created = store
+        .create_imported_service(definition(), "admin", accept)
+        .await
+        .unwrap();
+    let mut grant = super::super::tests::policy_grant_create_request("retained".into());
+    grant.status = Some("disabled".into());
+    grant.service = "observability".into();
+    grant.actions = vec!["query".into()];
+    store
+        .create_policy_grant(grant, |_, _, _, _| Ok(()))
+        .await
+        .unwrap();
+    let before = last_commit(&store).await;
+    let refused = store
+        .update_prepared_import(
+            update(&created.catalog),
+            Some(UnconfirmedImportChange::Acceptance(BTreeSet::from([
+                "query".into(),
+            ]))),
+            Err(input_invalid("offline preparation failed")),
+            |_, _, ()| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused, PreparedImportOutcome::ConfirmationRequired(message)
+        if message.contains("confirmAffectedGrants"))
+    );
+    assert_eq!(last_commit(&store).await, before);
+    assert_eq!(store.imported_catalog().await.unwrap(), *created.catalog);
+}
+
+#[tokio::test]
+async fn prepared_import_rechecks_type_usage_before_publishing_a_preview() {
+    let (_temp, _config, store, ring) = fixture().await;
+    let draft = store
+        .create_imported_service(definition(), "admin", accept)
+        .await
+        .unwrap()
+        .catalog;
+    let draft = store
+        .write_imported_secret_for_test(slot(&draft, "synthetic-discovery"), &ring, |catalog, _| {
+            accept(catalog)
+        })
+        .await
+        .unwrap()
+        .catalog;
+    let before = last_commit(&store).await;
+    let current = store.imported_type_usage(["inventory"]).await.unwrap();
+    let mut stale = current.clone();
+    stale
+        .get_mut("inventory")
+        .unwrap()
+        .push(crate::imports::ImportedTypeResource {
+            id: "removed".into(),
+            selector: ResourceSelector::Exact {
+                value: "old".into(),
+            },
+            attributes: BTreeSet::new(),
+            excluded_by: BTreeSet::new(),
+        });
+    assert!(matches!(
+        store
+            .write_prepared_imported_preview(pending(&draft), None, Some(&stale), accept)
+            .await,
+        Err(ManagedStoreError::VersionConflict)
+    ));
+    assert_eq!(last_commit(&store).await, before);
+    assert!(
+        store
+            .imported_preview("observability")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let committed = store
+        .write_prepared_imported_preview(pending(&draft), None, Some(&current), accept)
+        .await
+        .unwrap();
+    assert_eq!(committed.catalog.revision, draft.revision + 1);
 }
 
 fn prepared_store(store: &ManagedStore, base: &Arc<ImportedCatalog>) -> ManagedStore {
-    store.for_import_writer(
-        prepared_writer(ImportCredential::Classless),
-        base.clone(),
-        None,
-    )
+    let mut writer = store.clone();
+    writer.import_base = Some(Arc::clone(base));
+    writer
 }
 
-#[test]
-fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
-    let (_temp, _config, store, ring) = fixture();
+#[tokio::test]
+async fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
+    let (_temp, _config, store, ring) = fixture().await;
     let mut neighbour = definition();
     neighbour.service = "zulu".into();
     let original = store
         .create_imported_service(neighbour, "admin", accept)
+        .await
         .unwrap()
         .catalog;
-    let verify = |before: &Arc<ImportedCatalog>, result: ImportedMutationResult<()>| {
+
+    let verify = async |before: &Arc<ImportedCatalog>, result: ImportedMutationResult<()>| {
         let after = result.catalog;
         assert_eq!(after.revision, before.revision + 1);
         assert!(Arc::ptr_eq(
@@ -135,7 +266,8 @@ fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
             &after.services[1]
         ));
         assert!(!Arc::ptr_eq(&before.services[0], &after.services[0]));
-        let fresh = store.imported_catalog().unwrap();
+        let fresh = store.imported_catalog().await.unwrap();
+        // The execution stamp is checked by equality but omitted from JSON.
         assert_eq!(fresh, *after);
         assert_eq!(
             after.encoded_len().unwrap(),
@@ -143,51 +275,46 @@ fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
         );
         assert_eq!(
             serde_json::to_vec(&fresh).unwrap(),
-            serde_json::to_vec(&*after).unwrap()
+            serde_json::to_vec(&after).unwrap()
         );
         after
     };
-    let mut base = verify(
-        &original,
-        prepared_store(&store, &original)
-            .create_imported_service(definition(), "admin", accept)
-            .unwrap(),
-    );
-    base = verify(
-        &base,
-        prepared_store(&store, &base)
-            .write_imported_secret_for_test(slot(&base, "discovery-token"), &ring, |catalog, _| {
-                accept(catalog)
-            })
-            .unwrap(),
-    );
+    let inserted = prepared_store(&store, &original)
+        .create_imported_service(definition(), "admin", accept)
+        .await
+        .unwrap();
+    let mut base = verify(&original, inserted).await;
+    let provisioned = prepared_store(&store, &base)
+        .write_imported_secret_for_test(slot(&base, "discovery-token"), &ring, |catalog, _| {
+            accept(catalog)
+        })
+        .await
+        .unwrap();
+    base = verify(&base, provisioned).await;
     let mut request = update(&base);
-    let mut query = action();
-    query.definition.input_schema["example"] = json!(-0.0);
-    request.actions.push(query);
-    base = verify(
-        &base,
-        prepared_store(&store, &base)
-            .update_imported_service(request, accept)
-            .unwrap(),
-    );
+    request.actions.push(action());
+    request.actions[0].definition.input_schema["example"] = json!(-0.0);
+    let updated = prepared_store(&store, &base)
+        .update_imported_service(request, accept)
+        .await
+        .unwrap();
+    base = verify(&base, updated).await;
     let mut discovery = pending(&base);
     discovery.quarantine_actions.push("query".into());
-    base = verify(
-        &base,
-        prepared_store(&store, &base)
-            .write_imported_preview(discovery, accept)
-            .unwrap(),
-    );
+    let saved = prepared_store(&store, &base)
+        .write_imported_preview(discovery, accept)
+        .await
+        .unwrap();
+    base = verify(&base, saved).await;
     assert_eq!(
         base.services[0].actions[0].status,
         ImportedActionStatus::Quarantined
     );
-    let preview = store.imported_preview("observability").unwrap().unwrap();
-    assert_eq!(
-        store.imported_preview_for(&base, "observability").unwrap(),
-        Some(preview.clone())
-    );
+    let preview = store
+        .imported_preview_for(&base, "observability")
+        .await
+        .unwrap()
+        .unwrap();
     let mut request = update(&base);
     request.accepted_preview = Some(ImportedPreviewAcceptance {
         manifest_hash: preview.manifest_hash,
@@ -196,13 +323,19 @@ fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
         accepted_metadata: None,
     });
     request.actions[0].status = ImportedActionStatus::Enabled;
-    base = verify(
-        &base,
-        prepared_store(&store, &base)
-            .update_imported_service(request, accept)
-            .unwrap(),
+    let accepted = prepared_store(&store, &base)
+        .update_imported_service(request, accept)
+        .await
+        .unwrap();
+    base = verify(&base, accepted).await;
+    assert!(
+        store
+            .imported_preview("observability")
+            .await
+            .unwrap()
+            .is_none()
     );
-    assert!(store.imported_preview("observability").unwrap().is_none());
+
     for step in 0..3 {
         let mut request = update(&base);
         match step {
@@ -212,16 +345,19 @@ fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
                     Some(crate::imports::ImportedInvocationLimit {
                         requests: 2,
                         window_seconds: 10,
-                    })
+                    });
             }
             _ => (), // Even a no-op advances both revisions.
         }
-        base = verify(
-            &base,
-            prepared_store(&store, &base)
-                .update_imported_service(request, accept)
-                .unwrap(),
+        let updated = prepared_store(&store, &base)
+            .update_imported_service(request, accept)
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.catalog.services[0].execution_version,
+            base.services[0].execution_version
         );
+        base = verify(&base, updated).await;
     }
     assert_eq!(base.revision, 9);
     let delete = ImportedSecretDeleteRequest {
@@ -231,77 +367,90 @@ fn prepared_mutations_share_only_unchanged_records_and_match_full_reads() {
         expected_catalog_revision: base.revision,
         actor: "admin".into(),
     };
-    let last = verify(
-        &base,
-        prepared_store(&store, &base)
-            .delete_imported_secret(delete, accept)
-            .unwrap(),
-    );
+    let deleted = prepared_store(&store, &base)
+        .delete_imported_secret(delete, accept)
+        .await
+        .unwrap();
+    let last = verify(&base, deleted).await;
     assert!(last.services[0].slot_versions.is_empty());
-    // A direct store caller has no runtime base.
+    // Direct store calls have no runtime catalog to share.
     let fresh = store
         .update_imported_service(update(&last), accept)
+        .await
         .unwrap();
     assert!(!Arc::ptr_eq(&last.services[1], &fresh.catalog.services[1]));
 }
 
-#[test]
-fn prepared_mutations_refuse_stale_catalogs_and_unexpected_service_versions() {
-    let (_temp, _config, store, _ring) = fixture();
+#[tokio::test]
+async fn prepared_mutations_refuse_stale_catalogs_and_unexpected_service_versions() {
+    let (_temp, _config, store, _ring) = fixture().await;
     let base = store
         .create_imported_service(definition(), "admin", accept)
+        .await
         .unwrap()
         .catalog;
     let mut neighbour = definition();
     neighbour.service = "zulu".into();
     let current = store
         .create_imported_service(neighbour.clone(), "admin", accept)
+        .await
         .unwrap()
         .catalog;
+    let before = last_commit(&store).await;
     neighbour.service = "alpha".into();
     assert!(matches!(
-        prepared_store(&store, &base).create_imported_service(neighbour, "admin", reject),
+        prepared_store(&store, &base)
+            .create_imported_service(neighbour, "admin", reject)
+            .await,
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert_eq!(store.imported_catalog().unwrap(), *current);
+    assert_eq!(store.imported_catalog().await.unwrap(), *current);
+    assert_eq!(last_commit(&store).await, before);
 
-    // Simulate a writer that failed to advance the catalog revision. Verify
-    // changed, extra, and missing rows independently of the revision check.
-    let check = |admitted: &Arc<ImportedCatalog>| {
-        let durable = store.imported_catalog().unwrap();
+    // Simulate drift without advancing the catalog. Each refusal must roll
+    // back the target, the revision bump and the publication receipt.
+    let check = async |admitted: &Arc<ImportedCatalog>| {
+        let durable = store.imported_catalog().await.unwrap();
         assert!(matches!(
-            prepared_store(&store, admitted).update_imported_service(update(admitted), reject),
+            prepared_store(&store, admitted)
+                .update_imported_service(update(admitted), reject)
+                .await,
             Err(ManagedStoreError::VersionConflict)
         ));
-        assert_eq!(store.imported_catalog().unwrap(), durable);
+        assert_eq!(store.imported_catalog().await.unwrap(), durable);
+        assert_eq!(last_commit(&store).await, before);
     };
-    store
-        .connection
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE imported_services SET version=version+1 WHERE service='zulu'",
-            [],
-        )
-        .unwrap();
-    check(&current);
     let mut missing = (*base).clone();
     missing.revision = current.revision;
-    check(&Arc::new(missing));
-    store
-        .connection
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM imported_services WHERE service='zulu'", [])
+    check(&Arc::new(missing)).await;
+    let db = store.pg_client().await;
+    db.execute(
+        "UPDATE imported_services SET version=version+1 WHERE service='zulu'",
+        &[],
+    )
+    .await
+    .unwrap();
+    check(&current).await;
+    let bumped = Arc::new(store.imported_catalog().await.unwrap());
+    db.execute(
+        "UPDATE imported_services SET execution_version=version WHERE service='zulu'",
+        &[],
+    )
+    .await
+    .unwrap();
+    check(&bumped).await;
+    db.execute("DELETE FROM imported_services WHERE service='zulu'", &[])
+        .await
         .unwrap();
-    check(&current);
+    check(&current).await;
 }
 
-#[test]
-fn catalog_lengths_match_serialization_and_round_trip_immutable_records() {
-    let (_temp, _config, store, _ring) = fixture();
+#[tokio::test]
+async fn catalog_lengths_match_serialization_and_round_trip_immutable_records() {
+    let (_temp, _config, store, _ring) = fixture().await;
     let base = store
         .create_imported_service(definition(), "admin", accept)
+        .await
         .unwrap()
         .catalog;
     let mut record = (**base.services[0]).clone();
@@ -342,13 +491,14 @@ fn catalog_lengths_match_serialization_and_round_trip_immutable_records() {
     assert!(serde_json::from_value::<ImportedCatalog>(forged).is_err());
 }
 
-#[test]
-fn shared_catalog_size_includes_unedited_records_and_revision_digits() {
-    let (_temp, _config, store, _ring) = fixture();
+#[tokio::test]
+async fn shared_catalog_size_includes_unedited_records_and_revision_digits() {
+    let (_temp, _config, store, _ring) = fixture().await;
     let mut neighbour = definition();
     neighbour.service = "zulu".into();
     let mut base = store
         .create_imported_service(neighbour, "admin", accept)
+        .await
         .unwrap()
         .catalog;
     // A synthetic large record isolates the exact envelope limit from the
@@ -369,19 +519,22 @@ fn shared_catalog_size_includes_unedited_records_and_revision_digits() {
         assert_eq!(candidate.checked().is_ok(), expected <= limit);
     }
     assert!(matches!(
-        prepared_store(&store, &base).create_imported_service(definition(), "admin", accept),
+        prepared_store(&store, &base)
+            .create_imported_service(definition(), "admin", accept)
+            .await,
         Err(ManagedStoreError::InputInvalid(_))
     ));
-    let untouched = store.imported_catalog().unwrap();
+    let untouched = store.imported_catalog().await.unwrap();
     assert_eq!(untouched.revision, 1);
     assert_eq!(untouched.services.len(), 1);
 }
 
-#[test]
-fn prepared_edit_skips_identical_action_writes_and_preserves_exact_numbers() {
-    let (_temp, _config, store, _ring) = fixture();
+#[tokio::test]
+async fn prepared_edit_skips_identical_action_writes_and_preserves_exact_numbers() {
+    let (_temp, _config, store, _ring) = fixture().await;
     let draft = store
         .create_imported_service(definition(), "admin", accept)
+        .await
         .unwrap()
         .catalog;
     let writer = prepared_store(&store, &draft);
@@ -390,43 +543,53 @@ fn prepared_edit_skips_identical_action_writes_and_preserves_exact_numbers() {
     first.actions[0].definition.input_schema["example"] = json!(-0.0);
     let accepted = writer
         .update_imported_service(first, accept)
+        .await
         .unwrap()
         .catalog;
-    // A current request cannot make a writer bound to an older base reusable.
     assert!(matches!(
-        writer.update_imported_service(update(&accepted), reject),
+        writer
+            .update_imported_service(update(&accepted), reject)
+            .await,
         Err(ManagedStoreError::VersionConflict)
     ));
-    store
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "CREATE TEMP TRIGGER reject_rewrite BEFORE UPDATE ON imported_actions
-         BEGIN SELECT RAISE(ABORT, 'unchanged action rewritten'); END;",
-        )
-        .unwrap();
+
+    // PostgreSQL assigns a new xmin even for an identical UPDATE. The
+    // service metadata must still advance the request snapshot revision.
+    let db = store.pg_client().await;
+    let stamps = async || {
+        let row = db.query_one(
+            "SELECT a.xmin::text, r.imports_revision FROM imported_actions a
+             CROSS JOIN request_snapshot_revision r WHERE a.service='observability' AND a.action='query'",
+            &[],
+        ).await.unwrap();
+        (row.get::<_, String>(0), row.get::<_, i64>(1))
+    };
+    let (xmin, revision) = stamps().await;
     let mut edit = update(&accepted);
     edit.definition.display_name = "New label".into();
     let renamed = prepared_store(&store, &accepted)
         .update_imported_service(edit, accept)
+        .await
         .unwrap()
         .catalog;
     assert_eq!(renamed.services[0].actions, accepted.services[0].actions);
-    store
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch("DROP TRIGGER reject_rewrite")
-        .unwrap();
+    assert_eq!(stamps().await, (xmin.clone(), revision + 1));
 
-    let mut change = update(&renamed);
-    change.actions[0].definition.input_schema["example"] = json!(0.0);
-    let changed = prepared_store(&store, &renamed)
-        .update_imported_service(change, accept)
+    let unchanged = prepared_store(&store, &renamed)
+        .update_imported_service(update(&renamed), accept)
+        .await
         .unwrap()
         .catalog;
-    let saved = store.imported_catalog().unwrap();
+    assert_eq!(stamps().await, (xmin, revision + 2));
+
+    let mut change = update(&unchanged);
+    change.actions[0].definition.input_schema["example"] = json!(0.0);
+    let changed = prepared_store(&store, &unchanged)
+        .update_imported_service(change, accept)
+        .await
+        .unwrap()
+        .catalog;
+    let saved = store.imported_catalog().await.unwrap();
     let updated = &saved.services[0].actions[0];
     assert_eq!(updated, &changed.services[0].actions[0]);
     assert_ne!(
@@ -441,30 +604,73 @@ fn prepared_edit_skips_identical_action_writes_and_preserves_exact_numbers() {
     );
 }
 
-#[test]
-fn intervening_publication_hides_the_preview_without_failing_the_read() {
-    let (_temp, _config, store, _ring) = fixture();
+#[tokio::test]
+async fn intervening_publication_hides_the_preview_without_failing_the_read() {
+    let (_temp, _config, store, _ring) = fixture().await;
     let draft = store
         .create_imported_service(gateway_definition(), "admin", accept)
+        .await
         .unwrap()
         .catalog;
     let admitted = prepared_store(&store, &draft)
         .write_imported_preview(gateway_pending(&draft), accept)
+        .await
         .unwrap()
         .catalog;
-    let read = |catalog: &ImportedCatalog| {
+    let read = async |catalog: &ImportedCatalog| {
         store
             .imported_preview_for(catalog, "observability")
+            .await
             .unwrap()
     };
-    assert!(read(&admitted).is_some());
+    assert!(read(&admitted).await.is_some());
     let mut neighbour = definition();
     neighbour.service = "zulu".into();
     let current = prepared_store(&store, &admitted)
         .create_imported_service(neighbour, "admin", accept)
+        .await
         .unwrap()
         .catalog;
     assert!(Arc::ptr_eq(&admitted.services[0], &current.services[0]));
-    assert!(read(&admitted).is_none());
-    assert!(read(&current).is_none());
+    assert!(read(&admitted).await.is_none());
+    assert!(read(&current).await.is_none());
+}
+
+#[tokio::test]
+async fn imported_grant_summary_filters_by_service_and_retains_disabled_in_grant_order() {
+    let (_temp, _config, store, _ring) = fixture().await;
+    for (id, service, status) in [
+        ("zulu", "observability", "disabled"),
+        ("removed", "observability", "active"),
+        ("other", "telemetry", "active"),
+        ("alpha", "observability", "active"),
+    ] {
+        let mut grant = super::super::tests::policy_grant_create_request(id.into());
+        grant.service = service.into();
+        grant.status = Some(status.into());
+        grant.actions = vec!["query".into()];
+        if id == "alpha" {
+            grant.actions.push("describe".into());
+        }
+        store
+            .create_policy_grant(grant, |_, _, _, _| Ok(()))
+            .await
+            .unwrap();
+    }
+    store
+        .delete_policy_grant(
+            ManagedPolicyGrantStatusRequest {
+                grant_id: "removed".into(),
+                expected_version: 1,
+                updated_by: "admin".into(),
+            },
+            |_, _, _, _| Ok(()),
+        )
+        .await
+        .unwrap();
+    let summary = store.imported_grant_summary("observability").await.unwrap();
+    assert_eq!(summary.all, ["zulu", "alpha"]);
+    assert_eq!(summary.by_action.len(), 2);
+    assert_eq!(summary.by_action["query"], summary.all);
+    assert_eq!(summary.by_action["describe"], ["alpha"]);
 }

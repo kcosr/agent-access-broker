@@ -296,16 +296,24 @@ For the full sequence, see
    managed policy changes independently and matches **Generation** for
    file-owned policy. Check **Loaded**, **Config hash**, **Identity authority**
    and **Policy authority** to verify the active configuration.
-3. When auditing is enabled, inspect **Audit delivery**. Use **Refresh** to
-   check the backlog, writer health and loss counts. A healthy writer can
-   have earlier losses. Escalate privileged drops or uncertain writes to the
+3. On managed deployments, **PostgreSQL ownership** shows the lease and approved revisions.
+   **PostgreSQL cache and connections** shows the last full read, ordinary
+   data pool use and, for managed policy, [policy confirmation](../availability.md#policy-confirmation).
+   **Refresh** samples these values again. An expired request cache uses
+   live lookups. An expired policy check can prevent new requests.
+4. When auditing is enabled, inspect **Audit delivery** separately on this
+   host. Check **Destination** and use **Refresh** to check the backlog,
+   writer health and loss counts.
+   With PostgreSQL history, these counters still cover only this writer.
+   A healthy writer can have earlier losses. Escalate privileged drops or uncertain writes to the
    operator using the [recovery guide](../operator-guide.md#writer-health-and-recovery).
-4. After an operator prepares a validated configuration change, use
+5. After an operator prepares a validated configuration change, use
    **Reload config** and inspect **Last reload** for **Applied**, **Rejected**
    or **Failed**. If the request fails and you still have administrator access,
    the portal keeps the error in the dialog and requests fresh status. After a
    timeout, close the dialog and use **Refresh** to check **Generation** and
-   **Last reload** before trying another reload.
+   **Last reload**. If status is unavailable or the outcome is uncertain,
+   check the approved revision before retrying.
    When the new configuration narrows or removes a registered
    [application](../applications.md#registering-an-application), the reload
    notice names each application whose tokens it ended and why. If that step

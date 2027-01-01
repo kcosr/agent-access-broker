@@ -45,7 +45,8 @@ impl Downloads {
         let hash = directory
             .secret_file("hash", URL_SAFE_NO_PAD.encode([72u8; 32]))
             .unwrap();
-        let seeded = seed(&directory, &hash);
+        let pg = ManagedFixture::new().await;
+        let seeded = seed(&pg, &hash).await;
         let files = directory.path();
         let script = write_file(files, "downloads.sh", COMMAND);
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -87,7 +88,11 @@ impl Downloads {
             );
         let admin = client_config(files, "admin", &base, &seeded.admin);
         let agent = client_config(files, "agent", &base, &seeded.agent);
-        let broker = application.config_document(config).start().await.unwrap();
+        let broker = application
+            .managed_document(&pg, config)
+            .start()
+            .await
+            .unwrap();
         let created = run(&admin, &["admin", "imports", "create", "--request-file", &write_file(files, "create.json",
             json!({"service":"ticketing", "displayName":"Report downloads", "adapterKind":"command",
                 "endpoint":"command:ticketing", "executionBindings":[], "discovery":{"kind":"anonymous"}}).to_string())]);

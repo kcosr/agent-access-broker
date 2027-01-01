@@ -67,7 +67,7 @@ fn write_body(operation: &str) -> &'static str {
     }
 }
 
-fn issue(fixture: &AuditFixture, principal: &str, class: BrokerTokenClass) -> String {
+async fn issue(fixture: &AuditFixture, principal: &str, class: BrokerTokenClass) -> String {
     let snapshot = fixture.state.current();
     snapshot
         .runtime
@@ -88,11 +88,12 @@ fn issue(fixture: &AuditFixture, principal: &str, class: BrokerTokenClass) -> St
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
 
-fn auditor(fixture: &AuditFixture) -> String {
+async fn auditor(fixture: &AuditFixture) -> String {
     fixture
         .state
         .current()
@@ -109,14 +110,15 @@ fn auditor(fixture: &AuditFixture) -> String {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    issue(fixture, "carol", BrokerTokenClass::Admin)
+    issue(fixture, "carol", BrokerTokenClass::Admin).await
 }
 
 #[tokio::test]
 async fn auditor_all_admin_reads_and_safe_previews_are_admitted_but_every_write_is_denied() {
     let fixture = audit_fixture(Backend::Sqlite).await;
-    let token = auditor(&fixture);
+    let token = auditor(&fixture).await;
     let routes = http_route_specs(fixture.state.current().runtime.resource_types());
     let ids = BTreeMap::from([(
         "brokerRequestId",
@@ -213,7 +215,7 @@ async fn auditor_all_admin_reads_and_safe_previews_are_admitted_but_every_write_
 #[tokio::test]
 async fn auditor_credentials_and_catalog_keep_their_distinct_boundaries() {
     let fixture = audit_fixture(Backend::Sqlite).await;
-    auditor(&fixture);
+    auditor(&fixture).await;
     let issue_body = json!({
         "name": "auditor API token",
         "tokenClass": "admin",
@@ -231,7 +233,7 @@ async fn auditor_credentials_and_catalog_keep_their_distinct_boundaries() {
         .await;
     assert_eq!(status, StatusCode::OK, "{issued}");
     let admin_class = issued["result"]["token"].as_str().unwrap().to_string();
-    let agent = issue(&fixture, "carol", BrokerTokenClass::AgentInvoke);
+    let agent = issue(&fixture, "carol", BrokerTokenClass::AgentInvoke).await;
     for (token, metadata, policy, personal) in [
         (&admin_class, true, true, false),
         (&fixture.carol, false, true, true),
@@ -333,6 +335,7 @@ async fn browser_auditor_keeps_authentication_when_personal_access_is_disabled()
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     for (uri, allowed) in [
         ("/v1/auth/session", true),
@@ -374,6 +377,7 @@ async fn browser_auditor_keeps_authentication_when_personal_access_is_disabled()
             snapshot.runtime.broker_token_hasher().unwrap(),
             &fixture.agent_tokens[0],
         )
+        .await
         .unwrap();
     assert_eq!(
         before.principal_id, "alice",
@@ -400,6 +404,7 @@ async fn disabled_self_service_is_enforced_on_direct_personal_routes_and_hidden_
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let ids = BTreeMap::new();
     for route in http_route_specs(fixture.state.current().runtime.resource_types())
@@ -463,7 +468,7 @@ async fn disabled_self_service_is_enforced_on_direct_personal_routes_and_hidden_
 #[tokio::test]
 async fn access_patch_guards_last_admin_revokes_old_admin_tokens_and_audits_committed_facts() {
     let fixture = audit_fixture(Backend::Sqlite).await;
-    let auditor_token = auditor(&fixture);
+    let auditor_token = auditor(&fixture).await;
     let patch = |body: &'static str| {
         fixture.request(
             Method::PATCH,
@@ -544,10 +549,11 @@ async fn administrator_token_transitions_ignore_owner_personal_access_but_keep_o
     let snapshot = fixture.state.current();
     let store = snapshot.runtime.managed_store().unwrap();
     for owner in ["alice", "admin"] {
-        let personal = issue(&fixture, owner, BrokerTokenClass::UserManage);
-        let raw_agent = issue(&fixture, owner, BrokerTokenClass::AgentInvoke);
+        let personal = issue(&fixture, owner, BrokerTokenClass::UserManage).await;
+        let raw_agent = issue(&fixture, owner, BrokerTokenClass::AgentInvoke).await;
         let token_id = store
             .resolve_broker_token(snapshot.runtime.broker_token_hasher().unwrap(), &raw_agent)
+            .await
             .unwrap()
             .token_id;
         store
@@ -561,6 +567,7 @@ async fn administrator_token_transitions_ignore_owner_personal_access_but_keep_o
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         for action in ["pause", "resume"] {
             let (status, denied) = fixture
@@ -575,7 +582,12 @@ async fn administrator_token_transitions_ignore_owner_personal_access_but_keep_o
             assert_eq!(status, StatusCode::FORBIDDEN, "{owner}/{action}: {denied}");
             assert_eq!(denied["reasonCode"], "self_service_disabled");
             assert_eq!(
-                store.broker_token(&token_id).unwrap().paused_at.is_some(),
+                store
+                    .broker_token(&token_id)
+                    .await
+                    .unwrap()
+                    .paused_at
+                    .is_some(),
                 action == "resume",
                 "denied personal transition must leave state unchanged"
             );
@@ -646,6 +658,7 @@ async fn administrator_can_delete_credentials_after_disabling_the_owner() {
                 },
                 agent_access_core::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         credential_ids.push(credential.credential_id);
     }
@@ -660,8 +673,9 @@ async fn administrator_can_delete_credentials_after_disabling_the_owner() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    store.set_principal_enabled("alice", false).unwrap();
+    store.set_principal_enabled("alice", false).await.unwrap();
     for uri in [
         format!("/v1/admin/credentials/{}", credential_ids[0]),
         format!("/v1/admin/credentials/{}", credential_ids[1]),
@@ -677,5 +691,11 @@ async fn administrator_can_delete_credentials_after_disabling_the_owner() {
             .await;
         assert_eq!(status, StatusCode::OK, "{uri}: {deleted}");
     }
-    assert!(store.list_credentials(Some("alice")).unwrap().is_empty());
+    assert!(
+        store
+            .list_credentials(Some("alice"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

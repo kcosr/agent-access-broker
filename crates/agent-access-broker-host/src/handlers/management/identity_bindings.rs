@@ -113,8 +113,8 @@ pub(crate) async fn list(
     }
     let target = Some(json!({"principal": principal}));
     let namespaces = configured_namespaces(context.snapshot.runtime.config());
-    match management_store_call(&context, move |store| {
-        store.list_username_bindings(&principal)
+    match management_store_call(&context, move |store| async move {
+        store.list_username_bindings(&principal).await
     })
     .await
     {
@@ -198,14 +198,16 @@ pub(crate) async fn create(
     }
     management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
-        let binding = store.create_username_binding(
-            &principal,
-            &body.namespace,
-            &body.username,
-            body.read_only,
-            &actor,
-        )?;
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
+        let binding = store
+            .create_username_binding(
+                &principal,
+                &body.namespace,
+                &body.username,
+                body.read_only,
+                &actor,
+            )
+            .await?;
         let completion = json!({"principal": binding.principal_id, "bindingId": binding.binding_id,
             "namespace": binding.namespace, "before": null, "after": settings(&binding)});
         Ok((json!(response(binding, &namespaces)), completion))
@@ -275,10 +277,10 @@ pub(crate) async fn patch(
     let namespaces = configured_namespaces(context.snapshot.runtime.config());
     management_write_audit_preflight(&context, operation, target.clone()).await;
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
         let update = UsernameBindingUpdate { enabled: body.enabled, read_only: body.read_only };
         // The store reads both states inside its transaction; a no-op keeps the version.
-        let (before, after) = store.update_username_binding(&principal, &binding, update, body.expected_version, &actor)?;
+        let (before, after) = store.update_username_binding(&principal, &binding, update, body.expected_version, &actor).await?;
         let completion = json!({"principal": after.principal_id, "bindingId": after.binding_id, "namespace": after.namespace,
             "before": settings(&before), "after": settings(&after)});
         Ok((json!(response(after, &namespaces)), completion))
@@ -326,8 +328,10 @@ pub(crate) async fn delete(
         }
     };
     management_write_audit_preflight(&context, operation, target.clone()).await;
-    committed_identity_mutation(state, context, operation, target, move |store| {
-        let binding = store.delete_username_binding(&principal, &binding, expected_version)?;
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
+        let binding = store
+            .delete_username_binding(&principal, &binding, expected_version)
+            .await?;
         let completion = json!({"principal": binding.principal_id, "bindingId": binding.binding_id,
             "namespace": binding.namespace, "before": settings(&binding), "after": null});
         Ok((json!({"deleted": true}), completion))

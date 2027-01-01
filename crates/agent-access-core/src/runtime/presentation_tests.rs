@@ -163,7 +163,9 @@ async fn content_resolution_is_authoritative_before_scope_lookup() {
     ] {
         let provider = Arc::new(ContentProvider::new(service, expected));
         let runtime =
-            BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)]).unwrap();
+            BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)])
+                .await
+                .unwrap();
         let response = runtime.invoke(context(), request(exact, preference)).await;
         assert_eq!(response.status, 200, "{:?}", response.envelope);
         assert_eq!(
@@ -191,7 +193,9 @@ async fn prepared_content_pins_format_descriptor_and_body_limit() {
         OutputContentFormat::Text,
     ));
     let mut runtime =
-        BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)]).unwrap();
+        BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)])
+            .await
+            .unwrap();
     let prepared = runtime
         .begin_invoke(context(), request(None, None))
         .await

@@ -23,6 +23,10 @@ fn parse(value: toml::Value) -> Result<Arc<dyn GatewayConfig>, String> {
 #[derive(Debug)]
 struct Example;
 impl GatewayConfig for Example {
+    fn deployment_settings(&self) -> Value {
+        Value::Object(Default::default())
+    }
+
     fn validate(&self, _: &GatewayServiceContext, _: &mut Vec<String>) {}
     fn descriptor(&self, context: &GatewayServiceContext) -> ServiceDescriptor {
         ServiceDescriptor::new(&context.service, &context.display_name)

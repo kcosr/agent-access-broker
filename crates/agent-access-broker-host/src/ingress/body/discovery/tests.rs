@@ -9,6 +9,14 @@ use tokio::time::sleep;
 const IDLE: Duration = Duration::from_secs(2);
 const FRAME: usize = 16 * 1024;
 
+fn delivery(guards: &Arc<IngressGuards>, length: usize) -> DiscoveryDelivery {
+    DiscoveryDelivery {
+        transport: guards.try_global_concurrency(1).unwrap(),
+        length,
+        idle: IDLE,
+    }
+}
+
 fn document(guards: &Arc<IngressGuards>) -> (Body, Weak<RawValue>) {
     let raw: Arc<RawValue> = RawValue::from_string(format!("\"{}\"", "a".repeat(FRAME * 4)))
         .unwrap()
@@ -18,8 +26,10 @@ fn document(guards: &Arc<IngressGuards>) -> (Body, Weak<RawValue>) {
     doc.raw(raw);
     let response = json_body(doc).unwrap();
     let length = response.extensions().get::<DiscoveryLength>().unwrap().0;
-    let permit = guards.try_global_concurrency(1).unwrap();
-    (watch(response.into_body(), permit, length, IDLE), tracked)
+    (
+        delivery(guards, length).watch(response.into_body(), None),
+        tracked,
+    )
 }
 
 #[tokio::test(start_paused = true)]
@@ -74,12 +84,11 @@ async fn progress_survives_multiple_deadlines_and_late_eof_is_clean() {
 #[tokio::test(start_paused = true)]
 async fn final_frame_releases_the_slot_and_cancels_the_timer_before_eof() {
     let guards = Arc::new(IngressGuards::new());
-    let permit = guards.try_global_concurrency(1).unwrap();
-    let mut body = start(Body::from("[]"), permit, 2, IDLE);
+    let mut body = delivery(&guards, 2).start(Body::from("[]"), None);
     let timer = body.timer.as_ref().unwrap().abort_handle();
     let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert!(body.is_end_stream());
-    assert!(body.active.lock().unwrap().is_none());
+    assert!(matches!(*body.active.lock().unwrap(), State::Finished));
     assert_eq!(guards.global_in_flight_requests(), 0);
     // Let cancellation run, well before the timer would expire on its own.
     sleep(Duration::from_millis(1)).await;
@@ -101,12 +110,7 @@ async fn drop_eof_and_empty_bodies_release_immediately() {
     }
     assert!(raw.upgrade().is_none());
     assert_eq!(guards.global_in_flight_requests(), 0);
-    let empty = watch(
-        Body::empty(),
-        guards.try_global_concurrency(1).unwrap(),
-        0,
-        IDLE,
-    );
+    let empty = delivery(&guards, 0).watch(Body::empty(), None);
     assert!(empty.is_end_stream());
     assert_eq!(guards.global_in_flight_requests(), 0);
 }
@@ -115,12 +119,7 @@ async fn drop_eof_and_empty_bodies_release_immediately() {
 async fn a_pending_frame_is_woken_on_expiry() {
     let guards = Arc::new(IngressGuards::new());
     let stream = futures_util::stream::pending::<std::io::Result<Bytes>>();
-    let mut body = watch(
-        Body::from_stream(stream),
-        guards.try_global_concurrency(1).unwrap(),
-        10,
-        IDLE,
-    );
+    let mut body = delivery(&guards, 10).watch(Body::from_stream(stream), None);
     let frame = tokio::time::timeout(IDLE * 2, body.frame())
         .await
         .expect("the idle timer should wake the pending reader");

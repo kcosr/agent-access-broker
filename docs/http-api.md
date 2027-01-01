@@ -415,7 +415,10 @@ configured allowances remain available even though ordinary discovery omits them
 It does not say whether a value comes from a principal override or a default.
 It is returned for every caller that can use `/v1/me`, including browser
 sessions and anonymous callers, under both identity authorities, and `/v1/me`
-is not counted as an invocation.
+is not counted as an invocation. If the [policy confirmation limit](availability.md#policy-confirmation)
+has expired, `/v1/me` returns an empty `serviceLimits` list. New requests
+that need managed policy for discovery or invocation can return HTTP 503
+`managed_store_unavailable` until confirmation succeeds.
 
 Every authenticated `/v1/me` response includes the boolean `systemAttention`.
 A true value means the system needs an operator’s attention. Anonymous responses omit it. A person who must change their
@@ -724,8 +727,9 @@ Authenticated browser-session responses include `authenticated`, the immutable
 `principal`, nullable profile attributes `displayName` and `email`, `groups`,
 `role`, `selfServiceEnabled`, `tokenClass = "user_manage"`, `loginMethod`, `expiresAt`,
 `passwordChangeRequired`, `csrfHeader`, `csrfToken`, the caller-filtered
-`tokenIssuancePolicy`, and `auditQueryable` (true when `audit.type = "sqlite"`
-and management is enabled, so the [audit query routes](#audit-queries) work).
+`tokenIssuancePolicy`, and `auditQueryable` (true with management enabled
+and `audit.type` set to `sqlite` or `postgresql`). This indicates support for
+[audit queries](#audit-queries) independent of current database health.
 They also include sorted `policyManagementServices` for
 a manager's currently configured direct service assignments; admins and auditors
 receive an empty list because the global role already conveys their unrestricted
@@ -1431,8 +1435,8 @@ the target is nonterminal; an expired or revoked target returns
 use the existing disclosure-safe 404 `credential_not_found` response. Paused
 tokens remain in the default list and expose `pausedAt` and `pausedBy`.
 
-Self-service audit queries (SQLite audit store only; see
-[Audit queries](#audit-queries)):
+Self-service [audit queries](#audit-queries) require a SQLite or PostgreSQL
+audit store.
 
 | Method | Path |
 | --- | --- |
@@ -2323,7 +2327,10 @@ numbers, dots, underscores, or hyphens, excluding `.`, `..`, `export`, and
 refs and are not valid managed `grantId` values.
 
 Managed writes require `policy.authority = "managed"` and validate the full
-resource/group/grant graph before commit and runtime publication. TOML refs and TOML
+resource/group/grant graph before commit and runtime publication. Before
+any effects, a writer may yield to a [policy refresh](availability.md#policy-confirmation)
+and recheck its original authority and row conditions. An expired deadline
+or a conflicting version prevents the deferred write. TOML refs and TOML
 policy authority are read-only through these routes and return
 `policy_authority_unavailable` for writes or managed-only export. `POST
 /v1/admin/policy/grants/validate` validates a create-shaped body, including an
@@ -2375,7 +2382,7 @@ Config reload and status are public-listener admin-management routes:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/admin/config/reload` | Trigger a config reload |
-| `GET` | `/v1/admin/config/status` | Report the active config generation |
+| `GET` | `/v1/admin/config/status` | Report configuration, ownership, managed storage and audit delivery on this Broker |
 
 They use the same request-id, identity, management envelope, CSRF, and audit
 rules as the rest of `/v1/admin/*`. Status permits administrators and auditors;
@@ -2394,8 +2401,8 @@ path without an HTTP actor. See [design.md](design.md) for the reload model.
 
 ### Audit queries
 
-The audit query routes read the SQLite audit store. They work only when
-`audit.type = "sqlite"` and management is enabled:
+The following routes read committed history from a SQLite or PostgreSQL
+audit store with management enabled.
 
 | Method | Path | Operation | Who |
 | --- | --- | --- | --- |
@@ -2414,9 +2421,16 @@ management-disabled response (404 `management_denied`). With audit disabled or
 `visibility=all`), the OpenAPI projection, and the send schema, and
 authenticated, authorized requests return 404 `audit_query_unavailable`. The
 catalog entries carry `requiredFeature = "audit_query"`. Browser sessions report
-the same condition as `auditQueryable`.
+the same capability as `auditQueryable`. A supported history read that cannot
+reach or verify the store returns 503 `audit_store_unavailable`. This differs
+from an empty page and from 404 `audit_request_not_found`. Reads can succeed
+during a writer failure, including loss of PostgreSQL `INSERT` permission.
 
-**Visibility delay.** Reads query stored records only. A response can arrive
+**Visibility delay.** SQLite queries cover the serving host's database.
+After a handoff, a different database rejects the old cursor. Start a new
+search and preserve the original node and request IDs for investigation.
+PostgreSQL queries cover all committed history in the configured store,
+including late commits by a previous owner. A response can arrive
 before its event is searchable, and records can be lost. Refresh a timeline
 or restart the list from the first page to pick up late writes. A cursor
 cannot recover a late event that sorts into a page already read. A missing
@@ -2433,7 +2447,7 @@ predicate that filters cannot widen:
 | --- | --- |
 | Admins and auditors, their admin-class tokens, classless configured admins | Every record |
 | Service policy managers | Records whose scope service is one of the services they manage now, resolved on every request, including admin actions on those services; records without a scope service (such as users' own token, credential, and login activity) are never visible |
-| Managed users with self-service enabled (`/v1/audit/*`) | Records whose `principal` is the caller, whatever the scope service, including records made with their agent tokens |
+| Managed users with self-service enabled (`/v1/audit/*`) | Records whose `principal` is the caller, including records made with their agent tokens. Global `audit.gap` summaries are excluded. |
 
 A record's scope service is its `service`, except that `broker` records use
 `providerAudit.management.targetService` (set on policy management that names a
@@ -2477,31 +2491,37 @@ AND. Unknown, empty, or repeated parameters return 400 `input_invalid`.
 | `cursor` | A previous page's `nextCursor`. Only `limit` may accompany it. |
 
 Exact-match values are at most 256 bytes without control characters. Results
-are newest first by record timestamp, then insertion order. The full-text index
+are newest first by event timestamp. Ties use descending insertion order
+for SQLite and descending `auditId` for PostgreSQL. Search text
 covers the principal, subject, groups, identity source and token ID, source
 addresses, service, action, reason code, execution context, resource scopes,
 object IDs, matched grants and subjects, search scopes, and `providerAudit`
 string values (not hashes). It also includes `requiredActions[].action` and each
 supplemental matched grant's ID and subject, so `q=repo.tag.create` finds tag-create
 decisions whose primary `action` remains `repo.push`. All indexed text shares the
-existing 32 KiB per-record cap. Filters so long that their cursor would exceed
+existing 32 KiB per-record cap. PostgreSQL uses SQLite's `unicode61`
+tokenizer in memory, then matches normalized tokens and phrases literally.
+It needs no PostgreSQL extension. Narrow the time range and service before
+running a broad search. Filters so long that their cursor would exceed
 4096 characters are rejected with `input_invalid`.
 
 **Response.** A successful list returns the management envelope with
 `result = {"items": [...], "nextCursor": "..." | null}`. Each item is the stored
-record exactly as written (the JSONL line). `nextCursor` is `null` on the last
+record exactly as written. `nextCursor` is `null` on the last
 page.
 
 **Cursors.** A cursor is opaque base64url JSON of at most 4096 characters. It
-holds the route, the caller's principal ID, the audit `database_id`, the first
-request's normalized filters (time bounds as absolute instants), and the last
-returned position. A continuation sends `cursor` and optionally `limit`; any
-other parameter returns 400 `input_invalid`. A malformed cursor, or one issued
+binds the route, caller's principal ID, backend and database identity
+(SQLite `database_id` or PostgreSQL `store_id`), the first request's normalized
+filters (absolute time bounds) and the last returned position. A continuation
+sends `cursor` and optionally `limit`. Any other parameter returns 400
+`input_invalid`. A malformed cursor, or one issued
 for another route, another caller, or another audit database (for example after
 a reload changed `audit.path`) returns 400 `input_invalid` with the message
 `cursor is invalid or stale; repeat the request without cursor`. Filters decoded
 from a cursor are validated like query parameters. Cursors for the same
-database stay valid across reloads and restarts. They carry no scope: the
+database stay valid across unchanged reloads and restarts, including a
+PostgreSQL handoff to a new owner of the same store. They carry no scope. The
 caller's visibility is resolved again on every page. Paging is by position, so
 records written after the first page with newer timestamps do not appear in
 later pages, while late records with older timestamps can.
@@ -2514,24 +2534,25 @@ UUID returns 400 `input_invalid`. When no records for that ID are visible
 to the caller, including while the first write is pending, the response is
 404 `audit_request_not_found`.
 
-**Limits.** Each SQLite audit store has a read-only connection pool shared
-across unchanged reloads. At most 4 queries run and 16 wait. The next returns 429
-`concurrency_limited`. A query has 5 seconds from admission, including waiting;
-past it the query does not start or is interrupted, and the response is 503
-`audit_query_timeout` (narrow the filters). Other read failures return 500
-`operation_failed`. A client disconnect interrupts its query.
+**Limits.** Each queryable destination has a separate reader pool per
+process, shared across unchanged reloads. At most 4 queries run and 16
+wait. The next returns 429 `concurrency_limited`. A query has 5 seconds
+from admission, including waiting. Timeouts return 503 `audit_query_timeout`
+(narrow the filters). Store unavailability returns 503 `audit_store_unavailable`.
+Other read failures return 500 `operation_failed`. A disconnect interrupts
+the query.
 
 **Audit queries are not audited.** Like other
 [management reads](#management-audit), a successful list or timeline writes no
-audit record and no log event, so the viewer keeps working while audit writes
+audit record and no log event. The viewer can still work when only writes
 fail. Denied and failed audit queries (authorization and token-class denials,
 invalid input, stale cursors, `audit_query_unavailable`,
-`audit_request_not_found`, `concurrency_limited`, `audit_query_timeout`) are
+`audit_request_not_found`, `concurrency_limited`, `audit_store_unavailable` and
+`audit_query_timeout`) are
 audited like any other management error; list errors carry no `target`, so
 neither the search text nor a cursor reaches the audit store.
 
-All four operations are reads that browser sessions may call without the CSRF
-header.
+Browser sessions may call these reads without the CSRF header.
 
 ### No typed provider routes
 
@@ -3417,7 +3438,7 @@ the store is working. A refusal cannot claim that capacity.
 **Plaintext reveals.** Only `admin.principals.identity_token.reveal` and
 `admin.policy.resources.attribute.reveal` require a confirmed attempt with
 auditing enabled. After authorization and CSRF checks, the broker allows
-at most one second total to confirm local storage at configured durability
+at most one second total to confirm the local write or PostgreSQL commit
 before decryption. Known unavailability fails immediately. Failure,
 uncertainty or timeout returns 503 `audit_unavailable` without plaintext.
 A timed-out attempt waiting for dispatch is skipped. A write in progress
@@ -3778,7 +3799,7 @@ reason code in the sanitized portal error URL.
 | 500 | `operation_failed`, `broker_provider_contract_failed` |
 | 502 | `upstream_connection_failed`, `upstream_protocol_failed`, `gateway_response_cap_exceeded`, `gateway_upstream_denied` |
 | 504 | `upstream_timeout`, `operation_timeout` |
-| 503 | `directory_unavailable`, `identity_unavailable`, `cursor_signing_unavailable`, `oidc_unavailable`, `oidc_client_rejected`, `credential_encrypt_failed`, `credential_decrypt_failed`, `managed_store_unavailable`, `broker_access_key_answer_too_large`, `managed_store_migration_required`, `encryption_key_missing`, `encryption_key_invalid`, `audit_unavailable`, `audit_query_timeout`, `config_read_failed`, `config_admission_failed` |
+| 503 | `directory_unavailable`, `identity_unavailable`, `cursor_signing_unavailable`, `oidc_unavailable`, `oidc_client_rejected`, `credential_encrypt_failed`, `credential_decrypt_failed`, `managed_store_unavailable`, `broker_access_key_answer_too_large`, `managed_store_migration_required`, `encryption_key_missing`, `encryption_key_invalid`, `audit_unavailable`, `audit_query_timeout`, `audit_store_unavailable`, `config_read_failed`, `config_admission_failed` |
 
 A Microsoft directory object is missing only when Graph returns HTTP 404 on the
 object request with error code `Request_ResourceNotFound`. Other 404 responses
@@ -4218,15 +4239,70 @@ exit 5. See [cli.md](cli.md) for the full CLI exit-code semantics.
 `GET /v1/healthz` returns HTTP 200 with `{"status":"ok"}` unconditionally. It
 requires no request-id and no authentication.
 
-`GET /v1/readyz` returns HTTP 200 with `{"status":"ready"}` when the cached
-readiness check passes; otherwise it returns HTTP 503 with
-`{"status":"not_ready","reason":"active runtime is not ready"}`. The readiness
-result is cached for one second.
+`GET /v1/readyz` returns HTTP 200 with `{"status":"ready"}` when the
+process is ready for traffic. Otherwise it returns HTTP 503 with
+`{"status":"not_ready","reason":"active runtime is not ready"}`.
+Lightweight dependency results can be shared for one second. A managed
+deployment also checks the current role and admission deadline on every
+probe. Full integrity checks run independently. Reconfirming the same term
+or publishing a catalog-only edit can reuse a valid scan of the same
+settings and keys. A configuration reload verifies its new snapshot
+before publication. See [managed Broker availability](availability.md#route-and-monitor-traffic).
 
 These endpoints are mounted only on the public listener. The optional gateway
 listener does not expose `/gateway-healthz` or `/gateway-readyz`; check gateway
 reachability with TCP or edge-proxy probes while using `/v1/readyz` for runtime
 readiness.
+
+### Unavailable during a change of owner
+
+A managed Broker can refuse a request before routing, authentication or
+request-ID processing. The public HTTP service then returns HTTP 503
+with `Cache-Control: no-store`, `Retry-After: 1` and the following transport
+error. Wait at least one second before a retry and back off on repeated
+refusals. The hint does not predict when another owner will be ready.
+
+```json
+{
+  "decision": "error",
+  "reasonCode": "managed_store_unavailable",
+  "error": { "message": "Broker is not accepting new work." },
+  "result": { "executionState": "not_dispatched", "retrySafe": true }
+}
+```
+
+The Broker has not passed **this attempt** to a handler. Repeating it
+cannot duplicate an effect from this attempt, even for a write.
+`retrySafe: true` says nothing about previous attempts or separate
+requests made by a proxy. Do not replay an operation with any unresolved
+attempt. If the Broker has passed control to a handler and cannot deliver
+its result, the transport error reports `result.executionState = "unknown"`
+and `result.retrySafe = false`.
+An authorized, finalized JSON invocation result can still reach the
+caller after takeover. This exception excludes streams and actions that
+export secrets. When a stream has started the connection can close
+without a replacement HTTP response.
+
+Broker can send this response before reading an upload. For an HTTP/1
+request with an unread body, it sends `Connection: close` and closes
+that connection. Open a new connection for subsequent requests. A proxy
+can keep its own client connection open across this change. The header
+governs connection reuse only. Check the outcome separately before
+repeating an operation.
+
+The application token, revocation and introspection endpoints keep their
+protocol error `{"error":"temporarily_unavailable"}`. The HTTP MCP
+transport returns 503 with a string `error` and top-level `executionState`
+and `retrySafe` before any JSON-RPC response. The same distinction
+between a refusal before routing and an interrupted attempt applies.
+The Git gateway keeps a
+plain-text 503 message with `executionState=not_dispatched` or
+`executionState=unknown`. Health endpoints keep the responses above.
+
+A proxy-generated 502, 503 or 504, an empty or HTML reply, and a lost
+connection provide no evidence of non-dispatch. A proxy may have made a
+separate upstream attempt. Check the original outcome before repeating
+a write. The Broker never replays a request on another owner.
 
 ## Management disabled and not-configured outcomes
 
@@ -4306,14 +4382,36 @@ reload event never changes the response or reverses publication.
 `operation = "config.status"` and `result` containing:
 
 ```text
-nodeId, audit, generation, policyGeneration, configHash, loadedAt, identityAuthority,
-policyAuthority, microsoftEnrollment, bodyHardCapBytes, reloadTimeoutMs, shutdownTimeoutMs, lastReloadAttempt
+nodeId, audit, ownership, managedStorage, generation, policyGeneration, configHash,
+loadedAt, identityAuthority, policyAuthority, microsoftDirectory, microsoftEnrollment,
+bodyHardCapBytes, reloadTimeoutMs, shutdownTimeoutMs, lastReloadAttempt
 ```
 
-`nodeId` is the broker's effective node ID. `audit` describes the active
+`nodeId` is the broker's effective node ID. On a status read, `ownership`
+reports the [serving lease and approved revisions](postgresql-commands.md#readiness-and-recovery)
+or `null` for a static deployment. Delivery health is independent of ownership.
+
+`managedStorage` is `null` without a managed store. Otherwise it describes
+the serving Broker at sample time. Only the status GET returns this field.
+
+| Field in `result.managedStorage` | Meaning |
+| --- | --- |
+| `sampledAt` | RFC 3339 time of the local sample. Ages below are in milliseconds at sampling. |
+| `requestSnapshot.state` | `absent`, `present` or `expired`. A present view can still require live lookups for individual entries. |
+| `requestSnapshot.fullReadAgeMs`, `requestSnapshot.dirtyKeys` | Age since the full read began and count of keys set aside for live lookups. Both are `null` without a view. |
+| `requestSnapshot.reloadFailed` | Failed snapshot loads in this ownership term. Excludes cancellations and failed polls. |
+| `requestSnapshot.pollIntervalMs`, `requestSnapshot.refreshIntervalMs`, `requestSnapshot.maxAgeMs` | Effective [snapshot timings](configuration.md#request-snapshot-checks), before staggering. |
+| `dataPool` | Approximate counts for this Broker’s ordinary data pool. `size` counts allocated connections, `maxSize` is the limit, `available` estimates idle connections and `waiting` estimates callers awaiting connections. Excludes dedicated pools and audit connections. |
+| `policyConfirmation` | `null` with TOML policy. Otherwise `available` says whether the confirmation check permits new managed-policy decisions. `state` is `pending` before confirmation, `confirmed`, `delayed` when a check is overdue or versions need rechecking, or `expired` at the configured limit. `ageMs` measures time since the last matching check began, or `null` without current evidence. `maxAgeMs` is `null` when the [policy limit](availability.md#policy-confirmation) is omitted. |
+
+Sampling adds no database calls. The status request still checks ownership
+and can return HTTP 503 `managed_store_unavailable` during an outage.
+
+`audit` describes the active
 generation's destination (the new generation after a successful reload).
-It is `null` when disabled. Both destinations report `type` (`jsonl` or
-`sqlite`) and a `delivery` object. SQLite also reports `maintenanceFailure`,
+It is `null` when disabled. Each destination reports `type` (`jsonl`,
+`sqlite` or `postgresql`) and a `delivery` object. Paths, connection settings
+and credentials are omitted. SQLite also reports `maintenanceFailure`,
 the most recent optional maintenance failure as `{slice, errorCode, at}`
 until that slice next succeeds, or `null`.
 
@@ -4988,7 +5086,7 @@ still answered and an unknown key is refused with 429. The route resolves a
 presented 256-bit key value; it provides no key-listing operation.
 
 The Broker caps each answer at 64 KiB (65,536 bytes). The largest answer the
-[limits](configuration.md#access-key-types) allow is 35,956 bytes. If
+[limits](configuration.md#access-key-types) allow is 36,126 bytes. If
 serialization exceeds the cap, the Broker returns 503
 `broker_access_key_answer_too_large` without a partial identity.
 

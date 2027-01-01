@@ -1,9 +1,9 @@
 //! Shared identity and transport helpers for the two native search smoke suites.
+use crate::managed_fixture::ManagedFixture;
 use agent_access_broker_host::test_support::{IsolatedBroker, RunningBroker};
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    ManagedResourceCatalog, ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode, PrincipalRole,
-    PrincipalWriteRequest,
+    ManagedResourceCatalog, PrincipalRole, PrincipalWriteRequest,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ pub struct Tokens {
 
 /// The upstream credential can see everything. Policy grants authorize either
 /// the first two keys or all except PRIVATE; token restrictions are independent.
-pub fn configure(
+pub async fn configure(
     application: &IsolatedBroker,
     document: &mut toml::Value,
     service: &str,
@@ -33,17 +33,11 @@ pub fn configure(
     keys: [&str; 2],
     actions: &[&str],
     shape: GrantShape,
-) -> Tokens {
+) -> (ManagedFixture, Tokens) {
     let directory = application.directory();
     let key = directory
         .secret_file("search-token-key", URL_SAFE_NO_PAD.encode([41_u8; 32]))
         .unwrap();
-    let store_config = ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory.join("search-tokens.sqlite").display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: true,
-    };
     let table = document.as_table_mut().unwrap();
     for (name, value) in [
         (
@@ -55,7 +49,7 @@ pub fn configure(
         ),
         (
             "managed_store",
-            json!({"type":"sqlite", "path":store_config.path, "auto_migrate":true, "require_registered_principal_for_invocation":true}),
+            json!({"type":"postgresql", "require_registered_principal_for_invocation":true}),
         ),
         (
             "broker_tokens",
@@ -122,12 +116,8 @@ pub fn configure(
     .unwrap();
     let issuance_contexts =
         agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &store_config,
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let pg = ManagedFixture::new().await;
+    let store = pg.store();
     for principal in ["search-user", "ungranted-user"] {
         store
             .create_principal(
@@ -144,6 +134,7 @@ pub fn configure(
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
     }
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
@@ -151,7 +142,7 @@ pub fn configure(
         ..Default::default()
     })
     .unwrap();
-    let issue = |principal: &str, name: &str, resource: Option<&str>| {
+    let issue = async |principal: &str, name: &str, resource: Option<&str>| {
         let mut restriction = json!({"actions":actions});
         if let Some(resource) = resource {
             restriction["resources"] = json!({"resourceIds":[resource]});
@@ -161,14 +152,17 @@ pub fn configure(
             scopes:json!({"readOnly":false,"allowedServices":[service],"allowedExecutionContexts":["default"],
                 "serviceRestrictions":{service:restriction}}),
             expires_at:None,created_by:"test".into(),
-        },Some(&catalog)).unwrap().token
+        },Some(&catalog)).await.unwrap().token
     };
-    Tokens {
-        unrestricted: issue("search-user", "current-grants", None),
-        narrowed: issue("search-user", "first-only", Some("first")),
-        disjoint: issue("search-user", "private-only", Some("private")),
-        ungranted: issue("ungranted-user", "no-grants", None),
-    }
+    (
+        pg,
+        Tokens {
+            unrestricted: issue("search-user", "current-grants", None).await,
+            narrowed: issue("search-user", "first-only", Some("first")).await,
+            disjoint: issue("search-user", "private-only", Some("private")).await,
+            ungranted: issue("ungranted-user", "no-grants", None).await,
+        },
+    )
 }
 
 pub fn cli(broker: &RunningBroker, token: &str) -> Command {

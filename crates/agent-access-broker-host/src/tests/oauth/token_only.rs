@@ -190,7 +190,7 @@ async fn token_only_fixture(provider: &Arc<TokenOnlyRecords>) -> OAuthFixture {
 }
 
 impl OAuthFixture {
-    fn collection(&self, id: &str, selector: ResourceSelector) {
+    async fn collection(&self, id: &str, selector: ResourceSelector) {
         self.runtime
             .create_managed_resource(CreateResourceRequest {
                 id: Some(id.into()),
@@ -203,10 +203,18 @@ impl OAuthFixture {
                 attributes: Default::default(),
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
 
-    fn grant(&self, id: &str, mode: &str, priority: i32, actions: &[&str], resources: &[&str]) {
+    async fn grant(
+        &self,
+        id: &str,
+        mode: &str,
+        priority: i32,
+        actions: &[&str],
+        resources: &[&str],
+    ) {
         self.runtime
             .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
                 grant_id: Some(id.into()),
@@ -224,6 +232,7 @@ impl OAuthFixture {
                 description: None,
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
 
@@ -237,16 +246,17 @@ impl OAuthFixture {
 
     /// The actions caller discovery lists for alice: those reaching
     /// `collection`, or every listed action.
-    fn discovered(&self, collection: Option<&str>) -> Vec<String> {
+    async fn discovered(&self, collection: Option<&str>) -> Vec<String> {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "Authorization",
             format!("Bearer {}", self.agent_token).parse().unwrap(),
         );
-        let identity = self.runtime.resolve_identity(&headers).unwrap();
+        let identity = self.runtime.resolve_identity(&headers).await.unwrap();
         let context = ExecutionContext::new("default").unwrap();
         self.runtime
             .service_discovery(&identity, &context, SERVICE)
+            .await
             .map(|discovery| discovery.actions(collection, None, None).unwrap().actions)
             .unwrap_or_default()
     }
@@ -281,37 +291,45 @@ fn assert_token_only_denial(status: StatusCode, body: &Value) {
 async fn token_only_actions_are_refused_only_where_a_per_user_oauth_grant_wins() {
     let provider = Arc::new(TokenOnlyRecords::default());
     let fixture = token_only_fixture(&provider).await;
-    fixture.collection("collection-alpha", exact("alpha"));
-    fixture.collection("collections-all", ResourceSelector::All);
+    fixture.collection("collection-alpha", exact("alpha")).await;
+    fixture
+        .collection("collections-all", ResourceSelector::All)
+        .await;
     let scoped = ["token.create", "token.view", "token.search", "record.view"];
-    fixture.grant(
-        "personal-alpha",
-        "per_user",
-        20,
-        &scoped,
-        &["collection-alpha"],
-    );
-    fixture.grant("shared-all", "service", 10, &scoped, &["collections-all"]);
-    fixture.grant(
-        "personal-unscoped",
-        "per_user",
-        0,
-        &["token.status", "account.view"],
-        &[],
-    );
+    fixture
+        .grant(
+            "personal-alpha",
+            "per_user",
+            20,
+            &scoped,
+            &["collection-alpha"],
+        )
+        .await;
+    fixture
+        .grant("shared-all", "service", 10, &scoped, &["collections-all"])
+        .await;
+    fixture
+        .grant(
+            "personal-unscoped",
+            "per_user",
+            0,
+            &["token.status", "account.view"],
+            &[],
+        )
+        .await;
     fixture.connect_expired().await;
 
     // Discovery: the per-user region keeps only the ordinary action, and
     // never falls back to the shared grant below it; the shared region keeps
     // the token-only ones. The search action's top band is per-user, and the
     // per-user-only scope-free action is hidden.
-    assert_eq!(fixture.discovered(Some("alpha")), ["record.view"]);
+    assert_eq!(fixture.discovered(Some("alpha")).await, ["record.view"]);
     assert_eq!(
-        fixture.discovered(Some("beta")),
+        fixture.discovered(Some("beta")).await,
         ["record.view", "token.create", "token.view"]
     );
     assert_eq!(
-        fixture.discovered(None),
+        fixture.discovered(None).await,
         ["account.view", "record.view", "token.create", "token.view"]
     );
 
@@ -418,34 +436,42 @@ async fn token_only_actions_are_refused_only_where_a_per_user_oauth_grant_wins()
 async fn a_personal_pre_scope_plan_refuses_before_acquisition_refresh_or_lookup() {
     let provider = Arc::new(TokenOnlyRecords::default());
     let fixture = token_only_fixture(&provider).await;
-    fixture.collection("collections-all", ResourceSelector::All);
-    fixture.collection("collection-beta", exact("beta"));
-    fixture.grant(
-        "personal-all",
-        "per_user",
-        20,
-        &["token.create"],
-        &["collections-all"],
-    );
-    fixture.grant(
-        "shared-beta",
-        "service",
-        10,
-        &["token.create"],
-        &["collection-beta"],
-    );
-    fixture.grant(
-        "personal-only",
-        "per_user",
-        0,
-        &["token.rotate"],
-        &["collection-beta"],
-    );
+    fixture
+        .collection("collections-all", ResourceSelector::All)
+        .await;
+    fixture.collection("collection-beta", exact("beta")).await;
+    fixture
+        .grant(
+            "personal-all",
+            "per_user",
+            20,
+            &["token.create"],
+            &["collections-all"],
+        )
+        .await;
+    fixture
+        .grant(
+            "shared-beta",
+            "service",
+            10,
+            &["token.create"],
+            &["collection-beta"],
+        )
+        .await;
+    fixture
+        .grant(
+            "personal-only",
+            "per_user",
+            0,
+            &["token.rotate"],
+            &["collection-beta"],
+        )
+        .await;
     fixture.connect_expired().await;
 
     // The wildcard wins every collection, so neither grant reaches discovery.
-    assert!(fixture.discovered(Some("beta")).is_empty());
-    assert!(fixture.discovered(None).is_empty());
+    assert!(fixture.discovered(Some("beta")).await.is_empty());
+    assert!(fixture.discovered(None).await.is_empty());
 
     for (action, request_id) in [
         ("token.create", "token-create-wildcard"),

@@ -222,15 +222,18 @@ impl ServingCatalog {
         types: &EffectiveResourceTypes,
         services: &Descriptors,
         catalog: &crate::ImportedCatalog,
-        previous: Option<&BrokerRuntime>,
+        source: catalog::Source<'_>,
         available: impl Fn(&str) -> bool,
-    ) -> Self {
+    ) -> Result<Self, catalog::CatalogBuildError> {
         // A file reload still rebuilds the descriptors, permissions, routes
         // and readiness. Only matching action encodings can be reused.
-        let previous = previous.filter(|old| old.config.mcp.enabled == config.mcp.enabled);
+        let previous = source
+            .previous()
+            .filter(|old| old.config.mcp.enabled == config.mcp.enabled);
         let services = services
             .iter()
             .map(|(name, descriptor)| {
+                source.check()?;
                 let prior = previous.and_then(|old| {
                     Some((
                         old.services.get(name)?.as_ref(),
@@ -244,14 +247,15 @@ impl ServingCatalog {
                     catalog.service(name),
                     prior,
                 );
-                (name.clone(), Arc::new(value))
+                Ok((name.clone(), Arc::new(value)))
             })
-            .collect();
-        Self {
+            .collect::<Result<_, catalog::CatalogBuildError>>()?;
+        source.check()?;
+        Ok(Self {
             routes: Arc::new(PreparedApiRoutes::new(types.registry(), &types.metadata())),
             aggregate: mcp::PreparedHelpers::new(&mcp::McpView::Aggregate, config.mcp.enabled),
             services,
-        }
+        })
     }
 
     /// Only one record can change during a local mutation. All other
@@ -305,7 +309,7 @@ impl ServingCatalog {
                 .or_else(|| services.get(name).map(Arc::as_ref))
                 .ok_or(ManagedStoreError::VersionConflict)?;
             let mut actions = Vec::new();
-            // This is descriptor order, including the SQLite store's action
+            // This is descriptor order, including the store's action
             // order. Send-schema references include the projected index.
             for action in &descriptor.actions {
                 if let Some((invoke, tool)) = prepared
@@ -432,13 +436,23 @@ impl BrokerRuntime {
 mod tests {
     use super::*;
 
-    #[test]
-    fn file_reload_reuses_unchanged_actions_and_rebuilds_for_http_mcp() {
+    #[tokio::test]
+    async fn file_reload_reuses_unchanged_actions_and_rebuilds_for_http_mcp() {
         let mut config = super::super::tests::base_fake_config();
-        let original = BrokerRuntime::new(config.clone()).unwrap();
+        let original = BrokerRuntime::new(config.clone()).await.unwrap();
         config.limits.max_concurrent_requests += 1;
-        let reloaded = BrokerRuntime::new_for_reload(config.clone(), &original).unwrap();
-        let cold = BrokerRuntime::new(config.clone()).unwrap();
+        let inputs = super::super::RuntimeInputs::from_process(
+            &config,
+            false,
+            None,
+            config.local_socket.path.is_some(),
+            None,
+        )
+        .unwrap();
+        let reloaded = BrokerRuntime::new_for_reload(config.clone(), &original, &inputs)
+            .await
+            .unwrap();
+        let cold = BrokerRuntime::new(config.clone()).await.unwrap();
         for (service, entries) in &reloaded.serving.services {
             for (name, entry) in &entries.actions {
                 let previous = &original.serving.services[service].actions[name];
@@ -485,9 +499,10 @@ mod tests {
             &reloaded.resource_types,
             &reloaded.services,
             &reloaded.imported_catalog,
-            Some(&reloaded),
+            catalog::Source::Activation(Some(&reloaded)),
             |_| true,
-        );
+        )
+        .unwrap();
         let current = &enabled.services["fake"].actions["echo"];
         assert!(!Arc::ptr_eq(previous, current));
         assert!(

@@ -19,10 +19,10 @@ configuration and reload to change it. Do not mix TOML grants with managed polic
 
 ## First administrator
 
-1. Start one broker with an empty managed store and
-   `[management.initial_admin].mode = "create_if_empty"` and a unique generated
-   initial password. Replace the sample placeholder before validation. Keep ingress
-   restricted to the operator until this step is complete.
+1. For a new installation, set `[management.initial_admin].mode = "create_if_empty"`
+   and use a unique generated password. Follow the [operator setup](operator-guide.md)
+   to initialize and verify the PostgreSQL store with those settings.
+   Start one Broker with ingress restricted to the operator.
 2. Open `https://<broker-host>/ui`, sign in as the configured `principal_id`, and
    change the configured initial password. Until then, only the password-change
    account screen is available.
@@ -32,8 +32,9 @@ configuration and reload to change it. Do not mix TOML grants with managed polic
    availability.
 4. Remove the initial bootstrap password from the deployed config by changing
    initial-admin mode to `disabled` and removing both `principal_id` and
-   `initial_password`, then validate and reload. Disabled mode rejects those
-   fields. Bootstrap applies only to an empty store; it is never a password reset or role-repair mechanism.
+   `initial_password`. Apply the [next configuration revision](operator-guide.md#config-reload-operations).
+   Disabled mode rejects those fields. Bootstrap applies only to an empty store.
+   Use the recovery procedure for password resets or role repairs.
 5. Record the administrator owners and recovery procedure. Keep the operator
    keys and database backups in the platform's protected storage.
 

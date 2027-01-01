@@ -6,8 +6,10 @@
 //! across sleeps, and successful frames simply move the shared deadline.
 use crate::ingress::guards::IngressPermit;
 use axum::body::{Body, Bytes, HttpBody};
+use futures_util::future::BoxFuture;
 use hyper::body::Frame;
 use std::{
+    future::poll_fn,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
     task::{Context, Poll, Waker},
@@ -21,6 +23,25 @@ use tokio_util::task::AbortOnDropHandle;
 #[derive(Clone, Copy)]
 pub(crate) struct DiscoveryLength(pub(crate) usize);
 
+/// The managed router wraps the response in an ownership scope. Install
+/// discovery expiry outside that scope so a stalled reader cannot block drain.
+#[derive(Clone, Copy)]
+pub(crate) struct ManagedDelivery;
+
+#[derive(Clone)]
+pub(crate) struct DiscoveryDelivery {
+    pub(crate) transport: IngressPermit,
+    pub(crate) length: usize,
+    pub(crate) idle: Duration,
+}
+
+enum State {
+    Active(Delivery),
+    Stalled,
+    Interrupted,
+    Finished,
+}
+
 struct Delivery {
     // The handler's body owns both request permits and the remaining pieces.
     // The outer admission layer holds a second reference to the global lease.
@@ -28,59 +49,84 @@ struct Delivery {
     _transport: IngressPermit,
     deadline: Instant,
     waiting: Option<Waker>,
+    // The managed transfer listener owns a registration. It must be dropped
+    // with the delivery, never left in a sleeping or aborting task.
+    cancelled: Option<BoxFuture<'static, ()>>,
 }
 
 struct DiscoveryBody {
-    active: Arc<Mutex<Option<Delivery>>>,
+    active: Arc<Mutex<State>>,
     timer: Option<AbortOnDropHandle<()>>,
     idle: Duration,
     remaining: usize,
 }
 
-pub(super) fn watch(body: Body, transport: IngressPermit, length: usize, idle: Duration) -> Body {
-    if length == 0 || body.is_end_stream() {
-        return Body::empty();
+impl DiscoveryDelivery {
+    pub(crate) fn watch(self, body: Body, cancelled: Option<BoxFuture<'static, ()>>) -> Body {
+        if self.length == 0 || body.is_end_stream() {
+            return Body::empty();
+        }
+        Body::new(self.start(body, cancelled))
     }
-    Body::new(start(body, transport, length, idle))
+
+    fn start(self, body: Body, cancelled: Option<BoxFuture<'static, ()>>) -> DiscoveryBody {
+        let deadline = Instant::now() + self.idle;
+        let active = Arc::new(Mutex::new(State::Active(Delivery {
+            body,
+            _transport: self.transport,
+            deadline,
+            waiting: None,
+            cancelled,
+        })));
+        let timer = tokio::spawn(expire(Arc::downgrade(&active), deadline));
+        DiscoveryBody {
+            active,
+            timer: Some(AbortOnDropHandle::new(timer)),
+            idle: self.idle,
+            remaining: self.length,
+        }
+    }
 }
 
-fn start(body: Body, transport: IngressPermit, length: usize, idle: Duration) -> DiscoveryBody {
-    let deadline = Instant::now() + idle;
-    let active = Arc::new(Mutex::new(Some(Delivery {
-        body,
-        _transport: transport,
-        deadline,
-        waiting: None,
-    })));
-    let timer = tokio::spawn(expire(Arc::downgrade(&active), deadline));
-    DiscoveryBody {
-        active,
-        timer: Some(AbortOnDropHandle::new(timer)),
-        idle,
-        remaining: length,
-    }
-}
-
-async fn expire(active: Weak<Mutex<Option<Delivery>>>, mut deadline: Instant) {
-    loop {
-        sleep_until(deadline).await;
+async fn expire(active: Weak<Mutex<State>>, deadline: Instant) {
+    let alarm = sleep_until(deadline);
+    tokio::pin!(alarm);
+    // Poll the transfer listener under the same short lock as frame delivery.
+    // A cut-off can precede the idle deadline during an ownership handoff.
+    let waiting = poll_fn(|cx| {
         let Some(owner) = active.upgrade() else {
-            return;
+            return Poll::Ready(None);
         };
         let mut guard = owner.lock().unwrap();
-        let Some(delivery) = guard.as_ref() else {
-            return;
+        let State::Active(delivery) = &mut *guard else {
+            return Poll::Ready(None);
         };
-        // A successful poll may have extended the deadline during the sleep.
-        deadline = delivery.deadline;
-        if Instant::now() >= deadline {
-            let expired = guard.take();
-            drop(guard);
-            if let Some(waiter) = expired.and_then(|delivery| delivery.waiting) {
-                waiter.wake();
+        let end = if delivery
+            .cancelled
+            .as_mut()
+            .is_some_and(|cancelled| cancelled.as_mut().poll(cx).is_ready())
+        {
+            State::Interrupted
+        } else {
+            // A successful poll may have extended the deadline during sleep.
+            if alarm.deadline() != delivery.deadline {
+                alarm.as_mut().reset(delivery.deadline);
             }
-            return;
-        }
+            if alarm.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            State::Stalled
+        };
+        let expired = std::mem::replace(&mut *guard, end);
+        drop(guard);
+        Poll::Ready(match expired {
+            State::Active(delivery) => delivery.waiting,
+            _ => None,
+        })
+    })
+    .await;
+    if let Some(waiter) = waiting {
+        waiter.wake();
     }
 }
 
@@ -98,8 +144,8 @@ impl HttpBody for DiscoveryBody {
         }
         let mut active = this.active.lock().unwrap();
         // A late reader cannot beat the watchdog by polling first.
-        let next = match active.as_mut() {
-            Some(delivery) if Instant::now() < delivery.deadline => {
+        let next = match &mut *active {
+            State::Active(delivery) if Instant::now() < delivery.deadline => {
                 match Pin::new(&mut delivery.body).poll_frame(cx) {
                     Poll::Pending => {
                         delivery.waiting = Some(cx.waker().clone());
@@ -125,12 +171,16 @@ impl HttpBody for DiscoveryBody {
                     Poll::Ready(end) => end,
                 }
             }
+            State::Interrupted => Some(Err(axum::Error::new(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "managed response interrupted",
+            )))),
             _ => Some(Err(axum::Error::new(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "discovery response stalled",
             )))),
         };
-        active.take();
+        *active = State::Finished;
         this.timer.take();
         Poll::Ready(next)
     }

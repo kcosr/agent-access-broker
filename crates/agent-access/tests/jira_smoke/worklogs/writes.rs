@@ -264,9 +264,12 @@ async fn service_write_grants_fail_startup_and_read_only_tokens_cannot_write() {
 
     let server = MockServer::start().await;
     mount(&server).await;
-    let (broker, token) =
-        gateway::start_with(&server, &[LIST], Some(WRITES), |application, document| {
-            let token = transitions::configure_read_only_token(application, document);
+    let (broker, token) = gateway::start_with(
+        &server,
+        &[LIST],
+        Some(WRITES),
+        async |application, document| {
+            let token = transitions::configure_read_only_token(application, document).await;
             document["policy"]["grants"][1]
                 .as_table_mut()
                 .unwrap()
@@ -275,8 +278,9 @@ async fn service_write_grants_fail_startup_and_read_only_tokens_cannot_write() {
                     toml::Value::try_from(vec!["default"]).unwrap(),
                 );
             token
-        })
-        .await;
+        },
+    )
+    .await;
     let denied = invoke(&broker, &token, ADD, add_inputs()).await;
     assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(

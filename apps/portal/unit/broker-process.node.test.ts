@@ -1,9 +1,11 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { BrokerExitedError, failedWithAddressInUse, startBroker } from "../tests/support/broker-process";
+import { BrokerExitedError, failedWithAddressInUse, startBroker, stopBroker } from "../tests/support/broker-process";
 
 const startFailed = (error: string) => JSON.stringify({ level: "ERROR", event: "broker_start_failed", error });
 
@@ -96,6 +98,7 @@ async function start(plan: string, { attempts, timeoutMs = 10_000, readinessHead
   const ports: number[] = [];
   const error = await startBroker({
     binary,
+    processOnly: true,
     configure: async (port, baseUrl) => {
       expect(baseUrl).toBe(`http://127.0.0.1:${port}`);
       ports.push(port);
@@ -138,6 +141,14 @@ function gone(start: number): boolean {
 }
 
 const posix = process.platform !== "win32";
+
+test.skipIf(!posix)("teardown can collect logs after a signal has already stopped the Broker", async () => {
+  const child = spawn(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"]);
+  await once(child, "close");
+  expect(child.exitCode).toBeNull();
+  expect(child.signalCode).toBe("SIGTERM");
+  await stopBroker(child);
+});
 
 test.skipIf(!posix)("an address-in-use start is retried on a fresh port; other exits fail at once", async () => {
   const { error, starts } = await start("in-use,lock");

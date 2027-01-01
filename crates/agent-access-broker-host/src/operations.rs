@@ -12,7 +12,6 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
-use tracing::Instrument;
 
 #[derive(Default)]
 pub(crate) struct OperationRegistry {
@@ -123,34 +122,31 @@ pub(crate) async fn invoke(
     let (send, receive) = oneshot::channel();
     // Registration is installed before spawning: shutdown cannot overlook a task
     // that has been admitted but has not been scheduled yet.
-    tokio::spawn(
-        async move {
-            let _registration = registration;
-            let permits = admitted.permits;
-            let invocation = admitted.snapshot.runtime.invoke_owned(
-                admitted.context,
-                request,
-                control,
-                require_stream,
-            );
-            match AssertUnwindSafe(invocation).catch_unwind().await {
-                Ok(response) => {
-                    // Delivery takes over admission. If the waiter is gone, this
-                    // drops both the stream (recording cancellation) and its permits.
-                    let _ = send.send((response, permits));
-                }
-                Err(_) => {
-                    // Provider/preparation panics are finalized inside core. This is
-                    // a failure in finalization itself; never enqueue a second audit.
-                    tracing::error!(
-                        event = "operation_owner_failed",
-                        "operation finalization failed unexpectedly"
-                    );
-                }
+    crate::state::spawn_with_permit(async move {
+        let _registration = registration;
+        let permits = admitted.permits;
+        let invocation = Box::pin(admitted.snapshot.runtime.invoke_owned(
+            admitted.context,
+            request,
+            control,
+            require_stream,
+        ));
+        match AssertUnwindSafe(invocation).catch_unwind().await {
+            Ok(response) => {
+                // Delivery takes over admission. If the waiter is gone, this
+                // drops both the stream (recording cancellation) and its permits.
+                let _ = send.send((response, permits));
+            }
+            Err(_) => {
+                // Provider/preparation panics are finalized inside core. This is
+                // a failure in finalization itself; never enqueue a second audit.
+                tracing::error!(
+                    event = "operation_owner_failed",
+                    "operation finalization failed unexpectedly"
+                );
             }
         }
-        .instrument(tracing::Span::current()),
-    );
+    });
     match receive.await {
         Ok((response, permits)) => (response, Some(permits)),
         Err(_) => (failed(), None),
@@ -351,6 +347,7 @@ upload_spool_dir={spool:?}
         });
         let runtime =
             agent_access_core::BrokerRuntime::with_providers(config, vec![provider.clone()])
+                .await
                 .unwrap();
         let audit_registry = runtime.audit_registry();
         let snapshot = crate::state::RuntimeSnapshot::new(

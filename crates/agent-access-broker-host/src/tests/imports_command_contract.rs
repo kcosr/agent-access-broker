@@ -102,8 +102,8 @@ struct Contract {
 }
 
 impl Contract {
-    fn new(manifest: &Value) -> Self {
-        let mut fixture = CommandFixture::with_script("tickets", manifest, CONTRACT_COMMAND);
+    async fn new(manifest: &Value) -> Self {
+        let mut fixture = CommandFixture::with_script("tickets", manifest, CONTRACT_COMMAND).await;
         for directory in ["requests", "responses"] {
             std::fs::create_dir(fixture.path(directory)).unwrap();
         }
@@ -118,7 +118,7 @@ impl Contract {
         }
         fixture.config.mcp.enabled = true;
         fixture.config.mcp.public_url = Some("https://broker.example.test/mcp".into());
-        let admin = fixture.admin_token();
+        let admin = fixture.admin_token().await;
         Self { fixture, admin }
     }
 
@@ -406,7 +406,11 @@ fn grant(
 /// Avery, in group `engineering`, with display name and email, a personal
 /// `username-token` credential for `tickets`, and an agent token labelled
 /// `laptop agent` for `services`. Returns the token and its ID.
-fn avery(runtime: &BrokerRuntime, config: &BrokerConfig, services: &[&str]) -> (String, String) {
+async fn avery(
+    runtime: &BrokerRuntime,
+    config: &BrokerConfig,
+    services: &[&str],
+) -> (String, String) {
     let store = runtime.managed_store().unwrap();
     store
         .create_principal(
@@ -423,6 +427,7 @@ fn avery(runtime: &BrokerRuntime, config: &BrokerConfig, services: &[&str]) -> (
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_group(
@@ -436,9 +441,13 @@ fn avery(runtime: &BrokerRuntime, config: &BrokerConfig, services: &[&str]) -> (
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    store.add_group("avery", "engineering", "admin").unwrap();
-    personal_credential(runtime, PERSONAL_TOKEN);
+    store
+        .add_group("avery", "engineering", "admin")
+        .await
+        .unwrap();
+    personal_credential(runtime, PERSONAL_TOKEN).await;
     let issued = store
         .issue_broker_token(
             &BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap(),
@@ -452,11 +461,12 @@ fn avery(runtime: &BrokerRuntime, config: &BrokerConfig, services: &[&str]) -> (
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap();
     (issued.token, issued.record.token_id)
 }
 
-fn personal_credential(runtime: &BrokerRuntime, token: &str) {
+async fn personal_credential(runtime: &BrokerRuntime, token: &str) {
     runtime
         .managed_store()
         .unwrap()
@@ -478,6 +488,7 @@ fn personal_credential(runtime: &BrokerRuntime, token: &str) {
                 .unwrap()
                 .unwrap(),
         )
+        .await
         .unwrap();
 }
 
@@ -524,7 +535,7 @@ async fn projects(app: &Router, token: &str) {
     .await;
 }
 
-fn grants(runtime: &BrokerRuntime) {
+async fn grants(runtime: &BrokerRuntime) {
     for grant in [
         grant(
             "view-user",
@@ -600,13 +611,13 @@ fn grants(runtime: &BrokerRuntime) {
             select(&[], &[]),
         ),
     ] {
-        runtime.create_managed_policy_grant(grant).unwrap();
+        runtime.create_managed_policy_grant(grant).await.unwrap();
     }
 }
 
 /// Avery's per_user grant on each service, through which verifying
 /// Avery's personal credential probes as Avery.
-fn verify_grants(runtime: &BrokerRuntime, services: &[&str]) {
+async fn verify_grants(runtime: &BrokerRuntime, services: &[&str]) {
     for service in services {
         runtime
             .create_managed_policy_grant(grant(
@@ -618,6 +629,7 @@ fn verify_grants(runtime: &BrokerRuntime, services: &[&str]) {
                 0,
                 select(&[], &[]),
             ))
+            .await
             .unwrap();
     }
 }
@@ -669,7 +681,7 @@ fn process_https_proxy() -> bool {
 
 #[tokio::test]
 async fn shared_command_cap_refuses_before_starting_another_process() {
-    let contract = Contract::new(&clock_manifest());
+    let contract = Contract::new(&clock_manifest()).await;
     let mut config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
     let app = broker.app();
@@ -685,9 +697,10 @@ async fn shared_command_cap_refuses_before_starting_another_process() {
             0,
             select(&[], &[]),
         ))
+        .await
         .unwrap();
     let agent = contract.fixture.issue("admin", BrokerTokenClass::AgentInvoke,
-        json!({"readOnly":false,"allowedServices":["clock"],"allowedExecutionContexts":["default"]}));
+        json!({"readOnly":false,"allowedServices":["clock"],"allowedExecutionContexts":["default"]})).await;
     config
         .limits
         .invocations
@@ -739,7 +752,7 @@ async fn shared_command_cap_refuses_before_starting_another_process() {
 /// secret reaches arguments, environment, responses or audit.
 #[tokio::test]
 async fn requests_carry_the_caller_authority_resources_and_credentials_on_stdin_only() {
-    let mut contract = Contract::new(&tickets_manifest(true));
+    let mut contract = Contract::new(&tickets_manifest(true)).await;
     contract.approve("clock", &clock_manifest(), |_| {});
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -749,8 +762,8 @@ async fn requests_carry_the_caller_authority_resources_and_credentials_on_stdin_
     import(&app, &token, "clock", "clock", &[]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, token_id) = avery(&runtime, &config, &["tickets", "clock"]);
-    grants(&runtime);
+    let (agent, token_id) = avery(&runtime, &config, &["tickets", "clock"]).await;
+    grants(&runtime).await;
     runtime
         .create_managed_policy_grant(grant(
             "clock",
@@ -761,6 +774,7 @@ async fn requests_carry_the_caller_authority_resources_and_credentials_on_stdin_
             0,
             select(&[], &[]),
         ))
+        .await
         .unwrap();
 
     // Broker-enforced, personal: the named resource with its identity and
@@ -873,7 +887,7 @@ async fn requests_carry_the_caller_authority_resources_and_credentials_on_stdin_
         "bob",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     let (status, created) = invoke_as(
         &app,
         &bob,
@@ -1042,7 +1056,7 @@ async fn requests_carry_the_caller_authority_resources_and_credentials_on_stdin_
 /// whether anything ran.
 #[tokio::test]
 async fn responses_map_errors_receipts_and_contract_violations() {
-    let contract = Contract::new(&tickets_manifest(false));
+    let contract = Contract::new(&tickets_manifest(false)).await;
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
     let app = broker.app();
@@ -1050,8 +1064,8 @@ async fn responses_map_errors_receipts_and_contract_violations() {
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, _) = avery(&runtime, &config, &["tickets"]);
-    grants(&runtime);
+    let (agent, _) = avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
     let create = |id: &'static str| {
         let (app, agent) = (app.clone(), agent.clone());
         async move {
@@ -1293,7 +1307,7 @@ const CREATED: &str = r#"{"ok": true, "result": {"key": "OPS-1"}}"#;
 /// wait is sent with its new value.
 #[tokio::test]
 async fn queued_calls_recheck_resources_and_credentials_after_their_permit() {
-    let mut contract = Contract::new(&tickets_manifest(false));
+    let mut contract = Contract::new(&tickets_manifest(false)).await;
     contract.entry("tickets").max_concurrent = 1;
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -1302,13 +1316,13 @@ async fn queued_calls_recheck_resources_and_credentials_after_their_permit() {
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, _) = avery(&runtime, &config, &["tickets"]);
-    grants(&runtime);
+    let (agent, _) = avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
     let bob = contract.fixture.issue(
         "bob",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     contract.respond("invoke", Some(CREATED));
     let registry = runtime.command_registry().clone();
     let queue = |caller: &str, id: &'static str| {
@@ -1330,7 +1344,7 @@ async fn queued_calls_recheck_resources_and_credentials_after_their_permit() {
     let held = registry.acquire("tickets", 1, far()).await.unwrap();
     let queued = queue(&agent, "rotated");
     wait_until("the call queues", || registry.waiting("tickets") == 1).await;
-    personal_credential(&runtime, "pat-rotated-77e1");
+    personal_credential(&runtime, "pat-rotated-77e1").await;
     drop(held);
     let (status, body) = queued.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1353,11 +1367,12 @@ async fn queued_calls_recheck_resources_and_credentials_after_their_permit() {
             "default",
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     drop(held);
     let (status, body) = queued.await.unwrap();
     assert_not_applied(status, &body, "credential_not_provisioned");
-    personal_credential(&runtime, PERSONAL_TOKEN);
+    personal_credential(&runtime, PERSONAL_TOKEN).await;
 
     // A resource replaced during the wait is never refreshed onto the call.
     let held = registry.acquire("tickets", 1, far()).await.unwrap();
@@ -1367,6 +1382,7 @@ async fn queued_calls_recheck_resources_and_credentials_after_their_permit() {
         .managed_store()
         .unwrap()
         .resource("ops")
+        .await
         .unwrap()
         .version;
     admin(
@@ -1441,7 +1457,7 @@ async fn queued_calls_recheck_resources_and_credentials_after_their_permit() {
 /// unsupported and no process starts.
 #[tokio::test]
 async fn verification_runs_verify_only_for_commands_that_declare_it() {
-    let mut contract = Contract::new(&tickets_manifest(true));
+    let mut contract = Contract::new(&tickets_manifest(true)).await;
     let mut notes = tickets_manifest(false);
     notes["credential"] = json!({"kind": "username_token", "modes": ["per_user"]});
     contract.approve("notes", &notes, |_| {});
@@ -1452,8 +1468,8 @@ async fn verification_runs_verify_only_for_commands_that_declare_it() {
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     import(&app, &token, "notes", "notes", &["per_user"]).await;
     let runtime = broker.runtime();
-    avery(&runtime, &config, &["tickets"]);
-    verify_grants(&runtime, &["tickets", "notes"]);
+    avery(&runtime, &config, &["tickets"]).await;
+    verify_grants(&runtime, &["tickets", "notes"]).await;
     let verify = |service: &'static str| {
         let (app, token) = (app.clone(), token.clone());
         async move {
@@ -1525,6 +1541,7 @@ async fn verification_runs_verify_only_for_commands_that_declare_it() {
         .managed_store()
         .unwrap()
         .credential_by_tuple("avery", "tickets", "default")
+        .await
         .unwrap();
     assert_eq!(
         credential.last_verification_error_code.as_deref(),
@@ -1554,6 +1571,7 @@ async fn verification_runs_verify_only_for_commands_that_declare_it() {
                 .unwrap()
                 .unwrap(),
         )
+        .await
         .unwrap();
     let runs = contract.started("verify").len();
     let (status, local) = verify("notes").await;
@@ -1576,7 +1594,7 @@ async fn inherited_network_settings_follow_the_trust_mode() {
         env!("CARGO_MANIFEST_DIR"),
         "/../agent-access-core/tests/fixtures/outbound-tls/ca-a.pem"
     );
-    let mut contract = Contract::new(&tickets_manifest(true));
+    let mut contract = Contract::new(&tickets_manifest(true)).await;
     contract.approve("offline", &clock_manifest(), |entry| {
         entry.network = agent_access_core::CommandNetwork::None;
         entry.env.insert(
@@ -1608,8 +1626,8 @@ async fn inherited_network_settings_follow_the_trust_mode() {
     import(&app, &token, "offline", "offline", &[]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, _) = avery(&runtime, &config, &["tickets", "offline"]);
-    grants(&runtime);
+    let (agent, _) = avery(&runtime, &config, &["tickets", "offline"]).await;
+    grants(&runtime).await;
     runtime
         .create_managed_policy_grant(grant(
             "offline",
@@ -1620,6 +1638,7 @@ async fn inherited_network_settings_follow_the_trust_mode() {
             0,
             select(&[], &[]),
         ))
+        .await
         .unwrap();
     let proxied = !process_https_proxy();
     let credentialed = "https://proxy-user:proxy-pass%2F5e@proxy.example.test:8443";
@@ -1905,7 +1924,7 @@ async fn next_run(contract: &Contract, before: usize) -> i32 {
 /// its result, and the call is audited once.
 #[tokio::test]
 async fn an_http_disconnect_leaves_the_command_running_to_its_result() {
-    let mut contract = Contract::new(&tickets_manifest(false));
+    let mut contract = Contract::new(&tickets_manifest(false)).await;
     contract.entry("tickets").timeout = "30s".into();
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -1914,8 +1933,8 @@ async fn an_http_disconnect_leaves_the_command_running_to_its_result() {
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, _) = avery(&runtime, &config, &["tickets"]);
-    grants(&runtime);
+    let (agent, _) = avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
     let registry = runtime.command_registry().clone();
     contract.respond("invoke", Some(CREATED));
 
@@ -1962,11 +1981,93 @@ async fn an_http_disconnect_leaves_the_command_running_to_its_result() {
     assert!(report.is_clean(), "{report:?}");
 }
 
+#[tokio::test]
+async fn losing_the_command_term_reaps_the_child_and_releases_queued_work_without_a_second_spawn() {
+    let mut contract = Contract::new(&tickets_manifest(false)).await;
+    contract.entry("tickets").timeout = "30s".into();
+    contract.entry("tickets").max_concurrent = 1;
+    let config = contract.fixture.config.clone();
+    let broker = import_broker(&config).await;
+    let app = broker.app();
+    let token = contract.admin.clone();
+    import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
+    projects(&app, &token).await;
+    let runtime = broker.runtime();
+    let (agent, _) = avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
+    let registry = runtime.command_registry().clone();
+    let store = runtime.managed_store().unwrap();
+    contract.respond("invoke", Some(CREATED));
+    contract.hold(true);
+
+    let call = |id: &'static str| {
+        let (app, agent) = (app.clone(), agent.clone());
+        tokio::spawn(async move {
+            invoke_as(
+                &app,
+                &agent,
+                id,
+                "tickets",
+                "issue.create",
+                json!({"project": "OPS", "summary": "Authority change"}),
+            )
+            .await
+        })
+    };
+    let before = contract.started("invoke").len();
+    let active = call("ownership-active");
+    let pid = next_run(&contract, before).await;
+    let queued = call("ownership-queued");
+    wait_until("the second call queues", || {
+        registry.waiting("tickets") == 1
+    })
+    .await;
+
+    // Both HTTP waiters are gone. The owner must independently finish the
+    // terminal audits, kill and reap the old group, and prevent a new launch.
+    for caller in [active, queued] {
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+    }
+    assert!(!reaped(pid));
+    store
+        .pg_client()
+        .await
+        .batch_execute("UPDATE main.broker_ownership SET lease_until = clock_timestamp()")
+        .await
+        .unwrap();
+    store.term().reconfirm();
+    wait_until("the command is reaped", || reaped(pid)).await;
+    wait_until("both terminal audits arrive", || {
+        !contract.audited("ownership-active").is_empty()
+            && !contract.audited("ownership-queued").is_empty()
+    })
+    .await;
+    assert_eq!(registry.live_processes(), 0);
+    assert_eq!(registry.waiting("tickets"), 0);
+    assert_eq!(registry.in_use("tickets"), 0);
+    assert_eq!(contract.started("invoke").len(), before + 1);
+    let active = contract.audited("ownership-active");
+    let queued = contract.audited("ownership-queued");
+    assert_eq!(active.len(), 1);
+    assert_eq!(queued.len(), 1);
+    let command = &active[0]["providerAudit"]["command"];
+    assert_eq!(command["spawned"], true);
+    assert_eq!(command["signal"], libc::SIGKILL);
+    assert_eq!(queued[0]["providerAudit"]["command"]["spawned"], false);
+    assert_eq!(active[0]["reasonCode"], "managed_store_unavailable");
+    assert_eq!(queued[0]["reasonCode"], "managed_store_unavailable");
+    contract.hold(false);
+    drop(app);
+    let report = broker.stop().await;
+    assert!(report.is_clean(), "{report:?}");
+}
+
 /// Criterion 15: MCP cancellation after dispatch is advisory: the command
 /// runs to its result, and the call is audited once.
 #[tokio::test]
 async fn mcp_cancellation_leaves_the_command_running_to_its_result() {
-    let mut contract = Contract::new(&tickets_manifest(false));
+    let mut contract = Contract::new(&tickets_manifest(false)).await;
     contract.entry("tickets").timeout = "30s".into();
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -1975,8 +2076,8 @@ async fn mcp_cancellation_leaves_the_command_running_to_its_result() {
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, _) = avery(&runtime, &config, &["tickets"]);
-    grants(&runtime);
+    let (agent, _) = avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
     let registry = runtime.command_registry().clone();
     contract.respond("invoke", Some(CREATED));
     let session = mcp_session(&app, &agent).await;
@@ -2042,7 +2143,7 @@ async fn mcp_cancellation_leaves_the_command_running_to_its_result() {
 /// still record the grants they passed, with unknown process facts `null`.
 #[tokio::test]
 async fn deadlines_and_shutdown_kill_commands_and_audit_their_authority_once() {
-    let mut contract = Contract::new(&tickets_manifest(false));
+    let mut contract = Contract::new(&tickets_manifest(false)).await;
     contract.entry("tickets").timeout = "1s".into();
     contract.fixture.config.mcp.operation_timeout_ms = 1500;
     let config = contract.fixture.config.clone();
@@ -2052,8 +2153,8 @@ async fn deadlines_and_shutdown_kill_commands_and_audit_their_authority_once() {
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, _) = avery(&runtime, &config, &["tickets"]);
-    grants(&runtime);
+    let (agent, _) = avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
     runtime
         .create_managed_policy_grant(grant(
             "search-bob",
@@ -2064,12 +2165,13 @@ async fn deadlines_and_shutdown_kill_commands_and_audit_their_authority_once() {
             0,
             select(&["ops"], &[]),
         ))
+        .await
         .unwrap();
     let bob = contract.fixture.issue(
         "bob",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     let registry = runtime.command_registry().clone();
     contract.hold(true);
 
@@ -2219,7 +2321,7 @@ async fn deadlines_and_shutdown_kill_commands_and_audit_their_authority_once() {
 #[tokio::test]
 async fn username_token_credentials_execute_in_both_modes_across_rewrap() {
     use base64::Engine;
-    let mut contract = Contract::new(&tickets_manifest(false));
+    let mut contract = Contract::new(&tickets_manifest(false)).await;
     let next = contract.fixture.path("next-key");
     std::fs::write(
         &next,
@@ -2248,13 +2350,13 @@ async fn username_token_credentials_execute_in_both_modes_across_rewrap() {
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, _) = avery(&runtime, &config, &["tickets"]);
-    grants(&runtime);
+    let (agent, _) = avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
     let bob = contract.fixture.issue(
         "bob",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     contract.respond("invoke", Some(CREATED));
     let calls = |app: Router| {
         let (agent, bob) = (agent.clone(), bob.clone());
@@ -2292,9 +2394,10 @@ async fn username_token_credentials_execute_in_both_modes_across_rewrap() {
     {
         let store = runtime.managed_store().unwrap();
         let ring = runtime.credential_key_ring().unwrap();
-        store.check_active_credential_keys(ring).unwrap();
+        store.check_active_credential_keys(ring).await.unwrap();
         let summary = store
             .rewrap_credentials(ring, "test", "next", "admin")
+            .await
             .unwrap();
         assert!(summary.rewrapped >= 2, "{summary:?}");
         assert_eq!(summary.conflicts, 0);
@@ -2320,7 +2423,7 @@ async fn username_token_credentials_execute_in_both_modes_across_rewrap() {
 /// and no process receives its credentials.
 #[tokio::test]
 async fn calls_are_fenced_again_immediately_before_the_command_starts() {
-    let contract = Contract::new(&tickets_manifest(false));
+    let contract = Contract::new(&tickets_manifest(false)).await;
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
     let app = broker.app();
@@ -2347,12 +2450,13 @@ async fn calls_are_fenced_again_immediately_before_the_command_starts() {
             0,
             select(&["fenced-all"], &[]),
         ))
+        .await
         .unwrap();
     let bob = contract.fixture.issue(
         "bob",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["fenced"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     contract.respond("invoke", Some(CREATED));
 
     let pause = agent_access_core::test_support::CommandDispatchPause::new("fenced");
@@ -2407,7 +2511,7 @@ async fn calls_are_fenced_again_immediately_before_the_command_starts() {
 /// without starting `verify` or supplying the credential.
 #[tokio::test]
 async fn queued_verifications_are_fenced_after_their_slot() {
-    let mut contract = Contract::new(&tickets_manifest(true));
+    let mut contract = Contract::new(&tickets_manifest(true)).await;
     contract.entry("tickets").max_concurrent = 1;
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -2415,8 +2519,8 @@ async fn queued_verifications_are_fenced_after_their_slot() {
     let token = contract.admin.clone();
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     let runtime = broker.runtime();
-    avery(&runtime, &config, &["tickets"]);
-    verify_grants(&runtime, &["tickets"]);
+    avery(&runtime, &config, &["tickets"]).await;
+    verify_grants(&runtime, &["tickets"]).await;
     let registry = runtime.command_registry().clone();
 
     let held = registry.acquire("tickets", 1, far()).await.unwrap();
@@ -2474,7 +2578,7 @@ async fn queued_verifications_are_fenced_after_their_slot() {
 /// call waits is a different entry: `scope_unresolved` with `not_applied`.
 #[tokio::test]
 async fn a_recreated_resource_without_attributes_fails_the_queued_call() {
-    let mut contract = Contract::new(&tickets_manifest(false));
+    let mut contract = Contract::new(&tickets_manifest(false)).await;
     contract.entry("tickets").max_concurrent = 1;
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -2493,13 +2597,13 @@ async fn a_recreated_resource_without_attributes_fails_the_queued_call() {
     )
     .await;
     let runtime = broker.runtime();
-    avery(&runtime, &config, &["tickets"]);
-    grants(&runtime);
+    avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
     let bob = contract.fixture.issue(
         "bob",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     contract.respond("invoke", Some(CREATED));
     let registry = runtime.command_registry().clone();
     let create = |id: &'static str| {
@@ -2525,11 +2629,12 @@ async fn a_recreated_resource_without_attributes_fails_the_queued_call() {
     );
     let started = contract.started("invoke").len();
 
-    let version = || {
+    let version = async || {
         runtime
             .managed_store()
             .unwrap()
             .resource("lab")
+            .await
             .unwrap()
             .version
     };
@@ -2540,9 +2645,10 @@ async fn a_recreated_resource_without_attributes_fails_the_queued_call() {
     runtime
         .delete_managed_resource(agent_access_core::DeleteResourceRequest {
             id: "lab".into(),
-            expected_version: version(),
+            expected_version: version().await,
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1100)).await;
     admin(
@@ -2553,7 +2659,7 @@ async fn a_recreated_resource_without_attributes_fails_the_queued_call() {
         lab,
     )
     .await;
-    assert_eq!(version(), 1);
+    assert_eq!(version().await, 1);
     drop(held);
     let (status, body) = queued.await.unwrap();
     assert_not_applied(status, &body, "scope_unresolved");
@@ -2566,7 +2672,7 @@ async fn a_recreated_resource_without_attributes_fails_the_queued_call() {
         &token,
         Method::PATCH,
         "/v1/admin/policy/resources/lab",
-        json!({"expectedVersion": version(), "displayName": "Laboratory"}),
+        json!({"expectedVersion": version().await, "displayName": "Laboratory"}),
     )
     .await;
     drop(held);
@@ -2583,7 +2689,7 @@ async fn a_recreated_resource_without_attributes_fails_the_queued_call() {
 /// owner's, with process facts and no upstream status in audit.
 #[tokio::test]
 async fn personal_mode_added_after_acceptance_is_provisioned_and_verified_from_an_empty_store() {
-    let contract = Contract::new(&tickets_manifest(true));
+    let contract = Contract::new(&tickets_manifest(true)).await;
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
     let app = broker.app();
@@ -2605,6 +2711,7 @@ async fn personal_mode_added_after_acceptance_is_provisioned_and_verified_from_a
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let user = store
         .issue_broker_token(
@@ -2618,6 +2725,7 @@ async fn personal_mode_added_after_acceptance_is_provisioned_and_verified_from_a
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     // Service mode only: no personal connection to set up.
@@ -2647,7 +2755,7 @@ async fn personal_mode_added_after_acceptance_is_provisioned_and_verified_from_a
         update,
     )
     .await;
-    verify_grants(&broker.runtime(), &["tickets"]);
+    verify_grants(&broker.runtime(), &["tickets"]).await;
 
     let (status, targets) =
         request(&app, &user, Method::GET, "/v1/credentials/targets", None).await;
@@ -2664,7 +2772,13 @@ async fn personal_mode_added_after_acceptance_is_provisioned_and_verified_from_a
         json!([{"service": "tickets", "displayName": "tickets command",
             "credentialVerificationInputs": [],"credentialVerificationSupported":true}])
     );
-    assert!(store.list_credentials(Some("avery")).unwrap().is_empty());
+    assert!(
+        store
+            .list_credentials(Some("avery"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let (status, stored) = request(
         &app,
         &user,
@@ -2725,7 +2839,7 @@ async fn personal_mode_added_after_acceptance_is_provisioned_and_verified_from_a
 /// status.
 #[tokio::test]
 async fn failed_verifications_keep_their_process_facts() {
-    let mut contract = Contract::new(&tickets_manifest(true));
+    let mut contract = Contract::new(&tickets_manifest(true)).await;
     contract.entry("tickets").timeout = "1s".into();
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -2733,8 +2847,8 @@ async fn failed_verifications_keep_their_process_facts() {
     let token = contract.admin.clone();
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     let runtime = broker.runtime();
-    avery(&runtime, &config, &["tickets"]);
-    verify_grants(&runtime, &["tickets"]);
+    avery(&runtime, &config, &["tickets"]).await;
+    verify_grants(&runtime, &["tickets"]).await;
     let verify = || {
         let (app, token) = (app.clone(), token.clone());
         async move {
@@ -2841,7 +2955,7 @@ async fn failed_verifications_keep_their_process_facts() {
 /// keeps the contract, for invocation and verification alike.
 #[tokio::test]
 async fn replies_may_name_private_attribute_values() {
-    let contract = Contract::new(&tickets_manifest(true));
+    let contract = Contract::new(&tickets_manifest(true)).await;
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
     let app = broker.app();
@@ -2849,12 +2963,13 @@ async fn replies_may_name_private_attribute_values() {
     import(&app, &token, "tickets", "tickets", &["service", "per_user"]).await;
     projects(&app, &token).await;
     let runtime = broker.runtime();
-    let (agent, _) = avery(&runtime, &config, &["tickets"]);
-    grants(&runtime);
+    let (agent, _) = avery(&runtime, &config, &["tickets"]).await;
+    grants(&runtime).await;
     let version = runtime
         .managed_store()
         .unwrap()
         .resource("ops")
+        .await
         .unwrap()
         .version;
     admin(

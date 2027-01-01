@@ -1,8 +1,12 @@
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker};
 use agent_access_core::{
-    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig, ManagedStore,
-    ManagedStoreConfig, ManagedStoreOpenMode, PrincipalAccessPatchRequest, PrincipalRole,
-    PrincipalWriteRequest,
+    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
+    PrincipalAccessPatchRequest, PrincipalRole, PrincipalWriteRequest,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -535,9 +539,7 @@ context_mode = "fixed"
 execution_context = "default"
 
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 
 [broker_tokens]
 hash_key_ref = {hash_key}
@@ -565,7 +567,6 @@ path = {audit}
 upload_spool_dir = {spool}
 "#,
         relay = toml_string(format_args!("file:{}", relay.display())),
-        store = toml_string(directory.join("store.sqlite").display()),
         hash_key = toml_string(format_args!("file:{}", key.display())),
         key = toml_string(key.display()),
         audit = toml_string(directory.join("audit.jsonl").display()),
@@ -575,20 +576,10 @@ upload_spool_dir = {spool}
 
 /// Seeds the administrator and the managed human alice before the broker
 /// opens the store, and returns the administrator's token.
-fn seed_admin_and_alice(directory: &FixtureDir, key: &Path) -> String {
+async fn seed_admin_and_alice(pg: &ManagedFixture, key: &Path) -> String {
     let issuance_contexts =
         agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: directory.join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = pg.store();
     for principal in ["admin", "alice"] {
         store
             .create_principal(
@@ -605,6 +596,7 @@ fn seed_admin_and_alice(directory: &FixtureDir, key: &Path) -> String {
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
     }
     store
@@ -618,6 +610,7 @@ fn seed_admin_and_alice(directory: &FixtureDir, key: &Path) -> String {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", key.display()),
@@ -636,6 +629,7 @@ fn seed_admin_and_alice(directory: &FixtureDir, key: &Path) -> String {
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -673,9 +667,14 @@ async fn identity_path_update_commands_drive_a_real_broker() {
         .secret_file("relay.secret", "synthetic-cli-relay-secret-0123456789")
         .unwrap();
     let document = managed_document(&directory, &key, &relay);
-    let admin = seed_admin_and_alice(&directory, &key);
+    let pg = ManagedFixture::new().await;
+    let admin = seed_admin_and_alice(&pg, &key).await;
     let admin_token = directory.secret_file("admin.token", admin).unwrap();
-    let broker = application.config_document(document).start().await.unwrap();
+    let broker = application
+        .managed_document(&pg, document)
+        .start()
+        .await
+        .unwrap();
     let url = broker.public_url();
     let cli = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-access"));

@@ -50,6 +50,7 @@ impl OutboundTlsConfig {
 #[derive(Clone)]
 pub struct PreparedOutboundTls {
     tls: Arc<rustls::ClientConfig>,
+    pub(crate) trust_set: [u8; 32],
     #[cfg(test)]
     root_count: usize,
 }
@@ -136,6 +137,7 @@ impl PreparedOutboundTls {
     }
 
     fn from_roots(roots: rustls::RootCertStore) -> Result<Self, ConfigError> {
+        let trust_set = trust_set_digest(&roots);
         #[cfg(test)]
         let root_count = roots.len();
         let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -150,6 +152,7 @@ impl PreparedOutboundTls {
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             tls: Arc::new(tls),
+            trust_set,
             #[cfg(test)]
             root_count,
         })
@@ -162,6 +165,35 @@ impl PreparedOutboundTls {
         // copy the root store. The preconfigured backend bypasses built-in roots.
         builder.use_preconfigured_tls((*self.tls).clone())
     }
+}
+
+/// Compare the actual public trust anchors used to build the client. PEM
+/// formatting, native cert enumeration order and duplicate roots are local.
+fn trust_set_digest(roots: &rustls::RootCertStore) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut anchors = std::collections::BTreeSet::new();
+    for root in &roots.roots {
+        let mut entry = Sha256::new();
+        for part in [
+            Some(root.subject.as_ref()),
+            Some(root.subject_public_key_info.as_ref()),
+            root.name_constraints.as_ref().map(AsRef::as_ref),
+        ] {
+            if let Some(bytes) = part {
+                entry.update((bytes.len() as u64).to_be_bytes());
+                entry.update(bytes);
+            } else {
+                entry.update(u64::MAX.to_be_bytes());
+            }
+        }
+        anchors.insert(entry.finalize());
+    }
+    let mut set = Sha256::new();
+    set.update(b"broker-outbound-trust-v1");
+    for anchor in anchors {
+        set.update(anchor);
+    }
+    set.finalize().into()
 }
 
 fn add_custom_roots(roots: &mut rustls::RootCertStore, bundle: &[u8]) -> Result<(), ConfigError> {

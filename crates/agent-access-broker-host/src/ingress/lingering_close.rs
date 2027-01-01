@@ -223,6 +223,7 @@ impl UnreadBody {
         response: Response,
         guards: P,
         stopped: impl Future<Output = ()> + Send + 'static,
+        interrupted: impl Future<Output = ()> + Send + 'static,
     ) -> Response {
         let request_deadline = RequestLifetime::current().deadline().map(|d| d.at);
         let successful = response.status().is_success() || response.status().is_redirection();
@@ -231,7 +232,7 @@ impl UnreadBody {
         } else {
             Some(linger_deadline(Instant::now(), request_deadline))
         };
-        let task = async move {
+        let disposal = async move {
             if let Some(at) = deadline {
                 if tokio::time::timeout_at(at, stopped).await.is_err() {
                     return;
@@ -252,6 +253,13 @@ impl UnreadBody {
                     deadline.expect("unsuccessful responses have a deadline")
                 };
                 discard(left.body, until).await;
+            }
+        };
+        let task = async move {
+            tokio::select! {
+                biased;
+                () = interrupted => {}
+                () = disposal => {}
             }
             drop(guards);
         };

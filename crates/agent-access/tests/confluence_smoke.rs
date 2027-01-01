@@ -1,3 +1,6 @@
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
 #[path = "confluence_smoke/content_access.rs"]
 mod content_access;
 #[path = "confluence_smoke/draft_publish_access.rs"]

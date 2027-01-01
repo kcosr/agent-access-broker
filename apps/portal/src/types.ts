@@ -250,7 +250,7 @@ export type Session = {
   csrfHeader?: string;
   csrfToken?: string;
   tokenIssuancePolicy?: TokenIssuancePolicy;
-  /** Audit uses SQLite and management is enabled: the audit views work. */
+  /** Management is enabled and the configured audit destination supports queries. */
   auditQueryable?: boolean;
   returnTo?: string;
   loginOptions?: {
@@ -694,9 +694,44 @@ export type ConfigReloadAttempt = {
   message?: string | null;
 };
 
+export type OwnershipStatus = {
+  role: "serving";
+  generation: number;
+  approvedConfigurationRevision: number;
+  appliedConfigurationRevision: number;
+  keySetRevision: number;
+  admissionRevision: number;
+  lastRenewalAgeMs: number;
+  reconciliation: "complete" | "pending";
+};
+
+export type ManagedStorageStatus = {
+  sampledAt: string;
+  requestSnapshot: {
+    pollIntervalMs: number;
+    refreshIntervalMs: number;
+    maxAgeMs: number;
+    reloadFailed: number;
+  } & (
+    | { state: "absent"; fullReadAgeMs: null; dirtyKeys: null }
+    | { state: "present" | "expired"; fullReadAgeMs: number; dirtyKeys: number }
+  );
+  dataPool: { size: number; maxSize: number; available: number; waiting: number };
+  policyConfirmation: {
+    state: "pending" | "confirmed" | "delayed" | "expired";
+    available: boolean;
+    ageMs: number | null;
+    maxAgeMs: number | null;
+  } | null;
+};
+
 export type ConfigStatusResult = {
+  nodeId: string;
+  policyGeneration: number;
+  ownership: OwnershipStatus | null;
+  managedStorage: ManagedStorageStatus | null;
   audit: {
-    type: "sqlite" | "jsonl";
+    type: "sqlite" | "jsonl" | "postgresql";
     delivery: {
       healthy: boolean;
       pending: number;
@@ -711,9 +746,7 @@ export type ConfigStatusResult = {
   } | null;
   microsoftDirectory: { enabled: boolean; failingMappings: number };
   microsoftEnrollment: { available: boolean; tenantId: string | null };
-  nodeId: string;
   generation: number;
-  policyGeneration: number;
   configHash: string;
   loadedAt: string;
   identityAuthority: string;
@@ -733,7 +766,7 @@ export type ApplicationTokensOutcome =
   | { status: "reconciled"; applications: { applicationId: string; reason: string; revokedTokens: number }[] }
   | { status: "failed" };
 
-export type ConfigReloadResult = ConfigStatusResult & {
+export type ConfigReloadResult = Omit<ConfigStatusResult, "ownership" | "managedStorage" | "microsoftDirectory" | "microsoftEnrollment"> & {
   previousGeneration: number;
   previousConfigHash: string;
   applicationTokens?: ApplicationTokensOutcome;

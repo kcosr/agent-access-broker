@@ -107,6 +107,7 @@ async fn derivation_is_recorded_by_the_creation_the_email_change_and_the_sign_in
     .await;
     let name = store
         .principal_account_username("usr-bob")
+        .await
         .unwrap()
         .name
         .unwrap();
@@ -146,7 +147,11 @@ async fn derivation_is_recorded_by_the_creation_the_email_change_and_the_sign_in
     )
     .await;
     assert_eq!(
-        store.principal_account_username("usr-erin").unwrap().name,
+        store
+            .principal_account_username("usr-erin")
+            .await
+            .unwrap()
+            .name,
         None
     );
     let patched = admin(
@@ -158,6 +163,7 @@ async fn derivation_is_recorded_by_the_creation_the_email_change_and_the_sign_in
     .await;
     let name = store
         .principal_account_username("usr-erin")
+        .await
         .unwrap()
         .name
         .unwrap();
@@ -190,7 +196,11 @@ async fn derivation_is_recorded_by_the_creation_the_email_change_and_the_sign_in
     // next sign-in, which records it; a later sign-in derives nothing.
     unnamed_carol(&fixture).await;
     assert_eq!(
-        store.principal_account_username("usr-carol").unwrap().name,
+        store
+            .principal_account_username("usr-carol")
+            .await
+            .unwrap()
+            .name,
         None
     );
     store
@@ -209,10 +219,12 @@ async fn derivation_is_recorded_by_the_creation_the_email_change_and_the_sign_in
                 actor: "admin".to_string(),
             },
         )
+        .await
         .unwrap();
     sign_in(&fixture, "usr-carol", "account-username-first-sign-in").await;
     let name = store
         .principal_account_username("usr-carol")
+        .await
         .unwrap()
         .name
         .unwrap();
@@ -242,7 +254,11 @@ async fn derivation_is_recorded_by_the_creation_the_email_change_and_the_sign_in
     assert_eq!(second.len(), 1, "{second:?}");
     assert!(second[0]["providerAudit"]["auth"]["derivedAccountUsername"].is_null());
     assert_eq!(
-        store.principal_account_username("usr-carol").unwrap().name,
+        store
+            .principal_account_username("usr-carol")
+            .await
+            .unwrap()
+            .name,
         Some(name)
     );
 }
@@ -312,6 +328,7 @@ async fn unsigned_person() -> (
                 actor: "admin".to_string(),
             },
         )
+        .await
         .unwrap();
     (fixture, captured.unwrap(), store)
 }
@@ -341,7 +358,11 @@ async fn a_cancelled_sign_in_still_audits_the_name_it_allocated() {
         .await
         .expect("the sign-in owner reaches its store completion");
     assert_eq!(
-        store.principal_account_username("usr-carol").unwrap().name,
+        store
+            .principal_account_username("usr-carol")
+            .await
+            .unwrap()
+            .name,
         None
     );
     waiter.abort();
@@ -354,6 +375,7 @@ async fn a_cancelled_sign_in_still_audits_the_name_it_allocated() {
 
     let name = store
         .principal_account_username("usr-carol")
+        .await
         .unwrap()
         .name
         .unwrap();
@@ -413,17 +435,27 @@ async fn a_sign_in_that_began_before_a_reload_allocates_nothing_under_the_retire
         .managed_store()
         .unwrap()
         .clone();
-    let carol = current.principal_account_username("usr-carol").unwrap();
+    let carol = current
+        .principal_account_username("usr-carol")
+        .await
+        .unwrap();
     assert_eq!(carol.name, None);
     assert_eq!(
-        store.principal_account_username("usr-carol").unwrap().name,
+        store
+            .principal_account_username("usr-carol")
+            .await
+            .unwrap()
+            .name,
         None
     );
 
     // A sign-in under the current settings succeeds and derives nothing:
     // the domain is no longer listed.
     sign_in(&fixture, "usr-carol", "account-username-current-sign-in").await;
-    let carol = current.principal_account_username("usr-carol").unwrap();
+    let carol = current
+        .principal_account_username("usr-carol")
+        .await
+        .unwrap();
     assert_eq!(carol.name, None);
     assert_eq!(
         carol.reason,

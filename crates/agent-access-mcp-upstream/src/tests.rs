@@ -15,7 +15,7 @@ use rmcp::{
     },
     service::RequestContext,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::task::JoinHandle;
 
 mod compatibility;
@@ -837,14 +837,19 @@ struct TestLease {
     recoveries: AtomicUsize,
     rejected: Mutex<Vec<String>>,
     reject_after: AtomicUsize,
+    fail_rejection: AtomicBool,
 }
 #[async_trait]
 impl DelegatedLease for TestLease {
     fn binding_identity(&self) -> DelegatedBindingId {
         agent_access_provider::test_support::delegated_binding_id("mcp-test-binding")
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+        tokio::task::yield_now().await;
         self.rejected.lock().unwrap().push(version.into());
+        if self.fail_rejection.load(Ordering::SeqCst) {
+            return Err(credential_error());
+        }
         Ok(())
     }
     fn access(&self) -> DelegatedAccess {
@@ -903,6 +908,7 @@ fn leased_invocation(
         validations: AtomicUsize::new(0),
         recoveries: AtomicUsize::new(0),
         rejected: Mutex::new(Vec::new()),
+        fail_rejection: AtomicBool::new(false),
         reject_after: AtomicUsize::new(if reject_after_handshake {
             1
         } else {
@@ -980,7 +986,7 @@ impl DelegatedLease for BusyLease {
     fn binding_identity(&self) -> DelegatedBindingId {
         agent_access_provider::test_support::delegated_binding_id("mcp-busy-binding")
     }
-    fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
         Ok(())
     }
     fn access(&self) -> DelegatedAccess {
@@ -1048,7 +1054,11 @@ async fn a_busy_refresh_passes_through_as_the_leases_concurrency_limit() {
 
 #[tokio::test]
 async fn oauth_lease_revalidates_every_post_and_never_recovers_or_replays_a_401_write() {
-    for status in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
+    for (status, fail_rejection) in [
+        (StatusCode::OK, false),
+        (StatusCode::UNAUTHORIZED, false),
+        (StatusCode::UNAUTHORIZED, true),
+    ] {
         let fixture = Fixture::new(FixtureState {
             status,
             ..Default::default()
@@ -1067,6 +1077,7 @@ async fn oauth_lease_revalidates_every_post_and_never_recovers_or_replays_a_401_
             .checked()
             .unwrap();
         let (request, lease) = leased_invocation(&fixture.endpoint, false);
+        lease.fail_rejection.store(fail_rejection, Ordering::SeqCst);
         let result = provider.invoke(request).await;
         if status == StatusCode::OK {
             assert!(result.is_ok());
@@ -1340,4 +1351,89 @@ async fn reads_writes_and_tool_errors_conform_to_the_result_schemas() {
     assert_eq!(result["limitScope"], "upstream");
     assert_eq!(result["toolDispatched"], true);
     assert!(result.get("upstreamMcp").is_none());
+}
+
+#[tokio::test]
+async fn managed_transfer_refusal_after_discovery_does_not_dispatch_a_tool_or_replay() {
+    use agent_access_provider::host::{
+        ClientTransportSpec, HostPort, OutboundTransfer, TransferAuthority, TransportClient,
+        UpstreamClientFactory, UpstreamClientFactoryError, build_context, port_failure,
+    };
+
+    struct Factory(test_support::TestHost);
+    struct DiscoveryOnly(AtomicBool);
+    struct Discovery;
+
+    impl UpstreamClientFactory for Factory {
+        fn build_client(
+            &self,
+            spec: &ClientTransportSpec<'_>,
+        ) -> Result<TransportClient, UpstreamClientFactoryError> {
+            Ok(self
+                .0
+                .build_client(spec)?
+                .with_authority(Arc::new(DiscoveryOnly(AtomicBool::new(false)))))
+        }
+    }
+
+    #[async_trait]
+    impl TransferAuthority for DiscoveryOnly {
+        async fn start(&self, _: Option<&str>) -> Result<Arc<dyn OutboundTransfer>, ProviderError> {
+            if self.0.swap(true, Ordering::SeqCst) {
+                return Err(port_failure(
+                    HostPort::ManagedTransfer,
+                    ProviderError::error(
+                        ReasonCode::ManagedStoreUnavailable,
+                        "outbound request owner unavailable",
+                    ),
+                ));
+            }
+            Ok(Arc::new(Discovery))
+        }
+    }
+
+    #[async_trait]
+    impl OutboundTransfer for Discovery {
+        fn check_dispatch(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn can_continue(&self) -> bool {
+            true
+        }
+        async fn interrupted(&self) {
+            std::future::pending().await
+        }
+    }
+
+    let fixture = Fixture::new(FixtureState::default()).await;
+    let host = Factory(test_host());
+    let context = build_context(&host.0.limits, &host, Default::default(), None);
+    let provider = McpAdapter
+        .build(
+            &definition(&fixture.endpoint),
+            &[action()],
+            None,
+            &ImportedAdapterContext::default(),
+            &context,
+        )
+        .unwrap()
+        .checked()
+        .unwrap();
+    let error = provider
+        .invoke(invocation(json!({"region":"east"}), "execution-secret"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.reason_code().host_port(),
+        Some(HostPort::ManagedTransfer)
+    );
+    assert_eq!(error.reason_code(), ReasonCode::ManagedStoreUnavailable);
+    assert_eq!(fixture.calls(), 0);
+    let requests = fixture.state.recorded.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1["method"], "server/discover");
+    let receipt = error.result.as_deref().unwrap();
+    assert_eq!(receipt["mutationStatus"], "not_applied");
+    assert_eq!(receipt["retrySafe"], true);
+    assert_eq!(receipt["toolDispatched"], false);
 }

@@ -34,6 +34,7 @@ struct Lease {
     recovered: AtomicBool,
     recoveries: AtomicUsize,
     rejected: Mutex<Vec<String>>,
+    rejection_failure: Option<ProviderError>,
 }
 
 impl Lease {
@@ -47,6 +48,7 @@ impl Lease {
             recovered: AtomicBool::new(false),
             recoveries: AtomicUsize::new(0),
             rejected: Mutex::default(),
+            rejection_failure: None,
         })
     }
 
@@ -105,8 +107,12 @@ impl DelegatedLease for Lease {
             }
         }
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.rejected.lock().unwrap().push(version.to_owned());
+        if let Some(failure) = &self.rejection_failure {
+            tokio::task::yield_now().await;
+            return Err(failure.clone());
+        }
         Ok(())
     }
     async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
@@ -262,6 +268,21 @@ async fn delegated_access_is_pinned_to_the_gateway_site_and_audience() {
         credential.present().await.err(),
         Some(AtlassianAccessError::Credential(refresh_busy()))
     );
+}
+
+#[tokio::test]
+async fn failed_rejection_stops_recovery_and_replay() {
+    let mut lease = Lease::new(CLOUD_ID);
+    Arc::get_mut(&mut lease).unwrap().rejection_failure = Some(refresh_busy());
+    let credential = delegated(&lease, Some(CLOUD_ID));
+    let sent = credential.present().await.unwrap();
+
+    assert_eq!(
+        credential.rejected(&sent, Some("replay"), "Jira").await,
+        Err(AtlassianAccessError::Credential(refresh_busy()))
+    );
+    assert_eq!(lease.rejected(), ["v1"]);
+    assert_eq!(lease.recoveries.load(Ordering::SeqCst), 0);
 }
 
 /// Only version 2 grants the optional scope. Checking before revalidation,

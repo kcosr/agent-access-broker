@@ -57,70 +57,62 @@ impl ImportedTypeEffects {
 impl ManagedStore {
     /// The stored resources of `types`, with the names of their configured
     /// private attributes; a type without resources maps to an empty list.
-    pub fn imported_type_usage<'a>(
+    pub async fn imported_type_usage<'a>(
         &self,
         types: impl IntoIterator<Item = &'a str>,
     ) -> Result<ImportedTypeUsage, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        type_usage(&conn, types)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async { type_usage(&conn, types).await }.await;
+        conn.finish(result).await
     }
 }
 
-pub(super) fn type_usage<'a>(
-    conn: &Connection,
+pub(super) async fn type_usage<'a>(
+    conn: &Session,
     types: impl IntoIterator<Item = &'a str>,
 ) -> Result<ImportedTypeUsage, ManagedStoreError> {
-    let mut resources = conn
-        .prepare(
-            "SELECT resource_id,selector_kind,selector_value FROM resources
-             WHERE resource_type=?1 ORDER BY resource_id",
-        )
-        .map_err(sql_unavailable)?;
-    let mut attributes = conn
-        .prepare(
-            "SELECT m.resource_id,m.attribute_name FROM resource_secret_material m
+    let resources = "SELECT resource_id,selector_kind,selector_value FROM resources
+             WHERE resource_type=$1 ORDER BY resource_id";
+    let attributes = "SELECT m.resource_id,m.attribute_name FROM resource_secret_material m
              JOIN resources r ON r.resource_id=m.resource_id
-             WHERE r.resource_type=?1 ORDER BY m.resource_id,m.attribute_name",
-        )
-        .map_err(sql_unavailable)?;
-    let mut exclusions = conn
-        .prepare(
-            "SELECT m.resource_id,m.resource_group_id FROM resource_group_members m
+             WHERE r.resource_type=$1 ORDER BY m.resource_id,m.attribute_name";
+    let exclusions = "SELECT m.resource_id,m.resource_group_id FROM resource_group_members m
          JOIN resources r ON r.resource_id=m.resource_id
-         WHERE r.resource_type=?1 AND m.effect='exclude'
-         ORDER BY m.resource_id,m.resource_group_id",
-        )
-        .map_err(sql_unavailable)?;
+         WHERE r.resource_type=$1 AND m.effect='exclude'
+         ORDER BY m.resource_id,m.resource_group_id";
     let mut usage = ImportedTypeUsage::new();
     for resource_type in types {
         let mut excluded_by = BTreeMap::<String, BTreeSet<String>>::new();
-        let rows = exclusions
-            .query_map([resource_type], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let rows = conn
+            .fetch(exclusions, bind![resource_type], |row| {
+                Ok((row.get::<String>(0)?, row.get::<String>(1)?))
             })
+            .await
             .map_err(sql_unavailable)?;
         for row in rows {
             let (resource, group) = row.map_err(sql_unavailable)?;
             excluded_by.entry(resource).or_default().insert(group);
         }
         let mut configured = BTreeMap::<String, BTreeSet<String>>::new();
-        let rows = attributes
-            .query_map([resource_type], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let rows = conn
+            .fetch(attributes, bind![resource_type], |row| {
+                Ok((row.get::<String>(0)?, row.get::<String>(1)?))
             })
+            .await
             .map_err(sql_unavailable)?;
         for row in rows {
             let (resource, name) = row.map_err(sql_unavailable)?;
             configured.entry(resource).or_default().insert(name);
         }
-        let rows = resources
-            .query_map([resource_type], |row| {
+        let rows = conn
+            .fetch(resources, bind![resource_type], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<String>(0)?,
+                    row.get::<String>(1)?,
+                    row.get::<String>(2)?,
                 ))
             })
+            .await
             .map_err(sql_unavailable)?;
         let mut stored = Vec::new();
         for row in rows {
@@ -191,12 +183,12 @@ fn describe_acceptance_violations(
 /// resource's version as attribute edits do. When values were deleted or a
 /// type dropped, the managed policy revision advances and the resulting
 /// policy state is returned for publication with the catalog.
-pub(super) fn apply_type_acceptance(
-    conn: &Connection,
+pub(super) async fn apply_type_acceptance(
+    conn: &Session,
     plan: &ImportedTypeAcceptance,
     actor: &str,
 ) -> Result<(ImportedTypeEffects, Option<ManagedPolicyState>), ManagedStoreError> {
-    let usage = type_usage(conn, plan.resource_types())?;
+    let usage = type_usage(conn, plan.resource_types()).await?;
     let violations = plan.violations(&usage);
     let group_violations = plan.group_violations(&usage);
     if !violations.is_empty() || !group_violations.is_empty() {
@@ -253,17 +245,18 @@ pub(super) fn apply_type_acceptance(
             }
             for name in &deleted {
                 conn.execute(
-                    "DELETE FROM resource_secret_material WHERE resource_id=?1 AND attribute_name=?2",
-                    params![resource.id, name],
-                )
+                    "DELETE FROM resource_secret_material WHERE resource_id=$1 AND attribute_name=$2",
+                    bind![resource.id, name],
+                ).await
                 .map_err(sql_unavailable)?;
             }
             let updated = conn
                 .execute(
-                    "UPDATE resources SET version=version+1,updated_at=?2,updated_by=?3
-                     WHERE resource_id=?1",
-                    params![resource.id, now, actor],
+                    "UPDATE resources SET version=version+1,updated_at=$2,updated_by=$3
+                     WHERE resource_id=$1",
+                    bind![resource.id, now, actor],
                 )
+                .await
                 .map_err(sql_unavailable)?;
             if updated != 1 {
                 return Err(ManagedStoreError::VersionConflict);
@@ -279,13 +272,13 @@ pub(super) fn apply_type_acceptance(
     if effects.is_empty() {
         return Ok((effects, None));
     }
-    let previous_revision = policy_revision(conn)?;
+    let previous_revision = policy_revision(conn).await?;
     let revision = next_policy_revision(&previous_revision, &now, actor)?;
-    update_policy_revision(conn, &revision)?;
+    update_policy_revision(conn, &revision).await?;
     effects.previous_revision = Some(previous_revision);
     effects.revision = Some(revision.clone());
-    let catalog = resources::resource_catalog(conn)?;
-    let active_grants = policy_grants(conn, Some("active"))?;
+    let catalog = resources::resource_catalog(conn).await?;
+    let active_grants = policy_grants(conn, Some("active")).await?;
     resources::validate_grant_resource_references(&active_grants, &catalog)?;
     Ok((
         effects,

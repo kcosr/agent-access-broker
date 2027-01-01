@@ -43,7 +43,7 @@ pub(super) struct Handler {
 pub(super) enum PreparedDiscovery {
     List(Result<ListToolsResult, ErrorData>),
     Helper(Mutex<Option<Result<CallToolResult, ErrorData>>>),
-    /// Visibility was resolved in the bounded blocking identity worker. The
+    /// Visibility was resolved by the bounded identity worker. The
     /// HTTP edge adds live state asynchronously before the SDK can dispatch it.
     ServiceDetail(Box<PendingDetail>),
 }
@@ -108,21 +108,22 @@ impl Handler {
 
     /// Preserve helper visibility independently from the token-class restriction
     /// on tools. Both use the same policy, registry and local credential checks.
-    fn project<'a>(
+    async fn project<'a>(
         request: &'a Admitted,
         selection: &'a DiscoverySelection<'_>,
         inspect: Option<&str>,
     ) -> Result<Projection<'a>, ErrorData> {
         let scoped = request.view.service();
         let (services, discovery) = match inspect {
-            Some(service) => selection.services_with_discovery(
-                &request.identity,
-                &request.context,
-                scoped,
-                service,
-            ),
+            Some(service) => {
+                selection
+                    .services_with_discovery(&request.identity, &request.context, scoped, service)
+                    .await
+            }
             None => (
-                selection.services(&request.identity, &request.context, scoped),
+                selection
+                    .services(&request.identity, &request.context, scoped)
+                    .await,
                 None,
             ),
         };
@@ -143,13 +144,13 @@ impl Handler {
         })
     }
 
-    fn native_tool(
+    async fn native_tool(
         request: &Admitted,
         original: &BrokerRuntime,
         name: &str,
     ) -> Result<mcp::SelectedTool, ErrorData> {
         let selection = Self::selection(request)?;
-        let projection = Self::project(request, &selection, None)?;
+        let projection = Self::project(request, &selection, None).await?;
         let tool = projection.registry.resolve(name)
             .filter(|tool| match tool.target() {
                 ToolTarget::Action { service, action } =>
@@ -171,14 +172,17 @@ impl Handler {
         Ok(tool.clone())
     }
 
-    pub(super) fn validate_view(request: &Admitted) -> Result<(), ErrorData> {
-        let selection = Self::selection(request)?;
-        Self::project(request, &selection, None).map(|_| ())
+    pub(super) async fn validate_view(
+        request: &Admitted,
+        selection: &DiscoverySelection<'_>,
+    ) -> Result<(), ErrorData> {
+        Self::project(request, selection, None).await.map(|_| ())
     }
-    pub(super) fn prepare_discovery(
+    pub(super) async fn prepare_discovery(
         &self,
         request: &Admitted,
         message: &Value,
+        selection: &DiscoverySelection<'_>,
     ) -> Option<PreparedDiscovery> {
         match message["method"].as_str()? {
             "tools/list" => {
@@ -187,7 +191,12 @@ impl Handler {
                 );
                 Some(PreparedDiscovery::List(match params {
                     Ok(params) => {
-                        self.tools(request, params.as_ref().and_then(|p| p.cursor.as_deref()))
+                        self.tools(
+                            request,
+                            selection,
+                            params.as_ref().and_then(|p| p.cursor.as_deref()),
+                        )
+                        .await
                     }
                     Err(_) => Err(ErrorData::invalid_params(
                         "Invalid discovery parameters",
@@ -201,7 +210,8 @@ impl Handler {
                     .is_some_and(mcp::is_helper) =>
             {
                 Some(
-                    helpers::prepare(request, message)
+                    helpers::prepare(request, message, selection)
+                        .await
                         .unwrap_or_else(|error| PreparedDiscovery::helper(Err(error))),
                 )
             }
@@ -282,6 +292,28 @@ impl ServerHandler for Handler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let request = self.admitted(&context)?;
+        // The SDK does not propagate task locals from the HTTP handler.
+        // Re-enter the original registration before catalog work, queue
+        // admission or any independently supervised invocation.
+        match request.managed.clone() {
+            Some(owner) if owner.can_dispatch() => {
+                owner.scope(self.call_admitted_tool(params, request)).await
+            }
+            Some(_) => Err(ErrorData::internal_error(
+                "MCP request owner unavailable",
+                None,
+            )),
+            None => self.call_admitted_tool(params, request).await,
+        }
+    }
+}
+
+impl Handler {
+    async fn call_admitted_tool(
+        &self,
+        params: CallToolRequestParams,
+        request: Admitted,
+    ) -> Result<CallToolResponse, ErrorData> {
         if let Some(PreparedDiscovery::Helper(result)) = request.prepared_discovery.as_deref() {
             *request.delivery_started.lock().unwrap() = Some(Instant::now());
             return result
@@ -300,13 +332,13 @@ impl ServerHandler for Handler {
         let name = params.name.clone();
         let (tool, selected) = tokio::time::timeout(
             Duration::from_millis(request.snapshot.runtime.config().mcp.protocol_timeout_ms),
-            tokio::task::spawn_blocking(move || {
+            crate::state::spawn_with_permit(async move {
                 // Resolve on current grants, but a tool that was a write
                 // at ingress cannot become a read while identity is pending.
                 // Keep the original execution contract through the rate wait.
                 let original = owned.snapshot.clone();
                 owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
-                let tool = Self::native_tool(&owned, &original.runtime, &name)?;
+                let tool = Self::native_tool(&owned, &original.runtime, &name).await?;
                 Ok::<_, ErrorData>((tool, owned.snapshot))
             }),
         )
@@ -403,11 +435,11 @@ impl ServerHandler for Handler {
         };
         let (send, mut receive) = tokio::sync::oneshot::channel();
         let (accepted, acknowledgement) = tokio::sync::oneshot::channel();
-        // Identity resolution may use spawn_blocking internally. The admission
+        // The admission
         // task owns the response lease until that work actually ends, even if its
         // protocol waiter disappears. Its transport token reaches the tracked
         // admission owner; an abandoned result cannot start provider work.
-        tokio::spawn(
+        crate::state::spawn_with_permit(
             async move {
                 let _registration = registration;
                 let admitted = lifetime
@@ -470,7 +502,7 @@ impl ServerHandler for Handler {
             }
             .instrument(request.http_span.clone()),
         );
-        // Initial identity work can be blocking and must keep its leases even
+        // Initial identity work may still be in progress and keeps its leases
         // after the protocol deadline. End this timer at the explicit phase
         // boundary; rate waiting has the owner's operation-deadline outcome.
         let initial_result = if let Some(deadline) = waiter_lifetime.initial_admission_deadline() {
@@ -535,7 +567,7 @@ impl ServerHandler for Handler {
         // supervised operation's final audit, even when the SDK waiter disappears.
         let cancellation = request.cancellation.clone();
         let owner_control = control.clone();
-        let owner = tokio::spawn(
+        let owner = crate::state::spawn_with_permit(
             async move {
                 let _cancellation = cancellation;
                 let response = invoke_admitted_json(&state, admitted, invoke, owner_control).await;

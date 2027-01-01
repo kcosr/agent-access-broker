@@ -20,17 +20,21 @@ fn encoded_service(selected: &SelectedService<'_>) -> Vec<u8> {
     body
 }
 
-#[test]
-fn selection_borrows_descriptors_shares_bytes_and_preserves_service_projection() {
-    let runtime = BrokerRuntime::new(super::super::tests::base_fake_config()).unwrap();
+#[tokio::test]
+async fn selection_borrows_descriptors_shares_bytes_and_preserves_service_projection() {
+    let runtime = BrokerRuntime::new(super::super::tests::base_fake_config())
+        .await
+        .unwrap();
     let caller = IdentityContext::anonymous();
     let context = context();
     let expected = runtime
         .service_capabilities(&caller, &context, "fake")
+        .await
         .unwrap();
     let selection = runtime.discovery_selection().unwrap();
     let service = selection
         .services(&caller, &context, Some("fake"))
+        .await
         .pop()
         .unwrap();
     assert_eq!(service.actions.len(), 1);
@@ -54,20 +58,22 @@ fn selection_borrows_descriptors_shares_bytes_and_preserves_service_projection()
     assert!(
         selection
             .services(&caller, &context, Some("unknown"))
+            .await
             .is_empty()
     );
 
     let admin = runtime.ungoverned_discovery_selection().unwrap();
-    assert!(admin.services(&caller, &context, None).is_empty());
+    assert!(admin.services(&caller, &context, None).await.is_empty());
     let all = admin.all_services();
     assert!(!all.is_empty());
     assert!(all.iter().all(|service| service.availability.is_none()));
 }
 
-#[test]
-fn discovery_after_wait_uses_the_new_catalog_and_its_later_revocation() {
+#[tokio::test]
+async fn discovery_after_wait_uses_the_new_catalog_and_its_later_revocation() {
     let config = super::super::tests::base_fake_config();
     let admitted = BrokerRuntime::new(config.clone())
+        .await
         .unwrap()
         .with_config_generation(1);
     let active = Arc::new(ArcSwap::from_pointee(admitted.clone()));
@@ -87,7 +93,7 @@ fn discovery_after_wait_uses_the_new_catalog_and_its_later_revocation() {
     let replacement = Arc::new(replacement);
     active.store(replacement.clone());
     let before = admitted.discovery_selection().unwrap();
-    let view = before.services(&caller, &context, None);
+    let view = before.services(&caller, &context, None).await;
     assert_eq!(view[0].descriptor.display_name, "New label");
     assert_eq!(view[0].actions[0].action, "echo");
 
@@ -97,9 +103,14 @@ fn discovery_after_wait_uses_the_new_catalog_and_its_later_revocation() {
         .policy_snapshot
         .store(Arc::new(PolicySnapshot::from_config(&withdrawn, 2)));
     let after = admitted.discovery_selection().unwrap();
-    assert!(after.services(&caller, &context, None).is_empty());
+    assert!(after.services(&caller, &context, None).await.is_empty());
     assert!(after.policy_service_names(&caller, &context).is_empty());
-    assert!(after.service_discovery(&caller, &context, "fake").is_none());
+    assert!(
+        after
+            .service_discovery(&caller, &context, "fake")
+            .await
+            .is_none()
+    );
     // The initially authorized transfer owns its selected data.
     assert_eq!(
         serde_json::from_slice::<Value>(&encoded_service(&view[0])).unwrap()["displayName"],
@@ -107,6 +118,7 @@ fn discovery_after_wait_uses_the_new_catalog_and_its_later_revocation() {
     );
 
     let mut reloaded = BrokerRuntime::new(config)
+        .await
         .unwrap()
         .with_config_generation(2);
     reloaded.replace_configured_decisions(&replacement);
@@ -117,7 +129,7 @@ fn discovery_after_wait_uses_the_new_catalog_and_its_later_revocation() {
     assert_eq!(error.reason_code(), ReasonCode::VersionConflict);
     assert!(admitted.ungoverned_discovery_selection().is_err());
     let last = replacement.discovery_selection().unwrap();
-    assert!(last.services(&caller, &context, None).is_empty());
+    assert!(last.services(&caller, &context, None).await.is_empty());
     assert_eq!(
         last.runtime().import_catalog_revision(),
         replacement.import_catalog_revision()

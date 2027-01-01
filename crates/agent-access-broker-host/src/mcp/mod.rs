@@ -62,21 +62,24 @@ pub(crate) struct IdentityPin {
     pub(crate) caller_security_epoch: Option<u64>,
 }
 impl IdentityPin {
-    fn revalidate_sync(
+    pub(crate) async fn revalidate(
         &self,
-        state: &ReloadableState,
-        snapshot: &RuntimeSnapshot,
-        headers: &HeaderMap,
+        state: Arc<ReloadableState>,
+        snapshot: Arc<RuntimeSnapshot>,
+        headers: HeaderMap,
     ) -> Result<IdentityContext, IdentityFailure> {
-        let resolve = |current: &RuntimeSnapshot| {
+        let original = snapshot.clone();
+        let resolve = |current: Arc<RuntimeSnapshot>| async move {
             if let Some(proof) = &self.proof {
                 current
                     .runtime
                     .revalidate_admitted_identity(proof, &self.admission)
+                    .await
             } else {
-                snapshot
+                original
                     .runtime
-                    .resolve_admitted_identity(headers, &self.admission)
+                    .resolve_admitted_identity(&headers, &self.admission)
+                    .await
             }
         };
         if let Some(epoch) = self.caller_security_epoch {
@@ -85,22 +88,10 @@ impl IdentityPin {
             } else {
                 IdentityFailure::Invalid
             };
-            state.with_caller_security(epoch, stale, resolve)
+            state.with_caller_security(epoch, stale, resolve).await
         } else {
-            resolve(snapshot)
+            resolve(snapshot).await
         }
-    }
-
-    pub(crate) async fn revalidate(
-        &self,
-        state: Arc<ReloadableState>,
-        snapshot: Arc<RuntimeSnapshot>,
-        headers: HeaderMap,
-    ) -> Result<IdentityContext, IdentityFailure> {
-        let pin = self.clone();
-        tokio::task::spawn_blocking(move || pin.revalidate_sync(&state, &snapshot, &headers))
-            .await
-            .unwrap_or(Err(IdentityFailure::Unavailable))
     }
 }
 
@@ -121,6 +112,9 @@ struct EndpointState {
 }
 #[derive(Clone)]
 struct Admitted {
+    // The SDK dispatches each call on a session worker. This registration
+    // belongs to the individual HTTP request and never to its session.
+    managed: Option<agent_access_core::postgresql::ownership::Permit>,
     view: McpView,
     /// This request's own selection: never session state, never authority.
     output_schemas: OutputSchemas,
@@ -235,8 +229,13 @@ impl Endpoint {
                     let state = endpoint.state.clone();
                     pruning = Some(tokio::spawn(async move {
                         // Unavailable storage does not establish stale proof.
-                        let _ = sessions
-                            .prune_attested(state.clone(), snapshot, None, None)
+                        let _ = snapshot
+                            .worker_pass(sessions.prune_attested(
+                                state.clone(),
+                                snapshot.clone(),
+                                None,
+                                None,
+                            ))
                             .await;
                         #[cfg(test)]
                         state.mcp_cleanup_completed.notify_one();
@@ -298,8 +297,28 @@ pub(crate) fn trailers_failure() -> Response {
     )
 }
 
+/// Only catalog-backed operations depend on managed policy freshness.
+/// Keep policy and lifecycle failures at the pre-protocol HTTP boundary.
+fn discovery_selection(
+    admitted: &Admitted,
+) -> Result<agent_access_core::DiscoverySelection<'_>, PreProtocolFailure> {
+    admitted
+        .snapshot
+        .runtime
+        .discovery_selection()
+        .map_err(|error| {
+            if error.reason_code() == agent_access_provider::ReasonCode::VersionConflict {
+                PreProtocolFailure::Retired
+            } else {
+                PreProtocolFailure::Policy
+            }
+        })
+}
+
 enum PreProtocolFailure {
     Identity(IdentityFailure),
+    Policy,
+    Retired,
     View,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -608,8 +627,8 @@ pub(crate) async fn handle(
         Ok(t) => t,
         Err(r) => return r,
     };
-    // Bound token validation as well as body intake. Identity resolution uses
-    // blocking workers, so the global lease must precede that work.
+    // Bound token validation as well as body intake. Acquire the global
+    // lease before a request can occupy a database connection.
     let intake_global = match endpoint
         .0
         .control
@@ -649,13 +668,13 @@ pub(crate) async fn handle(
     let identity_ingress = ingress.clone();
     let identity_lease = intake_global.clone();
     let renewal_headers = auth_headers.clone();
-    let identity_worker = tokio::task::spawn_blocking(move || {
-        // A timed-out response cannot release capacity while blocking token
-        // verification is still running.
+    let identity_worker = crate::state::spawn_with_permit(async move {
+        // Retain capacity through verification after a response timeout.
         let _lease = identity_lease;
         identity_snapshot
             .runtime
             .resolve_admitted_identity_with_proof(&auth_headers, &identity_ingress)
+            .await
     });
     let resolved = match tokio::time::timeout(
         Duration::from_millis(config.protocol_timeout_ms),
@@ -726,18 +745,19 @@ pub(crate) async fn handle(
     // Membership renewal admission, after intake resolution and before
     // protocol handling. After a wait the pin is checked once more: the same
     // credential, or the original proof and caller-security epoch.
-    if crate::membership_renewal::admit_membership_renewal(
-        &state.reloadable,
-        &snapshot,
-        resolved.membership_renewal.as_ref(),
-        request.headers(),
-    )
-    .await
-        == crate::membership_renewal::RenewalAdmission::Waited
+    if let crate::membership_renewal::RenewalAdmission::Waited(renewal) =
+        crate::membership_renewal::admit_membership_renewal(
+            &state.reloadable,
+            &snapshot,
+            resolved.membership_renewal.as_ref(),
+            request.headers(),
+        )
+        .await
     {
         identity = match identity_pin
             .revalidate(state.reloadable.clone(), snapshot.clone(), renewal_headers)
             .await
+            .and_then(|identity| renewal.map(|()| identity).map_err(IdentityFailure::from))
         {
             Ok(identity) => identity,
             Err(error) => {
@@ -869,11 +889,13 @@ pub(crate) async fn handle(
     let check_lease = intake.clone();
     identity = match tokio::time::timeout(
         Duration::from_millis(config.protocol_timeout_ms),
-        tokio::task::spawn_blocking(move || {
+        crate::state::spawn_with_permit(async move {
             let _lease = check_lease;
             #[cfg(test)]
-            let barrier = check_state.wait_mcp_intake_barrier();
-            let result = check_pin.revalidate_sync(&check_state, &check_snapshot, &check_headers);
+            let barrier = check_state.wait_mcp_intake_barrier().await;
+            let result = check_pin
+                .revalidate(check_state, check_snapshot, check_headers)
+                .await;
             drop(_lease);
             #[cfg(test)]
             if let Some(barrier) = barrier {
@@ -1051,20 +1073,35 @@ pub(crate) async fn handle(
             .filter(|source| source.kind == "broker_tokens")
             .and_then(|source| source.token_id.clone())
     {
-        let permits = request_permits.clone();
-        snapshot
-            .managed_store_call(move |store| {
-                let _permits = permits;
-                store.broker_token_application(&token_id)
-            })
-            .await
-            .ok()
-            .flatten()
-            .and_then(|application_id| applications.mcp_defaults(&application_id))
+        let issuer = match snapshot.runtime.admitted_token_application(&token_id) {
+            Some(issuer) => issuer,
+            None => {
+                let permits = request_permits.clone();
+                snapshot
+                    .managed_store_call(move |store| async move {
+                        let _permits = permits;
+                        store.broker_token_application(&token_id).await
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        };
+        issuer.and_then(|application_id| applications.mcp_defaults(&application_id))
     } else {
         None
     };
+    let managed = match snapshot.runtime.admit_managed() {
+        Ok(managed) => managed,
+        Err(_) => {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MCP request owner unavailable",
+            );
+        }
+    };
     let mut admitted = Admitted {
+        managed,
         view,
         output_schemas: options
             .output_schemas
@@ -1158,19 +1195,36 @@ pub(crate) async fn handle(
     }
     let discovery_started = tokio::time::Instant::now();
     let discovery_deadline = discovery_started + Duration::from_millis(config.protocol_timeout_ms);
-    let final_check = tokio::task::spawn_blocking(move || {
+    let final_check = crate::state::spawn_with_permit(async move {
         #[cfg(test)]
-        owner.wait_mcp_preprotocol_barrier(PreProtocolPhase::Identity);
+        owner
+            .wait_mcp_preprotocol_barrier(PreProtocolPhase::Identity)
+            .await;
         owned.identity = owned
             .identity_pin
-            .revalidate_sync(&owner, &owned.snapshot, &owned.headers)
+            .revalidate(owner.clone(), owned.snapshot.clone(), owned.headers.clone())
+            .await
             .map_err(PreProtocolFailure::Identity)?;
+        // Check current freshness without replacing the native tool's original
+        // execution fence. Leave session control available. Tool calls also
+        // pass through ordinary admission after any service rate wait.
+        if native
+            && !crate::admission::after_wait(&owner, owned.snapshot.clone(), None)
+                .runtime
+                .policy_available()
+        {
+            return Err(PreProtocolFailure::Policy);
+        }
         if initialize && owned.view.service().is_some() {
             worker_phase.store(PreProtocolPhase::View as u8, Ordering::Release);
             #[cfg(test)]
-            owner.wait_mcp_preprotocol_barrier(PreProtocolPhase::View);
+            owner
+                .wait_mcp_preprotocol_barrier(PreProtocolPhase::View)
+                .await;
             owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
-            handler::Handler::validate_view(&owned).map_err(|_| PreProtocolFailure::View)?;
+            handler::Handler::validate_view(&owned, &discovery_selection(&owned)?)
+                .await
+                .map_err(|_| PreProtocolFailure::View)?;
         }
         // Prepare discovery inside this same admitted worker. The SDK may
         // queue its callback, but no identity-sensitive discovery is deferred
@@ -1180,9 +1234,21 @@ pub(crate) async fn handle(
             owned.snapshot = crate::admission::after_wait(&owner, owned.snapshot, None);
         }
         #[cfg(test)]
-        owner.wait_mcp_preprotocol_barrier(PreProtocolPhase::Discovery);
-        let prepared = handler::Handler::new(discovery_endpoint, owned.view.clone())
-            .prepare_discovery(&owned, &discovery_message);
+        owner
+            .wait_mcp_preprotocol_barrier(PreProtocolPhase::Discovery)
+            .await;
+        let prepared = if !native
+            && matches!(
+                discovery_message["method"].as_str(),
+                Some("tools/list" | "tools/call")
+            ) {
+            let selection = discovery_selection(&owned)?;
+            handler::Handler::new(discovery_endpoint, owned.view.clone())
+                .prepare_discovery(&owned, &discovery_message, &selection)
+                .await
+        } else {
+            None
+        };
         Ok::<_, PreProtocolFailure>((owned, prepared))
     });
     #[cfg(test)]
@@ -1222,6 +1288,19 @@ pub(crate) async fn handle(
                 error,
             )
             .await;
+        }
+        Ok(Ok(Err(PreProtocolFailure::Policy))) => {
+            let mut response = failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Managed policy confirmation is unavailable",
+            );
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from_static("1"));
+            return response;
+        }
+        Ok(Ok(Err(PreProtocolFailure::Retired))) => {
+            return failure(StatusCode::CONFLICT, "MCP discovery catalog retired");
         }
         Ok(Ok(Err(PreProtocolFailure::View))) => {
             return failure(StatusCode::NOT_FOUND, "Service MCP view is unavailable");
@@ -1272,7 +1351,7 @@ pub(crate) async fn handle(
         let limit = config.max_response_bytes;
         // Own the control lease through both the non-cancelable store lookup
         // and SDK conversion, even if the outer HTTP deadline expires.
-        let lookup = tokio::spawn(async move {
+        let lookup = crate::state::spawn_with_permit(async move {
             let detail = crate::handlers::discovery_limits::service_detail(
                 &detail_state,
                 &owned.snapshot,

@@ -34,6 +34,10 @@ struct FixtureConfig {
     observed: Arc<Mutex<Vec<String>>>,
 }
 impl BackendConfig for FixtureConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         "attribute_fixture"
     }
@@ -92,7 +96,7 @@ impl Provider for FixtureConfig {
     }
 }
 
-fn fixture() -> (tempfile::TempDir, BrokerRuntime, Arc<Mutex<Vec<String>>>) {
+async fn fixture() -> (tempfile::TempDir, BrokerRuntime, Arc<Mutex<Vec<String>>>) {
     let directory = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
@@ -107,12 +111,9 @@ fn fixture() -> (tempfile::TempDir, BrokerRuntime, Arc<Mutex<Vec<String>>>) {
     config.policy.resource_groups.clear();
     config.policy.grants.clear();
     config.credentials = Default::default();
-    config.managed_store = Some(crate::ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory.path().join("store.sqlite").display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: false,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     let keys = &mut config.credential_encryption.as_mut().unwrap().keys;
     let mut second = keys[0].clone();
     second.id = "replacement".into();
@@ -129,28 +130,34 @@ fn fixture() -> (tempfile::TempDir, BrokerRuntime, Arc<Mutex<Vec<String>>>) {
     let observed = backend.observed.clone();
     config.providers =
         ProvidersConfig::new(Arc::new(BackendRegistry::new([&BACKEND]).unwrap())).with(backend);
-    (directory, BrokerRuntime::new(config).unwrap(), observed)
+    (
+        directory,
+        BrokerRuntime::new(config).await.unwrap(),
+        observed,
+    )
 }
 fn attributes(value: &str) -> ResourceAttributes {
     BTreeMap::from([("endpoint".into(), value.into())]).into()
 }
-fn create(
+async fn create(
     runtime: &BrokerRuntime,
     id: &str,
     selector: ResourceSelector,
     values: ResourceAttributes,
 ) -> Result<crate::ManagedCatalogMutationResult<crate::ManagedResourceRecord>, ManagedStoreError> {
-    runtime.create_managed_resource(CreateResourceRequest {
-        id: Some(id.into()),
-        display_name: None,
-        browser_url: None,
-        resource_type: TYPE.id().clone(),
-        selector,
-        attributes: values,
-        allowed_execution_contexts: vec!["default".into()],
-        enabled: true,
-        created_by: "test".into(),
-    })
+    runtime
+        .create_managed_resource(CreateResourceRequest {
+            id: Some(id.into()),
+            display_name: None,
+            browser_url: None,
+            resource_type: TYPE.id().clone(),
+            selector,
+            attributes: values,
+            allowed_execution_contexts: vec!["default".into()],
+            enabled: true,
+            created_by: "test".into(),
+        })
+        .await
 }
 fn exact(value: &str) -> ResourceSelector {
     ResourceSelector::Exact {
@@ -163,7 +170,7 @@ fn selection(ids: &[&str]) -> ResourceSelection {
         resource_group_ids: vec![],
     }
 }
-fn grant(runtime: &BrokerRuntime, resources: ResourceSelection) {
+async fn grant(runtime: &BrokerRuntime, resources: ResourceSelection) {
     runtime
         .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
             grant_id: None,
@@ -178,6 +185,7 @@ fn grant(runtime: &BrokerRuntime, resources: ResourceSelection) {
             description: None,
             created_by: "test".into(),
         })
+        .await
         .unwrap();
 }
 fn context(execution_context: &str) -> GovernedOperationContext {
@@ -219,8 +227,12 @@ fn patch(id: &str, version: i64) -> PatchResourceRequest {
 
 #[tokio::test]
 async fn private_resources_require_configuration_and_do_not_require_dummy_credentials() {
-    let (_dir, runtime, observed) = fixture();
-    assert!(create(&runtime, "missing", exact("missing"), Default::default()).is_err());
+    let (_dir, runtime, observed) = fixture().await;
+    assert!(
+        create(&runtime, "missing", exact("missing"), Default::default())
+            .await
+            .is_err()
+    );
     assert!(
         create(
             &runtime,
@@ -228,6 +240,7 @@ async fn private_resources_require_configuration_and_do_not_require_dummy_creden
             exact("bad"),
             attributes("secret-forbidden")
         )
+        .await
         .is_err()
     );
     assert!(
@@ -237,18 +250,24 @@ async fn private_resources_require_configuration_and_do_not_require_dummy_creden
             ResourceSelector::All,
             attributes("secret-one")
         )
+        .await
         .is_err()
     );
-    create(&runtime, "one", exact("one"), attributes("secret-one")).unwrap();
+    create(&runtime, "one", exact("one"), attributes("secret-one"))
+        .await
+        .unwrap();
     assert_eq!(send(&runtime, "one").await.status, 403);
-    create(&runtime, "all", ResourceSelector::All, Default::default()).unwrap();
-    grant(&runtime, selection(&["all"]));
+    create(&runtime, "all", ResourceSelector::All, Default::default())
+        .await
+        .unwrap();
+    grant(&runtime, selection(&["all"])).await;
     assert_eq!(send(&runtime, "one").await.status, 200);
     assert_ne!(send(&runtime, "missing").await.status, 200);
     let identity = IdentityContext::anonymous();
     let ctx = ExecutionContext::new("default").unwrap();
     let resources = runtime
         .service_discovery(&identity, &ctx, "attribute_fixture")
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
@@ -260,7 +279,9 @@ async fn private_resources_require_configuration_and_do_not_require_dummy_creden
             .contains("secret-one")
     );
     // A later destination automatically falls under the existing All grant.
-    create(&runtime, "two", exact("two"), attributes("secret-two")).unwrap();
+    create(&runtime, "two", exact("two"), attributes("secret-two"))
+        .await
+        .unwrap();
     assert_eq!(send(&runtime, "two").await.status, 200);
     let outside = runtime
         .invoke(
@@ -271,7 +292,7 @@ async fn private_resources_require_configuration_and_do_not_require_dummy_creden
     assert_ne!(outside.status, 200);
     let mut change = patch("one", 1);
     change.enabled = Some(false);
-    runtime.patch_managed_resource(change).unwrap();
+    runtime.patch_managed_resource(change).await.unwrap();
     assert_ne!(send(&runtime, "one").await.status, 200);
     assert_eq!(*observed.lock().unwrap(), vec!["secret-one", "secret-two"]);
     // Invocation audit names the destination but never its private value.
@@ -287,10 +308,14 @@ async fn private_resources_require_configuration_and_do_not_require_dummy_creden
 #[tokio::test]
 async fn replacing_disabling_or_reusing_alias_invalidates_prepared_private_resource_calls() {
     for change in ["replace", "disable", "context", "rename", "recreate"] {
-        let (_dir, runtime, observed) = fixture();
-        create(&runtime, "one", exact("one"), attributes("secret-one")).unwrap();
-        create(&runtime, "all", ResourceSelector::All, Default::default()).unwrap();
-        grant(&runtime, selection(&["all"]));
+        let (_dir, runtime, observed) = fixture().await;
+        create(&runtime, "one", exact("one"), attributes("secret-one"))
+            .await
+            .unwrap();
+        create(&runtime, "all", ResourceSelector::All, Default::default())
+            .await
+            .unwrap();
+        grant(&runtime, selection(&["all"])).await;
         let prepared = runtime
             .begin_invoke(
                 context("default"),
@@ -305,8 +330,11 @@ async fn replacing_disabling_or_reusing_alias_invalidates_prepared_private_resou
                     expected_version: 1,
                     updated_by: "test".into(),
                 })
+                .await
                 .unwrap();
-            create(&runtime, "one", exact("one"), attributes("secret-two")).unwrap();
+            create(&runtime, "one", exact("one"), attributes("secret-two"))
+                .await
+                .unwrap();
         } else {
             let mut request = patch("one", 1);
             match change {
@@ -315,7 +343,7 @@ async fn replacing_disabling_or_reusing_alias_invalidates_prepared_private_resou
                 "context" => request.allowed_execution_contexts = Some(vec!["external".into()]),
                 _ => request.selector = Some(exact("renamed")),
             }
-            runtime.patch_managed_resource(request).unwrap();
+            runtime.patch_managed_resource(request).await.unwrap();
         }
         let response = runtime.finish_prepared_invoke(prepared, vec![]).await;
         assert_ne!(response.status, 200, "{change}");
@@ -331,9 +359,11 @@ async fn replacing_disabling_or_reusing_alias_invalidates_prepared_private_resou
 #[tokio::test]
 async fn rewrap_keeps_prepared_private_resource_binding_valid_and_metadata_patch_preserves_secret()
 {
-    let (_dir, runtime, observed) = fixture();
-    create(&runtime, "one", exact("one"), attributes("secret-one")).unwrap();
-    grant(&runtime, selection(&["one"]));
+    let (_dir, runtime, observed) = fixture().await;
+    create(&runtime, "one", exact("one"), attributes("secret-one"))
+        .await
+        .unwrap();
+    grant(&runtime, selection(&["one"])).await;
     let prepared = runtime
         .begin_invoke(
             context("default"),
@@ -350,6 +380,7 @@ async fn rewrap_keeps_prepared_private_resource_binding_valid_and_metadata_patch
             "replacement",
             "test",
         )
+        .await
         .unwrap();
     assert_eq!(
         runtime
@@ -360,7 +391,7 @@ async fn rewrap_keeps_prepared_private_resource_binding_valid_and_metadata_patch
     );
     let mut change = patch("one", 1);
     change.display_name = Some(Some("Friendly name".into()));
-    let record = runtime.patch_managed_resource(change).unwrap().record;
+    let record = runtime.patch_managed_resource(change).await.unwrap().record;
     assert_eq!(record.configured_attributes, vec!["endpoint"]);
     assert_eq!(send(&runtime, "one").await.status, 200);
     assert_eq!(*observed.lock().unwrap(), vec!["secret-one", "secret-one"]);
@@ -368,7 +399,7 @@ async fn rewrap_keeps_prepared_private_resource_binding_valid_and_metadata_patch
 
 #[tokio::test]
 async fn private_destination_group_exclusions_and_token_narrowing_apply_before_execution() {
-    let (_dir, runtime, observed) = fixture();
+    let (_dir, runtime, observed) = fixture().await;
     for name in ["one", "two", "three"] {
         create(
             &runtime,
@@ -376,9 +407,12 @@ async fn private_destination_group_exclusions_and_token_narrowing_apply_before_e
             exact(name),
             attributes(&format!("secret-{name}")),
         )
+        .await
         .unwrap();
     }
-    create(&runtime, "all", ResourceSelector::All, Default::default()).unwrap();
+    create(&runtime, "all", ResourceSelector::All, Default::default())
+        .await
+        .unwrap();
     runtime
         .create_managed_resource_group(crate::CreateResourceGroupRequest {
             id: Some("group".into()),
@@ -387,6 +421,7 @@ async fn private_destination_group_exclusions_and_token_narrowing_apply_before_e
             excluded_resource_ids: vec!["two".into()],
             created_by: "test".into(),
         })
+        .await
         .unwrap();
     grant(
         &runtime,
@@ -394,7 +429,8 @@ async fn private_destination_group_exclusions_and_token_narrowing_apply_before_e
             resource_ids: vec![],
             resource_group_ids: vec!["group".into()],
         },
-    );
+    )
+    .await;
     assert_eq!(send(&runtime, "two").await.status, 403);
     let caveats = AgentInvokeTokenCaveats {
         read_only: false,
@@ -432,9 +468,9 @@ async fn private_destination_group_exclusions_and_token_narrowing_apply_before_e
     assert_eq!(*observed.lock().unwrap(), vec!["secret-one"]);
 }
 
-#[test]
-fn private_attribute_type_metadata_is_generic_and_consumers_must_own_the_type() {
-    let (_dir, runtime, _) = fixture();
+#[tokio::test]
+async fn private_attribute_type_metadata_is_generic_and_consumers_must_own_the_type() {
+    let (_dir, runtime, _) = fixture().await;
     let metadata = TYPE.metadata();
     assert_eq!(metadata.attributes[0].name, "endpoint");
     assert!(metadata.attributes[0].secret);

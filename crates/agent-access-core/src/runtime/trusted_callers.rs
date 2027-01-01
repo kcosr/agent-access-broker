@@ -108,6 +108,11 @@ impl IngressAdmission {
     pub fn caller_binding(&self) -> Option<&[u8]> {
         self.caller.as_ref().map(|caller| caller.binding.as_slice())
     }
+    /// A trusted edge may supply execution context while the principal
+    /// still presents its own Broker token.
+    pub(super) fn is_ordinary(&self) -> bool {
+        matches!(self.identity, IngressIdentity::Ordinary)
+    }
     pub fn is_username(&self) -> bool {
         matches!(self.identity, IngressIdentity::Username { .. })
     }
@@ -606,34 +611,37 @@ impl BrokerRuntime {
             .map_err(|_| IdentityFailure::ExecutionContextInvalid)
     }
 
-    pub fn resolve_admitted_identity(
+    pub async fn resolve_admitted_identity(
         &self,
         headers: &HeaderMap,
         admission: &IngressAdmission,
     ) -> Result<IdentityContext, IdentityFailure> {
         self.resolve_admitted_identity_with_proof(headers, admission)
+            .await
             .map(|resolved| resolved.identity)
     }
 
-    pub fn resolve_admitted_identity_with_proof(
+    pub async fn resolve_admitted_identity_with_proof(
         &self,
         headers: &HeaderMap,
         admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
+        super::dispatch::clear_request_agent();
         let mut resolved = if admission.is_username() {
-            self.resolve_username_identity(admission)?
+            self.resolve_username_identity(admission).await?
         } else {
             self.resolve_identity_with_anonymous_fallback(
                 headers,
                 admission,
                 self.config.identity.mode != "required",
-            )?
+            )
+            .await?
         };
         resolved.identity.caller_id = admission.caller_id().map(str::to_owned);
         Ok(resolved)
     }
 
-    fn resolve_username_identity(
+    async fn resolve_username_identity(
         &self,
         admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
@@ -645,42 +653,46 @@ impl BrokerRuntime {
             .as_ref()
             .and_then(|caller| caller.config.username_namespace.as_deref())
             .ok_or(IdentityFailure::CallerUserAssertionDenied)?;
-        let resolved = self
+        let (resolved, snapshot) = self
             .managed_store
             .as_ref()
             .ok_or(IdentityFailure::Unavailable)?
-            .resolve_username_identity(namespace, name)
+            .resolve_username_identity_for_request(namespace, name)
+            .await
             .map_err(username_store_failure)?;
-        Ok(self.attested_identity(resolved, admission))
+        Ok(self.admit_attested_identity(resolved, snapshot, admission))
     }
 
     /// The forwarded identity of `admission`'s fingerprint, with its proof
     /// and the membership renewal hint read with it.
-    pub fn resolve_forwarded_identity_with_proof(
+    pub async fn resolve_forwarded_identity_with_proof(
         &self,
         admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
+        super::dispatch::clear_request_agent();
         let IngressIdentity::Fingerprint(fingerprint) = &admission.identity else {
             return Err(IdentityFailure::Required);
         };
-        let resolved = self
+        let (resolved, snapshot) = self
             .managed_store
             .as_ref()
             .ok_or(IdentityFailure::Invalid)?
-            .resolve_identity_fingerprint_with_proof(
+            .resolve_identity_fingerprint_for_request(
                 fingerprint,
                 &|id| self.applications.registration(id),
                 &self.access_key_types,
             )
+            .await
             .map_err(|_| IdentityFailure::Invalid)?;
-        Ok(self.attested_identity(resolved, admission))
+        Ok(self.admit_attested_identity(resolved, snapshot, admission))
     }
 
-    pub fn revalidate_admitted_identity(
+    pub async fn revalidate_admitted_identity(
         &self,
         proof: &crate::AttestedIdentityProof,
         admission: &IngressAdmission,
     ) -> Result<IdentityContext, IdentityFailure> {
+        super::dispatch::clear_request_agent();
         let failure = if admission.is_username() {
             IdentityFailure::AssertionDenied
         } else {
@@ -712,12 +724,13 @@ impl BrokerRuntime {
                 IdentityFailure::Invalid
             }
         })?;
-        let resolved = store
-            .revalidate_attested_identity(
+        let (resolved, snapshot) = store
+            .revalidate_attested_identity_for_request(
                 proof,
                 &|id| self.applications.registration(id),
                 &self.access_key_types,
             )
+            .await
             .map_err(|error| {
                 if admission.is_username() {
                     username_store_failure(error)
@@ -725,14 +738,18 @@ impl BrokerRuntime {
                     IdentityFailure::Invalid
                 }
             })?;
-        Ok(self.attested_identity(resolved, admission).identity)
+        Ok(self
+            .admit_attested_identity(resolved, snapshot, admission)
+            .identity)
     }
 
-    fn attested_identity(
+    fn admit_attested_identity(
         &self,
-        resolved: crate::ResolvedAttestedIdentity,
+        resolved: crate::managed_store::AttestedRequestIdentity,
+        snapshot: Option<crate::managed_store::AttestedSnapshotAdmission>,
         admission: &IngressAdmission,
     ) -> AdmittedIdentity {
+        let original = snapshot.as_ref().map(|_| resolved.clone());
         let contexts = self
             .config
             .execution_context
@@ -746,6 +763,21 @@ impl BrokerRuntime {
             "trusted_user"
         } else {
             "forwarded_identity"
+        };
+        let read_only = resolved.read_only();
+        let (token_scopes, parsed_caveats) = if application_key.is_some() {
+            let parsed = resolved
+                .application_key_scopes
+                .as_ref()
+                .and_then(|scopes| AgentInvokeTokenCaveats::parse_stored(scopes).ok())
+                .map(Arc::new);
+            (resolved.application_key_scopes, parsed)
+        } else {
+            let scopes = json!({"allowedExecutionContexts": contexts, "readOnly": false});
+            let parsed = AgentInvokeTokenCaveats::parse_stored(&scopes)
+                .ok()
+                .map(Arc::new);
+            (Some(scopes), parsed)
         };
         let source = IdentitySourceAudit {
             name: kind.into(),
@@ -768,23 +800,21 @@ impl BrokerRuntime {
             token_id: None,
             namespace: resolved.proof.namespace().map(str::to_owned),
             binding_id: resolved.proof.binding_id().map(str::to_owned),
-            read_only_access: Some(resolved.read_only()),
-            token_scopes: if application_key.is_some() {
-                resolved.application_key_scopes
-            } else {
-                Some(json!({"allowedExecutionContexts":contexts,"readOnly":false}))
-            },
+            read_only_access: Some(read_only),
+            token_scopes,
         };
-        let principal_kind = resolved.principal.principal_kind();
         let mut identity = self.identity_from_principal_groups(
-            resolved.principal.principal_id,
-            principal_kind,
-            resolved.principal.external_subject,
-            resolved.principal.groups,
+            resolved.principal_id,
+            resolved.principal_kind,
+            resolved.external_subject,
+            resolved.groups,
             Some(resolved.policy_groups),
             Some(source),
         );
         identity.caller_id = admission.caller_id().map(str::to_owned);
+        if let (Some(snapshot), Some(original)) = (snapshot, original) {
+            self.attach_attested_request_agent(snapshot, original, &identity, parsed_caveats);
+        }
         AdmittedIdentity {
             identity,
             proof: Some(resolved.proof),

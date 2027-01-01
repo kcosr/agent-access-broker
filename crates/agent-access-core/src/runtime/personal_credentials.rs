@@ -109,11 +109,17 @@ impl BrokerRuntime {
     /// both lookup phases and the gateway use. An OAuth selection cannot
     /// supply a static credential, and an unavailable selection never falls
     /// back to another method.
-    pub(super) async fn resolve_connection_token(
+    pub(super) async fn resolve_connection_token_with_fence(
         &self,
         service: &str,
         identity: &IdentityContext,
-    ) -> Result<ExecutionCredential, ProviderError> {
+    ) -> Result<
+        (
+            ExecutionCredential,
+            crate::managed_store::CredentialMaterialFence,
+        ),
+        ProviderError,
+    > {
         let (connection, selection) = self
             .personal_selection(service, identity)
             .ok_or_else(personal_credential_unconfigured)?;
@@ -127,7 +133,7 @@ impl BrokerRuntime {
             }
             Selection::Unavailable => return Err(personal_method_unavailable()),
         };
-        self.resolve_stored_connection_token(connection.id, profiles, identity)
+        self.resolve_stored_connection_token_with_fence(connection.id, profiles, identity)
             .await
     }
 
@@ -164,17 +170,6 @@ impl BrokerRuntime {
 
     /// Reads and records the use of `identity`'s token row for
     /// `connection`, whose stored profile must be one of `profiles`.
-    async fn resolve_stored_connection_token(
-        &self,
-        connection: &str,
-        profiles: &[String],
-        identity: &IdentityContext,
-    ) -> Result<ExecutionCredential, ProviderError> {
-        self.resolve_stored_connection_token_with_fence(connection, profiles, identity)
-            .await
-            .map(|(credential, _)| credential)
-    }
-
     async fn resolve_stored_connection_token_with_fence(
         &self,
         connection: &str,
@@ -213,16 +208,18 @@ impl BrokerRuntime {
             connection.to_owned(),
             profiles.to_vec(),
         );
-        managed_store_blocking(move || {
-            store.resolve_user_credential_with_material_fence(
-                &key_ring,
-                &principal,
-                &connection,
-                CONNECTION_CREDENTIAL_NAME,
-                &profiles,
-                requirement.as_ref(),
-            )
-        })
+        async move {
+            store
+                .resolve_user_credential_with_material_fence(
+                    &key_ring,
+                    &principal,
+                    &connection,
+                    CONNECTION_CREDENTIAL_NAME,
+                    &profiles,
+                    requirement.as_ref(),
+                )
+                .await
+        }
         .await
         .map_err(provider_error_from_managed_store)
     }

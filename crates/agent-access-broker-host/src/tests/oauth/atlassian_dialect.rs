@@ -59,6 +59,11 @@ static ATLASSIAN_SITE_CONSUMER: BackendRegistration = BackendRegistration::new(
 .development_only();
 
 impl BackendConfig for AtlassianSiteConsumer {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self { cloud_id } = self;
+        serde_json::json!({"cloud_id": cloud_id})
+    }
+
     fn kind(&self) -> &'static str {
         "oauth_stub"
     }
@@ -145,7 +150,7 @@ impl Provider for AtlassianSiteConsumer {
         let mut access = self.pinned(credential).await?;
         let first = access.version().to_owned();
         if request.inputs()["recover"] == true {
-            credential.mark_rejected(access.version())?;
+            credential.mark_rejected(access.version()).await?;
             credential.recover_after_unauthorized().await?;
             access = self.pinned(credential).await?;
         }
@@ -328,11 +333,12 @@ impl OAuthFixture {
         (state, authorization_url, callback)
     }
 
-    fn atlassian_status(&self) -> agent_access_core::OAuthConnection {
+    async fn atlassian_status(&self) -> agent_access_core::OAuthConnection {
         self.runtime
             .oauth_manager()
             .unwrap()
             .status("alice", "atlassian")
+            .await
             .unwrap()
     }
 }
@@ -410,7 +416,7 @@ async fn atlassian_consent_merges_the_site_and_refresh_keeps_the_granted_scopes(
         );
     }
 
-    let status = fixture.atlassian_status();
+    let status = fixture.atlassian_status().await;
     assert!(status.connection_id.is_some());
     assert_eq!(status.subject_id.as_deref(), Some(ACCOUNT_ID));
     assert_eq!(status.display_name.as_deref(), Some("alice@example.com"));
@@ -477,7 +483,7 @@ async fn atlassian_consent_merges_the_site_and_refresh_keeps_the_granted_scopes(
         header(&requests[1], "authorization"),
         Some("Bearer atlassian-access-2")
     );
-    let status = fixture.atlassian_status();
+    let status = fixture.atlassian_status().await;
     assert_eq!(status.status, OAuthConnectionStatus::Ready);
     assert_eq!(status.subject_id.as_deref(), Some(ACCOUNT_ID));
     assert_eq!(status.targets[0].id, CLOUD_ID);
@@ -503,7 +509,7 @@ async fn atlassian_consent_merges_the_site_and_refresh_keeps_the_granted_scopes(
     assert_ne!(code, StatusCode::OK, "{body}");
     assert_eq!(routes(&atlassian).await, ["POST /oauth/token"]);
     assert_eq!(
-        fixture.atlassian_status().status,
+        fixture.atlassian_status().await.status,
         OAuthConnectionStatus::ReconnectRequired
     );
 }
@@ -569,7 +575,7 @@ async fn atlassian_installs_require_scope_evidence_the_site_and_every_product() 
         assert_eq!(body["reasonCode"], "credential_invalid");
         assert_eq!(body["error"]["message"], error);
         assert_eq!(routes(&atlassian).await, sent, "{error}");
-        let connection = fixture.atlassian_status();
+        let connection = fixture.atlassian_status().await;
         assert!(connection.connection_id.is_none());
         assert!(connection.targets.is_empty());
     }
@@ -587,7 +593,7 @@ async fn atlassian_installs_require_scope_evidence_the_site_and_every_product() 
     .await;
     let (state, _, callback) = fixture.atlassian_consent().await;
     assert_completion_page(callback, "Authorized", &[&state, "one-use-code"]).await;
-    assert!(fixture.atlassian_status().connection_id.is_some());
+    assert!(fixture.atlassian_status().await.connection_id.is_some());
     let (code, body) = fixture
         .invoke("account.view", "atlassian-connected", json!({}))
         .await;

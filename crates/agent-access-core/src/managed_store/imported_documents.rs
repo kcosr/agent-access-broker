@@ -48,107 +48,115 @@ pub(crate) fn validate_document_bytes(bytes: &[u8]) -> Result<(), ManagedStoreEr
 }
 
 pub(super) fn metadata(
-    conn: &Connection,
-    service: &str,
-) -> Result<Option<ImportedDocumentMetadata>, ManagedStoreError> {
-    let metadata: Option<ImportedDocumentMetadata> = conn
-        .query_row(
-            "SELECT filename,byte_length,sha256 FROM imported_source_documents WHERE service=?1",
-            [service],
-            |row| {
-                let byte_length: i64 = row.get(1)?;
-                Ok(ImportedDocumentMetadata {
-                    filename: row.get(0)?,
-                    byte_length: u64::try_from(byte_length).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(1, Type::Integer, Box::new(error))
-                    })?,
-                    sha256: row.get(2)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(sql_unavailable)?;
-    if let Some(value) = &metadata {
-        validate_document_filename(value.filename.as_deref()).map_err(|_| invalid_data())?;
-        if value.byte_length == 0
-            || value.byte_length > IMPORT_MAX_DOCUMENT_BYTES as u64
-            || value.sha256.len() != 64
-            || !value
-                .sha256
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        {
-            return Err(invalid_data());
-        }
+    filename: Option<String>,
+    byte_length: u64,
+    sha256: String,
+) -> Result<ImportedDocumentMetadata, ManagedStoreError> {
+    validate_document_filename(filename.as_deref()).map_err(|_| invalid_data())?;
+    if byte_length == 0
+        || byte_length > IMPORT_MAX_DOCUMENT_BYTES as u64
+        || sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(invalid_data());
     }
-    Ok(metadata)
+    Ok(ImportedDocumentMetadata {
+        filename,
+        byte_length,
+        sha256,
+    })
 }
 
 impl ManagedStore {
     /// Load retained bytes only for discovery, pinned to the admitted service.
-    pub(crate) fn imported_document(
+    pub(crate) async fn imported_document(
         &self,
         expected: &ImportedServiceRecord,
     ) -> Result<Vec<u8>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let record = imported_store::service_record(&conn, &expected.definition.service)?
-            .ok_or(ManagedStoreError::VersionConflict)?;
-        if record.version != expected.version
-            || record.definition != expected.definition
-            || record.document != expected.document
-        {
-            return Err(ManagedStoreError::VersionConflict);
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let record = imported_store::service_record(&conn, &expected.definition.service)
+                .await?
+                .ok_or(ManagedStoreError::VersionConflict)?;
+            if record.version != expected.version
+                || record.definition != expected.definition
+                || record.document != expected.document
+            {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let metadata = record
+                .document
+                .ok_or_else(|| input_invalid("upload a document before discovering this import"))?;
+            read_document(&conn, &expected.definition.service, &metadata).await
         }
-        let metadata = record
-            .document
-            .ok_or_else(|| input_invalid("upload a document before discovering this import"))?;
-        read_document(&conn, &expected.definition.service, &metadata)
+        .await;
+        conn.finish(result).await
     }
 }
 
-fn read_document(
-    conn: &Connection,
+async fn read_document(
+    conn: &Session,
     service: &str,
     metadata: &ImportedDocumentMetadata,
 ) -> Result<Vec<u8>, ManagedStoreError> {
     let bytes: Vec<u8> = conn
-        .query_row(
-            "SELECT content FROM imported_source_documents WHERE service=?1",
-            [service],
+        .fetch_one(
+            "SELECT content FROM imported_source_documents WHERE service=$1",
+            bind![service],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
-    validate_document_bytes(&bytes).map_err(|_| invalid_data())?;
-    if bytes.len() as u64 != metadata.byte_length || sha256_hex(&bytes) != metadata.sha256 {
-        return Err(invalid_data());
-    }
+    check_document(&bytes, metadata)?;
     Ok(bytes)
 }
 
-pub(super) fn write(
-    conn: &Connection,
+fn check_document(
+    bytes: &[u8],
+    metadata: &ImportedDocumentMetadata,
+) -> Result<(), ManagedStoreError> {
+    validate_document_bytes(bytes).map_err(|_| invalid_data())?;
+    if bytes.len() as u64 != metadata.byte_length || sha256_hex(bytes) != metadata.sha256 {
+        return Err(invalid_data());
+    }
+    Ok(())
+}
+
+pub(super) async fn write(
+    conn: &Session,
     service: &str,
     upload: &crate::PreparedImportedDocumentUpload,
 ) -> Result<(), ManagedStoreError> {
     let metadata = upload.metadata();
     let byte_length = i64::try_from(metadata.byte_length).map_err(|_| invalid_data())?;
-    conn.execute("INSERT INTO imported_source_documents(service,filename,byte_length,sha256,content) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(service) DO UPDATE SET filename=excluded.filename,byte_length=excluded.byte_length,sha256=excluded.sha256,content=excluded.content",
-        params![service, metadata.filename, byte_length, metadata.sha256, upload.bytes()]).map_err(sql_unavailable)?;
+    conn.execute("INSERT INTO imported_source_documents(service,filename,byte_length,sha256,content) VALUES($1,$2,$3,$4,$5) ON CONFLICT(service) DO UPDATE SET filename=excluded.filename,byte_length=excluded.byte_length,sha256=excluded.sha256,content=excluded.content",
+        bind![service, metadata.filename, byte_length, metadata.sha256, upload.bytes()]).await.map_err(sql_unavailable)?;
     Ok(())
 }
 
-pub(super) fn check_rows(conn: &Connection) -> Result<(), ManagedStoreError> {
-    let mut statement = conn
-        .prepare("SELECT service FROM imported_source_documents ORDER BY service")
-        .map_err(sql_unavailable)?;
-    let names: Vec<String> = collect_rows(
-        statement
-            .query_map([], |row| row.get(0))
-            .map_err(sql_unavailable)?,
-    )?;
-    for service in names {
-        let metadata = metadata(conn, &service)?.ok_or_else(invalid_data)?;
-        read_document(conn, &service, &metadata)?;
+pub(super) async fn check_rows(conn: &Session) -> Result<(), ManagedStoreError> {
+    // Only integrity checks and discovery need document bytes. Limit the
+    // raw results to at most 16 documents of up to 4 MiB per query.
+    const PAGE: usize = 16;
+    let mut after = String::new();
+    loop {
+        let rows = conn
+            .records(
+                "SELECT service, filename, byte_length, sha256, content
+               FROM imported_source_documents WHERE service > $1 ORDER BY service LIMIT $2",
+                bind![after, PAGE],
+            )
+            .await?;
+        let last = rows.len() < PAGE;
+        for row in rows {
+            after = row.get(0)?;
+            let meta = metadata(row.get(1)?, row.get(2)?, row.get(3)?)?;
+            check_document(&row.get::<Vec<u8>>(4)?, &meta)?;
+        }
+        if last {
+            return Ok(());
+        }
     }
-    Ok(())
 }

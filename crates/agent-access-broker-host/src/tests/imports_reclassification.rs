@@ -192,8 +192,9 @@ async fn acceptance_reports_classification_changes_against_the_accepted_state() 
             action("entry.note", true, None),
         ]),
         COMMAND,
-    );
-    let admin = fixture.admin_token();
+    )
+    .await;
+    let admin = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     create(&app, &admin, command).await;
@@ -242,6 +243,7 @@ async fn acceptance_reports_classification_changes_against_the_accepted_state() 
     broker
         .runtime()
         .create_managed_policy_grant(grant(command, &["entry.view", "entry.note"]))
+        .await
         .unwrap();
 
     // A granted read becomes a write: the unchanged note and the unselected
@@ -349,7 +351,8 @@ impl Paths {
             service,
             &manifest(vec![action("entry.view", true, None)]),
             COMMAND,
-        );
+        )
+        .await;
         let relay = fixture.path("relay");
         std::fs::write(&relay, RELAY).unwrap();
         fixture.config.identity.trusted_callers.insert(
@@ -373,9 +376,11 @@ impl Paths {
         let ring = fixture.imports.runtime.credential_key_ring().unwrap();
         store
             .create_username_binding("alice", "linux", "alice", true, "fixture")
+            .await
             .unwrap();
         let token = store
             .set_identity_token("alice", IDENTITY_TOKEN, ring)
+            .await
             .unwrap();
         store
             .update_identity_token_settings(
@@ -386,14 +391,15 @@ impl Paths {
                 },
                 token.revision,
             )
+            .await
             .unwrap();
         let fingerprint = format!("sha256:{:x}", Sha256::digest(IDENTITY_TOKEN.as_bytes()));
-        let admin = fixture.admin_token();
+        let admin = fixture.admin_token().await;
         let agent = fixture.issue(
             "alice",
             BrokerTokenClass::AgentInvoke,
             json!({"allowedServices": [service], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-        );
+        ).await;
         let broker = import_broker(&fixture.config).await;
         let app = broker.app();
         create(&app, &admin, service).await;
@@ -412,6 +418,7 @@ impl Paths {
         broker
             .runtime()
             .create_managed_policy_grant(grant(service, &["entry.view"]))
+            .await
             .unwrap();
         Self {
             fixture,

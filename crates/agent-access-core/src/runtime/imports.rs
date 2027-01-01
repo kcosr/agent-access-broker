@@ -153,8 +153,12 @@ fn same_actions(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
         && same_action_number_signs(a, b)
 }
 
-// Only after structural equality, which treats -0.0 and +0.0 as equal.
-fn same_action_number_signs(a: &ImportedServiceRecord, b: &ImportedServiceRecord) -> bool {
+// JSON equality treats -0.0 and 0.0 as equal. Call only after comparing
+// the records or action definitions structurally, including their order.
+pub(super) fn same_action_number_signs(
+    a: &ImportedServiceRecord,
+    b: &ImportedServiceRecord,
+) -> bool {
     a.actions.iter().zip(&b.actions).all(|(l, r)| {
         let (a, b) = (&l.definition, &r.definition);
         serving::same_zero_signs(&a.input_schema, &b.input_schema)
@@ -685,19 +689,6 @@ pub(super) fn retention_config(config: &BrokerConfig, catalog: &ImportedCatalog)
 }
 
 impl BrokerRuntime {
-    /// Bind this transaction to the current store, catalog and policy together.
-    pub fn import_writer(
-        &self,
-        checks: crate::PreparedImportWriter,
-    ) -> Result<ManagedStore, ManagedStoreError> {
-        let store = self.managed_store().ok_or_else(|| {
-            ManagedStoreError::InputInvalid("imported services require managed storage".into())
-        })?;
-        let generation =
-            (self.config.policy.authority == "managed").then(|| self.policy_generation());
-        Ok(store.for_import_writer(checks, self.imported_catalog.clone(), generation))
-    }
-
     pub fn imported_catalog(&self) -> &ImportedCatalog {
         &self.imported_catalog
     }
@@ -912,8 +903,8 @@ impl BrokerRuntime {
 
     /// All services share these inputs. A portal edit keeps the same config.
     fn same_dispatch_environment(&self, old: &Self) -> bool {
-        if old.managed_store.as_ref().map(ManagedStore::path)
-            != self.managed_store.as_ref().map(ManagedStore::path)
+        if old.managed_store.as_ref().map(|store| store.term().id())
+            != self.managed_store.as_ref().map(|store| store.term().id())
         {
             return false;
         }
@@ -1240,35 +1231,38 @@ pub(super) struct BuiltImportedProviders {
     pub gateway_diagnostics: BTreeMap<String, ImportedGatewayDiagnostic>,
 }
 
-/// Build a host-controlled adapter without contacting upstream. Call outside a
-/// managed transaction; token material resolution must not reenter its DB lock.
+/// Build host-controlled adapters offline, after the snapshot has closed.
 pub(super) fn build_providers(
     config: &BrokerConfig,
-    catalog: &ImportedCatalog,
+    inputs: &crate::managed_store::CatalogInputs,
     contracts: &ImportedCredentialContracts,
     descriptors: &BTreeMap<String, Arc<ServiceDescriptor>>,
-    store: Option<&ManagedStore>,
+    source: catalog::Source<'_>,
     ring: Option<&CredentialKeyRing>,
     network: &HostNetwork,
-) -> Result<BuiltImportedProviders, RuntimeError> {
+) -> Result<BuiltImportedProviders, CatalogBuildError> {
+    let catalog = &inputs.catalog;
     crate::imports_config::validate_imported_gateway_bindings(config, catalog)
-        .map_err(|message| RuntimeError::ManagedStore { message })?;
-    for kind in &config.imports.allowed_kinds {
-        if config.providers.registry().imported_adapter(kind).is_none() {
-            tracing::warn!(
-                event = "import_adapter_unlinked",
-                kind,
-                "imports of this kind remain unavailable"
-            );
+        .map_err(|error| CatalogBuildError::invalid("gateway_bindings", error))?;
+    if let catalog::Source::Activation(_) = source {
+        for kind in &config.imports.allowed_kinds {
+            if config.providers.registry().imported_adapter(kind).is_none() {
+                tracing::warn!(
+                    event = "import_adapter_unlinked",
+                    kind,
+                    "imports of this kind remain unavailable"
+                );
+            }
         }
-    }
-    // Each generation reports approved commands it cannot use yet.
-    for warning in crate::command_import_warnings(config) {
-        tracing::warn!(event = "command_import_config_warning", warning = %warning);
+        // Each generation reports approved commands it cannot use yet.
+        for warning in crate::command_import_warnings(config) {
+            tracing::warn!(event = "command_import_config_warning", warning = %warning);
+        }
     }
     let mut providers = BTreeMap::new();
     let mut gateway_diagnostics = BTreeMap::new();
     for record in &catalog.services {
+        source.check()?;
         let definition = &record.definition;
         if record.status != ImportedServiceStatus::Enabled
             || !destination_allowed(config, definition)
@@ -1287,10 +1281,27 @@ pub(super) fn build_providers(
                 gateway_diagnostics.insert(definition.service.clone(), diagnostic);
             }
         };
-        if definition.validate().is_err()
-            || descriptors
-                .get(&definition.service)
-                .is_none_or(|d| d.validate().is_err())
+        let name = &definition.service;
+        let Some(descriptor) = descriptors.get(name) else {
+            unavailable(ImportedGatewayDiagnostic::DefinitionInvalid);
+            continue;
+        };
+        // assemble shares a descriptor only after exact record and contract
+        // checks within one configuration. An existing executable proves
+        // that descriptor already passed validation. Always authenticate the
+        // transport from this read before reusing the executable.
+        let reusable = match source {
+            catalog::Source::Refresh(runtime, _)
+                if runtime
+                    .services
+                    .get(name)
+                    .is_some_and(|old| Arc::ptr_eq(old, descriptor)) =>
+            {
+                runtime.imported_executable(name)
+            }
+            _ => None,
+        };
+        if definition.validate().is_err() || (reusable.is_none() && descriptor.validate().is_err())
         {
             unavailable(ImportedGatewayDiagnostic::DefinitionInvalid);
             continue;
@@ -1318,30 +1329,40 @@ pub(super) fn build_providers(
                 .get(&ImportedCredentialPurpose::Transport)
             {
                 Some(version) => Some(
-                    store
-                        .ok_or_else(|| RuntimeError::ManagedStore {
-                            message: "imported store unavailable".into(),
-                        })?
-                        .resolve_imported_secret(
+                    inputs
+                        .transport(
                             &definition.service,
-                            ImportedCredentialPurpose::Transport,
                             version,
-                            ring.ok_or_else(|| RuntimeError::ManagedStore {
-                                message: "import encryption unavailable".into(),
+                            ring.ok_or_else(|| {
+                                CatalogBuildError::invalid(
+                                    "encryption_key_missing",
+                                    "import encryption unavailable",
+                                )
+                                .for_service(&definition.service)
                             })?,
                             contract
                                 .requirement(ImportedCredentialPurpose::Transport)
-                                .ok_or_else(|| RuntimeError::ManagedStore {
-                                    message: "import transport contract unavailable".into(),
+                                .ok_or_else(|| {
+                                    CatalogBuildError::invalid(
+                                        "transport_contract",
+                                        "import transport contract unavailable",
+                                    )
+                                    .for_service(&definition.service)
                                 })?,
                         )
-                        .map_err(runtime_managed_store_error)?,
+                        .map_err(|error| {
+                            CatalogBuildError::transport(error).for_service(&definition.service)
+                        })?,
                 ),
                 None => continue,
             }
         } else {
             None
         };
+        if let Some(executable) = reusable {
+            providers.insert(definition.service.clone(), executable);
+            continue;
+        }
         let actions = record
             .actions
             .iter()
@@ -1352,6 +1373,7 @@ pub(super) fn build_providers(
             .collect::<Vec<_>>();
         let clients = network.client_factory(ClientCaller::ImportAdapter {
             kind: adapter.kind(),
+            service: record.definition.service.clone(),
         });
         let host = agent_access_provider::host::build_context(
             network.limits(),
@@ -1408,6 +1430,18 @@ pub(super) fn build_providers(
 }
 
 impl BrokerRuntime {
+    fn imported_executable(&self, name: &str) -> Option<ImportedExecutable> {
+        if let Some(gateway) = self.gateways.get(name) {
+            return Some(ImportedExecutable::Gateway(gateway.clone()));
+        }
+        Some(ImportedExecutable::Invoke(
+            match self.command_providers.get(name) {
+                Some(command) => ImportedProvider::Command(command.clone()),
+                None => ImportedProvider::Upstream(self.providers.get(name)?.clone()),
+            },
+        ))
+    }
+
     /// The safe import-authentication projection offered by import
     /// administration; see [`import_authentication`].
     pub fn import_authentication(&self) -> serde_json::Value {
@@ -1514,16 +1548,21 @@ impl BrokerRuntime {
     /// A replacement is the token plaintext the store will write; its digest
     /// binds the store's write proof, and the adapter receives it only as an
     /// opaque credential.
-    pub fn prepare_imported_service_change(
+    pub async fn prepare_imported_service_change(
         &self,
         record: ImportedServiceRecord,
         transport_override: Option<Option<String>>,
     ) -> Result<PreparedImportedProviders, ManagedStoreError> {
-        let compiled = self.compile_import_change(record, transport_override)?;
-        self.prepare_import_publication(compiled)
+        let compiled = Box::pin(self.compile_import_change(record, transport_override)).await?;
+        let base = self.clone();
+        tokio::task::spawn_blocking(move || base.prepare_import_publication(compiled))
+            .await
+            .map_err(|_| {
+                ManagedStoreError::Unavailable("import preparation worker failed".into())
+            })?
     }
 
-    fn compile_import_change(
+    async fn compile_import_change(
         &self,
         mut record: ImportedServiceRecord,
         transport_override: Option<Option<String>>,
@@ -1554,7 +1593,7 @@ impl BrokerRuntime {
                 );
             }
         }
-        // SQLite loads the durable actions in name order, independent of
+        // The store reads actions in C collation order, independent of
         // proposal order. Use precisely that order for the projection proof.
         record
             .actions
@@ -1626,7 +1665,8 @@ impl BrokerRuntime {
                                 contract
                                     .requirement(ImportedCredentialPurpose::Transport)
                                     .ok_or(ManagedStoreError::CredentialNotFound)?,
-                            )?,
+                            )
+                            .await?,
                     ),
                     None => None,
                 },
@@ -1686,6 +1726,7 @@ impl BrokerRuntime {
         }
         let clients = self.network.client_factory(ClientCaller::ImportAdapter {
             kind: adapter.kind(),
+            service: record.definition.service.clone(),
         });
         let host = agent_access_provider::host::build_context(
             self.network.limits(),
@@ -1727,44 +1768,41 @@ impl BrokerRuntime {
             .imported_catalog
             .service(service)
             .ok_or_else(import_credential_unavailable)?;
-        if !self.imported_mode_available(service, mode) {
+        if mode != "service" || !self.imported_mode_available(service, mode) {
             return Err(import_credential_unavailable());
         }
-        if mode == "per_user" {
-            return self.resolve_connection_token(service, identity).await;
-        }
-        let store = self
-            .managed_store
-            .clone()
-            .ok_or_else(import_credential_unavailable)?;
-        let ring = self
-            .credential_key_ring
-            .clone()
-            .ok_or_else(import_credential_unavailable)?;
-        let version = record
+        self.imported_service_credential(record, identity)
+            .await
+            .ok_or_else(import_credential_unavailable)?
+            .map_err(provider_error_from_managed_store)
+    }
+
+    /// Discovery and invocation use the same declared service slot. The
+    /// transport credential belongs to the compiled provider and cannot
+    /// substitute for an absent execution credential.
+    pub(super) async fn imported_service_credential(
+        &self,
+        record: &ImportedServiceRecord,
+        identity: &IdentityContext,
+    ) -> Option<Result<ExecutionCredential, ManagedStoreError>> {
+        let service = &record.definition.service;
+        let store = self.managed_store.as_ref()?;
+        let ring = self.credential_key_ring.as_ref()?;
+        record
             .slot_versions
-            .get(&ImportedCredentialPurpose::Execution)
-            .cloned()
-            .ok_or_else(import_credential_unavailable)?;
+            .get(&ImportedCredentialPurpose::Execution)?;
         let requirement = self
             .imported_credential_contracts
-            .get(service)
-            .ok_or_else(import_credential_unavailable)?
-            .requirement(ImportedCredentialPurpose::Execution)
-            .cloned()
-            .ok_or_else(import_credential_unavailable)?;
-        let service = service.to_string();
-        managed_store_blocking(move || {
-            store.resolve_imported_secret(
-                &service,
-                ImportedCredentialPurpose::Execution,
-                &version,
-                &ring,
-                &requirement,
+            .get(service)?
+            .requirement(ImportedCredentialPurpose::Execution)?;
+        Some(
+            self.select_request_credential(
+                service,
+                identity,
+                store.resolve_imported_agent_slot(&identity.principal, record, ring, requirement),
             )
-        })
-        .await
-        .map_err(provider_error_from_managed_store)
+            .await,
+        )
     }
 }
 fn import_credential_unavailable() -> ProviderError {

@@ -17,13 +17,13 @@ async fn revoked_token_finishes_only_operations_prepared_before_revocation() {
         token_class: agent_access_core::BrokerTokenClass::AgentInvoke,
         scopes: json!({"readOnly": false, "allowedExecutionContexts": ["external"], "allowedServices": ["fake"]}),
         expires_at: None, created_by: "test".into(),
-    }).unwrap();
+    }).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(
         AUTHORIZATION,
         format!("Bearer {}", issued.token).parse().unwrap(),
     );
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
     let mut prepared = Vec::new();
     for index in 0..2 {
         prepared.push(
@@ -52,10 +52,12 @@ async fn revoked_token_finishes_only_operations_prepared_before_revocation() {
     }
     store
         .revoke_broker_token(&issued.record.token_id, "admin")
+        .await
         .unwrap();
     assert_eq!(
         runtime
             .resolve_identity(&headers)
+            .await
             .unwrap_err()
             .reason_code(),
         ReasonCode::BrokerTokenRevoked

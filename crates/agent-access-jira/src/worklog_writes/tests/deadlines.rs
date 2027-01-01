@@ -149,6 +149,7 @@ enum Stall {
     Never,
     Presentation,
     InFlight,
+    Rejection,
     Recovery,
     ReplayPresentation,
 }
@@ -188,8 +189,11 @@ impl DelegatedLease for Lease {
         }
         Ok(())
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.rejected.lock().unwrap().push(version.to_owned());
+        if self.stall == Stall::Rejection {
+            self.block().await;
+        }
         Ok(())
     }
     async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
@@ -298,6 +302,7 @@ async fn delegated_write(
 async fn credential_wait_and_replay_expiry_are_distinct_from_in_flight_expiry() {
     for (stall, reason) in [
         (Stall::Presentation, ReasonCode::OperationFailed),
+        (Stall::Rejection, ReasonCode::CredentialInvalid),
         (Stall::Recovery, ReasonCode::CredentialInvalid),
         (Stall::ReplayPresentation, ReasonCode::CredentialInvalid),
         (Stall::InFlight, ReasonCode::UpstreamTimeout),

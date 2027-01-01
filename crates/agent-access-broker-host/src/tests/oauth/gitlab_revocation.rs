@@ -92,34 +92,31 @@ impl OAuthFixture {
         }
     }
 
-    fn store_path(&self) -> PathBuf {
-        PathBuf::from(&self.config.managed_store.as_ref().unwrap().path)
-    }
-
     /// `(cause, state, holds tokens)` of every stored revocation.
-    fn revocation_rows(&self) -> Vec<(String, String, bool)> {
-        let conn = rusqlite::Connection::open_with_flags(
-            self.store_path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    async fn revocation_rows(&self) -> Vec<(String, String, bool)> {
+        let conn = agent_access_core::postgresql::test_support::test_client(
+            self.config.postgresql.as_ref().unwrap(),
         )
-        .unwrap();
-        let mut statement = conn
-            .prepare("SELECT cause,state,ciphertext IS NOT NULL FROM oauth_revocations ORDER BY created_at")
-            .unwrap();
-        statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
+        .await;
+        conn.query(
+            "SELECT cause,state,ciphertext IS NOT NULL FROM oauth_revocations ORDER BY created_at",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
     }
 
     /// Makes every pending revocation and each of its tokens due now, as
     /// if every retry wait had ended, and wakes the worker.
-    fn revocations_due_now(&self) {
+    async fn revocations_due_now(&self) {
         self.runtime
             .managed_store()
             .unwrap()
             .oauth_revocations_due_now()
+            .await
             .unwrap();
         agent_access_core::oauth_revocation_signal().notify_waiters();
     }
@@ -183,7 +180,7 @@ async fn disconnect_revokes_the_gitlab_family_and_reports_revoked() {
     assert_eq!(row["registration"], "gitlab");
     assert_eq!(row["remoteRevocation"], "revoked");
     assert_eq!(
-        fixture.revocation_rows(),
+        fixture.revocation_rows().await,
         [("disconnect".into(), "revoked".into(), false)]
     );
     // Disconnecting again revokes nothing more and still answers.
@@ -208,6 +205,7 @@ async fn grant_loss_revokes_nothing_until_the_owner_cleans_up() {
             expected_version: 1,
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
     let rows = fixture.gitlab_rows("gitlab-rows-grant-loss").await;
     assert_eq!(rows.len(), 1);
@@ -215,7 +213,7 @@ async fn grant_loss_revokes_nothing_until_the_owner_cleans_up() {
     assert_eq!(rows[0]["canConnect"], false);
     assert_eq!(rows[0]["canDisconnect"], true);
     assert_eq!(rows[0]["remoteRevocation"], "not_requested");
-    assert!(fixture.revocation_rows().is_empty());
+    assert!(fixture.revocation_rows().await.is_empty());
     assert!(revocations(&gitlab).await.is_empty());
 
     assert_eq!(
@@ -224,7 +222,7 @@ async fn grant_loss_revokes_nothing_until_the_owner_cleans_up() {
     );
     assert_eq!(revoked_tokens(&gitlab).await, first_family());
     assert_eq!(
-        fixture.revocation_rows(),
+        fixture.revocation_rows().await,
         [("disconnect".into(), "revoked".into(), false)]
     );
 }
@@ -259,6 +257,7 @@ impl OAuthFixture {
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token;
         let administered = authed_json_request(
@@ -305,6 +304,7 @@ async fn unfinished_cleanup_revocations_stay_listed_after_grant_loss() {
                 expected_version: 1,
                 updated_by: "admin".into(),
             })
+            .await
             .unwrap();
         let disconnected = fixture.disconnect_gitlab("gitlab-cleanup-disconnect").await;
         if expected == "unconfirmed" {
@@ -312,10 +312,13 @@ async fn unfinished_cleanup_revocations_stay_listed_after_grant_loss() {
             // leaves a family unconfirmed; this gives the finished
             // revocation that state directly.
             assert_eq!(disconnected["remoteRevocation"], "revoked");
-            rusqlite::Connection::open(fixture.store_path())
-                .unwrap()
-                .execute("UPDATE oauth_revocations SET state='unconfirmed'", [])
-                .unwrap();
+            agent_access_core::postgresql::test_support::test_client(
+                fixture.config.postgresql.as_ref().unwrap(),
+            )
+            .await
+            .execute("UPDATE oauth_revocations SET state='unconfirmed'", &[])
+            .await
+            .unwrap();
         } else {
             assert_eq!(
                 disconnected,
@@ -395,7 +398,7 @@ async fn the_revocation_worker_completes_a_pending_revocation() {
         .invoke("account.view", "gitlab-while-pending", json!({}))
         .await;
     assert_ne!(code, StatusCode::OK, "{body}");
-    fixture.revocations_due_now();
+    fixture.revocations_due_now().await;
     fixture.await_remote_revocation("revoked").await;
     assert_eq!(revocations(&gitlab).await.len(), 4);
     assert_eq!(revoked_tokens(&gitlab).await, first_family());
@@ -417,6 +420,7 @@ async fn disabling_the_owner_revokes_the_gitlab_family() {
             email: None,
             status: Some("disabled".into()),
         })
+        .await
         .unwrap();
     let (code, body) = fixture
         .invoke("account.view", "gitlab-disabled", json!({}))
@@ -428,11 +432,13 @@ async fn disabling_the_owner_revokes_the_gitlab_family() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let started = std::time::Instant::now();
-    while fixture.revocation_rows() != [("principal_disabled".into(), "revoked".into(), false)] {
+    while fixture.revocation_rows().await
+        != [("principal_disabled".into(), "revoked".into(), false)]
+    {
         assert!(started.elapsed() < Duration::from_secs(20));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    store.set_principal_enabled("alice", true).unwrap();
+    store.set_principal_enabled("alice", true).await.unwrap();
     let (code, body) = fixture
         .invoke("account.view", "gitlab-reenabled", json!({}))
         .await;
@@ -483,6 +489,7 @@ async fn a_restarted_broker_resumes_a_pending_revocation() {
         .managed_store()
         .unwrap()
         .oauth_revocations_due_now()
+        .await
         .unwrap();
     let OAuthFixture {
         _dir: dir,
@@ -495,13 +502,13 @@ async fn a_restarted_broker_resumes_a_pending_revocation() {
     drop((runtime, app));
     broker.stop().await;
     assert_eq!(
-        revocation_rows_at(&config),
+        revocation_rows_at(&config).await,
         [("disconnect".into(), "pending".into(), true)]
     );
     let restarted =
         start_oauth_broker(&config, vec![ServiceProvider::from(Arc::clone(&consumer))]).await;
     let started = std::time::Instant::now();
-    while revocation_rows_at(&config) != [("disconnect".into(), "revoked".into(), false)] {
+    while revocation_rows_at(&config).await != [("disconnect".into(), "revoked".into(), false)] {
         assert!(started.elapsed() < Duration::from_secs(20));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -511,20 +518,20 @@ async fn a_restarted_broker_resumes_a_pending_revocation() {
     drop(dir);
 }
 
-fn revocation_rows_at(config: &BrokerConfig) -> Vec<(String, String, bool)> {
-    let conn = rusqlite::Connection::open_with_flags(
-        &config.managed_store.as_ref().unwrap().path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+async fn revocation_rows_at(config: &BrokerConfig) -> Vec<(String, String, bool)> {
+    let conn = agent_access_core::postgresql::test_support::test_client(
+        config.postgresql.as_ref().unwrap(),
     )
-    .unwrap();
-    let mut statement = conn
-        .prepare("SELECT cause,state,ciphertext IS NOT NULL FROM oauth_revocations")
-        .unwrap();
-    statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
+    .await;
+    conn.query(
+        "SELECT cause,state,ciphertext IS NOT NULL FROM oauth_revocations",
+        &[],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| (row.get(0), row.get(1), row.get(2)))
+    .collect()
 }
 
 /// An administrator uses the same revocation path and receives its actual
@@ -548,7 +555,7 @@ async fn administrator_disconnect_reports_gitlab_revocation_and_ends_local_acces
             json!({"disconnected": true, "remoteRevocation": expected})
         );
         assert_eq!(revoked_tokens(&gitlab).await, first_family());
-        assert!(fixture.gitlab_status().connection_id.is_none());
+        assert!(fixture.gitlab_status().await.connection_id.is_none());
         let rows = fixture.gitlab_rows("owner-after-admin-disconnect").await;
         assert_eq!(rows[0]["connection"]["status"], "disconnected");
         assert_eq!(rows[0]["remoteRevocation"], expected);
@@ -571,6 +578,7 @@ async fn administrator_reads_disabled_owner_cleanup_without_live_connection() {
         .managed_store()
         .unwrap()
         .set_principal_enabled("alice", false)
+        .await
         .unwrap();
     let (status, response) = admin_request(
         &fixture,

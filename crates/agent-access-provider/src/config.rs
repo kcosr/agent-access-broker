@@ -76,7 +76,7 @@ impl ProviderLimits {
 /// configuration contract change that every consumer rendering or validating
 /// the table must handle. Build it from [`Default`] with struct update syntax
 /// or by deserializing it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentLimitsConfig {
     #[serde(default = "default_attachment_max_bytes")]
@@ -121,7 +121,7 @@ pub fn default_download_max_bytes() -> u64 {
 ///
 /// Configuration schema is intentionally exhaustive, like
 /// [`AttachmentLimitsConfig`].
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchLimitsConfig {
     #[serde(default = "default_search_max_results")]

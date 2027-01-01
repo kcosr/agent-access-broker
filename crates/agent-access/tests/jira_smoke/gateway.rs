@@ -11,7 +11,7 @@ pub(super) async fn start(
     actions: &[&str],
     personal_actions: Option<&[&str]>,
 ) -> RunningBroker {
-    start_with(server, actions, personal_actions, |_, _| ())
+    start_with(server, actions, personal_actions, async |_, _| (None, ()))
         .await
         .0
 }
@@ -20,7 +20,7 @@ pub(super) async fn start_with<T>(
     server: &MockServer,
     actions: &[&str],
     personal_actions: Option<&[&str]>,
-    configure: impl FnOnce(&IsolatedBroker, &mut toml::Value) -> T,
+    configure: impl AsyncFnOnce(&IsolatedBroker, &mut toml::Value) -> (Option<ManagedFixture>, T),
 ) -> (RunningBroker, T) {
     let application = IsolatedBroker::new(
         agent_access_broker::composition().unwrap(),
@@ -71,14 +71,14 @@ pub(super) async fn start_with<T>(
             .remove("username_ref");
         std::fs::write(file, serde_json::to_vec(&store).unwrap()).unwrap();
     }
-    let extra = configure(&application, &mut document);
+    let (pg, extra) = configure(&application, &mut document).await;
     let mut config: JiraProviderConfig = document["providers"]["jira"].clone().try_into().unwrap();
     config
         .allowed_upstream_hosts
         .push(format!("{}/**", server.uri()));
     let gateway = server.uri();
     let broker = application
-        .config_document(toml::to_string(&document).unwrap())
+        .managed_document(pg.as_ref(), toml::to_string(&document).unwrap())
         .provider_fixture(
             "jira",
             ProviderFixture::factory(move |context| {

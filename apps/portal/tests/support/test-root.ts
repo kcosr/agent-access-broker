@@ -5,6 +5,7 @@
 // every test before teardown.
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { stopManagedStore } from "../../../../scripts/postgresql-fixture.mjs";
 import type { TestInfo } from "@playwright/test";
 
 /**
@@ -21,6 +22,7 @@ export async function releaseTestRoot(
   brokerLog?: string
 ): Promise<void> {
   if (!root) return;
+  stopManagedStore(root);
   const failed = testInfo.status !== testInfo.expectedStatus;
   if (!failed && process.env.AAB_KEEP_TEST_ROOTS !== "1") {
     try {

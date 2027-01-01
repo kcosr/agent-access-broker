@@ -288,6 +288,9 @@ impl GatewayServiceContext {
 /// The host rejects descriptors whose service, Gateway surface, kind or host
 /// reservation differs from the selected registration and service context.
 pub trait GatewayConfig: fmt::Debug + Send + Sync {
+    /// Shared protocol settings, with the same non-secret object contract
+    /// as [`crate::BackendConfig::deployment_settings`].
+    fn deployment_settings(&self) -> serde_json::Value;
     fn validate(&self, context: &GatewayServiceContext, errors: &mut Vec<String>);
     fn descriptor(&self, context: &GatewayServiceContext) -> ServiceDescriptor;
     fn build(
@@ -977,6 +980,10 @@ mod tests {
     static REGISTRATION: GatewayRegistration =
         GatewayRegistration::new(crate::module_metadata!(), "http_fixture", parse);
     impl GatewayConfig for Fixture {
+        fn deployment_settings(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+
         fn validate(&self, _: &GatewayServiceContext, _: &mut Vec<String>) {}
         fn descriptor(&self, context: &GatewayServiceContext) -> ServiceDescriptor {
             ServiceDescriptor::new(&context.service, &context.display_name)

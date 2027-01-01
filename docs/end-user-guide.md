@@ -663,10 +663,11 @@ records can remain visible for administration; they are not proof of active acce
 
 ## Review activity and get help
 
-With a SQLite audit store, **My access > Activity** shows your requests and token,
-credential, and login activity. Select a record for its request timeline and use
-token **View activity** to filter. Successful routine metadata reads are not
-recorded; changes, invocations, sign-ins, and denied/failed requests are.
+With SQLite or PostgreSQL history, **My access > Activity** shows your requests
+and token, credential and login activity. Select a record for its timeline and
+use token **View activity** to filter. Changes, invocations, sign-ins and
+failures can appear late or be missing. Successful routine metadata reads
+are omitted.
 
 ```bash
 agent-access --config ~/.config/agent-access/setup.toml audit events list \
@@ -674,7 +675,9 @@ agent-access --config ~/.config/agent-access/setup.toml audit events list \
 agent-access --config ~/.config/agent-access/setup.toml audit requests inspect "<broker-request-id>"
 ```
 
-JSONL audit is not queryable through the portal/CLI. When asking for support,
+After a handoff, shared PostgreSQL history can include events from either
+host. For SQLite, ask the operator to check the previous host's records.
+JSONL history is unavailable in the portal and CLI. When asking for support,
 include the reason code, `agentRequestId`, `brokerRequestId`, service/action, and
 time. Keep tokens, cookies, upstream credentials, and private payloads out of the
 report.

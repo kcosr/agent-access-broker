@@ -57,7 +57,25 @@ pub(crate) struct ManagementContext {
     pub(crate) principal_role: Option<PrincipalRole>,
     pub(crate) credential_purpose: agent_access_core::CredentialManagementPurpose,
     pub(crate) policy_management_authorities: Vec<EffectiveServicePolicyManagementAuthority>,
+    pub(super) policy_publication_deadline: tokio::time::Instant,
     _permits: RequestPermits,
+}
+
+impl ManagementContext {
+    /// Only operations that rely on the in-memory grants need this check.
+    /// Keep role-based administration, cleanup and diagnostics independent.
+    pub(super) async fn require_policy(
+        &self,
+        operation: &str,
+        target: Option<&Value>,
+    ) -> Result<(), Box<axum::response::Response>> {
+        if let Err(error) = self.snapshot.runtime.require_policy() {
+            return Err(Box::new(
+                management_provider_error_response(self, operation, target.cloned(), error).await,
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -512,7 +530,7 @@ pub(super) fn agent_token_list_query(
 }
 
 /// Serialize token reference admission with catalog deletion and configuration reload.
-pub(super) async fn management_token_store_call<T, F>(
+pub(super) async fn management_token_store_call<T, F, Fut>(
     state: &AppState,
     context: &ManagementContext,
     operation: F,
@@ -523,13 +541,14 @@ where
             agent_access_core::ManagedStore,
             Option<agent_access_core::ManagedResourceCatalog>,
             agent_access_core::AgentTokenIssuanceEnvironment,
-        ) -> Result<T, agent_access_core::ManagedStoreError>
+        ) -> Fut
         + Send
         + 'static,
+    Fut: Future<Output = Result<T, agent_access_core::ManagedStoreError>> + Send + 'static,
 {
     state
         .reloadable
-        .token_store_call_from_snapshot(context.snapshot.clone(), move |runtime| {
+        .token_store_call_from_snapshot(context.snapshot.clone(), move |runtime| async move {
             let store = runtime.managed_store().cloned().ok_or_else(|| {
                 agent_access_core::ManagedStoreError::Unavailable(
                     "managed store is unavailable".to_string(),
@@ -537,7 +556,7 @@ where
             })?;
             let catalog = (runtime.config().policy.authority != "managed")
                 .then(|| runtime.policy_resource_catalog_for_scope(&PolicyReadScope::Global));
-            operation(store, catalog, runtime.agent_token_issuance_environment())
+            operation(store, catalog, runtime.agent_token_issuance_environment()).await
         })
         .await
 }
@@ -555,15 +574,17 @@ pub(super) async fn agent_token_issuance_policy(
     principal: String,
 ) -> Result<agent_access_core::AgentTokenIssuancePolicy, agent_access_core::ManagedStoreError> {
     let environment = context.snapshot.runtime.agent_token_issuance_environment();
-    management_store_call(context, move |store| {
-        store.agent_token_issuance_policy(&principal, &environment)
+    management_store_call(context, move |store| async move {
+        store
+            .agent_token_issuance_policy(&principal, &environment)
+            .await
     })
     .await
 }
 
 /// Own insertion and its completion audit together, independently of response
 /// delivery. Only the response includes the issued secret.
-pub(crate) async fn committed_token_issuance<F, R>(
+pub(crate) async fn committed_token_issuance<F, R, Fut>(
     state: AppState,
     context: ManagementContext,
     operation: &'static str,
@@ -577,16 +598,22 @@ where
             agent_access_core::ManagedStore,
             Option<agent_access_core::ManagedResourceCatalog>,
             agent_access_core::AgentTokenIssuanceEnvironment,
-        )
-            -> Result<agent_access_core::IssuedBrokerToken, agent_access_core::ManagedStoreError>
+        ) -> Fut
         + Send
+        + 'static,
+    Fut: Future<
+            Output = Result<
+                agent_access_core::IssuedBrokerToken,
+                agent_access_core::ManagedStoreError,
+            >,
+        > + Send
         + 'static,
     R: FnOnce(agent_access_core::IssuedBrokerToken) -> Value + Send + 'static,
 {
     let context = Arc::new(context);
     let owner_context = context.clone();
     let owner_target = target.clone();
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let context = owner_context;
             match management_token_store_call(&state, &context, mutate).await {
@@ -662,17 +689,15 @@ where
     }
 }
 
-/// Runs a blocking call on the request snapshot's managed store, holding that
-/// snapshot's state locks until it returns.
-pub(crate) async fn management_store_call<T, F>(
+/// Runs against the admitted snapshot and retains its locks until completion.
+pub(crate) async fn management_store_call<T, F, Fut>(
     context: &ManagementContext,
     operation: F,
 ) -> Result<T, agent_access_core::ManagedStoreError>
 where
     T: Send + 'static,
-    F: FnOnce(agent_access_core::ManagedStore) -> Result<T, agent_access_core::ManagedStoreError>
-        + Send
-        + 'static,
+    F: FnOnce(agent_access_core::ManagedStore) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, agent_access_core::ManagedStoreError>> + Send + 'static,
 {
     context.snapshot.managed_store_call(operation).await
 }
@@ -704,7 +729,9 @@ pub(crate) async fn read_management_authority(
 ) -> Result<ManagedManagementAuthority, agent_access_core::ManagedStoreError> {
     let principal = identity.principal.clone();
     snapshot
-        .managed_store_call(move |store| store.management_authority(&principal))
+        .managed_store_call(
+            move |store| async move { store.management_authority(&principal).await },
+        )
         .await
 }
 
@@ -1053,7 +1080,14 @@ pub(crate) async fn management_context(
             .await,
         ));
     }
+    // Policy writes keep their admission budget across detached tasks.
+    // Import writes start their own budget after discovery.
+    let limit = tokio::time::Instant::now() + state.reloadable.reload_timeout;
+    let policy_publication_deadline = crate::ingress::request_lifetime::RequestLifetime::current()
+        .deadline()
+        .map_or(limit, |deadline| limit.min(deadline.at));
     Ok(ManagementContext {
+        policy_publication_deadline,
         snapshot,
         request_id,
         broker_request_id,
@@ -2043,7 +2077,7 @@ async fn audit_target_service(
     }
     let grant_ref = grant_ref.to_string();
     let service = snapshot
-        .managed_store_call(move |store| store.policy_grant(&grant_ref))
+        .managed_store_call(move |store| async move { store.policy_grant(&grant_ref).await })
         .await
         .ok()
         .map(|grant| grant.service);
@@ -2144,9 +2178,11 @@ pub(super) async fn is_identifier(context: &ManagementContext, kind: IdKind, val
         return true;
     }
     let id = value.to_string();
-    management_store_call(context, move |store| match kind {
-        IdKind::Principal => store.principal(&id).map(|_| ()),
-        IdKind::Group => store.group(&id).map(|_| ()),
+    management_store_call(context, move |store| async move {
+        match kind {
+            IdKind::Principal => store.principal(&id).await.map(|_| ()),
+            IdKind::Group => store.group(&id).await.map(|_| ()),
+        }
     })
     .await
     .is_ok()

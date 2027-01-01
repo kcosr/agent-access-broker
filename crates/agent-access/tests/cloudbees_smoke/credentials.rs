@@ -1,8 +1,10 @@
 //! Production Broker credential management against a synthetic controller.
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use super::{Cloudbees, IsolatedBroker, RunningBroker, secret_ref, toml_string};
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, ConfiguredExecutionContexts,
-    ManagedStore, ManagedStoreOpenMode, PrincipalRole, PrincipalWriteRequest,
+    PrincipalRole, PrincipalWriteRequest,
 };
 use agent_access_provider::REQUEST_ID_HEADER;
 use base64::{
@@ -55,7 +57,6 @@ impl Fixture {
             &Cloudbees::ci_agent(&server).document(directory, &application.public_url()),
         )
         .unwrap();
-        let store_path = toml_string(directory.join("credentials.sqlite").display());
         let hash_key = URL_SAFE_NO_PAD.encode([44_u8; 32]);
         let hash_ref = secret_ref(directory, "token-hash-key", &hash_key);
         let encryption_key = directory
@@ -73,9 +74,7 @@ header = "Authorization"
 scheme = "Bearer"
 
 [managed_store]
-type = "sqlite"
-path = {store_path}
-auto_migrate = true
+type = "postgresql"
 
 [broker_tokens]
 hash_key_ref = {hash_ref}
@@ -126,9 +125,10 @@ connection = "{CONNECTION}"
         .unwrap();
         config["policy"] = verification_policy();
 
-        let [owner, admin] = fixture_tokens(&config);
+        let pg = ManagedFixture::new().await;
+        let [owner, admin] = fixture_tokens(&pg, &config).await;
         let broker = application
-            .config_document(toml::to_string(&config).unwrap())
+            .managed_document(&pg, toml::to_string(&config).unwrap())
             .start()
             .await
             .unwrap_or_else(|error| panic!("{error:#}"));
@@ -304,21 +304,12 @@ fn verification_policy() -> toml::Value {
     .unwrap()
 }
 
-fn fixture_tokens(config: &toml::Value) -> [String; 2] {
+async fn fixture_tokens(pg: &ManagedFixture, config: &toml::Value) -> [String; 2] {
     let contexts = ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &config["managed_store"].clone().try_into().unwrap(),
-        &contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = pg.store();
     let hasher =
         BrokerTokenHasher::load(&config["broker_tokens"].clone().try_into().unwrap()).unwrap();
-    [
-        (OWNER, PrincipalRole::User, BrokerTokenClass::UserManage),
-        (ADMIN, PrincipalRole::Admin, BrokerTokenClass::Admin),
-    ]
-    .map(|(principal, role, token_class)| {
+    let issue = async |principal: &str, role, token_class| {
         store
             .create_principal(
                 PrincipalWriteRequest {
@@ -334,6 +325,7 @@ fn fixture_tokens(config: &toml::Value) -> [String; 2] {
                 },
                 &contexts,
             )
+            .await
             .unwrap();
         store
             .issue_broker_token(
@@ -347,9 +339,14 @@ fn fixture_tokens(config: &toml::Value) -> [String; 2] {
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token
-    })
+    };
+    [
+        issue(OWNER, PrincipalRole::User, BrokerTokenClass::UserManage).await,
+        issue(ADMIN, PrincipalRole::Admin, BrokerTokenClass::Admin).await,
+    ]
 }
 
 fn owner_authorization() -> String {

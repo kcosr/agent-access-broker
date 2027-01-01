@@ -94,6 +94,17 @@ fn instance_directory(mut base: Url) -> Option<Url> {
 }
 
 impl BackendConfig for SonarConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            base_url,
+            allowed_upstream_hosts,
+        } = self;
+        serde_json::json!({
+            "base_url": base_url,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }

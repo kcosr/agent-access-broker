@@ -209,7 +209,7 @@ fn baseline_checksum_is_the_sha256_of_the_baseline_sql() {
 
 use super::super::tests::{
     CapturedEvents, EventCaptureLayer, TEST_NODE_ID, base_fake_config, install_audit_writer_hook,
-    temp_path, test_audit_record, test_audit_sink_lock, test_limits,
+    temp_path, test_audit_record, test_audit_sink_lock, test_limits, wait_for_health,
 };
 use super::super::{
     AuditRecord, AuditRuntimeRegistry, AuditSink, AuditWriterTestEventKind, BrokerRuntime,
@@ -1345,18 +1345,6 @@ fn commits(path: &Path) -> Vec<usize> {
         .collect()
 }
 
-async fn wait_for_health(sink: &AuditSink, expected: AuditFailureSet) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while recorded(sink) != expected {
-        assert!(
-            Instant::now() < deadline,
-            "health stayed {:?}, expected {expected:?}",
-            recorded(sink)
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
 async fn append_many(sink: &AuditSink, records: impl IntoIterator<Item = AuditRecord>) {
     let appends = records
         .into_iter()
@@ -1374,7 +1362,9 @@ async fn full_audit_storage_preserves_results_and_recovers_without_requests() {
     config.audit = Some(sqlite_config(&path));
     config.limits.upload_spool_dir = temp_path("full-spool").display().to_string();
     let provider = Arc::new(CountingProvider::default());
-    let runtime = BrokerRuntime::with_providers(config, vec![Arc::clone(&provider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::clone(&provider)])
+        .await
+        .unwrap();
     let invoke = |id: &str| {
         runtime.invoke_owned(
             supervised_context(id),

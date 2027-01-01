@@ -20,6 +20,8 @@ state_dir="$base_dir/state"
 secrets_dir="$state_dir/secrets"
 spool_dir="$state_dir/upload-spool"
 config_file="$base_dir/broker.toml"
+pg_helper="$repo_root/scripts/local_postgresql.py"
+pg_dir="$base_dir/state/postgresql"
 pid_file="$base_dir/broker.pid"
 log_file="$base_dir/broker.log"
 password_file="$base_dir/initial-admin-password"
@@ -104,6 +106,9 @@ if ! python3 "$process_helper" check-port "$host" "$port"; then
   exit 1
 fi
 
+if [[ -e "$pg_dir" ]]; then
+  python3 "$pg_helper" stop "$pg_dir"
+fi
 rm -rf "$state_dir"
 mkdir -p "$secrets_dir" "$spool_dir"
 chmod 700 "$state_dir" "$secrets_dir" "$spool_dir"
@@ -116,6 +121,18 @@ base64url_key > "$secrets_dir/csrf-key"
 base64url_key > "$secrets_dir/password-pepper"
 chmod 600 "$secrets_dir/"*
 
+managed_settings="$(python3 "$pg_helper" create "$pg_dir")"
+pid=""
+cleanup_failed_start() {
+  if (( $? != 0 )); then
+    if [[ -n "${pid:-}" ]]; then
+      kill "$pid" 2>/dev/null || true
+      rm -f "$pid_file"
+    fi
+    python3 "$pg_helper" stop "$pg_dir"
+  fi
+}
+trap cleanup_failed_start EXIT
 cat > "$config_file" <<EOF_CONFIG
 [deployment]
 environment = "development"
@@ -130,11 +147,8 @@ type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
 
-[managed_store]
-type = "sqlite"
-path = "$state_dir/managed-store.sqlite3"
+$managed_settings
 require_registered_principal_for_invocation = false
-auto_migrate = true
 
 [credential_encryption]
 active_key = "k1"
@@ -194,16 +208,16 @@ EOF_CONFIG
 chmod 600 "$config_file"
 
 "$broker_bin" --config "$config_file" config validate
+"$broker_bin" --config "$config_file" store --listen "$host:$port" init
 
 pid="$(RUST_LOG="${RUST_LOG:-agent_access_broker=info,agent_access_core=info,agent_access_provider=info}" \
   python3 "$process_helper" spawn "$log_file" -- "$broker_bin" \
   --config "$config_file" serve --listen "$host:$port")"
-trap 'status=$?; if (( status != 0 )); then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -f "$pid_file"; fi' EXIT
 echo "$pid" > "$pid_file"
 chmod 600 "$pid_file" "$log_file"
 
 for _ in {1..80}; do
-  if curl -fsS -H "X-Agent-Access-Request-Id: fresh-health-check" "http://$url_host:$port/v1/healthz" >/dev/null 2>&1; then
+  if curl -fsS -H "X-Agent-Access-Request-Id: fresh-health-check" "http://$url_host:$port/v1/readyz" >/dev/null 2>&1; then
     echo "Started fresh Agent Access Broker portal"
     echo "URL: http://$url_host:$port/ui"
     if [[ -n "$public_origin" ]]; then
@@ -219,6 +233,7 @@ for _ in {1..80}; do
     echo "Log: $log_file"
     echo "Config: $config_file"
     echo "Stop: kill \$(cat \"$pid_file\")"
+    printf 'After Broker exits, stop its database with python3 %q stop %q\n' "$pg_helper" "$pg_dir"
     exit 0
   fi
   if ! kill -0 "$pid" 2>/dev/null; then
@@ -229,6 +244,6 @@ for _ in {1..80}; do
   sleep 0.25
 done
 
-echo "Broker did not become healthy in time. Log follows:" >&2
+echo "Broker did not become ready in time. Log follows:" >&2
 sed -n '1,160p' "$log_file" >&2 || true
 exit 1

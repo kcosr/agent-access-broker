@@ -2,8 +2,8 @@
 use super::*;
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    CredentialEncryptionConfig, CredentialEncryptionKeyConfig, ManagedStore, ManagedStoreConfig,
-    PrincipalRole, TrustedCallerConfig, TrustedCallerContextMode, TrustedCallerCredentialTransport,
+    CredentialEncryptionConfig, CredentialEncryptionKeyConfig, ManagedStore, PrincipalRole,
+    TrustedCallerConfig, TrustedCallerContextMode, TrustedCallerCredentialTransport,
 };
 use agent_access_provider::{ScopeRequest, ScopeResolution};
 use axum::http::{HeaderMap, HeaderValue};
@@ -105,16 +105,8 @@ async fn fixture_start(
             },
         );
     }
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory
-            .path()
-            .join("managed.sqlite")
-            .display()
-            .to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, true);
     config.credential_encryption = Some(CredentialEncryptionConfig {
         active_key: "fixture".into(),
         keys: vec![CredentialEncryptionKeyConfig {
@@ -143,6 +135,7 @@ async fn fixture_start(
     let mut bootstrap = config.clone();
     bootstrap.policy.grants.clear();
     let store = BrokerRuntime::new(bootstrap)
+        .await
         .unwrap()
         .managed_store()
         .unwrap()
@@ -167,6 +160,7 @@ async fn fixture_start(
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     for (principal, namespace, username) in [
@@ -178,12 +172,13 @@ async fn fixture_start(
     ] {
         store
             .create_username_binding(principal, namespace, username, false, "fixture")
+            .await
             .unwrap();
     }
     // Identity assertions must not require the separate fingerprint inventory.
-    store.remove_identity_token("alice").unwrap();
+    store.remove_identity_token("alice").await.unwrap();
     let hasher = BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, class| {
+    let issue = async |principal: &str, class| {
         let scopes = if class == BrokerTokenClass::AgentInvoke {
             json!({"readOnly": false, "allowedExecutionContexts": ["default"]})
         } else {
@@ -201,11 +196,12 @@ async fn fixture_start(
                     created_by: "fixture".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let admin_token = issue("admin", BrokerTokenClass::Admin);
-    let agent_token = issue("alice", BrokerTokenClass::AgentInvoke);
+    let admin_token = issue("admin", BrokerTokenClass::Admin).await;
+    let agent_token = issue("alice", BrokerTokenClass::AgentInvoke).await;
     let broker = TestBroker::start_with(customize(TestBroker::config_builder(&config))).await;
     Fixture {
         _directory: directory,
@@ -610,7 +606,13 @@ async fn trusted_user_caller_credentials_alone_never_authenticate_or_consume_ses
 #[tokio::test]
 async fn trusted_user_direct_relay_exact_names_and_authorities_work_without_inventory() {
     let f = fixture().await;
-    assert!(!f.store.identity_token_metadata("alice").unwrap().configured);
+    assert!(
+        !f.store
+            .identity_token_metadata("alice")
+            .await
+            .unwrap()
+            .configured
+    );
     for path in ["/mcp", "/mcp/fake"] {
         for (carrier, credential, username, principal) in [
             ("authorization", DIRECT, "alice", "alice"),
@@ -630,6 +632,7 @@ async fn trusted_user_direct_relay_exact_names_and_authorities_work_without_inve
             let resolved = f
                 .runtime
                 .resolve_admitted_identity_with_proof(req.headers(), &ingress)
+                .await
                 .unwrap();
             assert_eq!(resolved.identity.principal, principal);
             let source = resolved.identity.source.unwrap();
@@ -924,11 +927,13 @@ async fn trusted_user_unsupported_routes_reject_before_other_authentication() {
 #[tokio::test]
 async fn trusted_user_storage_failure_is_unavailable_without_private_diagnostics() {
     let f = fixture().await;
-    rusqlite::Connection::open(f.store.path())
-        .unwrap()
-        .execute_batch(
+    f.store
+        .pg_client()
+        .await
+        .batch_execute(
             "ALTER TABLE principal_username_bindings RENAME TO private_unavailable_bindings",
         )
+        .await
         .unwrap();
     assert_denial(
         send(

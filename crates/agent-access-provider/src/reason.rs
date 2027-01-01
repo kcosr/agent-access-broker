@@ -133,6 +133,7 @@ pub enum ReasonCode {
     CredentialEncryptFailed,
     CredentialDecryptFailed,
     ManagedStoreUnavailable,
+    ManagedStoreOutcomeUnknown,
     ManagedStoreMigrationRequired,
     EncryptionKeyMissing,
     EncryptionKeyInvalid,
@@ -189,6 +190,7 @@ pub enum ReasonCode {
     GitPrefixCapExceeded,
     AuditUnavailable,
     AuditQueryUnavailable,
+    AuditStoreUnavailable,
     AuditRequestNotFound,
     AuditQueryTimeout,
 }
@@ -293,6 +295,7 @@ impl ReasonCode {
             Self::CredentialEncryptFailed => "credential_encrypt_failed",
             Self::CredentialDecryptFailed => "credential_decrypt_failed",
             Self::ManagedStoreUnavailable => "managed_store_unavailable",
+            Self::ManagedStoreOutcomeUnknown => "managed_store_outcome_unknown",
             Self::ManagedStoreMigrationRequired => "managed_store_migration_required",
             Self::EncryptionKeyMissing => "encryption_key_missing",
             Self::EncryptionKeyInvalid => "encryption_key_invalid",
@@ -346,6 +349,7 @@ impl ReasonCode {
             Self::GitPrefixCapExceeded => "git_prefix_cap_exceeded",
             Self::AuditUnavailable => "audit_unavailable",
             Self::AuditQueryUnavailable => "audit_query_unavailable",
+            Self::AuditStoreUnavailable => "audit_store_unavailable",
             Self::AuditRequestNotFound => "audit_request_not_found",
             Self::AuditQueryTimeout => "audit_query_timeout",
         }
@@ -474,12 +478,14 @@ impl ReasonCode {
             | Self::CredentialDecryptFailed
             | Self::CursorSigningUnavailable
             | Self::ManagedStoreUnavailable
+            | Self::ManagedStoreOutcomeUnknown
             | Self::SnapshotTimeout
             | Self::BrokerAccessKeyAnswerTooLarge
             | Self::ManagedStoreMigrationRequired
             | Self::EncryptionKeyMissing
             | Self::EncryptionKeyInvalid
             | Self::AuditUnavailable
+            | Self::AuditStoreUnavailable
             | Self::AuditQueryTimeout
             | Self::ConfigReadFailed
             | Self::ConfigAdmissionFailed
@@ -591,6 +597,7 @@ impl ReasonCode {
             Self::CredentialEncryptFailed,
             Self::CredentialDecryptFailed,
             Self::ManagedStoreUnavailable,
+            Self::ManagedStoreOutcomeUnknown,
             Self::ManagedStoreMigrationRequired,
             Self::EncryptionKeyMissing,
             Self::EncryptionKeyInvalid,
@@ -644,6 +651,7 @@ impl ReasonCode {
             Self::GitPrefixCapExceeded,
             Self::AuditUnavailable,
             Self::AuditQueryUnavailable,
+            Self::AuditStoreUnavailable,
             Self::AuditRequestNotFound,
             Self::AuditQueryTimeout,
         ]

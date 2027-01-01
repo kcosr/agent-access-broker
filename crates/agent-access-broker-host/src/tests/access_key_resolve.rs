@@ -119,6 +119,7 @@ async fn resolver_configured(
             },
             &contexts,
         )
+        .await
         .unwrap();
     store
         .create_group(
@@ -132,27 +133,34 @@ async fn resolver_configured(
             },
             &contexts,
         )
+        .await
         .unwrap();
-    store.add_group("alice", "platform", "admin").unwrap();
+    store.add_group("alice", "platform", "admin").await.unwrap();
     store
         .set_account_username("alice", "alice", "admin")
+        .await
         .unwrap()
         .unwrap();
     // Both accounts may hold the one configured type, by their own setting.
     for principal in ["alice", "robot"] {
-        allow_access_key_types(&store, &runtime, principal, &["inference"]);
+        allow_access_key_types(&store, &runtime, principal, &["inference"]).await;
     }
-    let session = store
+    let mut session = None;
+    for token in store
         .list_broker_tokens_for_principal("alice")
+        .await
         .unwrap()
-        .into_iter()
-        .find(|token| {
-            store
-                .broker_token_is_browser_session(&token.token_id)
-                .unwrap()
-        })
-        .unwrap()
-        .token_id;
+    {
+        if store
+            .broker_token_is_browser_session(&token.token_id)
+            .await
+            .unwrap()
+        {
+            session = Some(token.token_id);
+            break;
+        }
+    }
+    let session = session.expect("alice has a browser session");
     let alice = store
         .mint_portal_access_key(
             &hasher,
@@ -165,6 +173,7 @@ async fn resolver_configured(
                 lifetime: "3600s".into(),
             },
         )
+        .await
         .unwrap()
         .unwrap();
     let robot = store
@@ -179,6 +188,7 @@ async fn resolver_configured(
                 created_by: "admin".to_string(),
             },
         )
+        .await
         .unwrap()
         .unwrap();
     Resolver {
@@ -194,7 +204,7 @@ async fn resolver() -> Resolver {
 }
 
 /// Sets `principal`'s access key type setting to allow exactly `access_key_types`.
-pub(super) fn allow_access_key_types(
+pub(super) async fn allow_access_key_types(
     store: &agent_access_core::ManagedStore,
     runtime: &agent_access_core::BrokerRuntime,
     principal: &str,
@@ -223,6 +233,7 @@ pub(super) fn allow_access_key_types(
             }),
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
 }
 
@@ -305,7 +316,7 @@ impl Resolver {
     }
 
     /// An administrator's key for `principal`, which may hold `inference`.
-    fn mint_for(
+    async fn mint_for(
         &self,
         principal: &str,
         lifetime_seconds: u64,
@@ -323,6 +334,7 @@ impl Resolver {
                     created_by: "admin".to_string(),
                 },
             )
+            .await
             .unwrap()
             .unwrap()
     }
@@ -695,6 +707,7 @@ async fn shared_fixtures_requests_and_answers_hold_on_the_broker_side() {
         resolver
             .store
             .access_key(&resolver.alice.record.key_id)
+            .await
             .unwrap()
             .unwrap()
             .last_used_at
@@ -856,16 +869,28 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
     };
     active("state-active").await;
 
-    let version = resolver.store.identity_access("alice").unwrap().version;
+    let version = resolver
+        .store
+        .identity_access("alice")
+        .await
+        .unwrap()
+        .version;
     resolver
         .store
         .set_identity_access_paused("alice", true, version, "admin")
+        .await
         .unwrap();
     inactive("state-paused", "identity_access_paused", Some("alice")).await;
-    let version = resolver.store.identity_access("alice").unwrap().version;
+    let version = resolver
+        .store
+        .identity_access("alice")
+        .await
+        .unwrap()
+        .version;
     resolver
         .store
         .set_identity_access_paused("alice", false, version, "admin")
+        .await
         .unwrap();
     active("state-resumed").await;
 
@@ -873,7 +898,11 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
     // the ones she holds now.
     let (_, before) = resolver.resolve("state-groups-before", &token).await;
     assert_eq!(before["groups"], json!(["platform"]));
-    resolver.store.remove_group("alice", "platform").unwrap();
+    resolver
+        .store
+        .remove_group("alice", "platform")
+        .await
+        .unwrap();
     let (status, after) = resolver.resolve("state-group-changed", &token).await;
     assert_eq!((status, &after["active"]), (StatusCode::OK, &json!(true)));
     assert_eq!(after["groups"], json!([]));
@@ -896,10 +925,12 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
                 },
                 &contexts,
             )
+            .await
             .unwrap();
         resolver
             .store
             .add_group("alice", &group_id, "admin")
+            .await
             .unwrap();
     }
     inactive(
@@ -911,6 +942,7 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
     resolver
         .store
         .remove_group("alice", &format!("g{:0127}", 256))
+        .await
         .unwrap();
     let (status, crowded) = resolver.resolve("state-256-groups", &token).await;
     assert_eq!(status, StatusCode::OK);
@@ -920,20 +952,26 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
     resolver
         .store
         .set_principal_enabled("alice", false)
+        .await
         .unwrap();
     inactive("state-disabled", "principal_disabled", Some("alice")).await;
-    resolver.store.set_principal_enabled("alice", true).unwrap();
+    resolver
+        .store
+        .set_principal_enabled("alice", true)
+        .await
+        .unwrap();
 
     // Her only type withdrawn, and restored.
     let runtime = resolver.fixture.state.current().runtime.clone();
-    allow_access_key_types(&resolver.store, &runtime, "alice", &[]);
+    allow_access_key_types(&resolver.store, &runtime, "alice", &[]).await;
     inactive("state-type-withdrawn", "no_access_key_type", Some("alice")).await;
-    allow_access_key_types(&resolver.store, &runtime, "alice", &["inference"]);
+    allow_access_key_types(&resolver.store, &runtime, "alice", &["inference"]).await;
     active("state-type-restored").await;
 
     resolver
         .store
         .set_account_username("alice", "alice.renamed", "admin")
+        .await
         .unwrap()
         .unwrap();
     inactive(
@@ -947,6 +985,7 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
     resolver
         .store
         .set_account_username("alice", "alice.listed", "admin")
+        .await
         .unwrap()
         .unwrap();
     inactive(
@@ -962,12 +1001,14 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
             &agent_access_core::AccountUsernameSetting::ManualNone,
             "admin",
         )
+        .await
         .unwrap()
         .unwrap();
     inactive("state-released", "no_account_username", None).await;
     resolver
         .store
         .revoke_access_key(&resolver.alice.record.key_id, None, "admin")
+        .await
         .unwrap()
         .unwrap();
     inactive("state-revoked", "revoked", None).await;
@@ -1042,6 +1083,7 @@ async fn only_a_caller_with_the_capability_resolves_and_no_other_credential_is_a
         resolver
             .store
             .access_key(&resolver.alice.record.key_id)
+            .await
             .unwrap()
             .unwrap()
             .last_used_at,
@@ -1235,13 +1277,14 @@ async fn a_stored_key_is_answered_while_the_unknown_key_rate_is_spent_in_every_w
     .await;
     // Stored keys in each state a recheck can find: active, revoked,
     // expired, and one whose owner is disabled.
-    let revoked = resolver.mint_for("alice", 3600);
+    let revoked = resolver.mint_for("alice", 3600).await;
     resolver
         .store
         .revoke_access_key(&revoked.record.key_id, None, "admin")
+        .await
         .unwrap()
         .unwrap();
-    let expired = resolver.mint_for("alice", 1);
+    let expired = resolver.mint_for("alice", 1).await;
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
     resolver
         .store
@@ -1259,17 +1302,20 @@ async fn a_stored_key_is_answered_while_the_unknown_key_rate_is_spent_in_every_w
             },
             &contexts,
         )
+        .await
         .unwrap();
     allow_access_key_types(
         &resolver.store,
         &resolver.fixture.state.current().runtime,
         "retired",
         &["inference"],
-    );
-    let disabled = resolver.mint_for("retired", 3600);
+    )
+    .await;
+    let disabled = resolver.mint_for("retired", 3600).await;
     resolver
         .store
         .set_principal_enabled("retired", false)
+        .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let stored = [
@@ -1469,6 +1515,7 @@ async fn malformed_requests_and_unknown_keys_share_the_rate_and_a_refusal_by_it_
         resolver
             .store
             .access_key(&resolver.alice.record.key_id)
+            .await
             .unwrap()
             .unwrap()
             .last_used_at,
@@ -1646,6 +1693,7 @@ async fn an_invalid_request_id_is_refused_inside_the_route_s_admission() {
         resolver
             .store
             .access_key(&resolver.alice.record.key_id)
+            .await
             .unwrap()
             .unwrap()
             .last_used_at,
@@ -2092,6 +2140,7 @@ async fn lookup_answers_and_refusals_do_not_depend_on_the_audit_store() {
     resolver
         .store
         .revoke_access_key(&resolver.robot.record.key_id, None, "admin")
+        .await
         .unwrap()
         .unwrap();
     let before = read_audit_records(&resolver.fixture.audit_path);
@@ -2172,8 +2221,9 @@ async fn resolution_failures_keep_error_and_refusal_log_levels() {
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    let db = rusqlite::Connection::open(&resolver.fixture.store_path).unwrap();
-    db.execute_batch("ALTER TABLE access_keys RENAME TO access_keys_moved;")
+    let db = resolver.fixture.database.store().pg_client().await;
+    db.batch_execute("ALTER TABLE access_keys RENAME TO access_keys_moved;")
+        .await
         .unwrap();
     let (status, _) = captured
         .run(resolver.resolve("store-error-log", &resolver.alice.key))
@@ -2187,10 +2237,9 @@ async fn resolution_failures_keep_error_and_refusal_log_levels() {
         "store-error-log",
     );
     assert_eq!(string_field(cause, "level"), Some("ERROR"));
-    assert!(
-        string_field(cause, "error")
-            .unwrap()
-            .contains("no such table: access_keys")
+    assert_eq!(
+        string_field(cause, "error"),
+        Some("managed storage operation failed")
     );
     let logged = serde_json::to_string(&events).unwrap();
     assert!(!logged.contains(&resolver.alice.key));
@@ -2337,8 +2386,9 @@ async fn a_lookup_that_fails_is_counted_like_a_key_no_store_holds() {
     })
     .await;
     // The store stops answering lookups: another connection moves the table.
-    let db = rusqlite::Connection::open(&resolver.fixture.store_path).unwrap();
-    db.execute_batch("ALTER TABLE access_keys RENAME TO access_keys_moved;")
+    let db = resolver.fixture.database.store().pg_client().await;
+    db.batch_execute("ALTER TABLE access_keys RENAME TO access_keys_moved;")
+        .await
         .unwrap();
     // While it cannot answer, no request can be tied to a stored key: each
     // is answered 503 while the caller's rate lasts, whichever key it names,
@@ -2362,7 +2412,8 @@ async fn a_lookup_that_fails_is_counted_like_a_key_no_store_holds() {
     }
     // Once the store answers again a stored key is answered at once, in the
     // same window, and an unknown key is still refused by the spent rate.
-    db.execute_batch("ALTER TABLE access_keys_moved RENAME TO access_keys;")
+    db.batch_execute("ALTER TABLE access_keys_moved RENAME TO access_keys;")
+        .await
         .unwrap();
     assert_eq!(
         resolver
@@ -2669,6 +2720,7 @@ async fn a_request_that_carries_any_configured_identity_assertion_is_refused() {
         resolver
             .store
             .access_key(&resolver.alice.record.key_id)
+            .await
             .unwrap()
             .unwrap()
             .last_used_at,
@@ -2817,6 +2869,7 @@ async fn a_wrong_method_on_the_resolution_path_is_refused_at_once_and_reaches_no
     let record = resolver
         .store
         .access_key(&resolver.alice.record.key_id)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!((record.revoked_at, record.last_used_at), (None, None));
@@ -2867,6 +2920,7 @@ async fn only_an_object_with_one_credential_member_is_a_request() {
         resolver
             .store
             .access_key(&resolver.alice.record.key_id)
+            .await
             .unwrap()
             .unwrap()
             .last_used_at,
@@ -2934,6 +2988,7 @@ async fn emitted_stored_inactive_answers_follow_the_fixture_index() {
         resolver
             .store
             .revoke_access_key(&key.record.key_id, None, "admin")
+            .await
             .unwrap()
             .unwrap();
         let (status, bytes) = resolver
@@ -2955,6 +3010,7 @@ async fn emitted_stored_inactive_answers_follow_the_fixture_index() {
             &agent_access_core::AccountUsernameSetting::ManualNone,
             "admin",
         )
+        .await
         .unwrap()
         .unwrap();
     let (status, bytes) = resolver

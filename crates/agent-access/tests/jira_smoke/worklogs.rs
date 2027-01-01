@@ -539,11 +539,12 @@ async fn worklog_notes_fit_inline_until_the_mcp_text_copy_exceeds_the_cap() {
         .expect(2)
         .mount(&server)
         .await;
-    let (broker, ()) = gateway::start_with(&server, &[VIEW], None, |_, doc| {
+    let (broker, ()) = gateway::start_with(&server, &[VIEW], None, async |_, doc| {
         doc["mcp"]
             .as_table_mut()
             .unwrap()
             .insert("max_response_bytes".into(), (64_i64 * 1024).into());
+        (None, ())
     })
     .await;
     for copy in [false, true] {

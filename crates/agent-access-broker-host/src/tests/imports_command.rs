@@ -25,13 +25,13 @@ pub(super) struct CommandFixture {
 
 impl CommandFixture {
     /// The import fixture with `command` allowed and `name` approved.
-    pub(super) fn new(name: &str, manifest: &Value) -> Self {
-        Self::with_script(name, manifest, RECORDING_COMMAND)
+    pub(super) async fn new(name: &str, manifest: &Value) -> Self {
+        Self::with_script(name, manifest, RECORDING_COMMAND).await
     }
 
     /// [`Self::new`] running `script`, which gets `$MARKER` and `$MANIFEST`.
-    pub(super) fn with_script(name: &str, manifest: &Value, script_text: &str) -> Self {
-        let imports = fixture();
+    pub(super) async fn with_script(name: &str, manifest: &Value, script_text: &str) -> Self {
+        let imports = fixture().await;
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("command.sh");
         std::fs::write(&script, script_text).unwrap();
@@ -88,11 +88,17 @@ impl CommandFixture {
         read_runs(&self.path("runs"))
     }
 
-    pub(super) fn admin_token(&self) -> String {
+    pub(super) async fn admin_token(&self) -> String {
         self.issue("admin", BrokerTokenClass::Admin, json!({}))
+            .await
     }
 
-    pub(super) fn issue(&self, principal: &str, class: BrokerTokenClass, scopes: Value) -> String {
+    pub(super) async fn issue(
+        &self,
+        principal: &str,
+        class: BrokerTokenClass,
+        scopes: Value,
+    ) -> String {
         self.imports
             .runtime
             .managed_store()
@@ -108,6 +114,7 @@ impl CommandFixture {
                     created_by: "admin".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     }
@@ -206,8 +213,8 @@ async fn command_live_listing_is_reviewed_persisted_and_advertised_only_with_its
                 "resources": {"type": "project", "inputs": ["/project"]}}
         ]
     });
-    let fixture = CommandFixture::new("tickets", &manifest);
-    let admin = fixture.admin_token();
+    let fixture = CommandFixture::new("tickets", &manifest).await;
+    let admin = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let (status, created) = request(
@@ -306,6 +313,7 @@ async fn command_live_listing_is_reviewed_persisted_and_advertised_only_with_its
             attributes: Default::default(),
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     let grant = |id: &str, action: &str| ManagedPolicyGrantCreateRequest {
         grant_id: Some(id.into()),
@@ -326,12 +334,13 @@ async fn command_live_listing_is_reviewed_persisted_and_advertised_only_with_its
     broker
         .runtime()
         .create_managed_policy_grant(grant("inspect", "issue.view"))
+        .await
         .unwrap();
     let agent = fixture.issue(
         "alice",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     let path = "/v1/services/tickets/resource-access?action=issue.view";
     let (status, without_listing) = request(&app, &agent, Method::GET, path, None).await;
     assert_eq!(status, StatusCode::OK, "{without_listing}");
@@ -349,6 +358,7 @@ async fn command_live_listing_is_reviewed_persisted_and_advertised_only_with_its
     broker
         .runtime()
         .create_managed_policy_grant(grant("enumerate", "projects.enumerate"))
+        .await
         .unwrap();
     let (status, with_listing) = request(&app, &agent, Method::GET, path, None).await;
     assert_eq!(status, StatusCode::OK, "{with_listing}");
@@ -369,7 +379,7 @@ async fn command_live_listing_is_reviewed_persisted_and_advertised_only_with_its
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"],
             "serviceRestrictions": {"tickets": {"actions": ["issue.view"]}}}),
-    );
+    ).await;
     let (status, restricted) = request(&app, &restricted, Method::GET, path, None).await;
     assert_eq!(status, StatusCode::OK, "{restricted}");
     assert!(restricted.get("liveListings").is_none(), "{restricted}");
@@ -513,8 +523,8 @@ pub(super) async fn discover_and_accept(
 #[cfg(unix)]
 #[tokio::test]
 async fn credential_free_commands_import_enable_and_publish_without_running_offline() {
-    let fixture = CommandFixture::new("clock", &clock_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("clock", &clock_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
 
@@ -599,7 +609,7 @@ async fn credential_free_commands_import_enable_and_publish_without_running_offl
 
     // Startup rebuilds the import offline, without running the command, and
     // service-mode grants select it without a credential.
-    let restarted = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let restarted = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     assert_eq!(restarted.imported_service_unavailable_reason("clock"), None);
     assert!(restarted.imported_mode_available("clock", "service"));
     assert!(!restarted.imported_mode_available("clock", "per_user"));
@@ -618,6 +628,7 @@ async fn credential_free_commands_import_enable_and_publish_without_running_offl
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     assert_eq!(fixture.runs(), ["describe"]);
 
@@ -627,7 +638,7 @@ async fn credential_free_commands_import_enable_and_publish_without_running_offl
         "alice",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices":["clock"],"readOnly": false, "allowedExecutionContexts":["default"]}),
-    );
+    ).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let (status, failed) = request(
@@ -740,8 +751,8 @@ async fn username_token_commands_store_a_username_with_the_service_slot() {
                 "properties": {"issue": {"type": "integer"}}}}
         ]
     });
-    let fixture = CommandFixture::new("tickets", &manifest);
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("tickets", &manifest).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let (status, created) = request(
@@ -814,7 +825,7 @@ async fn username_token_commands_store_a_username_with_the_service_slot() {
     drop(app);
     broker.stop().await;
 
-    let restarted = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let restarted = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     let record = restarted
         .imported_catalog()
         .service("tickets")
@@ -833,6 +844,7 @@ async fn username_token_commands_store_a_username_with_the_service_slot() {
                 .unwrap()
                 .unwrap(),
         )
+        .await
         .unwrap();
     assert_eq!(
         credential,
@@ -872,8 +884,8 @@ async fn enabled_clock(app: &Router, token: &str) -> Value {
 #[cfg(unix)]
 #[tokio::test]
 async fn refresh_acceptance_of_an_enabled_command_publishes_its_new_metadata() {
-    let fixture = CommandFixture::new("clock", &clock_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("clock", &clock_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let enabled = enabled_clock(&app, &token).await;
@@ -899,8 +911,8 @@ async fn refresh_acceptance_of_an_enabled_command_publishes_its_new_metadata() {
 #[cfg(unix)]
 #[tokio::test]
 async fn refresh_keeps_grants_and_reacceptance_requires_confirming_them() {
-    let fixture = CommandFixture::new("clock", &clock_manifest());
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("clock", &clock_manifest()).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let enabled = enabled_clock(&app, &token).await;
@@ -919,19 +931,21 @@ async fn refresh_keeps_grants_and_reacceptance_requires_confirming_them() {
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
-    let grant_active = || {
+    let grant_active = async || {
         fixture
             .imports
             .runtime
             .managed_store()
             .unwrap()
             .policy_grants()
+            .await
             .unwrap()
             .into_iter()
             .any(|grant| grant.grant_id == "clock-alice" && grant.status == "active")
     };
-    assert!(grant_active());
+    assert!(grant_active().await);
 
     // A behavioral change quarantines the action and keeps its grant.
     let mut manifest = clock_manifest();
@@ -959,7 +973,7 @@ async fn refresh_keeps_grants_and_reacceptance_requires_confirming_them() {
         refreshed["affectedGrantsByAction"]["time.now"],
         json!(["clock-alice"])
     );
-    assert!(grant_active());
+    assert!(grant_active().await);
 
     // Accepting the changed action needs confirmAffectedGrants.
     let tool = refreshed["preview"]["manifest"]["tools"]
@@ -1004,7 +1018,7 @@ async fn refresh_keeps_grants_and_reacceptance_requires_confirming_them() {
         .unwrap()
         .clone();
     assert_eq!(now["status"], "enabled");
-    assert!(grant_active());
+    assert!(grant_active().await);
     drop(app);
     broker.stop().await;
 }
@@ -1018,8 +1032,8 @@ async fn refresh_quarantines_audit_declaration_changes() {
     let mut manifest = clock_manifest();
     manifest["actions"][0]["inputSchema"] = json!({"type": "object",
         "properties": {"zone": {"type": "string"}}, "additionalProperties": false});
-    let fixture = CommandFixture::new("clock", &manifest);
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("clock", &manifest).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let mut current = enabled_clock(&app, &token).await;
@@ -1125,8 +1139,8 @@ async fn credential_modes_stay_within_the_accepted_declaration() {
              "inputSchema": {"type": "object"}}
         ]
     });
-    let fixture = CommandFixture::new("tickets", &manifest);
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("tickets", &manifest).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let (status, created) = request(
@@ -1255,10 +1269,10 @@ async fn command_enforced_grants_mix_credential_modes_and_discovery_agrees() {
              "inputSchema": {"type": "object", "additionalProperties": false}}
         ]
     });
-    let mut fixture = CommandFixture::new("tickets", &manifest);
+    let mut fixture = CommandFixture::new("tickets", &manifest).await;
     fixture.config.mcp.enabled = true;
     fixture.config.mcp.public_url = Some("https://broker.example.test/mcp".into());
-    let token = fixture.admin_token();
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let (status, created) = request(
@@ -1309,6 +1323,7 @@ async fn command_enforced_grants_mix_credential_modes_and_discovery_agrees() {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     for (principal, groups) in [
@@ -1317,7 +1332,7 @@ async fn command_enforced_grants_mix_credential_modes_and_discovery_agrees() {
         ("bob", &["eng"][..]),
     ] {
         for group in groups {
-            store.add_group(principal, group, "admin").unwrap();
+            store.add_group(principal, group, "admin").await.unwrap();
         }
     }
     store
@@ -1339,6 +1354,7 @@ async fn command_enforced_grants_mix_credential_modes_and_discovery_agrees() {
                 .unwrap()
                 .unwrap(),
         )
+        .await
         .unwrap();
     for grant in [
         command_grant("stats-eng-user", "group:eng", "issue.stats", "per_user", 10),
@@ -1368,7 +1384,7 @@ async fn command_enforced_grants_mix_credential_modes_and_discovery_agrees() {
             0,
         ),
     ] {
-        runtime.create_managed_policy_grant(grant).unwrap();
+        runtime.create_managed_policy_grant(grant).await.unwrap();
     }
     // The personal-only action accepts no service-mode grant.
     assert!(
@@ -1380,6 +1396,7 @@ async fn command_enforced_grants_mix_credential_modes_and_discovery_agrees() {
                 "service",
                 0
             ))
+            .await
             .is_err()
     );
     drop(runtime);
@@ -1404,7 +1421,9 @@ async fn command_enforced_grants_mix_credential_modes_and_discovery_agrees() {
             "unavailable",
         ),
     ] {
-        let agent = fixture.issue(principal, BrokerTokenClass::AgentInvoke, scopes.clone());
+        let agent = fixture
+            .issue(principal, BrokerTokenClass::AgentInvoke, scopes.clone())
+            .await;
         for (action, expected) in [("issue.stats", stats), ("issue.mine", mine)] {
             let (_, outcome) = request(
                 &app,
@@ -1516,8 +1535,8 @@ async fn command_enforced_personal_grants_pass_alone_without_a_service_slot() {
              "inputSchema": {"type": "object", "additionalProperties": false}}
         ]
     });
-    let fixture = CommandFixture::new("tickets", &manifest);
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("tickets", &manifest).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let enabled = enabled_tickets(&app, &token, &["service", "per_user"]).await;
@@ -1543,6 +1562,7 @@ async fn command_enforced_personal_grants_pass_alone_without_a_service_slot() {
                 .unwrap()
                 .unwrap(),
         )
+        .await
         .unwrap();
     for grant in [
         command_grant(
@@ -1560,7 +1580,7 @@ async fn command_enforced_personal_grants_pass_alone_without_a_service_slot() {
             0,
         ),
     ] {
-        runtime.create_managed_policy_grant(grant).unwrap();
+        runtime.create_managed_policy_grant(grant).await.unwrap();
     }
     drop(runtime);
     // Removing the service slot leaves the service grant retained but its
@@ -1576,7 +1596,9 @@ async fn command_enforced_personal_grants_pass_alone_without_a_service_slot() {
     assert_eq!(status, StatusCode::OK, "{removed}");
 
     let scopes = json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]});
-    let agent = fixture.issue("alice", BrokerTokenClass::AgentInvoke, scopes);
+    let agent = fixture
+        .issue("alice", BrokerTokenClass::AgentInvoke, scopes)
+        .await;
     let (_, outcome) = request(
         &app,
         &agent,
@@ -1667,8 +1689,8 @@ async fn acceptance_refuses_changes_that_would_invalidate_retained_grants() {
                 "properties": {"project": {"type": "string"}}}}
         ]
     });
-    let fixture = CommandFixture::new("tickets", &manifest);
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("tickets", &manifest).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     enabled_tickets(&app, &token, &["service", "per_user"]).await;
@@ -1689,7 +1711,7 @@ async fn acceptance_refuses_changes_that_would_invalidate_retained_grants() {
             0,
         ),
     ] {
-        runtime.create_managed_policy_grant(grant).unwrap();
+        runtime.create_managed_policy_grant(grant).await.unwrap();
     }
     drop(runtime);
     let accepted_before = broker.runtime().imported_catalog().clone();
@@ -1779,7 +1801,7 @@ async fn acceptance_refuses_changes_that_would_invalidate_retained_grants() {
     drop(app);
     broker.stop().await;
     // The retained grants still load.
-    BrokerRuntime::new(fixture.config.clone()).unwrap();
+    BrokerRuntime::new(fixture.config.clone()).await.unwrap();
 }
 
 /// Without the command adapter, a command import's actions authorize nothing,
@@ -1796,8 +1818,8 @@ async fn startup_keeps_mixed_mode_grants_of_an_unlinked_command_import() {
              "inputSchema": {"type": "object"}}
         ]
     });
-    let fixture = CommandFixture::new("tickets", &manifest);
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("tickets", &manifest).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     enabled_tickets(&app, &token, &["service", "per_user"]).await;
@@ -1818,7 +1840,7 @@ async fn startup_keeps_mixed_mode_grants_of_an_unlinked_command_import() {
             0,
         ),
     ] {
-        runtime.create_managed_policy_grant(grant).unwrap();
+        runtime.create_managed_policy_grant(grant).await.unwrap();
     }
     drop((runtime, app));
     broker.stop().await;
@@ -1843,7 +1865,7 @@ async fn startup_keeps_mixed_mode_grants_of_an_unlinked_command_import() {
         .imports
         .allowed_kinds
         .retain(|kind| kind != "command");
-    let restarted = BrokerRuntime::new(unlinked).unwrap();
+    let restarted = BrokerRuntime::new(unlinked).await.unwrap();
     assert!(
         restarted
             .imported_service_unavailable_reason("tickets")
@@ -1873,8 +1895,8 @@ async fn admission_checks_inputs_bounds_resources_and_reports_credential_failure
              "resources": {"type": "project", "inputs": ["/projects"]}}
         ]
     });
-    let fixture = CommandFixture::new("tickets", &manifest);
-    let token = fixture.admin_token();
+    let fixture = CommandFixture::new("tickets", &manifest).await;
+    let token = fixture.admin_token().await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     enabled_tickets(&app, &token, &["service", "per_user"]).await;
@@ -1887,12 +1909,13 @@ async fn admission_checks_inputs_bounds_resources_and_reports_credential_failure
             "service",
             0,
         ))
+        .await
         .unwrap();
     let agent = fixture.issue(
         "alice",
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["tickets"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
+    ).await;
     let invoke = |action: &'static str, inputs: Value| {
         let (app, agent) = (app.clone(), agent.clone());
         async move {
@@ -1924,14 +1947,8 @@ async fn admission_checks_inputs_bounds_resources_and_reports_credential_failure
     );
 
     // A stored service credential that cannot be decrypted is reported.
-    let store = &fixture.config.managed_store.as_ref().unwrap().path;
-    rusqlite::Connection::open(store)
-        .unwrap()
-        .execute(
-            "UPDATE imported_secret_material SET ciphertext = zeroblob(length(ciphertext)) \
-             WHERE service = 'tickets'",
-            [],
-        )
+    agent_access_core::postgresql::test_support::test_client(fixture.config.postgresql.as_ref().unwrap()).await.execute("UPDATE imported_secret_material SET ciphertext = decode(repeat('00', length(ciphertext)), 'hex') \
+             WHERE service = 'tickets'", &[]).await
         .unwrap();
     assert_eq!(
         invoke("issue.stats", json!({})).await,

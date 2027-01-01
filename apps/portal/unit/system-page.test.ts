@@ -14,6 +14,7 @@ function renderStatus(isPlaceholderData: boolean) {
   useConfigStatus.mockReturnValue({
     isFetching: true, isPending: false, isError: false, isPlaceholderData,
     data: {
+      ownership: null, managedStorage: null,
       audit: null, microsoftDirectory: { enabled: false, failingMappings: 0 },
       microsoftEnrollment: { available: false, tenantId: null },
       nodeId: "broker-west", generation: 8, policyGeneration: 0,

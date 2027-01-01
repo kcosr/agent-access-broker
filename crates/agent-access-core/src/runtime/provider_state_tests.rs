@@ -153,8 +153,9 @@ async fn admit(runtime: &BrokerRuntime) -> PreparedInvocation {
 
 async fn run(admission: Admission, requirement: Requirement) -> (Arc<StateProvider>, Value) {
     let provider = StateProvider::new("first", admission, requirement);
-    let runtime =
-        BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)])
+        .await
+        .unwrap();
     let prepared = admit(&runtime).await;
     let response = runtime.finish_prepared_invoke(prepared, Vec::new()).await;
     (provider, serde_json::to_value(&response.envelope).unwrap())
@@ -211,10 +212,13 @@ async fn state_of_another_type_fails_closed_without_exposing_it() {
 async fn admitted_state_stays_with_the_provider_generation_that_created_it() {
     let first = StateProvider::new("first", Admission::Replace, Requirement::AdmissionState);
     let second = StateProvider::new("second", Admission::Replace, Requirement::AdmissionState);
-    let first_runtime =
-        BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&first)]).unwrap();
+    let first_runtime = BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&first)])
+        .await
+        .unwrap();
     let second_runtime =
-        BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&second)]).unwrap();
+        BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&second)])
+            .await
+            .unwrap();
     let prepared = admit(&first_runtime).await;
     // A newer generation finishing the operation still dispatches to the
     // provider instance that resolved and admitted it.

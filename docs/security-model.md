@@ -260,7 +260,7 @@ sequenceDiagram
 
     Agent->>Broker: Request with issue/page/attachment locator
     Broker->>Policy: Plan lookup from viable service/action grants
-    Broker->>Lookup: Resolve caller credential from SQLite store
+    Broker->>Lookup: Resolve caller credential from PostgreSQL
     Lookup->>Upstream: Fetch minimal authorization metadata
     Upstream-->>Broker: Project, space, parent, type, status
     Broker->>Policy: Authorize resolved scope
@@ -282,7 +282,7 @@ flowchart LR
 
     subgraph BrokerZone[Broker boundary]
         Broker[Agent Access Broker]
-        Store[SQLite managed store]
+        Store[PostgreSQL managed store]
         Audit[Audit sink]
     end
 
@@ -322,11 +322,13 @@ containment and credential-boundary guarantees assume the agent cannot bypass th
 broker by calling raw upstream APIs; without the egress block, an agent could
 route around broker policy entirely. The same dependence applies to the host: the
 upstream credentials, token-hash key, and password pepper are protected only as
-well as the broker host that holds them. The supported deployment is also a single
-broker process per state set (managed store, audit store, and upload spool), so
-its process-local rate, concurrency, audit, and upload-spool controls are not
-split across processes. State locks enforce this, including for a SQLite audit
-database (see [operator-guide.md](operator-guide.md) and [design.md](design.md)).
+well as the broker host that holds them. Every managed host needs equivalent protection,
+including a standby. One Broker at a time holds the PostgreSQL lease.
+Each host protects its private upload spool and any local audit files
+with state locks. Rate counters, concurrency limits and HTTP MCP sessions are
+process-local. A takeover can reset those counters. Collect each host's
+diagnostics and review local files or shared audit history across a
+handoff. See [availability](availability.md).
 
 ## How brokered access compares
 
@@ -367,7 +369,7 @@ flowchart TB
 
 | Area | Direct token/API/CLI access | Brokered access |
 | --- | --- | --- |
-| Credential exposure | Token may be present in the agent environment or tool config. | Upstream credential is encrypted in the SQLite managed store and remains server-side. |
+| Credential exposure | Token may be present in the agent environment or tool config. | Upstream credential is encrypted in the PostgreSQL managed store and remains server-side. |
 | Authorization unit | Token scopes and upstream account permissions. | Principal/group plus service, action, resource scope, and credential mode. |
 | User-created upstream tokens | Users may hand agents tokens that carry broad user access. | Users can store credentials behind the broker and give agents broker tokens constrained by organization policy; network policy prevents normal agent runtimes from using self-minted upstream tokens directly against Jira or Confluence. |
 | Request surface | Potentially broad REST API or vendor CLI surface. | Narrow typed operations. |
@@ -385,10 +387,12 @@ surface is both easier for agents to use correctly and smaller to reason about.
 
 ## Deployment architecture
 
-The supported production deployment uses a single broker process owning one managed
-store, audit store (a SQLite audit database or JSONL files), and upload-spool
-state set, serving one public listener with native HTTPS or behind controlled
-TLS ingress. TLS protects the transport; named trusted callers independently
+A managed deployment has one serving Broker and can have additional
+standbys. Every candidate uses the same writable PostgreSQL endpoint.
+A trusted ingress selects the owner with `GET /v1/readyz`. Liveness alone
+cannot select it. Every host protects its upload spool, local audit
+files and any audit credentials. Serve the public listener with native HTTPS or behind
+controlled TLS ingress. TLS protects the transport; named trusted callers independently
 authenticate permitted identity and execution-context assertions. That listener carries the agent invoke API,
 discovery, browser authentication, the same-origin portal, self-service
 credential/token management, audit queries, DB-backed admin management, and
@@ -412,8 +416,8 @@ flowchart LR
     Gateway --> BrokerRuntime[Shared broker runtime]
 
     Broker --> BrokerRuntime
-    BrokerRuntime --> Store[(SQLite managed store)]
-    BrokerRuntime --> Audit[(Redacted audit store: SQLite or JSONL)]
+    BrokerRuntime --> Store[(PostgreSQL managed store)]
+    BrokerRuntime --> Audit[(Redacted audit store: PostgreSQL, SQLite or JSONL)]
     BrokerRuntime --> Policy[Config policy and provider config]
     BrokerRuntime --> Upstream[Jira / Confluence / GitLab REST / CloudBees CI / Git upstreams]
 
@@ -938,7 +942,7 @@ Agent Access Broker applies these controls in the request path:
   The entire wait is limited to one second. An attempt may become visible
   after timeout and alone proves no release. Without auditing, these reads
   still enforce authorization and CSRF.
-- **Audit visibility**: with a SQLite audit store, audit records can be read
+- **Audit visibility.** PostgreSQL and SQLite history can be read
   through `/v1/admin/audit/*`, `/v1/audit/*`, the matching CLI commands, and the
   portal. Records contain principal IDs, groups, source addresses, grant
   details, and resource identifiers, and every reader sees complete records;
@@ -966,15 +970,20 @@ Agent Access Broker applies these controls in the request path:
   reads submit events like other management errors. Delivery gaps can hide
   probing. Cursors carry the caller's own filters (including any search text)
   and a position, and no scope or secrets. They
-  are bound to the caller, the route, and the audit database, visibility is
-  re-resolved on every page, and cursors are not recorded in audit.
-- **Audit store integrity**: the SQLite audit database has the same guarantees
-  as the JSONL file: a broker-owned owner-only directory, owner-only (`0600`)
-  database and `-wal`/`-shm` files created by the broker, no symlink following,
-  and a single-owner state lock. The broker never resets or deletes audit data
-  outside configured retention, and `agent-access-broker audit verify` checks
-  integrity offline. Records are not tamper-evident: a host administrator can
-  still alter them.
+  are bound to the caller, route, backend and audit database. Visibility
+  is resolved again on every page. Cursors are never recorded in audit.
+- **Local audit files.** SQLite and JSONL use a broker-owned private directory,
+  owner-only files, symlink protection and a single-owner state lock. For
+  SQLite, `agent-access-broker audit verify` checks integrity offline.
+  A host administrator can alter local records.
+- **PostgreSQL audit history.** Use [separate credentials](postgresql-audit.md)
+  for managed access, schema ownership, audit serving and pruning. Direct
+  database access bypasses the Broker's visibility rules. The serving login
+  can read and insert events, but cannot update, delete or change the schema.
+  The retention login can read and delete records. Protect it independently.
+  Each transaction checks store identity, schema and privileges. A compromised
+  writer can fabricate records, and database administrators can alter history.
+  Neither verification nor event IDs provide tamper evidence.
 - **GitLab review identity and mutation proof**: draft ownership is GitLab
   credential ownership. Per-user mode isolates a human's pending review;
   service mode deliberately exposes one bot-owned draft set to every granted
@@ -1082,9 +1091,10 @@ capacity (minimum one), source admission, small byte caps, and short receive
 deadlines. Verified management identities do not share anonymous source slots.
 Their bodies instead use a per-principal concurrency slot before extraction,
 independent of handler execution permits. Bodiless owner pause/revoke requests
-do not need body slots and remain available if a compromised token fills them. Local password hashing runs outside the managed-store connection lock behind
-bounded admission, including a reserved administrative slot during login load;
-the store rechecks password and account state before issuing a session.
+do not need body slots and remain available if a compromised token fills them. Local
+password hashing runs outside PostgreSQL transactions under bounded admission,
+with a reserved administrative slot during login load. The store rechecks
+password and account state before issuing a session.
 
 Invocation authorization and ordinary credentials are request snapshots.
 Revoking or pausing a token, disabling an account, removing a grant, or rotating
@@ -1213,7 +1223,7 @@ an administrator reduces its memberships.
 | A coarse token without `serviceRestrictions` inherits an action or resource added to its owner's policy. | Current grants still limit access, but the token has no independent action or resource ceiling. Use purpose-specific tokens with explicit action lists and finite resource values where expansion containment matters. |
 | A token stores a finite value whose supporting grant is later removed. | The token is not mutated and cannot authorize by itself. Requests deny under current policy; restoration makes only the still-caveated value usable again. |
 | Resource owner approves an overly broad project or space. | Require broker policy review by security or agent platform owners; start with narrow pilot scopes. |
-| Upstream credential is compromised from the broker host. | Protect the SQLite store and encryption keys, restrict host access, rotate tokens, monitor audit, and use least privilege upstream permissions. |
+| Upstream credential is compromised from the broker host. | Protect the PostgreSQL database, backups and encryption keys, restrict host access, rotate tokens, monitor audit, and use least privilege upstream permissions. |
 | An attacker shares the victim's source address (for example the same NAT, IPv6 /64, or NAT64 translator using a network-specific prefix) and exhausts `max_failed_attempts`, or a distributed attacker guesses from many sources. | The shared source is locked out for `lockout_ttl`; users at other sources are unaffected, and an admin unlock clears it early. A distributed attacker gets `max_failed_attempts` guesses per source per `lockout_ttl` for up to 256 sources plus `max_failed_attempts` shared across all further sources, bounded by `auth_requests_per_source_per_minute` and Argon2id cost. An attacker controlling more than 256 sources can lock the victim out from every source without a row of its own until the overflow lockout expires; because success clears a source's row, that usually includes the victim's normal address, and only sources with recorded failures of their own keep independent state. Require strong passwords or Microsoft login, monitor `local_login_*` audit records, and use an admin unlock to clear an overflow lockout early. |
 | First-use admin password is exposed before reset. | Run initial bootstrap only in a controlled deployment window, require immediate password change, and do not expose a fresh broker to untrusted networks. |
 | Admin browser account is compromised. | Use short session TTLs, protect administrator workstations, monitor management audit records, disable the compromised principal, and rotate affected credentials or tokens. |

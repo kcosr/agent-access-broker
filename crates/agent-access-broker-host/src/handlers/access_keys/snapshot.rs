@@ -92,53 +92,56 @@ pub(super) async fn export(
     );
     let deadline = started + timeout;
     let reloadable = state.reloadable.clone();
-    let span = tracing::Span::current();
-    let work = tokio::task::spawn_blocking(move || {
-        let _span = span.enter();
+    let work = crate::state::spawn_with_permit(async move {
         // Pin the policy, credential grant, evaluation time and database view
         // under the configuration publication gate. Scanning takes no such gate.
-        let prepared = reloadable.with_current_caller_security(|current| {
-            let caller = reauthenticate(current, &headers, admitted_caller.name())?;
-            let allowed = caller.snapshot_types()?;
-            let covered: Vec<_> = types
-                .iter()
-                .filter(|name| allowed.contains(name))
-                .cloned()
-                .collect();
-            if covered.is_empty() {
-                return Err(IdentityFailure::CallerAccessKeySnapshotDenied);
-            }
-            let budgets = &current.runtime.limits().access_key_snapshots;
-            let limits = AccessKeySnapshotLimits {
-                max_bytes: budgets.max_bytes as usize,
-                max_entries: budgets.max_entries as usize,
-                max_candidates: budgets.max_candidates as usize,
-                deadline: deadline.min(started + Duration::from_millis(budgets.timeout_ms.into())),
-            };
-            if Instant::now() >= limits.deadline {
-                return Ok(Err(AccessKeySnapshotError::DeadlineExceeded));
-            }
-            let cut = current.runtime.begin_access_key_resolution_snapshot();
-            if Instant::now() >= limits.deadline {
-                return Ok(Err(AccessKeySnapshotError::DeadlineExceeded));
-            }
-            Ok(cut
-                .map(|cut| {
-                    (
-                        cut,
-                        covered,
-                        limits,
-                        current.state_locks.clone(),
-                        caller.name().to_owned(),
-                    )
-                })
-                .map_err(AccessKeySnapshotError::Store))
-        });
+        let requested_types = &types;
+        let prepared = reloadable
+            .with_current_caller_security(move |current| async move {
+                let caller = reauthenticate(&current, &headers, admitted_caller.name())?;
+                let allowed = caller.snapshot_types()?;
+                let covered: Vec<_> = requested_types
+                    .iter()
+                    .filter(|name| allowed.contains(name))
+                    .cloned()
+                    .collect();
+                if covered.is_empty() {
+                    return Err(IdentityFailure::CallerAccessKeySnapshotDenied);
+                }
+                let budgets = &current.runtime.limits().access_key_snapshots;
+                let limits = AccessKeySnapshotLimits {
+                    max_bytes: budgets.max_bytes as usize,
+                    max_entries: budgets.max_entries as usize,
+                    max_candidates: budgets.max_candidates as usize,
+                    deadline: deadline
+                        .min(started + Duration::from_millis(budgets.timeout_ms.into())),
+                };
+                if Instant::now() >= limits.deadline {
+                    return Ok(Err(AccessKeySnapshotError::DeadlineExceeded));
+                }
+                let cut = current.runtime.begin_access_key_resolution_snapshot().await;
+                if Instant::now() >= limits.deadline {
+                    return Ok(Err(AccessKeySnapshotError::DeadlineExceeded));
+                }
+                Ok(cut
+                    .map(|cut| {
+                        (
+                            cut,
+                            covered,
+                            limits,
+                            current.state_locks.clone(),
+                            caller.name().to_owned(),
+                        )
+                    })
+                    .map_err(AccessKeySnapshotError::Store))
+            })
+            .await;
         let (cut, covered, limits, _state_locks, caller) = prepared
             .map_err(ExportFailure::Caller)?
             .map_err(ExportFailure::Snapshot)?;
         let (body, entries) = cut
             .export(&types, &covered, limits)
+            .await
             .map_err(ExportFailure::Snapshot)?;
         tracing::info!(
             event = "access_key_snapshot_exported",

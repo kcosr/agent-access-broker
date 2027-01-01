@@ -27,7 +27,7 @@ async fn invoke(runtime: &BrokerRuntime, token: &str, service: &str) -> (StatusC
 
 #[tokio::test]
 async fn imported_prepared_transport_rotation_publishes_new_authority_without_store_reentry() {
-    let fixture = imports_foundation::fixture();
+    let fixture = imports_foundation::fixture().await;
     let store = fixture.runtime.managed_store().unwrap();
     let ring = fixture.runtime.credential_key_ring().unwrap();
     let mut definition = imports_foundation::definition();
@@ -38,10 +38,9 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             name: "X-Execution-Token".into(),
         };
     }
-    let mut catalog = store
-        .create_imported_service(definition, "admin", |_| Ok(()))
-        .unwrap()
-        .catalog;
+    let mut setup = imports_foundation::publish_draft(&fixture.runtime, definition)
+        .await
+        .unwrap();
     for (purpose, token) in [
         (ImportedCredentialPurpose::Execution, "import-service-token"),
         (
@@ -49,7 +48,8 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             "import-transport-initial",
         ),
     ] {
-        catalog = store
+        let catalog = setup.imported_catalog();
+        store
             .write_imported_secret(
                 ImportedSecretWriteRequest {
                     service: "transported".into(),
@@ -61,15 +61,16 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
                     actor: "admin".into(),
                 },
                 ring,
-                &BrokerRuntime::new(fixture.config.clone())
-                    .unwrap()
+                &setup
                     .prepare_imported_secret_contract("transported", purpose)
                     .unwrap(),
                 |_, _| Ok(()),
             )
-            .unwrap()
-            .catalog;
+            .await
+            .unwrap();
+        setup = fixture.restart().await;
     }
+    let catalog = setup.imported_catalog();
     let record = catalog.service("transported").unwrap();
     store
         .update_imported_service(
@@ -88,8 +89,9 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             },
             |_| Ok(()),
         )
+        .await
         .unwrap();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let runtime = fixture.restart().await;
     runtime
         .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
             grant_id: Some("transported-alice".into()),
@@ -104,6 +106,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(fixture.config.broker_tokens.as_ref().unwrap()).unwrap();
     let token = store
@@ -117,7 +120,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
                 expires_at: None,
                 created_by: "admin".into(),
             },
-        )
+        ).await
         .unwrap()
         .token;
     let (status, body) = invoke(&runtime, &token, "transported").await;
@@ -128,7 +131,9 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
     );
 
     // An unchanged configuration reload keeps already admitted services current.
-    let reloaded = BrokerRuntime::new_for_reload(fixture.config.clone(), &runtime).unwrap();
+    let reloaded = crate::tests::reload_runtime(fixture.config.clone(), &runtime)
+        .await
+        .unwrap();
     runtime.retire_superseded_import_dispatch(&reloaded);
     // Keep one decision source alive through both swaps, even when routing
     // directly through a superseded instance to exercise its dispatch flags.
@@ -152,6 +157,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
     };
     let stale = reloaded
         .prepare_imported_service_change(record.clone(), None)
+        .await
         .unwrap();
     assert!(
         store
@@ -166,14 +172,16 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
                     .unwrap(),
                 |catalog, _| { reloaded.with_imported_catalog(catalog.clone(), stale) }
             )
+            .await
             .is_err()
     );
     assert_eq!(
-        store.imported_catalog().unwrap(),
+        store.imported_catalog().await.unwrap(),
         *reloaded.imported_catalog()
     );
     let stale = reloaded
         .prepare_imported_service_change(record.clone(), None)
+        .await
         .unwrap();
     assert!(
         store
@@ -187,10 +195,11 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
                 },
                 |catalog| reloaded.with_imported_catalog(catalog.clone(), stale)
             )
+            .await
             .is_err()
     );
     assert_eq!(
-        store.imported_catalog().unwrap(),
+        store.imported_catalog().await.unwrap(),
         *reloaded.imported_catalog()
     );
     let wrong_plaintext = reloaded
@@ -198,6 +207,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             record.clone(),
             Some(Some("import-transport-initial".to_owned())),
         )
+        .await
         .unwrap();
     assert!(
         store
@@ -217,10 +227,11 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
                     )
                 }
             )
+            .await
             .is_err()
     );
     assert_eq!(
-        store.imported_catalog().unwrap(),
+        store.imported_catalog().await.unwrap(),
         *reloaded.imported_catalog()
     );
 
@@ -232,6 +243,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             record.clone(),
             Some(Some("import-transport-rotated".to_owned())),
         )
+        .await
         .unwrap();
     let request = ImportedSecretWriteRequest {
         service: "transported".into(),
@@ -243,9 +255,8 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
         actor: "admin".into(),
     };
     let worker_runtime = reloaded.clone();
-    let (send, receive) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let outcome = worker_runtime
+    let rotated = tokio::time::timeout(Duration::from_secs(5), async move {
+        worker_runtime
             .managed_store()
             .unwrap()
             .write_imported_secret(
@@ -261,16 +272,16 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
                     worker_runtime
                         .with_imported_catalog(catalog.clone(), providers.bind_secret_write(proof)?)
                 },
-            );
-        let _ = send.send(outcome);
-    });
-    let rotated = receive
-        .recv_timeout(Duration::from_secs(5))
-        .expect("transport publication must not reenter the managed-store mutex")
-        .unwrap()
-        .value;
-    worker.join().unwrap();
-    owner.publish_managed_catalog(&owner.current(), rotated.clone());
+            )
+            .await
+    })
+    .await
+    .expect("transport publication must complete without a recursive transaction")
+    .unwrap()
+    .value;
+    owner
+        .publish_managed_catalog(&owner.current(), rotated.clone(), None)
+        .unwrap();
     assert!(!reloaded.imported_action_available("transported", "inspect"));
     assert!(reloaded.imported_action_available("observability", "inspect"));
     let (status, body) = invoke(&reloaded, &token, "observability").await;
@@ -290,6 +301,7 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
     let record = rotated.imported_catalog().service("transported").unwrap();
     let providers = rotated
         .prepare_imported_service_change(record.clone(), Some(None))
+        .await
         .unwrap();
     let deleted = rotated
         .managed_store()
@@ -304,15 +316,19 @@ async fn imported_prepared_transport_rotation_publishes_new_authority_without_st
             },
             |catalog| rotated.with_imported_catalog(catalog.clone(), providers),
         )
+        .await
         .unwrap()
         .value;
-    owner.publish_managed_catalog(&owner.current(), deleted.clone());
+    owner
+        .publish_managed_catalog(&owner.current(), deleted.clone(), None)
+        .unwrap();
     assert!(!deleted.imported_action_available("transported", "inspect"));
     assert!(deleted.imported_action_available("observability", "inspect"));
     let (status, body) = invoke(&deleted, &token, "transported").await;
     assert!(!status.is_success(), "{body}");
     assert!(
         !BrokerRuntime::new(fixture.config.clone())
+            .await
             .unwrap()
             .imported_action_available("transported", "inspect")
     );

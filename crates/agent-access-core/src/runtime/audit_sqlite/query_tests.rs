@@ -13,8 +13,8 @@ use super::schema::FileIdentity;
 use super::tests::test_controls;
 use crate::{
     AuditConfig, AuditEventFilters, AuditEventsQuery, AuditListRoute, AuditPosition,
-    AuditQueryError, AuditQueryLimits, AuditStoreType, AuditVisibility, BrokerTokenClass,
-    parse_audit_list_query,
+    AuditQueryError, AuditQueryLimits, AuditStoreType, AuditTieBreaker, AuditVisibility,
+    BrokerTokenClass, parse_audit_list_query,
 };
 use agent_access_provider::{Decision, ReasonCode};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
@@ -634,6 +634,23 @@ fn filters(query: &str) -> AuditEventFilters {
     AuditEventFilters::from_params(params.filters, AuditListRoute::Admin).unwrap()
 }
 
+#[test]
+fn sqlite_rejects_a_postgresql_position_before_querying() {
+    let query = AuditEventsQuery {
+        visibility: AuditVisibility::Global,
+        filters: filters(""),
+        after: Some(AuditPosition {
+            ts_us: 1,
+            id: AuditTieBreaker::Postgresql(uuid::Uuid::nil()),
+        }),
+        limit: 50,
+    };
+    assert!(matches!(
+        list_sql(&query),
+        Err(rusqlite::Error::ToSqlConversionFailure(_))
+    ));
+}
+
 /// Plans on the baseline schema without statistics (the planner's default
 /// estimates assume a large table); the scale test prints plans with real
 /// statistics.
@@ -646,7 +663,8 @@ fn single_filter_time_range_queries_use_their_index_in_order() {
             filters: filters(query),
             after,
             limit: 50,
-        });
+        })
+        .unwrap();
         plan(&conn, &sql, values).join(" | ")
     };
     let range = format!("from={}&to={}", at(0), at(86_400));
@@ -663,7 +681,13 @@ fn single_filter_time_range_queries_use_their_index_in_order() {
     ] {
         for query in [filter.to_string(), format!("{filter}&{range}")] {
             let query = query.trim_start_matches('&').to_string();
-            for after in [None, Some(AuditPosition { ts_us: 1, id: 1 })] {
+            for after in [
+                None,
+                Some(AuditPosition {
+                    ts_us: 1,
+                    id: AuditTieBreaker::Sqlite(1),
+                }),
+            ] {
                 let detail = explain(AuditVisibility::Global, &query, after);
                 // The page's IDs come from the covering index in order; only
                 // the outer 51-row page is sorted.
@@ -1080,7 +1104,8 @@ fn print_plan(path: &std::path::Path, query: &str) {
         filters: filters(query),
         after: None,
         limit: 50,
-    });
+    })
+    .unwrap();
     println!("  plan {query}: {}", plan(&conn, &sql, values).join(" | "));
 }
 

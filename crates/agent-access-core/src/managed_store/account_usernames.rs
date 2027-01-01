@@ -30,7 +30,7 @@ impl AccountUsernameHolderKind {
         }
     }
 
-    fn from_stored(value: &str) -> Option<Self> {
+    pub(super) fn from_stored(value: &str) -> Option<Self> {
         match value {
             "user" => Some(Self::User),
             "service_account" => Some(Self::ServiceAccount),
@@ -60,7 +60,7 @@ impl AccountUsernameOrigin {
         }
     }
 
-    fn from_stored(value: &str) -> Option<Self> {
+    pub(super) fn from_stored(value: &str) -> Option<Self> {
         match value {
             "derived" => Some(Self::Derived),
             "administrator" => Some(Self::Administrator),
@@ -154,7 +154,7 @@ impl AccountUsernameMode {
         }
     }
 
-    fn from_stored(value: &str) -> Option<Self> {
+    pub(super) fn from_stored(value: &str) -> Option<Self> {
         match value {
             "from_email" => Some(Self::FromEmail),
             "manual" => Some(Self::Manual),
@@ -468,7 +468,7 @@ fn invalid_row() -> ManagedStoreError {
     ManagedStoreError::SchemaInvalid("username is invalid".into())
 }
 
-fn state_of(
+pub(super) fn state_of(
     policy: &AccountUsernamePolicy,
     kind: AccountUsernameHolderKind,
     name: &str,
@@ -494,13 +494,13 @@ fn state_of(
     }
 }
 
-const NAME_COLUMNS: &str = "principal_id, account_username, holder_kind, incarnation, origin, \
+pub(super) const NAME_COLUMNS: &str = "principal_id, account_username, holder_kind, incarnation, origin, \
      assigned_at, assigned_by, confirmed_at, confirmed_by";
 
-fn record_from_row(
+pub(super) fn record_from_row(
     policy: &AccountUsernamePolicy,
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Result<AccountUsernameRecord, ManagedStoreError>> {
+    row: &Record,
+) -> Decoded<Result<AccountUsernameRecord, ManagedStoreError>> {
     let account_username: String = row.get(1)?;
     let holder_kind: String = row.get(2)?;
     let origin: String = row.get(4)?;
@@ -531,39 +531,40 @@ fn record_from_row(
 }
 
 /// The name `principal_id` holds, with its state under `policy`.
-pub(super) fn name_of(
-    conn: &Connection,
+pub(super) async fn name_of(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
 ) -> Result<Option<AccountUsernameRecord>, ManagedStoreError> {
-    conn.query_row(
-        &format!("SELECT {NAME_COLUMNS} FROM account_usernames WHERE principal_id = ?1"),
-        [principal_id],
+    conn.fetch_optional(
+        &format!("SELECT {NAME_COLUMNS} FROM account_usernames WHERE principal_id = $1"),
+        bind![principal_id],
         |row| record_from_row(policy, row),
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .transpose()
 }
 
 /// Whether `name` is unavailable to a person: another principal holds it, or
 /// it is a service account's ID.
-fn name_is_held(conn: &Connection, name: &str) -> Result<bool, ManagedStoreError> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM account_usernames WHERE account_username = ?1)
+async fn name_is_held(conn: &Session, name: &str) -> Result<bool, ManagedStoreError> {
+    conn.fetch_one(
+        "SELECT EXISTS(SELECT 1 FROM account_usernames WHERE account_username = $1)
              OR EXISTS(SELECT 1 FROM principals
-                  WHERE principal_id = ?1 AND kind = 'service_account')",
-        [name],
+                  WHERE principal_id = $1 AND kind = 'service_account')",
+        bind![name],
         |row| row.get(0),
     )
+    .await
     .map_err(sql_unavailable)
 }
 
 /// Refuses a service-account ID that a person holds as a username, which
 /// the store's triggers refuse too, or that the operator reserved: a name
 /// never to be assigned, or an ID that services already use for a person.
-pub(super) fn require_service_account_id_free(
-    conn: &Connection,
+pub(super) async fn require_service_account_id_free(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
 ) -> Result<(), ManagedStoreError> {
@@ -578,12 +579,13 @@ pub(super) fn require_service_account_id_free(
         ));
     }
     let held: bool = conn
-        .query_row(
+        .fetch_one(
             "SELECT EXISTS(SELECT 1 FROM account_usernames
-               WHERE account_username = ?1 AND principal_id <> ?1)",
-            [principal_id],
+               WHERE account_username = $1 AND principal_id <> $1)",
+            bind![principal_id],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     if held {
         return Err(input_invalid(
@@ -593,23 +595,6 @@ pub(super) fn require_service_account_id_free(
     Ok(())
 }
 
-fn live_tokens_of_incarnation(
-    conn: &Connection,
-    principal_id: &str,
-    incarnation: &str,
-    now: &str,
-) -> Result<u64, ManagedStoreError> {
-    conn.query_row(
-        "SELECT COUNT(1) FROM access_keys
-         WHERE principal_id = ?1 AND username_incarnation = ?2 AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > ?3)",
-        params![principal_id, incarnation, now],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|count| count.max(0) as u64)
-    .map_err(sql_unavailable)
-}
-
 struct Person {
     kind: String,
     display_name: Option<String>,
@@ -617,15 +602,15 @@ struct Person {
     mode: AccountUsernameMode,
 }
 
-fn person(conn: &Connection, principal_id: &str) -> Result<Person, ManagedStoreError> {
+async fn person(conn: &Session, principal_id: &str) -> Result<Person, ManagedStoreError> {
     let (kind, display_name, email, mode): (String, Option<String>, Option<String>, String) = conn
-        .query_row(
+        .fetch_optional(
             "SELECT kind, display_name, email, account_username_mode
-             FROM principals WHERE principal_id = ?1",
-            [principal_id],
+             FROM principals WHERE principal_id = $1",
+            bind![principal_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?
         .ok_or(ManagedStoreError::PrincipalNotFound)?;
     Ok(Person {
@@ -636,8 +621,8 @@ fn person(conn: &Connection, principal_id: &str) -> Result<Person, ManagedStoreE
     })
 }
 
-fn insert_name(
-    conn: &Connection,
+async fn insert_name(
+    conn: &Session,
     principal_id: &str,
     name: &str,
     origin: AccountUsernameOrigin,
@@ -647,8 +632,8 @@ fn insert_name(
     conn.execute(
         "INSERT INTO account_usernames
          (account_username, principal_id, holder_kind, incarnation, origin, assigned_at, assigned_by)
-         VALUES (?1, ?2, 'user', ?3, ?4, ?5, ?6)",
-        params![
+         VALUES ($1, $2, 'user', $3, $4, $5, $6)",
+        bind![
             name,
             principal_id,
             new_incarnation(),
@@ -656,49 +641,55 @@ fn insert_name(
             now,
             actor
         ],
-    )
+    ).await
     .map_err(sql_unavailable)?;
     Ok(())
 }
 
 /// Takes the name `before` from its person and reports how many live access
 /// keys of that incarnation stop resolving.
-fn remove_name(
-    conn: &Connection,
+async fn remove_name(
+    conn: &Session,
     before: &AccountUsernameRecord,
-    now: &str,
+    now: DateTime<Utc>,
 ) -> Result<u64, ManagedStoreError> {
-    let ended = live_tokens_of_incarnation(conn, &before.principal_id, &before.incarnation, now)?;
-    conn.execute(
-        "UPDATE principals SET previous_account_username = ?2 WHERE principal_id = ?1",
-        params![before.principal_id, before.account_username],
+    let ended = access_keys::live_key_count(
+        conn,
+        access_keys::KeyPopulation::Incarnation(&before.principal_id, &before.incarnation),
+        now,
     )
+    .await?;
+    conn.execute(
+        "UPDATE principals SET previous_account_username = $2 WHERE principal_id = $1",
+        bind![before.principal_id, before.account_username],
+    )
+    .await
     .map_err(sql_unavailable)?;
     conn.execute(
-        "DELETE FROM account_usernames WHERE principal_id = ?1",
-        [&before.principal_id],
+        "DELETE FROM account_usernames WHERE principal_id = $1",
+        bind![&before.principal_id],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(ended)
 }
 
 /// The principal that keeps `name` from `principal_id`: the person who holds
 /// it, or the service account whose ID it is.
-fn holder_of(
-    conn: &Connection,
+async fn holder_of(
+    conn: &Session,
     name: &str,
     principal_id: &str,
 ) -> Result<Option<String>, ManagedStoreError> {
-    conn.query_row(
-        "SELECT principal_id FROM account_usernames WHERE account_username = ?1 AND principal_id <> ?2
+    conn.fetch_optional(
+        "SELECT principal_id FROM account_usernames WHERE account_username = $1 AND principal_id <> $2
          UNION ALL
          SELECT principal_id FROM principals
-          WHERE principal_id = ?1 AND kind = 'service_account' AND principal_id <> ?2
+          WHERE principal_id = $1 AND kind = 'service_account' AND principal_id <> $2
          LIMIT 1",
-        params![name, principal_id],
+        bind![name, principal_id],
         |row| row.get(0),
-    )
-    .optional()
+    ).await
     .map_err(sql_unavailable)
 }
 
@@ -709,8 +700,8 @@ type NotDerivable = (AccountUsernameReason, Option<AccountUsernameConflict>);
 /// The name `email` gives the person `principal_id` under `policy` now, or
 /// why it gives none. The first holder keeps a name: one that another
 /// principal holds is never given to a second.
-fn derivable(
-    conn: &Connection,
+async fn derivable(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
     email: Option<&str>,
@@ -722,7 +713,7 @@ fn derivable(
     if policy.is_reserved(&name) {
         return Ok(Err((AccountUsernameReason::NameReserved, None)));
     }
-    Ok(match holder_of(conn, &name, principal_id)? {
+    Ok(match holder_of(conn, &name, principal_id).await? {
         Some(held_by) => Err((
             AccountUsernameReason::NameTaken,
             Some(AccountUsernameConflict {
@@ -743,17 +734,17 @@ struct Synced {
 
 /// Report the allocation when an email or mode changes. No automatic
 /// update can end a username incarnation or the keys minted under it.
-fn fill_and_report(
-    conn: &Connection,
+async fn fill_and_report(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
     actor: &str,
     now: &str,
 ) -> Result<Synced, ManagedStoreError> {
-    let before = name_of(conn, policy, principal_id)?;
+    let before = name_of(conn, policy, principal_id).await?;
     let after = match &before {
         Some(_) => before.clone(),
-        None => fill_missing(conn, policy, principal_id, actor, now)?,
+        None => fill_missing(conn, policy, principal_id, actor, now).await?,
     };
     Ok(Synced {
         before,
@@ -765,21 +756,21 @@ fn fill_and_report(
 /// Allocates the name a `from_email` person's email derives when they hold
 /// none. It never touches a name that is held. Returns the allocation, when
 /// one was made.
-fn fill_missing(
-    conn: &Connection,
+async fn fill_missing(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
     actor: &str,
     now: &str,
 ) -> Result<Option<AccountUsernameRecord>, ManagedStoreError> {
-    let person = person(conn, principal_id)?;
+    let person = person(conn, principal_id).await?;
     if person.kind != "user"
         || person.mode != AccountUsernameMode::FromEmail
-        || name_of(conn, policy, principal_id)?.is_some()
+        || name_of(conn, policy, principal_id).await?.is_some()
     {
         return Ok(None);
     }
-    let Ok(name) = derivable(conn, policy, principal_id, person.email.as_deref())? else {
+    let Ok(name) = derivable(conn, policy, principal_id, person.email.as_deref()).await? else {
         return Ok(None);
     };
     insert_name(
@@ -789,14 +780,15 @@ fn fill_missing(
         AccountUsernameOrigin::Derived,
         actor,
         now,
-    )?;
-    name_of(conn, policy, principal_id)
+    )
+    .await?;
+    name_of(conn, policy, principal_id).await
 }
 
 /// The name of a person the caller's transaction just created. Returns the
 /// allocation, when one was made.
-pub(super) fn derive_on_creation(
-    conn: &Connection,
+pub(super) async fn derive_on_creation(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
     kind: &str,
@@ -805,14 +797,14 @@ pub(super) fn derive_on_creation(
     if kind != "user" {
         return Ok(None);
     }
-    fill_missing(conn, policy, principal_id, actor, &normalized_now_string())
+    fill_missing(conn, policy, principal_id, actor, &normalized_now_string()).await
 }
 
 /// In the transaction of a person's successful sign-in: the name their
 /// email derives, when they hold none. Returns the allocation, when one was
 /// made.
-pub(super) fn derive_on_sign_in(
-    conn: &Connection,
+pub(super) async fn derive_on_sign_in(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
 ) -> Result<Option<AccountUsernameRecord>, ManagedStoreError> {
@@ -823,47 +815,49 @@ pub(super) fn derive_on_sign_in(
         SIGN_IN_ACTOR,
         &normalized_now_string(),
     )
+    .await
 }
 
 /// Fill an eligible missing name in the profile email update transaction.
 /// Return the result for a person, including when the name stayed the same.
-pub(super) fn sync_after_email_change(
-    conn: &Connection,
+pub(super) async fn sync_after_email_change(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
     actor: &str,
 ) -> Result<Option<AccountUsernameChange>, ManagedStoreError> {
-    let person = person(conn, principal_id)?;
+    let person = person(conn, principal_id).await?;
     if person.kind != "user" {
         return Ok(None);
     }
-    let synced = fill_and_report(conn, policy, principal_id, actor, &normalized_now_string())?;
+    let synced =
+        fill_and_report(conn, policy, principal_id, actor, &normalized_now_string()).await?;
     Ok(Some(AccountUsernameChange {
         principal_id: principal_id.to_string(),
         previous_mode: person.mode,
         before: synced.before,
         after: synced.after,
         ended_keys: synced.ended_keys,
-        view: principal_account_username(conn, policy, principal_id)?,
+        view: principal_account_username(conn, policy, principal_id).await?,
     }))
 }
 
 /// The name of the person or service account `principal_id` as it stands.
-pub(super) fn principal_account_username(
-    conn: &Connection,
+pub(super) async fn principal_account_username(
+    conn: &Session,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
 ) -> Result<PrincipalAccountUsername, ManagedStoreError> {
-    let person = person(conn, principal_id)?;
+    let person = person(conn, principal_id).await?;
     let holder_kind = AccountUsernameHolderKind::from_stored(&person.kind)
         .ok_or_else(|| input_invalid("only people and service accounts have usernames"))?;
-    let name = name_of(conn, policy, principal_id)?;
+    let name = name_of(conn, policy, principal_id).await?;
     let is_person = holder_kind == AccountUsernameHolderKind::User;
     // What following the saved email gives a person now, whatever their
     // mode and whatever they hold.
     let from_email = if is_person {
         Some(
-            match derivable(conn, policy, principal_id, person.email.as_deref())? {
+            match derivable(conn, policy, principal_id, person.email.as_deref()).await? {
                 Ok(account_username) => AccountUsernameFromEmail {
                     account_username: Some(account_username),
                     reason: None,
@@ -907,12 +901,14 @@ pub(super) fn principal_account_username(
         },
     };
     let live_keys = match &name {
-        Some(name) => live_tokens_of_incarnation(
-            conn,
-            principal_id,
-            &name.incarnation,
-            &normalized_now_string(),
-        )?,
+        Some(name) => {
+            access_keys::live_key_count(
+                conn,
+                access_keys::KeyPopulation::Incarnation(principal_id, &name.incarnation),
+                Utc::now(),
+            )
+            .await?
+        }
         None => 0,
     };
     Ok(PrincipalAccountUsername {
@@ -930,47 +926,56 @@ pub(super) fn principal_account_username(
     })
 }
 
-fn set_mode(
-    conn: &Connection,
+async fn set_mode(
+    conn: &Session,
     principal_id: &str,
     mode: AccountUsernameMode,
 ) -> Result<(), ManagedStoreError> {
     conn.execute(
-        "UPDATE principals SET account_username_mode = ?2
-         WHERE principal_id = ?1 AND account_username_mode <> ?2",
-        params![principal_id, mode.as_str()],
+        "UPDATE principals SET account_username_mode = $2
+         WHERE principal_id = $1 AND account_username_mode <> $2",
+        bind![principal_id, mode.as_str()],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(())
 }
 
 impl ManagedStore {
     /// The caller-visible notice while keys from an earlier username allocation remain live.
-    pub fn account_username_notice(
+    pub async fn account_username_notice(
         &self,
         principal_id: &str,
     ) -> Result<Option<AccountUsernameNotice>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let notice = conn.query_row(
-            "SELECT p.previous_account_username, n.account_username,
-                    (SELECT count(*) FROM access_keys k
-                      WHERE k.principal_id = p.principal_id AND k.origin <> 'application'
-                        AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?2)
-                        AND k.username_incarnation IS NOT n.incarnation)
-               FROM principals p LEFT JOIN account_usernames n ON n.principal_id = p.principal_id
-              WHERE p.principal_id = ?1 AND p.kind = 'user' AND p.previous_account_username IS NOT NULL",
-            params![principal_id, normalized_now_string()],
-            |row| {
-                Ok(AccountUsernameNotice {
-                    previous_name: row.get(0)?,
-                    current_name: row.get(1)?,
-                    ended_keys: row.get::<_, i64>(2)? as u64,
-                })
-            },
-        )
-        .optional()
-        .map_err(sql_unavailable)?;
-        Ok(notice.filter(|notice| notice.ended_keys != 0))
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let current: Option<(String, Option<String>, Option<String>)> = conn
+                .fetch_optional(
+                    "SELECT p.previous_account_username, n.account_username, n.incarnation
+                 FROM principals p LEFT JOIN account_usernames n ON n.principal_id = p.principal_id
+                 WHERE p.principal_id = $1 AND p.kind = 'user'
+                   AND p.previous_account_username IS NOT NULL",
+                    bind![principal_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .await?;
+            let Some((previous_name, current_name, incarnation)) = current else {
+                return Ok(None);
+            };
+            let ended_keys = access_keys::live_key_count(
+                &conn,
+                access_keys::KeyPopulation::OtherIncarnations(principal_id, incarnation.as_deref()),
+                Utc::now(),
+            )
+            .await?;
+            Ok((ended_keys > 0).then_some(AccountUsernameNotice {
+                previous_name,
+                current_name,
+                ended_keys,
+            }))
+        }
+        .await;
+        conn.finish(result).await
     }
 
     /// Installs the username settings of the configuration this store
@@ -986,47 +991,47 @@ impl ManagedStore {
 
     /// The username of one person or service account: its mode, the name
     /// held and where it stands.
-    pub fn principal_account_username(
+    pub async fn principal_account_username(
         &self,
         principal_id: &str,
     ) -> Result<PrincipalAccountUsername, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         let policy = self.account_username_policy();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let record = principal_account_username(&tx, &policy, principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let record = principal_account_username(&tx, &policy, principal_id).await?;
+            Ok(record)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// Every person and service account, by principal ID, with the name each
     /// holds: the names awaiting confirmation and the conflicts are read
     /// from here.
-    pub fn list_principal_account_usernames(
+    pub async fn list_principal_account_usernames(
         &self,
     ) -> Result<Vec<PrincipalAccountUsername>, ManagedStoreError> {
         let policy = self.account_username_policy();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let ids: Vec<String> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT principal_id FROM principals
-                     WHERE kind IN ('user', 'service_account') ORDER BY principal_id",
-                )
-                .map_err(sql_unavailable)?;
-            collect_rows(
-                statement
-                    .query_map([], |row| row.get(0))
-                    .map_err(sql_unavailable)?,
-            )?
-        };
-        let records = ids
-            .iter()
-            .map(|id| principal_account_username(&tx, &policy, id))
-            .collect::<Result<Vec<_>, _>>()?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(records)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let ids: Vec<String> = {
+                let statement = "SELECT principal_id FROM principals
+                     WHERE kind IN ('user', 'service_account') ORDER BY principal_id";
+                collect_rows(
+                    tx.fetch(statement, bind![], |row| row.get(0))
+                        .await
+                        .map_err(sql_unavailable)?,
+                )?
+            };
+            let mut records = Vec::with_capacity(ids.len());
+            for id in ids {
+                records.push(principal_account_username(&tx, &policy, &id).await?);
+            }
+            Ok(records)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// An administrator sets how a person's name is decided, and with it the
@@ -1041,7 +1046,7 @@ impl ManagedStore {
     /// A name that stays the same keeps its incarnation; any other change is
     /// a new incarnation or none, under which the person's earlier access
     /// keys no longer resolve.
-    pub fn set_account_username_setting(
+    pub async fn set_account_username_setting(
         &self,
         principal_id: &str,
         setting: &AccountUsernameSetting,
@@ -1055,98 +1060,105 @@ impl ManagedStore {
             return Ok(Err(AccountUsernameRefusal::NameInvalid));
         }
         let policy = self.account_username_policy();
-        let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let person = person(&tx, principal_id)?;
-        if person.kind != "user" {
-            return Ok(Err(AccountUsernameRefusal::NotHuman));
-        }
-        let synced = match setting {
-            AccountUsernameSetting::FromEmail => {
-                if person.mode != AccountUsernameMode::FromEmail {
-                    set_mode(&tx, principal_id, AccountUsernameMode::FromEmail)?;
-                }
-                fill_and_report(&tx, &policy, principal_id, actor, &now)?
+        let at = Utc::now();
+        let now = normalized_timestamp(at);
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let person = person(&tx, principal_id).await?;
+            if person.kind != "user" {
+                return Ok(Err(AccountUsernameRefusal::NotHuman));
             }
-            AccountUsernameSetting::Manual => {
-                set_mode(&tx, principal_id, AccountUsernameMode::Manual)?;
-                let before = name_of(&tx, &policy, principal_id)?;
-                Synced {
-                    after: before.clone(),
-                    before,
-                    ended_keys: 0,
+            let synced = match setting {
+                AccountUsernameSetting::FromEmail => {
+                    if person.mode != AccountUsernameMode::FromEmail {
+                        set_mode(&tx, principal_id, AccountUsernameMode::FromEmail).await?;
+                    }
+                    fill_and_report(&tx, &policy, principal_id, actor, &now).await?
                 }
-            }
-            AccountUsernameSetting::ManualNone => {
-                set_mode(&tx, principal_id, AccountUsernameMode::Manual)?;
-                let before = name_of(&tx, &policy, principal_id)?;
-                let ended_keys = match &before {
-                    Some(before) => remove_name(&tx, before, &now)?,
-                    None => 0,
-                };
-                Synced {
-                    before,
-                    after: None,
-                    ended_keys,
-                }
-            }
-            AccountUsernameSetting::ManualName(name) => {
-                if policy.is_reserved(name) {
-                    return Ok(Err(AccountUsernameRefusal::NameReserved));
-                }
-                let before = name_of(&tx, &policy, principal_id)?;
-                if before
-                    .as_ref()
-                    .is_some_and(|before| before.account_username == *name)
-                {
-                    set_mode(&tx, principal_id, AccountUsernameMode::Manual)?;
+                AccountUsernameSetting::Manual => {
+                    set_mode(&tx, principal_id, AccountUsernameMode::Manual).await?;
+                    let before = name_of(&tx, &policy, principal_id).await?;
                     Synced {
                         after: before.clone(),
                         before,
                         ended_keys: 0,
                     }
-                } else {
-                    if name_is_held(&tx, name)? {
-                        return Ok(Err(AccountUsernameRefusal::NameTaken));
-                    }
-                    set_mode(&tx, principal_id, AccountUsernameMode::Manual)?;
+                }
+                AccountUsernameSetting::ManualNone => {
+                    set_mode(&tx, principal_id, AccountUsernameMode::Manual).await?;
+                    let before = name_of(&tx, &policy, principal_id).await?;
                     let ended_keys = match &before {
-                        Some(before) => remove_name(&tx, before, &now)?,
+                        Some(before) => remove_name(&tx, before, at).await?,
                         None => 0,
                     };
-                    insert_name(
-                        &tx,
-                        principal_id,
-                        name,
-                        AccountUsernameOrigin::Administrator,
-                        actor,
-                        &now,
-                    )?;
                     Synced {
                         before,
-                        after: name_of(&tx, &policy, principal_id)?,
+                        after: None,
                         ended_keys,
                     }
                 }
-            }
-        };
-        let view = principal_account_username(&tx, &policy, principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(Ok(AccountUsernameChange {
-            principal_id: principal_id.to_string(),
-            previous_mode: person.mode,
-            before: synced.before,
-            after: synced.after,
-            ended_keys: synced.ended_keys,
-            view,
-        }))
+                AccountUsernameSetting::ManualName(name) => {
+                    if policy.is_reserved(name) {
+                        return Ok(Err(AccountUsernameRefusal::NameReserved));
+                    }
+                    let before = name_of(&tx, &policy, principal_id).await?;
+                    if before
+                        .as_ref()
+                        .is_some_and(|before| before.account_username == *name)
+                    {
+                        set_mode(&tx, principal_id, AccountUsernameMode::Manual).await?;
+                        Synced {
+                            after: before.clone(),
+                            before,
+                            ended_keys: 0,
+                        }
+                    } else {
+                        if name_is_held(&tx, name).await? {
+                            return Ok(Err(AccountUsernameRefusal::NameTaken));
+                        }
+                        set_mode(&tx, principal_id, AccountUsernameMode::Manual).await?;
+                        let ended_keys = match &before {
+                            Some(before) => remove_name(&tx, before, at).await?,
+                            None => 0,
+                        };
+                        insert_name(
+                            &tx,
+                            principal_id,
+                            name,
+                            AccountUsernameOrigin::Administrator,
+                            actor,
+                            &now,
+                        )
+                        .await?;
+                        Synced {
+                            before,
+                            after: name_of(&tx, &policy, principal_id).await?,
+                            ended_keys,
+                        }
+                    }
+                }
+            };
+            let view = principal_account_username(&tx, &policy, principal_id).await?;
+            Ok(Ok(AccountUsernameChange {
+                principal_id: principal_id.to_string(),
+                previous_mode: person.mode,
+                before: synced.before,
+                after: synced.after,
+                ended_keys: synced.ended_keys,
+                view,
+            }))
+        }
+        .await;
+        if matches!(result, Ok(Ok(_))) {
+            tx.commit().await?;
+        } else {
+            let _ = tx.rollback().await;
+        }
+        result
     }
 
     /// An administrator sets a person's name to `account_username` in manual mode.
-    pub fn set_account_username(
+    pub async fn set_account_username(
         &self,
         principal_id: &str,
         account_username: &str,
@@ -1157,6 +1169,7 @@ impl ManagedStore {
             &AccountUsernameSetting::ManualName(account_username.to_string()),
             actor,
         )
+        .await
     }
 
     /// An administrator confirms that the account is the person already
@@ -1164,7 +1177,7 @@ impl ManagedStore {
     /// confirmation from applying to a name allocated after the
     /// administrator looked. A name already confirmed writes nothing, and
     /// confirmation keeps the incarnation.
-    pub fn confirm_account_username(
+    pub async fn confirm_account_username(
         &self,
         principal_id: &str,
         account_username: &str,
@@ -1177,41 +1190,47 @@ impl ManagedStore {
         }
         let policy = self.account_username_policy();
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let person = person(&tx, principal_id)?;
-        if person.kind != "user" {
-            return Ok(Err(AccountUsernameRefusal::NotHuman));
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let person = person(&tx, principal_id).await?;
+            if person.kind != "user" {
+                return Ok(Err(AccountUsernameRefusal::NotHuman));
+            }
+            let Some(before) = name_of(&tx, &policy, principal_id).await? else {
+                return Ok(Err(AccountUsernameRefusal::NoName));
+            };
+            if before.account_username != account_username {
+                return Ok(Err(AccountUsernameRefusal::NameChanged));
+            }
+            if !policy.requires_confirmation(&before.account_username) {
+                return Ok(Err(AccountUsernameRefusal::ConfirmationNotRequired));
+            }
+            if before.confirmed_at.is_none() {
+                tx.execute(
+                    "UPDATE account_usernames SET confirmed_at = $2, confirmed_by = $3
+                 WHERE principal_id = $1 AND confirmed_at IS NULL",
+                    bind![principal_id, now, actor],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            }
+            let view = principal_account_username(&tx, &policy, principal_id).await?;
+            Ok(Ok(AccountUsernameChange {
+                principal_id: principal_id.to_string(),
+                previous_mode: person.mode,
+                after: view.name.clone(),
+                before: Some(before),
+                ended_keys: 0,
+                view,
+            }))
         }
-        let Some(before) = name_of(&tx, &policy, principal_id)? else {
-            return Ok(Err(AccountUsernameRefusal::NoName));
-        };
-        if before.account_username != account_username {
-            return Ok(Err(AccountUsernameRefusal::NameChanged));
+        .await;
+        if matches!(result, Ok(Ok(_))) {
+            tx.commit().await?;
+        } else {
+            let _ = tx.rollback().await;
         }
-        if !policy.requires_confirmation(&before.account_username) {
-            return Ok(Err(AccountUsernameRefusal::ConfirmationNotRequired));
-        }
-        if before.confirmed_at.is_none() {
-            tx.execute(
-                "UPDATE account_usernames SET confirmed_at = ?2, confirmed_by = ?3
-                 WHERE principal_id = ?1 AND confirmed_at IS NULL",
-                params![principal_id, now, actor],
-            )
-            .map_err(sql_unavailable)?;
-        }
-        let view = principal_account_username(&tx, &policy, principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(Ok(AccountUsernameChange {
-            principal_id: principal_id.to_string(),
-            previous_mode: person.mode,
-            after: view.name.clone(),
-            before: Some(before),
-            ended_keys: 0,
-            view,
-        }))
+        result
     }
 
     /// One batch of the fill that runs after startup and reload: in one
@@ -1222,7 +1241,7 @@ impl ManagedStore {
     /// towards the batch, named or not, so a population nobody in which can
     /// be named is still walked in bounded steps. `actor` is the system's
     /// name for the trigger, recorded as the assigner.
-    pub fn fill_missing_account_usernames(
+    pub async fn fill_missing_account_usernames(
         &self,
         after: Option<&str>,
         limit: usize,
@@ -1233,60 +1252,61 @@ impl ManagedStore {
         }
         let policy = self.account_username_policy();
         let now = normalized_now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let candidates: Vec<String> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT p.principal_id FROM principals p
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let candidates: Vec<String> = {
+                let statement = "SELECT p.principal_id FROM principals p
                      WHERE p.kind = 'user' AND p.account_username_mode = 'from_email'
-                       AND p.principal_id > ?1
+                       AND p.principal_id > $1
                        AND NOT EXISTS (SELECT 1 FROM account_usernames n
                                        WHERE n.principal_id = p.principal_id)
-                     ORDER BY p.principal_id LIMIT ?2",
-                )
-                .map_err(sql_unavailable)?;
-            collect_rows(
-                statement
-                    .query_map(
-                        params![
+                     ORDER BY p.principal_id LIMIT $2";
+                collect_rows(
+                    tx.fetch(
+                        statement,
+                        bind![
                             after.unwrap_or(""),
                             i64::try_from(limit).unwrap_or(i64::MAX)
                         ],
                         |row| row.get(0),
                     )
+                    .await
                     .map_err(sql_unavailable)?,
-            )?
-        };
-        let mut assigned = Vec::new();
-        for principal_id in &candidates {
-            if let Some(name) = fill_missing(&tx, &policy, principal_id, actor, &now)? {
-                assigned.push(name);
+                )?
+            };
+            let mut assigned = Vec::new();
+            for principal_id in &candidates {
+                if let Some(name) = fill_missing(&tx, &policy, principal_id, actor, &now).await? {
+                    assigned.push(name);
+                }
             }
+            Ok(AccountUsernameFillBatch {
+                examined: candidates.len(),
+                assigned,
+                next: (candidates.len() == limit)
+                    .then(|| candidates.last().cloned())
+                    .flatten(),
+            })
         }
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(AccountUsernameFillBatch {
-            examined: candidates.len(),
-            assigned,
-            next: (candidates.len() == limit)
-                .then(|| candidates.last().cloned())
-                .flatten(),
-        })
+        .await;
+        tx.finish(result).await
     }
 }
 
 /// Row invariants the schema cannot state: every name's holder has the
 /// name's kind.
-pub(super) fn check_rows(conn: &Connection) -> Result<(), ManagedStoreError> {
+pub(super) async fn check_rows(conn: &Session) -> Result<(), ManagedStoreError> {
     let invalid: bool = conn
-        .query_row(
+        .fetch_one(
             "SELECT EXISTS(SELECT 1 FROM account_usernames n JOIN principals p
-               ON p.principal_id = n.principal_id WHERE p.kind <> n.holder_kind)",
-            [],
+               ON p.principal_id = n.principal_id WHERE p.kind <> n.holder_kind
+               UNION ALL SELECT 1 FROM account_usernames n JOIN principals p
+               ON p.principal_id=n.account_username WHERE p.kind='service_account'
+                  AND p.principal_id<>n.principal_id)",
+            bind![],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     if invalid {
         return Err(invalid_row());

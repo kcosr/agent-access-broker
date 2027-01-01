@@ -25,18 +25,39 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as TokioMutex, RwLock};
-
-mod import_publication;
-pub(crate) use import_publication::CatalogBasis;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 const READINESS_CACHE_TTL: Duration = Duration::from_secs(1);
 const MICROSOFT_METADATA_MAX_AGE_SECONDS: i64 = 3600;
 const MICROSOFT_REFRESH_THROTTLE_SECONDS: i64 = 30;
 const MICROSOFT_EAGER_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Child tasks retain the admitted generation until their own work finishes,
+/// even if the response waiter disappears first.
+pub(crate) fn spawn_with_permit<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    // Capturing tracing and task-local state can otherwise copy a large
+    // operation future through every wrapper before Tokio sees the task.
+    let future = Box::pin(future).in_current_span().with_current_subscriber();
+    tokio::spawn(agent_access_core::postgresql::ownership::Permit::inherit(
+        future,
+    ))
+}
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) reloadable: Arc<ReloadableState>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogBasis {
+    /// Resolve the entire operation on the serialized active catalog.
+    Current,
+    /// Preserve an earlier client version or prepared candidate.
+    Prepared,
 }
 
 pub(crate) struct ReloadableState {
@@ -52,15 +73,17 @@ pub(crate) struct ReloadableState {
     pub(crate) build_status: Arc<BrokerBuildStatus>,
     pub(crate) active: Arc<ArcSwap<RuntimeSnapshot>>,
     /// Serializes caller-security publication against final attested admission.
-    /// Never hold this synchronous lock across an await.
+    /// Acquire the publication fence before checking out managed storage.
     pub(crate) caller_security_publication: RwLock<()>,
     pub(crate) active_lock_set: ArcSwap<StateLockSet>,
     pub(crate) state_lock_history: Mutex<Vec<Weak<StateLockSet>>>,
     /// Shared so that a reload can hand its guard to the owner that finishes
     /// a published generation after the reload's waiter is gone.
     pub(crate) policy_mutation_lock: Arc<TokioMutex<()>>,
-    /// Only portal imports wait here. Grant edits and reload never take it.
-    portal_import_publishers: TokioMutex<()>,
+    /// Preserve each writer's turn while the observer catches up. A policy
+    /// repair or deletion can absorb P while an import awaits that same P.
+    pub(crate) portal_policy_publishers: TokioMutex<()>,
+    pub(crate) portal_import_publishers: TokioMutex<()>,
     pub(crate) reload_lock: TokioMutex<()>,
     pub(crate) reload_in_progress: AtomicBool,
     pub(crate) shared_ingress: Arc<IngressGuards>,
@@ -107,9 +130,11 @@ pub(crate) struct ReloadableState {
     #[cfg(test)]
     pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     #[cfg(test)]
+    pub(crate) before_writer_catch_up: Mutex<Option<Arc<McpAdmissionBarrier>>>,
+    #[cfg(test)]
     pub(crate) before_import_commit: Mutex<Option<Arc<McpAdmissionBarrier>>>,
-    /// Blocks an access key resolution's store lookup inside its blocking
-    /// task, and reports when that task has released the route's capacity.
+    /// Pauses an access key resolution's store lookup and reports when
+    /// the task has released the route's capacity.
     #[cfg(test)]
     pub(crate) access_key_resolution_store_barrier: Mutex<Option<Arc<McpBlockingBarrier>>>,
     /// Replaces the resolution answer's size limit.
@@ -193,6 +218,13 @@ impl McpBlockingBarrier {
         self.changed.notify_all();
     }
 
+    pub(crate) async fn wait_async(self: &Arc<Self>) {
+        let barrier = self.clone();
+        tokio::task::spawn_blocking(move || barrier.wait())
+            .await
+            .expect("test barrier");
+    }
+
     pub(crate) fn wait(&self) {
         self.reached.notify_one();
         let _released = self
@@ -263,34 +295,8 @@ pub(crate) trait MicrosoftOidcTransport: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>>;
 }
 
-#[derive(Clone)]
-pub(crate) struct DynamicMicrosoftOidcTransport(Arc<dyn MicrosoftOidcTransport>);
-
-impl DynamicMicrosoftOidcTransport {
-    pub(crate) async fn graph_request(&self, request: HttpRequest) -> TokenEndpointResponse {
-        self.0.graph_request(request).await
-    }
-
-    pub(crate) async fn token_request(&self, request: HttpRequest) -> TokenEndpointResponse {
-        self.0.token_request(request).await
-    }
-}
-
-impl<'a> AsyncHttpClient<'a> for DynamicMicrosoftOidcTransport {
-    type Error = MicrosoftOidcTransportError;
-    type Future = Pin<
-        Box<
-            dyn Future<Output = Result<HttpResponse, MicrosoftOidcTransportError>>
-                + Send
-                + Sync
-                + 'a,
-        >,
-    >;
-
-    fn call(&'a self, request: HttpRequest) -> Self::Future {
-        self.0.call(request)
-    }
-}
+mod microsoft_transport;
+use microsoft_transport::{Authority as MicrosoftAuthority, DynamicMicrosoftOidcTransport};
 
 #[derive(Clone)]
 struct ProductionMicrosoftOidcTransport {
@@ -373,6 +379,7 @@ impl MicrosoftOidcProviderRuntime {
     fn production(
         config: MicrosoftOidcRuntimeConfig,
         outbound_tls: &agent_access_core::PreparedOutboundTls,
+        store: ManagedStore,
     ) -> Result<Arc<Self>, ManagedStoreError> {
         let client = MicrosoftOidcHttpClient::new(outbound_tls).map_err(|_| {
             ManagedStoreError::Unavailable(
@@ -392,17 +399,32 @@ impl MicrosoftOidcProviderRuntime {
             config,
             Arc::new(ProductionMicrosoftOidcTransport { client, graph }),
             Arc::new(SystemMicrosoftOidcClock),
+            MicrosoftAuthority::Serving(store),
         ))
+    }
+
+    /// Transport-only tests run on a virtual clock, without a database.
+    #[cfg(test)]
+    pub(crate) fn test_transport(
+        config: MicrosoftOidcRuntimeConfig,
+        transport: Arc<dyn MicrosoftOidcTransport>,
+        clock: Arc<dyn MicrosoftOidcClock>,
+    ) -> Arc<Self> {
+        Self::with_components(config, transport, clock, MicrosoftAuthority::AdapterOnly)
     }
 
     fn with_components(
         config: MicrosoftOidcRuntimeConfig,
         transport: Arc<dyn MicrosoftOidcTransport>,
         clock: Arc<dyn MicrosoftOidcClock>,
+        authority: MicrosoftAuthority,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
-            transport: DynamicMicrosoftOidcTransport(transport),
+            transport: DynamicMicrosoftOidcTransport {
+                backend: transport,
+                authority,
+            },
             clock,
             provider_generation: AtomicU64::new(0),
             metadata_available: AtomicBool::new(false),
@@ -444,7 +466,11 @@ impl MicrosoftOidcProviderRuntime {
     }
 
     async fn initialize(&self) -> Result<(), MicrosoftOidcTransportError> {
-        self.ensure_metadata(false).await.map(|_| ())
+        let discovery = DynamicMicrosoftOidcTransport {
+            backend: self.transport.backend.clone(),
+            authority: MicrosoftAuthority::Discovery,
+        };
+        self.ensure_metadata(false, &discovery).await.map(|_| ())
     }
 
     async fn initialize_best_effort(&self) -> bool {
@@ -461,6 +487,7 @@ impl MicrosoftOidcProviderRuntime {
     async fn ensure_metadata(
         &self,
         require_fresh: bool,
+        transport: &DynamicMicrosoftOidcTransport,
     ) -> Result<MicrosoftOidcProviderMetadata, MicrosoftOidcTransportError> {
         let now = self.clock.now();
         if let Some(metadata) = self.metadata.read().await.clone()
@@ -493,7 +520,7 @@ impl MicrosoftOidcProviderRuntime {
         }
         *self.last_discovery_attempt.lock().unwrap() = Some(now);
         let discovered =
-            MicrosoftOidcProviderMetadata::discover(self.config.tenant_id(), &self.transport, now)
+            MicrosoftOidcProviderMetadata::discover(self.config.tenant_id(), transport, now)
                 .await
                 .map_err(|_| {
                     if self
@@ -513,13 +540,13 @@ impl MicrosoftOidcProviderRuntime {
     pub(crate) async fn metadata_for_start(
         &self,
     ) -> Result<MicrosoftOidcProviderMetadata, MicrosoftOidcTransportError> {
-        self.ensure_metadata(false).await
+        self.ensure_metadata(false, &self.transport).await
     }
 
     pub(crate) async fn metadata_for_token_validation(
         &self,
     ) -> Result<MicrosoftOidcProviderMetadata, MicrosoftOidcTransportError> {
-        self.ensure_metadata(true).await
+        self.ensure_metadata(true, &self.transport).await
     }
 
     pub(crate) async fn refresh_unknown_key(
@@ -578,9 +605,18 @@ struct CachedReadiness {
     result: Result<(), String>,
 }
 
+// A reload builds a new cache for its own settings and loaded keys. Only
+// catalog edits clone this cache with the rest of the published snapshot.
 pub(crate) struct ReadinessCache {
     ttl: Duration,
     state: Mutex<Option<CachedReadiness>>,
+    integrity: Mutex<Option<VerifiedMaterial>>,
+}
+
+struct VerifiedMaterial {
+    completed: agent_access_core::postgresql::ownership::Elapsed,
+    term: Weak<agent_access_core::postgresql::ownership::Term>,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -594,6 +630,7 @@ impl ReadinessCache {
         Self {
             ttl,
             state: Mutex::new(None),
+            integrity: Mutex::new(None),
         }
     }
 
@@ -620,6 +657,55 @@ impl AsRef<BrokerRuntime> for RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    /// Publish a completed check only for its original material generation.
+    /// A candidate's result becomes visible with its own snapshot, never
+    /// through the active runtime while reconciliation is still pending.
+    pub(crate) async fn verify_managed_integrity(&self) -> Result<(), ManagedStoreError> {
+        let store = self
+            .runtime
+            .managed_store()
+            .ok_or(ManagedStoreError::StaleOwner)?;
+        let generation = store.integrity_generation();
+        store
+            .check_ready(self.runtime.credential_key_ring())
+            .await?;
+        let mut record = self.readiness_cache.integrity.lock().unwrap();
+        if !store.term().can_commit() || store.integrity_generation() != generation {
+            return Err(ManagedStoreError::StaleOwner);
+        }
+        *record = Some(VerifiedMaterial {
+            completed: agent_access_core::postgresql::ownership::Elapsed::now(),
+            term: Arc::downgrade(store.term()),
+            generation,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn verified_material_at(
+        &self,
+    ) -> Option<agent_access_core::postgresql::ownership::Elapsed> {
+        let store = self.runtime.managed_store()?;
+        let record = self.readiness_cache.integrity.lock().unwrap();
+        let proof = record.as_ref()?;
+        (proof.term.ptr_eq(&Arc::downgrade(store.term()))
+            && proof.generation == store.integrity_generation())
+        .then_some(proof.completed)
+    }
+
+    pub(crate) fn clear_verified_material(&self) {
+        self.readiness_cache.integrity.lock().unwrap().take();
+    }
+
+    /// Every background pass takes fresh admission. Waiting for the next
+    /// tick keeps no work registered against the serving term.
+    pub(crate) async fn worker_pass<F: Future>(&self, work: F) -> Option<F::Output> {
+        let permit = self.runtime.admit_managed().ok()?;
+        Some(match permit {
+            Some(permit) => permit.scope(work).await,
+            None => work.await,
+        })
+    }
+
     pub(crate) fn same_lifecycle(&self, other: &Self) -> bool {
         self.generation == other.generation
             && self.caller_security_epoch == other.caller_security_epoch
@@ -682,43 +768,38 @@ impl RuntimeSnapshot {
         })
     }
 
-    /// Runs a blocking managed-store write on this snapshot's runtime. The
-    /// write holds the snapshot's state locks until it returns: Tokio shutdown
-    /// can drop every async holder of the snapshot while the write still
-    /// runs, and no other process may take the store meanwhile.
-    fn spawn_store_write<R, F>(&self, operation: F) -> tokio::task::JoinHandle<R>
+    /// Keep the admitted runtime and its local audit and spool locks until
+    /// the operation finishes, independently of the response waiter.
+    fn spawn_store_write<R, F, Fut>(&self, operation: F) -> tokio::task::JoinHandle<R>
     where
         R: Send + 'static,
-        F: FnOnce(BrokerRuntime) -> R + Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
     {
         let runtime = self.runtime.clone();
         let state_locks = Arc::clone(&self.state_locks);
-        tokio::task::spawn_blocking(move || {
+        spawn_with_permit(async move {
             let _state_locks = state_locks;
-            operation(runtime)
+            operation(runtime).await
         })
     }
 
-    /// Runs a blocking call on this snapshot's managed store, in the caller's
-    /// tracing span. Like every store write, it holds this snapshot's state
-    /// locks until the call returns, and the store it receives is this
-    /// snapshot's, whatever a reload has published since.
-    pub(crate) async fn managed_store_call<T, F>(
+    /// Pass a handle to the admitted store. The operation acquires publication
+    /// and mutation fences before it reserves any database capacity.
+    pub(crate) async fn managed_store_call<T, F, Fut>(
         &self,
         operation: F,
     ) -> Result<T, ManagedStoreError>
     where
         T: Send + 'static,
-        F: FnOnce(ManagedStore) -> Result<T, ManagedStoreError> + Send + 'static,
+        F: FnOnce(ManagedStore) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, ManagedStoreError>> + Send + 'static,
     {
-        let span = tracing::Span::current();
-        self.spawn_store_write(move |runtime| {
-            span.in_scope(|| {
-                let store = runtime.managed_store().cloned().ok_or_else(|| {
-                    ManagedStoreError::Unavailable("managed store is not configured".into())
-                })?;
-                operation(store)
-            })
+        self.spawn_store_write(move |runtime| async move {
+            let store = runtime.managed_store().cloned().ok_or_else(|| {
+                ManagedStoreError::Unavailable("managed store is not configured".into())
+            })?;
+            operation(store).await
         })
         .await
         .map_err(|error| {
@@ -731,8 +812,10 @@ impl RuntimeSnapshot {
         if !self.runtime.config().management.enabled || self.runtime.managed_store().is_none() {
             return Ok(false);
         }
-        self.managed_store_call(|store| Ok(store.active_admin_principal_count()? == 0))
-            .await
+        self.managed_store_call(|store| async move {
+            Ok(store.active_admin_principal_count().await? == 0)
+        })
+        .await
     }
 
     pub(crate) async fn warn_if_no_active_administrator(&self, trigger: &'static str) {
@@ -778,13 +861,25 @@ impl RuntimeSnapshot {
     ) -> Result<Arc<Self>, ManagedStoreError> {
         let microsoft_oidc = match runtime.microsoft_oidc().cloned() {
             Some(config) => {
+                let store = runtime.managed_store().cloned().ok_or_else(|| {
+                    ManagedStoreError::Unavailable(
+                        "Microsoft sign-in requires managed storage".into(),
+                    )
+                })?;
                 let provider = match (transport, clock) {
                     (Some(transport), Some(clock)) => {
-                        MicrosoftOidcProviderRuntime::with_components(config, transport, clock)
+                        MicrosoftOidcProviderRuntime::with_components(
+                            config,
+                            transport,
+                            clock,
+                            MicrosoftAuthority::Serving(store),
+                        )
                     }
-                    (None, None) => {
-                        MicrosoftOidcProviderRuntime::production(config, runtime.outbound_tls())?
-                    }
+                    (None, None) => MicrosoftOidcProviderRuntime::production(
+                        config,
+                        runtime.outbound_tls(),
+                        store,
+                    )?,
                     _ => {
                         return Err(ManagedStoreError::Unavailable(
                             "Microsoft OIDC test components are incomplete".to_string(),
@@ -820,20 +915,23 @@ impl RuntimeSnapshot {
             return Ok(Vec::new());
         }
         let applications = self.runtime.applications().clone();
-        self.managed_store_call(move |store| {
-            store.reconcile_application_tokens(
-                &|application_id| applications.registration(application_id),
-                &|client_id| applications.unlisted_client_id_remains_unlisted(client_id),
-            )
+        self.managed_store_call(move |store| async move {
+            store
+                .reconcile_application_tokens(
+                    &|application_id| applications.registration(application_id),
+                    &|client_id| applications.unlisted_client_id_remains_unlisted(client_id),
+                )
+                .await
         })
         .await
     }
 
-    pub(crate) fn reconcile_microsoft_oidc_provider(&self) -> Result<(), ManagedStoreError> {
+    pub(crate) async fn reconcile_microsoft_oidc_provider(&self) -> Result<(), ManagedStoreError> {
         self.reconcile_microsoft_oidc_provider_with_fallback(None)
+            .await
     }
 
-    pub(crate) fn reconcile_microsoft_oidc_provider_with_fallback(
+    pub(crate) async fn reconcile_microsoft_oidc_provider_with_fallback(
         &self,
         previous_runtime: Option<&BrokerRuntime>,
     ) -> Result<(), ManagedStoreError> {
@@ -849,33 +947,37 @@ impl RuntimeSnapshot {
         };
         if let Some(provider) = self.microsoft_oidc.as_ref() {
             let config = provider.config();
-            let state = store.reconcile_oidc_provider_state(OidcProviderStateReconcileRequest {
-                tenant_id: config.tenant_id().to_string(),
-                client_id: config.client_id().to_string(),
-                enabled: true,
-                config_fingerprint: config.config_fingerprint().to_string(),
-                external_membership_ttl_seconds: config.external_membership_ttl_seconds(),
-                membership_renewal: config.membership_renewal(),
-                invalidate_existing_evidence: false,
-                actor: "system".to_string(),
-            })?;
+            let state = store
+                .reconcile_oidc_provider_state(OidcProviderStateReconcileRequest {
+                    tenant_id: config.tenant_id().to_string(),
+                    client_id: config.client_id().to_string(),
+                    enabled: true,
+                    config_fingerprint: config.config_fingerprint().to_string(),
+                    external_membership_ttl_seconds: config.external_membership_ttl_seconds(),
+                    membership_renewal: config.membership_renewal(),
+                    invalidate_existing_evidence: false,
+                    actor: "system".to_string(),
+                })
+                .await?;
             provider.set_provider_generation(state.config_generation);
             return Ok(());
         }
-        let Some(existing) = store.oidc_provider_state()? else {
+        let Some(existing) = store.oidc_provider_state().await? else {
             return Ok(());
         };
         if existing.enabled {
-            store.reconcile_oidc_provider_state(OidcProviderStateReconcileRequest {
-                tenant_id: existing.tenant_id,
-                client_id: existing.client_id,
-                enabled: false,
-                config_fingerprint: existing.config_fingerprint,
-                external_membership_ttl_seconds: existing.external_membership_ttl_seconds,
-                membership_renewal: false,
-                invalidate_existing_evidence: false,
-                actor: "system".to_string(),
-            })?;
+            store
+                .reconcile_oidc_provider_state(OidcProviderStateReconcileRequest {
+                    tenant_id: existing.tenant_id,
+                    client_id: existing.client_id,
+                    enabled: false,
+                    config_fingerprint: existing.config_fingerprint,
+                    external_membership_ttl_seconds: existing.external_membership_ttl_seconds,
+                    membership_renewal: false,
+                    invalidate_existing_evidence: false,
+                    actor: "system".to_string(),
+                })
+                .await?;
         }
         Ok(())
     }
@@ -906,6 +1008,7 @@ impl ReloadableState {
             active_lock_set: ArcSwap::from(Arc::clone(&snapshot.state_locks)),
             state_lock_history: Mutex::new(vec![Arc::downgrade(&snapshot.state_locks)]),
             policy_mutation_lock: Arc::new(TokioMutex::new(())),
+            portal_policy_publishers: TokioMutex::new(()),
             portal_import_publishers: TokioMutex::new(()),
             reload_lock: TokioMutex::new(()),
             reload_in_progress: AtomicBool::new(false),
@@ -940,6 +1043,8 @@ impl ReloadableState {
             sign_in_completion_barrier: Mutex::new(None),
             #[cfg(test)]
             before_token_store_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_writer_catch_up: Mutex::new(None),
             #[cfg(test)]
             before_import_commit: Mutex::new(None),
             #[cfg(test)]
@@ -1033,16 +1138,16 @@ impl ReloadableState {
     }
 
     #[cfg(test)]
-    pub(crate) fn wait_mcp_intake_barrier(&self) -> Option<Arc<McpBlockingBarrier>> {
+    pub(crate) async fn wait_mcp_intake_barrier(&self) -> Option<Arc<McpBlockingBarrier>> {
         let barrier = self.mcp_intake_barrier.lock().unwrap().take();
         if let Some(barrier) = &barrier {
-            barrier.wait();
+            barrier.wait_async().await;
         }
         barrier
     }
 
     #[cfg(test)]
-    pub(crate) fn wait_mcp_prune_barrier(
+    pub(crate) async fn wait_mcp_prune_barrier(
         &self,
         background: bool,
         batch_size: usize,
@@ -1062,13 +1167,13 @@ impl ReloadableState {
         }
         .or_else(|| self.mcp_prune_barrier.lock().unwrap().take());
         if let Some(barrier) = &barrier {
-            barrier.wait();
+            barrier.wait_async().await;
         }
         barrier
     }
 
     #[cfg(test)]
-    pub(crate) fn wait_mcp_preprotocol_barrier(&self, phase: crate::mcp::PreProtocolPhase) {
+    pub(crate) async fn wait_mcp_preprotocol_barrier(&self, phase: crate::mcp::PreProtocolPhase) {
         let barrier = {
             let mut pending = self.mcp_preprotocol_barrier.lock().unwrap();
             if pending
@@ -1081,7 +1186,7 @@ impl ReloadableState {
             }
         };
         if let Some(barrier) = barrier {
-            barrier.wait();
+            barrier.wait_async().await;
         }
     }
 
@@ -1111,7 +1216,8 @@ impl ReloadableState {
         next.bind_decisions(&self.active);
         self.shared_invocations
             .publish_configured(next.runtime.shared_invocation_limits(), |_| {
-                self.active.store(next.clone());
+                next.runtime
+                    .with_policy_publication(|| self.active.store(next.clone()));
             });
         next
     }
@@ -1127,28 +1233,37 @@ impl ReloadableState {
     /// The caller check and authoritative store read share one publication
     /// fence. A successful closure is the attested identity admission point;
     /// an already admitted operation is independent of later reloads.
-    pub(crate) fn with_caller_security<T>(
+    pub(crate) async fn with_caller_security<T, F, Fut>(
         &self,
         expected_epoch: u64,
         stale: agent_access_core::IdentityFailure,
-        check: impl FnOnce(&RuntimeSnapshot) -> Result<T, agent_access_core::IdentityFailure>,
-    ) -> Result<T, agent_access_core::IdentityFailure> {
-        self.with_current_caller_security(|current| {
+        check: F,
+    ) -> Result<T, agent_access_core::IdentityFailure>
+    where
+        F: FnOnce(Arc<RuntimeSnapshot>) -> Fut + Send,
+        Fut: Future<Output = Result<T, agent_access_core::IdentityFailure>> + Send,
+    {
+        self.with_current_caller_security(move |current| async move {
             if current.caller_security_epoch != expected_epoch {
                 return Err(stale);
             }
-            check(current)
+            check(current).await
         })
+        .await
     }
 
-    /// Reauthenticate using the configuration whose publication is fenced while
-    /// the caller captures its SQLite view. Run blocking callbacks on a worker.
-    pub(crate) fn with_current_caller_security<T>(
+    /// Fence publication while the caller captures its authorized view.
+    /// Always enter this section before checking out a database client.
+    pub(crate) async fn with_current_caller_security<T, F, Fut>(
         &self,
-        check: impl FnOnce(&RuntimeSnapshot) -> Result<T, agent_access_core::IdentityFailure>,
-    ) -> Result<T, agent_access_core::IdentityFailure> {
-        let _publication = self.caller_security_publication.blocking_read();
-        check(&self.current())
+        check: F,
+    ) -> Result<T, agent_access_core::IdentityFailure>
+    where
+        F: FnOnce(Arc<RuntimeSnapshot>) -> Fut + Send,
+        Fut: Future<Output = Result<T, agent_access_core::IdentityFailure>> + Send,
+    {
+        let _publication = self.caller_security_publication.read().await;
+        check(self.current()).await
     }
 
     /// The broker's effective node ID. Reload never changes it.
@@ -1156,20 +1271,24 @@ impl ReloadableState {
         self.current().runtime.node_id().to_string()
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn managed_policy_mutation<T, F>(
+    #[cfg(test)]
+    pub(crate) async fn managed_policy_mutation<T, F, Fut>(
         &self,
         operation: F,
     ) -> Result<T, ManagedStoreError>
     where
         T: Send + 'static,
-        F: FnOnce(BrokerRuntime) -> Result<T, ManagedStoreError> + Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, ManagedStoreError>> + Send + 'static,
     {
-        let Ok(_guard) = self.policy_mutation_lock.try_lock() else {
+        let Ok(guard) = self.policy_mutation_lock.clone().try_lock_owned() else {
             return Err(ManagedStoreError::ReloadInProgress);
         };
         self.current()
-            .spawn_store_write(operation)
+            .spawn_store_write(move |runtime| async move {
+                let _guard = guard;
+                operation(runtime).await
+            })
             .await
             .map_err(|error| {
                 ManagedStoreError::Unavailable(format!(
@@ -1178,34 +1297,37 @@ impl ReloadableState {
             })?
     }
 
-    pub(crate) async fn managed_policy_mutation_from_snapshot<T, F>(
+    pub(crate) async fn managed_policy_mutation_from_snapshot<T, F, Fut>(
         self: &Arc<Self>,
         snapshot: Arc<RuntimeSnapshot>,
         operation: F,
     ) -> Result<T, ManagedStoreError>
     where
         T: Send + 'static,
-        F: FnOnce(BrokerRuntime) -> Result<T, ManagedStoreError> + Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, ManagedStoreError>> + Send + 'static,
     {
-        // Policy and resource writers rebuild and validate against the
-        // serialized runtime. Only prepared imports pin the exact catalog.
-        self.token_store_call_from_snapshot(snapshot, operation)
-            .await
+        self.publish_mutation(snapshot, CatalogBasis::Current, move |runtime| async move {
+            let result = operation(runtime.clone()).await?;
+            Ok((runtime, result))
+        })
+        .await
     }
 
-    pub(crate) async fn token_store_call_from_snapshot<T, F>(
+    pub(crate) async fn token_store_call_from_snapshot<T, F, Fut>(
         self: &Arc<Self>,
         snapshot: Arc<RuntimeSnapshot>,
         operation: F,
     ) -> Result<T, ManagedStoreError>
     where
         T: Send + 'static,
-        F: FnOnce(BrokerRuntime) -> Result<T, ManagedStoreError> + Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, ManagedStoreError>> + Send + 'static,
     {
         let state = self.clone();
         // The owner survives cancellation of the HTTP response waiter. Never
-        // release the reload fence while its blocking database write still runs.
-        tokio::spawn(async move {
+        // release the reload fence until the guarded database operation is complete.
+        spawn_with_permit(async move {
             #[cfg(test)]
             {
                 let waiting = state.before_token_store_lock.lock().unwrap().take();
@@ -1242,7 +1364,8 @@ impl ReloadableState {
         &self,
         snapshot: &Arc<RuntimeSnapshot>,
         runtime: BrokerRuntime,
-    ) -> Arc<RuntimeSnapshot> {
+        observed: Option<agent_access_core::CatalogEvidence<'_>>,
+    ) -> Option<Arc<RuntimeSnapshot>> {
         assert!(
             runtime.caller_security_binding() == snapshot.runtime.caller_security_binding(),
             "managed changes cannot replace the caller security binding"
@@ -1252,15 +1375,132 @@ impl ReloadableState {
             ..(**snapshot).clone()
         });
         let (changed, retire) = snapshot.runtime.prepare_dispatch_retirement(&next.runtime);
-        self.shared_invocations.publish_managed(
-            next.runtime.shared_invocation_limits(),
-            &changed,
-            || {
-                self.active.store(next.clone());
-                retire();
-            },
-        );
-        next
+        self.shared_invocations
+            .publish_managed(next.runtime.shared_invocation_limits(), &changed, || {
+                let install = || {
+                    self.active.store(next.clone());
+                    retire();
+                };
+                match observed {
+                    Some(evidence) => evidence.try_publish(&next.runtime, install),
+                    None => {
+                        next.runtime.with_policy_publication(install);
+                        true
+                    }
+                }
+            })
+            .then_some(next)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn imported_service_mutation<T, F, Fut>(
+        self: &Arc<Self>,
+        snapshot: Arc<RuntimeSnapshot>,
+        operation: F,
+    ) -> Result<T, ManagedStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(BrokerRuntime, T), ManagedStoreError>> + Send + 'static,
+    {
+        self.publish_mutation(snapshot, CatalogBasis::Prepared, operation)
+            .await
+    }
+
+    /// Own the complete DB commit and publication even when the HTTP waiter
+    /// disappears. Prepared work still belongs to its original catalog.
+    pub(crate) async fn publish_mutation<T, F, Fut>(
+        self: &Arc<Self>,
+        snapshot: Arc<RuntimeSnapshot>,
+        basis: CatalogBasis,
+        operation: F,
+    ) -> Result<T, ManagedStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(BrokerRuntime, T), ManagedStoreError>> + Send + 'static,
+    {
+        self.publish_mutation_until(snapshot, basis, None, operation)
+            .await
+    }
+
+    /// A portal writer may expire while waiting for its turn. After handoff
+    /// the store owner must finish any possible commit and its publication.
+    pub(crate) async fn publish_mutation_until<T, F, Fut>(
+        self: &Arc<Self>,
+        snapshot: Arc<RuntimeSnapshot>,
+        basis: CatalogBasis,
+        deadline: Option<tokio::time::Instant>,
+        operation: F,
+    ) -> Result<T, ManagedStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(BrokerRuntime) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(BrokerRuntime, T), ManagedStoreError>> + Send + 'static,
+    {
+        let state = self.clone();
+        spawn_with_permit(async move {
+            let lock = state.policy_mutation_lock.lock();
+            let _guard = if let Some(deadline) = deadline {
+                let expired =
+                    || ManagedStoreError::Unavailable("import publication wait expired".into());
+                let guard = tokio::time::timeout_at(deadline, lock)
+                    .await
+                    .map_err(|_| expired())?;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(expired());
+                }
+                guard
+            } else {
+                lock.await
+            };
+            let current = state.current();
+            if !current.same_lifecycle(&snapshot)
+                || (matches!(basis, CatalogBasis::Prepared) && !Arc::ptr_eq(&current, &snapshot))
+            {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let snapshot = current;
+            // Keep publication covered across the owner-task join and
+            // catalog swap. A panic or cancellation here could
+            // leave durable edits behind an older imported catalog.
+            struct PendingPublication<'a>(Option<&'a agent_access_core::ManagedStore>);
+            impl Drop for PendingPublication<'_> {
+                fn drop(&mut self) {
+                    if let Some(store) = self.0 {
+                        store.term().poison();
+                    }
+                }
+            }
+            let mut pending = PendingPublication(snapshot.runtime.managed_store());
+            let (runtime, result) = match snapshot.spawn_store_write(operation).await {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => {
+                    // The storage guard already closes this term if an
+                    // uncertain publication commit could not be read back.
+                    pending.0 = None;
+                    return Err(error);
+                }
+                Err(_) => {
+                    return Err(ManagedStoreError::Unavailable(
+                        "import mutation owner failed".into(),
+                    ));
+                }
+            };
+            if snapshot.runtime.shares_import_catalog(&runtime) {
+                // In-place edits publish versions with the shared ArcSwap.
+                pending.0 = None;
+                return Ok(result);
+            }
+            let next = state
+                .publish_managed_catalog(&snapshot, runtime, None)
+                .expect("local catalog publication cannot be superseded");
+            pending.0 = None;
+            next.runtime.warn_aggregate_mcp_names();
+            Ok(result)
+        })
+        .await
+        .map_err(|_| ManagedStoreError::Unavailable("import publication owner failed".into()))?
     }
 
     pub(crate) fn last_reload_attempt(&self) -> Option<ReloadAttemptSummary> {
@@ -1327,7 +1567,7 @@ mod execution_context_tests {
     use agent_access_core::{EXECUTION_CONTEXT_HEADER, parse_broker_config_raw};
     use axum::http::{HeaderMap, HeaderValue};
 
-    fn runtime(execution_context: &str) -> BrokerRuntime {
+    async fn runtime(execution_context: &str) -> BrokerRuntime {
         let spool = crate::tests::temp_path("spool");
         let config = parse_broker_config_raw(
             "state-execution-context-test.toml",
@@ -1351,7 +1591,9 @@ mod execution_context_tests {
             &std::sync::Arc::new(crate::backend_registry()),
         )
         .expect("test broker config is valid");
-        BrokerRuntime::new(config).expect("test runtime builds")
+        BrokerRuntime::new(config)
+            .await
+            .expect("test runtime builds")
     }
 
     fn context_header(value: &str) -> HeaderMap {
@@ -1363,9 +1605,14 @@ mod execution_context_tests {
         headers
     }
 
-    #[test]
-    fn snapshots_retain_generation_coherent_execution_context_resolvers() {
-        let old = RuntimeSnapshot::new(1, "old".to_string(), runtime(""), StateLockSet::empty());
+    #[tokio::test]
+    async fn snapshots_retain_generation_coherent_execution_context_resolvers() {
+        let old = RuntimeSnapshot::new(
+            1,
+            "old".to_string(),
+            runtime("").await,
+            StateLockSet::empty(),
+        );
         let candidate = RuntimeSnapshot::new(
             2,
             "candidate".to_string(),
@@ -1374,7 +1621,8 @@ mod execution_context_tests {
                 [execution_context]
                 allowed_values = ["internal"]
                 "#,
-            ),
+            )
+            .await,
             StateLockSet::empty(),
         );
 

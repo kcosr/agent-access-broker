@@ -292,8 +292,10 @@ async fn list(
         .flatten();
     let runtime = context.snapshot.runtime.clone();
     let query = filter.clone();
-    match management_store_call(context, move |store| {
-        store.list_access_key_views(runtime.access_key_types(), &query)
+    match management_store_call(context, move |store| async move {
+        store
+            .list_access_key_views(runtime.access_key_types(), &query)
+            .await
     })
     .await
     {
@@ -361,8 +363,10 @@ pub(crate) async fn options_own(
     };
     let runtime = context.snapshot.runtime.clone();
     let principal = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        store.portal_access_key_options(runtime.access_key_types(), &principal)
+    match management_store_call(&context, move |store| async move {
+        store
+            .portal_access_key_options(runtime.access_key_types(), &principal)
+            .await
     })
     .await
     {
@@ -405,7 +409,7 @@ pub(crate) async fn options_own(
 /// The mint runs under the reload fence, so it uses the access key types and
 /// username settings in force. The owner holds its shutdown-drain lease through
 /// submission of the success record, which never includes the key.
-async fn committed_issuance<F>(
+async fn committed_issuance<F, Fut>(
     state: AppState,
     context: ManagementContext,
     operation: &'static str,
@@ -413,10 +417,8 @@ async fn committed_issuance<F>(
     mint: F,
 ) -> Response
 where
-    F: FnOnce(
-            &ManagedStore,
-            &BrokerRuntime,
-        ) -> Result<Result<IssuedAccessKey, AccessKeyRefused>, ManagedStoreError>
+    F: FnOnce(ManagedStore, BrokerRuntime) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Result<IssuedAccessKey, AccessKeyRefused>, ManagedStoreError>>
         + Send
         + 'static,
 {
@@ -431,7 +433,7 @@ where
         .unwrap()
         .clone();
     let lease = state.reloadable.application_owners.register();
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let _lease = lease;
             let context = owner_context;
@@ -469,7 +471,7 @@ where
 }
 
 /// The owner's work: the fenced mint, its success record, then the secret.
-async fn issue_and_audit<F>(
+async fn issue_and_audit<F, Fut>(
     state: &AppState,
     context: &ManagementContext,
     operation: &'static str,
@@ -477,16 +479,16 @@ async fn issue_and_audit<F>(
     mint: F,
 ) -> Response
 where
-    F: FnOnce(
-            &ManagedStore,
-            &BrokerRuntime,
-        ) -> Result<Result<IssuedAccessKey, AccessKeyRefused>, ManagedStoreError>
+    F: FnOnce(ManagedStore, BrokerRuntime) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Result<IssuedAccessKey, AccessKeyRefused>, ManagedStoreError>>
         + Send
         + 'static,
 {
     let runtime = context.snapshot.runtime.clone();
-    let minted = management_token_store_call(state, context, move |store, _, _| {
-        mint(&store, &runtime)?.map_err(ManagedStoreError::AccessKeyRefused)
+    let minted = management_token_store_call(state, context, move |store, _, _| async move {
+        mint(store, runtime)
+            .await?
+            .map_err(ManagedStoreError::AccessKeyRefused)
     })
     .await;
     let issued = match minted {
@@ -556,19 +558,27 @@ pub(crate) async fn issue_own(
     };
     let principal = context.identity.principal.clone();
     let target = Some(json!({"principal": principal}));
-    committed_issuance(state, context, operation, target, move |store, runtime| {
-        store.mint_portal_access_key(
-            &hasher,
-            runtime.access_key_types(),
-            &PortalAccessKeyRequest {
-                principal_id: principal,
-                session_token_id: session,
-                name: body.name,
-                access_key_types: body.access_key_types,
-                lifetime: body.lifetime,
-            },
-        )
-    })
+    committed_issuance(
+        state,
+        context,
+        operation,
+        target,
+        move |store, runtime| async move {
+            store
+                .mint_portal_access_key(
+                    &hasher,
+                    runtime.access_key_types(),
+                    &PortalAccessKeyRequest {
+                        principal_id: principal,
+                        session_token_id: session,
+                        name: body.name,
+                        access_key_types: body.access_key_types,
+                        lifetime: body.lifetime,
+                    },
+                )
+                .await
+        },
+    )
     .await
 }
 
@@ -612,9 +622,10 @@ async fn revoke(
         management_write_audit_preflight(&context, operation, target.clone()).await;
     }
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
         let revocation = store
-            .revoke_access_key(&token, owner.as_deref(), &actor)?
+            .revoke_access_key(&token, owner.as_deref(), &actor)
+            .await?
             .ok_or(ManagedStoreError::AccessKeyNotFound)?;
         let mut completion = revocation.record.audit_details();
         completion["newlyRevoked"] = json!(revocation.newly_revoked);
@@ -695,19 +706,27 @@ pub(crate) async fn admin_issue(
         return hasher_unavailable(&context, operation).await;
     };
     let actor = context.identity.principal.clone();
-    committed_issuance(state, context, operation, target, move |store, runtime| {
-        store.mint_administrator_access_key(
-            &hasher,
-            runtime.access_key_types(),
-            &AdministratorAccessKeyRequest {
-                principal_id: principal,
-                name: body.name,
-                access_key_types: body.access_key_types,
-                lifetime: body.lifetime,
-                created_by: actor,
-            },
-        )
-    })
+    committed_issuance(
+        state,
+        context,
+        operation,
+        target,
+        move |store, runtime| async move {
+            store
+                .mint_administrator_access_key(
+                    &hasher,
+                    runtime.access_key_types(),
+                    &AdministratorAccessKeyRequest {
+                        principal_id: principal,
+                        name: body.name,
+                        access_key_types: body.access_key_types,
+                        lifetime: body.lifetime,
+                        created_by: actor,
+                    },
+                )
+                .await
+        },
+    )
     .await
 }
 

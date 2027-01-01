@@ -366,8 +366,11 @@ changes, and denied or failed requests for the signed-in user.*
 Records can appear after a request finishes or be missing entirely. Use
 **Refresh timeline** to check for delayed phases. A missing record leaves
 the outcome unknown. Successful routine metadata reads leave no record.
-Activity requires a SQLite audit store. Keep raw tokens, cookies, upstream
-secrets and private payloads out of support reports.
+Activity requires SQLite or PostgreSQL audit history. After a change of host,
+shared history can show records from both hosts. Earlier SQLite records stay
+on the previous host. If history is temporarily unavailable, try again later.
+Give support the request ID and approximate time. Keep raw tokens, cookies,
+upstream secrets and private payloads out of reports.
 
 ## 8. Replace, pause, or revoke a token
 
@@ -522,7 +525,7 @@ and shows **Partial access**.
 | No **Keys** in **My access** | You can issue no kind of access and hold no access key. Ask an administrator which access key types you may hold. |
 | **Keys** shows a reason instead of **Issue access key** | The reason names what an administrator must fix, such as setting or confirming your username. |
 | A key shows **Partial access**, **No access left** or **Username changed** | An administrator changed which kinds of access you may hold, or your username changed. Issue a replacement once the right access is in place. |
-| No Activity view | Ask whether the deployment uses queryable SQLite audit and whether self-service is enabled. |
+| No Activity view | Ask whether the deployment uses SQLite or PostgreSQL audit history and whether self-service is enabled. |
 | Failed verification in the local demo | Example hosts and fake credentials do not connect to live Jira, Confluence, or GitLab. Use a configured integration for live verification. |
 
 Further troubleshooting and rotation commands are in the

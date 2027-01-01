@@ -1,6 +1,7 @@
 //! Real Broker, CLI and Confluence HTTP provider with synthetic page/blog responses.
 use super::search_access::{self as access, GrantShape, Tokens};
 use super::*;
+use crate::managed_fixture::ManagedBroker;
 use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -26,7 +27,7 @@ async fn start(server: &MockServer, shape: GrantShape) -> (RunningBroker, Tokens
         &["search", "blog.search"],
     ))
     .unwrap();
-    let tokens = access::configure(
+    let (pg, tokens) = access::configure(
         &application,
         &mut document,
         "confluence",
@@ -34,7 +35,8 @@ async fn start(server: &MockServer, shape: GrantShape) -> (RunningBroker, Tokens
         ["ENG", "OPS"],
         &["search", "blog.search"],
         shape,
-    );
+    )
+    .await;
     document["providers"]["confluence"]
         .as_table_mut()
         .unwrap()
@@ -54,7 +56,7 @@ async fn start(server: &MockServer, shape: GrantShape) -> (RunningBroker, Tokens
         .push(format!("{}/**", server.uri()));
     let gateway = server.uri();
     let broker = application
-        .config_document(toml::to_string(&document).unwrap())
+        .managed_document(&pg, toml::to_string(&document).unwrap())
         .provider_fixture(
             "confluence",
             ProviderFixture::factory(move |context| {

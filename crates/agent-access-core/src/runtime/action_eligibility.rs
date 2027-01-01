@@ -70,8 +70,10 @@ mod tests {
     /// methods (a token profile, which people use without OAuth and service
     /// accounts always, and OAuth), with `echo` marked token-only when
     /// `token_only` is set.
-    fn runtime(token: bool, oauth: bool, token_only: bool) -> BrokerRuntime {
-        let mut runtime = BrokerRuntime::new(super::super::tests::base_fake_config()).unwrap();
+    async fn runtime(token: bool, oauth: bool, token_only: bool) -> BrokerRuntime {
+        let mut runtime = BrokerRuntime::new(super::super::tests::base_fake_config())
+            .await
+            .unwrap();
         let mut services = (*runtime.services).clone();
         let mut descriptor = (*services[SERVICE]).clone();
         for action in &mut descriptor.actions {
@@ -124,10 +126,10 @@ mod tests {
 
     /// Only `per_user` with an OAuth selection is ineligible, and only for a
     /// token-only action; every other mode, selection and action is unchanged.
-    #[test]
-    fn only_a_per_user_oauth_selection_excludes_a_token_only_action() {
+    #[tokio::test]
+    async fn only_a_per_user_oauth_selection_excludes_a_token_only_action() {
         use crate::PrincipalKind::{ServiceAccount, System, User};
-        let token_and_oauth = runtime(true, true, true);
+        let token_and_oauth = runtime(true, true, true).await;
         let user = caller(Some(User));
         assert!(!token_and_oauth.action_credential_eligible(SERVICE, ACTION, "per_user", &user));
         let denied = token_and_oauth
@@ -154,15 +156,17 @@ mod tests {
         // A user selects the token of a connection without OAuth.
         assert!(
             runtime(true, false, true)
+                .await
                 .action_credential_eligible(SERVICE, ACTION, "per_user", &user)
         );
         // Unmarked actions accept OAuth.
         assert!(
             runtime(true, true, false)
+                .await
                 .action_credential_eligible(SERVICE, ACTION, "per_user", &user)
         );
         // A per-user entry that is not a connection selects nothing to check.
-        let mut static_entry = runtime(true, true, true);
+        let mut static_entry = runtime(true, true, true).await;
         let mut credentials = (*static_entry.effective_credentials).clone();
         credentials.per_user.remove(SERVICE);
         static_entry.effective_credentials = Arc::new(credentials);

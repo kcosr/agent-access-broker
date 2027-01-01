@@ -2184,6 +2184,8 @@ pub enum GitlabBackendError {
     /// failure (revalidation, recovery, or an operation that already
     /// recovered), delegated access for another instance, or delegated
     /// access GitLab rejected again. Reported unchanged.
+    /// Also carries the host's refusal before a send on either route.
+    /// The failure origin distinguishes that refusal from a lease error.
     #[error("GitLab credential could not be presented")]
     Credential(ProviderError),
 }
@@ -5043,8 +5045,9 @@ pub(crate) fn moved_project_id(
 
 pub(crate) fn gitlab_upstream_error(error: UpstreamError) -> GitlabBackendError {
     match error {
-        // Only the SDK's own not-sent classification proves GitLab never
-        // received the request; every other failure may have reached it.
+        // Keep the host's reason and origin. The current hop was refused
+        // before any bytes could reach GitLab.
+        UpstreamError::Authorization(failure) => GitlabBackendError::Credential(*failure),
         UpstreamError::NotSent { timed_out, .. } => GitlabBackendError::NotSent { timed_out },
         UpstreamError::Timeout => GitlabBackendError::NoResponse { timed_out: true },
         UpstreamError::Transport(_) => GitlabBackendError::NoResponse { timed_out: false },

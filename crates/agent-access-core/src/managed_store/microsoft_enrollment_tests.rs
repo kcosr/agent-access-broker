@@ -12,7 +12,7 @@ fn microsoft_precreation_request(principal: &str) -> PrincipalWriteRequest {
     }
 }
 
-fn microsoft_prepare(
+async fn microsoft_prepare(
     store: &ManagedStore,
     principal: &str,
     email: &str,
@@ -27,6 +27,7 @@ fn microsoft_prepare(
             Some(generation),
             &test_execution_contexts(),
         )
+        .await
         .unwrap()
         .microsoft_enrollment
         .unwrap()
@@ -110,27 +111,24 @@ fn microsoft_enrollment_email_is_bounded_and_canonical_without_claim_fallbacks()
     );
 }
 
-#[test]
-fn microsoft_enrollment_create_edit_cancel_are_explicit_versioned_and_atomic() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")),
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    let provider = reconcile_test_oidc_provider(&store, false, 3600, "paused");
+#[tokio::test]
+async fn microsoft_enrollment_create_edit_cancel_are_explicit_versioned_and_atomic() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let provider = reconcile_test_oidc_provider(&store, false, 3600, "paused").await;
     let pending = microsoft_prepare(
         &store,
         "prepared",
         " Person@Example.COM ",
         provider.config_generation,
-    );
+    )
+    .await;
     assert_eq!(pending.match_email, "person@example.com");
     assert_eq!(pending.tenant_id, TEST_OIDC_TENANT);
     assert_eq!(pending.revision, 1);
     assert_eq!(
-        store.list_principals().unwrap()[0].microsoft_enrollment,
+        store.list_principals().await.unwrap()[0].microsoft_enrollment,
         Some(pending.clone())
     );
     assert_eq!(
@@ -140,10 +138,14 @@ fn microsoft_enrollment_create_edit_cancel_are_explicit_versioned_and_atomic() {
                 "PERSON@EXAMPLE.COM",
                 provider.config_generation
             ))
+            .await
             .unwrap(),
         pending
     );
-    store.set_principal_enabled("prepared", false).unwrap();
+    store
+        .set_principal_enabled("prepared", false)
+        .await
+        .unwrap();
     for (principal, email, generation) in [
         (
             "duplicate",
@@ -163,10 +165,11 @@ fn microsoft_enrollment_create_edit_cancel_are_explicit_versioned_and_atomic() {
                     Some(generation),
                     &test_execution_contexts()
                 )
+                .await
                 .is_err()
         );
         assert!(matches!(
-            store.principal(principal),
+            store.principal(principal).await,
             Err(ManagedStoreError::PrincipalNotFound)
         ));
     }
@@ -183,18 +186,21 @@ fn microsoft_enrollment_create_edit_cancel_are_explicit_versioned_and_atomic() {
                 Some(provider.config_generation),
                 &test_execution_contexts()
             )
+            .await
             .is_err()
     );
     assert!(matches!(
-        store.principal("robot"),
+        store.principal("robot").await,
         Err(ManagedStoreError::PrincipalNotFound)
     ));
     assert!(matches!(
-        store.link_oidc_login_method(OidcLoginMethodLinkRequest {
-            principal_id: "prepared".into(),
-            user_object_id: TEST_OIDC_USER.into(),
-            actor: "admin".into()
-        }),
+        store
+            .link_oidc_login_method(OidcLoginMethodLinkRequest {
+                principal_id: "prepared".into(),
+                user_object_id: TEST_OIDC_USER.into(),
+                actor: "admin".into()
+            })
+            .await,
         Err(ManagedStoreError::OidcLoginMethodConflict)
     ));
     let changed = store
@@ -203,30 +209,42 @@ fn microsoft_enrollment_create_edit_cancel_are_explicit_versioned_and_atomic() {
             "new@example.com",
             provider.config_generation,
         ))
+        .await
         .unwrap();
     assert_eq!(changed.revision, 2);
     assert_eq!(changed.enrollment_id, pending.enrollment_id);
     assert_eq!(changed.created_by, pending.created_by);
     assert_eq!(changed.updated_by, "editing-admin");
     assert!(matches!(
-        store.cancel_microsoft_enrollment(microsoft_cancel_request(&pending)),
+        store
+            .cancel_microsoft_enrollment(microsoft_cancel_request(&pending))
+            .await,
         Err(ManagedStoreError::OidcLoginMethodConflict)
     ));
     assert!(matches!(
-        store.update_microsoft_enrollment(microsoft_edit_request(
-            &pending,
-            "stale@example.com",
-            provider.config_generation
-        )),
+        store
+            .update_microsoft_enrollment(microsoft_edit_request(
+                &pending,
+                "stale@example.com",
+                provider.config_generation
+            ))
+            .await,
         Err(ManagedStoreError::OidcLoginMethodConflict)
     ));
     assert_eq!(
         store
             .cancel_microsoft_enrollment(microsoft_cancel_request(&changed))
+            .await
             .unwrap(),
         changed
     );
-    assert!(store.microsoft_enrollment("prepared").unwrap().is_none());
+    assert!(
+        store
+            .microsoft_enrollment("prepared")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let replacement = store
         .create_microsoft_enrollment(MicrosoftEnrollmentCreateRequest {
             principal_id: "prepared".into(),
@@ -234,57 +252,63 @@ fn microsoft_enrollment_create_edit_cancel_are_explicit_versioned_and_atomic() {
             provider_generation: provider.config_generation,
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     assert_ne!(replacement.enrollment_id, pending.enrollment_id);
     assert_eq!(replacement.revision, 1);
     assert!(matches!(
-        store.cancel_microsoft_enrollment(microsoft_cancel_request(&changed)),
+        store
+            .cancel_microsoft_enrollment(microsoft_cancel_request(&changed))
+            .await,
         Err(ManagedStoreError::OidcLoginMethodConflict)
     ));
     assert_eq!(
-        store.principal("prepared").unwrap().email.as_deref(),
+        store.principal("prepared").await.unwrap().email.as_deref(),
         Some("profile@example.com")
     );
 }
 
-#[test]
-fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assigns_once() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")),
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active");
+#[tokio::test]
+async fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assigns_once() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active").await;
     let pending = microsoft_prepare(
         &store,
         "prepared",
         "person@example.com",
         provider.config_generation,
-    );
+    )
+    .await;
     for group in ["existing", "new", "paused"] {
         store
             .create_group(
                 enrollment_group_request(group, true),
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
     }
     let mut disabled = enrollment_group_patch("paused", None);
     disabled.status = Some("disabled".into());
     store
         .patch_group(disabled, &test_execution_contexts())
+        .await
         .unwrap();
     store
         .add_group("prepared", "existing", "preparing-admin")
+        .await
         .unwrap();
-    let original_membership = store.group_members("existing").unwrap()[0].clone();
-    let inventory = store.identity_token_metadata("prepared").unwrap();
+    let original_membership = store.group_members("existing").await.unwrap()[0].clone();
+    let inventory = store.identity_token_metadata("prepared").await.unwrap();
     let hasher = broker_token_hasher_for_test(83);
     let request = microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 1);
     let bound = enrollment_succeeded(
-        store.complete_oidc_login(&hasher, request.clone()).unwrap(),
+        store
+            .complete_oidc_login(&hasher, request.clone())
+            .await
+            .unwrap(),
         false,
     );
     assert_eq!(
@@ -294,10 +318,7 @@ fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assign
     assert!(bound.display_name_updated);
     assert_eq!(bound.auto_enrolled_group_ids, ["new"]);
     assert_eq!(bound.principal.principal_id, "prepared");
-    assert_eq!(
-        bound.principal.email.as_deref(),
-        Some("Person@Example.COM")
-    );
+    assert_eq!(bound.principal.email.as_deref(), Some("Person@Example.COM"));
     assert_eq!(bound.principal.role, PrincipalRole::Auditor);
     assert!(!bound.principal.self_service_enabled);
     assert_eq!(
@@ -305,32 +326,39 @@ fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assign
         PrincipalAgentTokenIssuance::Disabled
     );
     assert_eq!(
-        store.identity_token_metadata("prepared").unwrap(),
+        store.identity_token_metadata("prepared").await.unwrap(),
         inventory
     );
     assert!(bound.principal.microsoft_enrollment.is_none());
-    let kept = store.group_members("existing").unwrap().remove(0);
+    let kept = store.group_members("existing").await.unwrap().remove(0);
     assert_eq!(kept.created_at, original_membership.created_at);
     assert_eq!(kept.created_by, original_membership.created_by);
     assert!(matches!(
-        store.update_microsoft_enrollment(microsoft_edit_request(
-            &pending,
-            "other@example.com",
-            provider.config_generation
-        )),
+        store
+            .update_microsoft_enrollment(microsoft_edit_request(
+                &pending,
+                "other@example.com",
+                provider.config_generation
+            ))
+            .await,
         Err(ManagedStoreError::OidcLoginMethodConflict)
     ));
     assert!(matches!(
-        store.cancel_microsoft_enrollment(microsoft_cancel_request(&pending)),
+        store
+            .cancel_microsoft_enrollment(microsoft_cancel_request(&pending))
+            .await,
         Err(ManagedStoreError::OidcLoginMethodConflict)
     ));
-    store.remove_group("prepared", "new").unwrap();
+    store.remove_group("prepared", "new").await.unwrap();
     let mut later = request.clone();
     later.flow_sequence = 2;
     later.email = Some("changed@example.com".into());
     later.display_name = Some("New Microsoft name".into());
     let returning = enrollment_succeeded(
-        store.complete_oidc_login(&hasher, later.clone()).unwrap(),
+        store
+            .complete_oidc_login(&hasher, later.clone())
+            .await
+            .unwrap(),
         false,
     );
     assert!(returning.enrollment_id.is_none());
@@ -343,7 +371,10 @@ fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assign
     later.flow_sequence = 3;
     assert!(
         !enrollment_succeeded(
-            store.complete_oidc_login(&hasher, later.clone()).unwrap(),
+            store
+                .complete_oidc_login(&hasher, later.clone())
+                .await
+                .unwrap(),
             false
         )
         .display_name_updated
@@ -351,18 +382,29 @@ fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assign
     later.flow_sequence = 4;
     later.display_name = None;
     assert!(
-        !enrollment_succeeded(store.complete_oidc_login(&hasher, later).unwrap(), false)
-            .display_name_updated
+        !enrollment_succeeded(
+            store.complete_oidc_login(&hasher, later).await.unwrap(),
+            false
+        )
+        .display_name_updated
     );
     assert!(matches!(
-        store.complete_oidc_login(&hasher, request).unwrap(),
+        store.complete_oidc_login(&hasher, request).await.unwrap(),
         OidcCompletionOutcome::Superseded
     ));
     assert_eq!(
-        store.principal("prepared").unwrap().display_name.as_deref(),
+        store
+            .principal("prepared")
+            .await
+            .unwrap()
+            .display_name
+            .as_deref(),
         Some("New Microsoft name")
     );
-    store.unlink_oidc_login_method("prepared", "admin").unwrap();
+    store
+        .unlink_oidc_login_method("prepared", "admin")
+        .await
+        .unwrap();
     let reenrollment = store
         .create_microsoft_enrollment(MicrosoftEnrollmentCreateRequest {
             principal_id: "prepared".into(),
@@ -370,6 +412,7 @@ fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assign
             provider_generation: provider.config_generation,
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     let rebound = enrollment_succeeded(
         store
@@ -377,30 +420,28 @@ fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assign
                 &hasher,
                 microsoft_first_request(provider.config_generation, TEST_OIDC_USER_TWO, 5),
             )
+            .await
             .unwrap(),
         false,
     );
     assert_eq!(rebound.enrollment_id, Some(reenrollment.enrollment_id));
     assert!(rebound.auto_enrolled_group_ids.is_empty());
-    assert_eq!(store.groups("prepared").unwrap(), ["existing"]);
+    assert_eq!(store.groups("prepared").await.unwrap(), ["existing"]);
 }
 
-#[test]
-fn microsoft_enrollment_missing_email_disabled_owner_and_existing_identity_never_redirect() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")),
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active");
+#[tokio::test]
+async fn microsoft_enrollment_missing_email_disabled_owner_and_existing_identity_never_redirect() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active").await;
     let pending = microsoft_prepare(
         &store,
         "prepared",
         "person@example.com",
         provider.config_generation,
-    );
+    )
+    .await;
     let hasher = broker_token_hasher_for_test(84);
     for (i, email) in [None, Some("not-email"), Some("different@example.com")]
         .into_iter()
@@ -410,20 +451,24 @@ fn microsoft_enrollment_missing_email_disabled_owner_and_existing_identity_never
             microsoft_first_request(provider.config_generation, TEST_OIDC_USER, i as u64 + 1);
         request.email = email.map(str::to_string);
         assert!(
-            matches!(store.complete_oidc_login(&hasher, request).unwrap(), OidcCompletionOutcome::Denied { reason } if reason == "jit_disabled")
+            matches!(store.complete_oidc_login(&hasher, request).await.unwrap(), OidcCompletionOutcome::Denied { reason } if reason == "jit_disabled")
         );
     }
-    store.set_principal_enabled("prepared", false).unwrap();
+    store
+        .set_principal_enabled("prepared", false)
+        .await
+        .unwrap();
     let mut request = microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 4);
     request.jit_provisioning = true;
     assert!(
-        matches!(store.complete_oidc_login(&hasher, request).unwrap(), OidcCompletionOutcome::Denied { reason } if reason == "pending_enrollment_owner_disabled")
+        matches!(store.complete_oidc_login(&hasher, request).await.unwrap(), OidcCompletionOutcome::Denied { reason } if reason == "pending_enrollment_owner_disabled")
     );
     store
         .create_principal(
             microsoft_precreation_request("already-linked"),
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     store
         .link_oidc_login_method(OidcLoginMethodLinkRequest {
@@ -431,6 +476,7 @@ fn microsoft_enrollment_missing_email_disabled_owner_and_existing_identity_never
             user_object_id: TEST_OIDC_USER.into(),
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     let linked = enrollment_succeeded(
         store
@@ -438,100 +484,105 @@ fn microsoft_enrollment_missing_email_disabled_owner_and_existing_identity_never
                 &hasher,
                 microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 5),
             )
+            .await
             .unwrap(),
         false,
     );
     assert_eq!(linked.principal.principal_id, "already-linked");
     assert!(linked.enrollment_id.is_none());
     assert_eq!(
-        store.microsoft_enrollment("prepared").unwrap(),
+        store.microsoft_enrollment("prepared").await.unwrap(),
         Some(pending.clone())
     );
     store
         .set_principal_enabled("already-linked", false)
+        .await
         .unwrap();
-    store.set_principal_enabled("prepared", true).unwrap();
+    store.set_principal_enabled("prepared", true).await.unwrap();
     assert!(matches!(store.complete_oidc_login(&hasher,
-        microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 6)).unwrap(), OidcCompletionOutcome::Denied { reason } if reason == "login_method_disabled"));
+        microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 6)).await.unwrap(), OidcCompletionOutcome::Denied { reason } if reason == "login_method_disabled"));
     assert_eq!(
-        store.microsoft_enrollment("prepared").unwrap(),
+        store.microsoft_enrollment("prepared").await.unwrap(),
         Some(pending)
     );
 }
 
-#[test]
-fn microsoft_enrollment_session_failure_rolls_back_binding_name_groups_and_watermark() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")),
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active");
+#[tokio::test]
+async fn microsoft_enrollment_session_failure_rolls_back_binding_name_groups_and_watermark() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active").await;
     let pending = microsoft_prepare(
         &store,
         "prepared",
         "person@example.com",
         provider.config_generation,
-    );
+    )
+    .await;
     store
         .create_group(
             enrollment_group_request("initial", true),
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
-    let before = store.principal("prepared").unwrap();
-    let inventory = store.identity_token_metadata("prepared").unwrap();
+    let before = store.principal("prepared").await.unwrap();
+    let inventory = store.identity_token_metadata("prepared").await.unwrap();
     let hasher = broker_token_hasher_for_test(85);
     let request = microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 1);
-    store
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "CREATE TEMP TRIGGER reject_precreated_session BEFORE INSERT ON broker_tokens
-         BEGIN SELECT RAISE(ABORT, 'session failed'); END;",
-        )
-        .unwrap();
-    assert!(store.complete_oidc_login(&hasher, request.clone()).is_err());
-    assert_eq!(store.principal("prepared").unwrap(), before);
+    reject_test_mutations(
+        &store,
+        "CREATE TRIGGER reject_precreated_session BEFORE INSERT ON broker_tokens
+         FOR EACH ROW EXECUTE FUNCTION main.reject_test_mutation();",
+    )
+    .await;
+    assert!(
+        store
+            .complete_oidc_login(&hasher, request.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(store.principal("prepared").await.unwrap(), before);
     assert_eq!(
-        store.identity_token_metadata("prepared").unwrap(),
+        store.identity_token_metadata("prepared").await.unwrap(),
         inventory
     );
     assert_eq!(
-        store.microsoft_enrollment("prepared").unwrap(),
+        store.microsoft_enrollment("prepared").await.unwrap(),
         Some(pending)
     );
     store
-        .connection
-        .lock()
-        .unwrap()
-        .execute_batch("DROP TRIGGER reject_precreated_session;")
+        .pg_client()
+        .await
+        .batch_execute("DROP TRIGGER reject_precreated_session ON broker_tokens;")
+        .await
         .unwrap();
-    let bound = enrollment_succeeded(store.complete_oidc_login(&hasher, request).unwrap(), false);
+    let bound = enrollment_succeeded(
+        store.complete_oidc_login(&hasher, request).await.unwrap(),
+        false,
+    );
     assert_eq!(bound.auto_enrolled_group_ids, ["initial"]);
     assert!(bound.display_name_updated);
 }
 
-#[test]
-fn microsoft_enrollment_pending_reservation_guards_tenant_even_when_disabled() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")),
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    let provider = reconcile_test_oidc_provider(&store, false, 3600, "paused");
+#[tokio::test]
+async fn microsoft_enrollment_pending_reservation_guards_tenant_even_when_disabled() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let provider = reconcile_test_oidc_provider(&store, false, 3600, "paused").await;
     let pending = microsoft_prepare(
         &store,
         "prepared",
         "person@example.com",
         provider.config_generation,
-    );
-    store.set_principal_enabled("prepared", false).unwrap();
+    )
+    .await;
+    store
+        .set_principal_enabled("prepared", false)
+        .await
+        .unwrap();
     let change = OidcProviderStateReconcileRequest {
         tenant_id: TEST_OIDC_USER_TWO.into(),
         client_id: TEST_OIDC_CLIENT.into(),
@@ -543,42 +594,42 @@ fn microsoft_enrollment_pending_reservation_guards_tenant_even_when_disabled() {
         actor: "admin".into(),
     };
     assert!(matches!(
-        store.reconcile_oidc_provider_state(change.clone()),
+        store.reconcile_oidc_provider_state(change.clone()).await,
         Err(ManagedStoreError::OidcLoginMethodConflict)
     ));
     store
         .cancel_microsoft_enrollment(microsoft_cancel_request(&pending))
+        .await
         .unwrap();
     assert_eq!(
         store
             .reconcile_oidc_provider_state(change)
+            .await
             .unwrap()
             .tenant_id,
         TEST_OIDC_USER_TWO
     );
 }
 
-#[test]
-fn microsoft_enrollment_sql_excludes_pending_and_disabled_bound_methods_in_both_directions() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")),
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active");
+#[tokio::test]
+async fn microsoft_enrollment_sql_excludes_pending_and_disabled_bound_methods_in_both_directions() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active").await;
     let pending = microsoft_prepare(
         &store,
         "prepared",
         "person@example.com",
         provider.config_generation,
-    );
+    )
+    .await;
     store
         .create_principal(
             microsoft_precreation_request("bound"),
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     store
         .link_oidc_login_method(OidcLoginMethodLinkRequest {
@@ -586,86 +637,104 @@ fn microsoft_enrollment_sql_excludes_pending_and_disabled_bound_methods_in_both_
             user_object_id: TEST_OIDC_USER.into(),
             actor: "admin".into(),
         })
+        .await
         .unwrap();
-    let conn = store.connection.lock().unwrap();
+    let conn = store.pg_client().await;
     conn.execute(
         "UPDATE principal_login_methods SET status = 'disabled' WHERE principal_id = 'bound'",
-        [],
+        &[],
     )
+    .await
     .unwrap();
-    assert!(conn.execute("UPDATE principal_login_methods SET principal_id = 'prepared' WHERE principal_id = 'bound'", []).is_err());
+    assert!(conn.execute("UPDATE principal_login_methods SET principal_id = 'prepared' WHERE principal_id = 'bound'",&[]).await.is_err());
     assert!(conn.execute("INSERT INTO principal_login_methods (login_method_id,principal_id,method,external_provider,external_subject,status,must_change_password,created_at,updated_at,created_by,updated_by)
-        VALUES ('another','prepared','oidc','microsoft',?1,'disabled',0,?2,?2,'admin','admin')", params![test_oidc_subject(TEST_OIDC_USER_TWO), normalized_now_string()]).is_err());
-    assert!(conn.execute("INSERT INTO pending_microsoft_enrollments SELECT 'another','bound',tenant_id,'bound@example.com',1,created_at,updated_at,created_by,updated_by FROM pending_microsoft_enrollments", []).is_err());
+        VALUES ('another','prepared','oidc','microsoft',$1,'disabled',0,$2,$2,'admin','admin')",&[&test_oidc_subject(TEST_OIDC_USER_TWO), &normalized_now_string()]).await.is_err());
+    assert!(conn.execute("INSERT INTO pending_microsoft_enrollments SELECT 'another','bound',tenant_id,'bound@example.com',1,created_at,updated_at,created_by,updated_by FROM pending_microsoft_enrollments",&[]).await.is_err());
     assert!(
         conn.execute(
-            "UPDATE pending_microsoft_enrollments SET tenant_id = ?1 WHERE enrollment_id = ?2",
-            params![TEST_OIDC_USER_TWO, pending.enrollment_id]
+            "UPDATE pending_microsoft_enrollments SET tenant_id = $1 WHERE enrollment_id = $2",
+            &[&TEST_OIDC_USER_TWO, &pending.enrollment_id]
         )
+        .await
         .is_err()
     );
     assert!(
         conn.execute(
             "UPDATE principals SET kind = 'service_account' WHERE principal_id = 'prepared'",
-            []
+            &[]
         )
+        .await
         .is_err()
     );
 }
 
-#[test]
-fn microsoft_enrollment_competing_identities_consume_exactly_once_and_same_identity_reuses_binding()
-{
+#[tokio::test]
+async fn microsoft_enrollment_competing_identities_consume_exactly_once_and_same_identity_reuses_binding()
+ {
     for same_identity in [false, true] {
-        let temp = TempDir::new().unwrap();
-        let config = store_config(&temp.path().join("store.sqlite"));
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let provider = reconcile_test_oidc_provider(&store, true, 3600, "active");
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        let provider = reconcile_test_oidc_provider(&store, true, 3600, "active").await;
         microsoft_prepare(
             &store,
             "prepared",
             "person@example.com",
             provider.config_generation,
-        );
+        )
+        .await;
         store
             .create_group(
                 enrollment_group_request("initial", true),
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
-        let other = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let mut threads = Vec::new();
-        for (index, connection) in [store.clone(), other].into_iter().enumerate() {
-            let barrier = barrier.clone();
-            let object = if same_identity || index == 0 {
-                TEST_OIDC_USER
-            } else {
-                TEST_OIDC_USER_TWO
-            };
-            let request =
-                microsoft_first_request(provider.config_generation, object, index as u64 + 1);
-            threads.push(thread::spawn(move || {
-                barrier.wait();
-                connection
-                    .complete_oidc_login(&broker_token_hasher_for_test(86), request)
-                    .unwrap()
-            }));
-        }
-        let outcomes: Vec<_> = threads
-            .into_iter()
-            .map(|task| task.join().unwrap())
-            .collect();
+        let other = store.for_reload();
+        let second = if same_identity {
+            TEST_OIDC_USER
+        } else {
+            TEST_OIDC_USER_TWO
+        };
+        let login = async |connection: &ManagedStore, object: &str, flow| {
+            let request = microsoft_first_request(provider.config_generation, object, flow);
+            connection
+                .complete_oidc_login(&broker_token_hasher_for_test(86), request)
+                .await
+                .unwrap()
+        };
+        // Both calls must actually queue behind the same guard before either
+        // can bind the account, independent of the runtime's scheduling.
+        let tx = store.test_writer().await;
+        let release = async {
+            tokio::time::timeout(StdDuration::from_secs(3), async {
+                loop {
+                    let waiting = tx
+                        .fetch_one(
+                            "SELECT count(*) FROM pg_locks l
+                          WHERE l.locktype='advisory' AND NOT l.granted
+                            AND pg_backend_pid()=ANY(pg_blocking_pids(l.pid))",
+                            bind![],
+                            |row| row.get::<i64>(0),
+                        )
+                        .await
+                        .unwrap();
+                    if waiting == 2 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both sign-ins must compete");
+            tx.commit().await.unwrap();
+        };
+        let (first, second, ()) = tokio::join!(
+            login(&store, TEST_OIDC_USER, 1),
+            login(&other, second, 2),
+            release
+        );
+        let outcomes = [first, second];
         let successful: Vec<_> = outcomes
             .iter()
             .filter_map(|outcome| match outcome {
@@ -696,109 +765,37 @@ fn microsoft_enrollment_competing_identities_consume_exactly_once_and_same_ident
         if !same_identity {
             assert_eq!(successful.len(), 1);
         }
-        assert!(store.microsoft_enrollment("prepared").unwrap().is_none());
-        assert_eq!(store.list_principals().unwrap().len(), 1);
-        assert_eq!(store.group_members("initial").unwrap().len(), 1);
+        assert!(
+            store
+                .microsoft_enrollment("prepared")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.list_principals().await.unwrap().len(), 1);
+        assert_eq!(store.group_members("initial").await.unwrap().len(), 1);
     }
 }
 
-#[test]
-fn microsoft_enrollment_migration_preserves_existing_accounts_without_backfill() {
-    let temp = TempDir::new().unwrap();
-    let path = temp.path().join("store.sqlite");
-    let config = store_config(&path);
-    let previous = ManagedStore::open_with_catalog(
-        &config,
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-        identity_test_catalog_through(MANAGED_STORE_IMPORTED_GATEWAY_ROUTES_VERSION),
-    )
-    .unwrap();
-    previous.connection.lock().unwrap().execute_batch(
-        "INSERT INTO principals(principal_id,kind,display_name,email,status,created_at,updated_at,created_by,role,self_service_enabled)
-         VALUES ('existing','user','Existing','person@example.com','active','2026-01-01','2026-01-01','admin','user',1);"
-    ).unwrap();
-    reconcile_test_oidc_provider(&previous, true, 3600, "active");
-    previous.connection.lock().unwrap().execute(
-        "INSERT INTO principal_login_methods(login_method_id,principal_id,method,external_provider,external_subject,status,must_change_password,created_at,updated_at,created_by,updated_by)
-         VALUES ('11111111-1111-4111-8111-111111111111','existing','oidc','microsoft',?1,'active',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','admin')",
-        [test_oidc_subject(TEST_OIDC_USER)],
-    ).unwrap();
-    drop(previous);
-    let old_ledger = migration_rows(&path);
-    let store = ManagedStore::open(
-        &config,
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    assert!(store.migration_applied_this_open(MANAGED_STORE_MICROSOFT_ENROLLMENTS_VERSION));
-    assert_eq!(
-        &migration_rows(&path)[..old_ledger.len()],
-        old_ledger.as_slice()
-    );
-    let principal = store.principal("existing").unwrap();
-    assert_eq!(principal.display_name.as_deref(), Some("Existing"));
-    assert_eq!(principal.email.as_deref(), Some("person@example.com"));
-    assert!(principal.microsoft_enrollment.is_none());
-    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active");
-    store
-        .create_group(
-            enrollment_group_request("initial", true),
-            &test_execution_contexts(),
-        )
-        .unwrap();
-    let login = enrollment_succeeded(
-        store
-            .complete_oidc_login(
-                &broker_token_hasher_for_test(87),
-                microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 1),
-            )
-            .unwrap(),
-        false,
-    );
-    assert!(login.auto_enrolled_group_ids.is_empty());
-    assert_eq!(login.login_method.login_method_id, "11111111-1111-4111-8111-111111111111");
-    assert!(store.group_members("initial").unwrap().is_empty());
-    microsoft_prepare(
-        &store,
-        "new",
-        "person@example.com",
-        provider.config_generation,
-    );
-    let login = enrollment_succeeded(
-        store
-            .complete_oidc_login(
-                &broker_token_hasher_for_test(87),
-                microsoft_first_request(provider.config_generation, TEST_OIDC_USER_TWO, 2),
-            )
-            .unwrap(),
-        false,
-    );
-    assert_eq!(login.auto_enrolled_group_ids, ["initial"]);
-}
-
-#[test]
-fn microsoft_enrollment_zero_defaults_are_processed_and_later_settings_do_not_backfill() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")),
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active");
+#[tokio::test]
+async fn microsoft_enrollment_zero_defaults_are_processed_and_later_settings_do_not_backfill() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let provider = reconcile_test_oidc_provider(&store, true, 3600, "active").await;
     microsoft_prepare(
         &store,
         "prepared",
         "person@example.com",
         provider.config_generation,
-    );
+    )
+    .await;
     store
         .create_group(
             enrollment_group_request("initial", false),
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     let hasher = broker_token_hasher_for_test(88);
     let first = enrollment_succeeded(
@@ -807,6 +804,7 @@ fn microsoft_enrollment_zero_defaults_are_processed_and_later_settings_do_not_ba
                 &hasher,
                 microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 1),
             )
+            .await
             .unwrap(),
         false,
     );
@@ -816,6 +814,7 @@ fn microsoft_enrollment_zero_defaults_are_processed_and_later_settings_do_not_ba
             enrollment_group_patch("initial", Some(true)),
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     let later = enrollment_succeeded(
         store
@@ -823,17 +822,22 @@ fn microsoft_enrollment_zero_defaults_are_processed_and_later_settings_do_not_ba
                 &hasher,
                 microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 2),
             )
+            .await
             .unwrap(),
         false,
     );
     assert!(later.auto_enrolled_group_ids.is_empty());
-    store.unlink_oidc_login_method("prepared", "admin").unwrap();
+    store
+        .unlink_oidc_login_method("prepared", "admin")
+        .await
+        .unwrap();
     store
         .link_oidc_login_method(OidcLoginMethodLinkRequest {
             principal_id: "prepared".into(),
             user_object_id: TEST_OIDC_USER.into(),
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     let relinked = enrollment_succeeded(
         store
@@ -841,51 +845,43 @@ fn microsoft_enrollment_zero_defaults_are_processed_and_later_settings_do_not_ba
                 &hasher,
                 microsoft_first_request(provider.config_generation, TEST_OIDC_USER, 3),
             )
+            .await
             .unwrap(),
         false,
     );
     assert!(relinked.auto_enrolled_group_ids.is_empty());
-    assert!(store.group_members("initial").unwrap().is_empty());
+    assert!(store.group_members("initial").await.unwrap().is_empty());
 }
 
-#[test]
-fn microsoft_enrollment_reload_rejects_noncanonical_rows_and_missing_constraints() {
+#[tokio::test]
+async fn microsoft_enrollment_reload_rejects_noncanonical_rows_and_missing_constraints() {
     for corruption in [
         "UPDATE pending_microsoft_enrollments SET match_email = 'Person@example.com';",
         "UPDATE pending_microsoft_enrollments SET match_email = 'not-email';",
         "UPDATE oidc_provider_state SET tenant_id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd4';",
-        "DROP TRIGGER microsoft_login_method_pending_insert;",
+        "DROP TRIGGER microsoft_login_method_pending_insert ON principal_login_methods;",
         "DELETE FROM principal_identity_tokens WHERE principal_id = 'prepared';",
     ] {
-        let temp = TempDir::new().unwrap();
-        let config = store_config(&temp.path().join("store.sqlite"));
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        let provider = reconcile_test_oidc_provider(&store, true, 3600, "active");
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
+        let provider = reconcile_test_oidc_provider(&store, true, 3600, "active").await;
         microsoft_prepare(
             &store,
             "prepared",
             "person@example.com",
             provider.config_generation,
-        );
+        )
+        .await;
         store
-            .connection
-            .lock()
-            .unwrap()
-            .execute_batch(corruption)
+            .pg_client()
+            .await
+            .batch_execute(corruption)
+            .await
             .unwrap();
-        drop(store);
         assert!(
             matches!(
-                ManagedStore::open(
-                    &config,
-                    &test_execution_contexts(),
-                    ManagedStoreOpenMode::Reload
-                ),
+                store.check_ready(None).await,
                 Err(ManagedStoreError::SchemaInvalid(_))
             ),
             "{corruption}"
@@ -928,7 +924,10 @@ fn an_enrollment_and_the_settings_beside_it_are_read_from_objects_and_strings_on
         .is_err()
     );
     for role in [r#"{"auditor":null}"#, r#"["auditor"]"#, r#""owner""#, "0"] {
-        assert!(serde_json::from_str::<PrincipalRole>(role).is_err(), "{role}");
+        assert!(
+            serde_json::from_str::<PrincipalRole>(role).is_err(),
+            "{role}"
+        );
     }
     for mode in [r#"{"read_only":null}"#, r#"["read_only"]"#, r#""always""#] {
         assert!(

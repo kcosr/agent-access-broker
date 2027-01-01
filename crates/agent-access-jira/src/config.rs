@@ -27,7 +27,7 @@ pub struct JiraProviderConfig {
 
 /// Independent custom-field policies for editing and creating issues.
 /// Ordinary project and action grants still authorize each request.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JiraCustomFieldsConfig {
     pub update_default_policy: JiraCustomFieldDefaultPolicy,
@@ -38,7 +38,7 @@ pub struct JiraCustomFieldsConfig {
     pub create_denied_field_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(try_from = "String")]
 pub enum JiraCustomFieldDefaultPolicy {
     #[default]
@@ -169,7 +169,7 @@ impl JiraProviderConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JiraContentConfig {
     #[serde(default)]
@@ -194,7 +194,7 @@ pub(crate) fn default_jira_body_max_bytes() -> u64 {
     1024 * 1024
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JiraCommentsConfig {
     #[serde(default = "default_comment_max_results")]
@@ -240,7 +240,7 @@ pub(crate) fn default_comment_property_key_prefixes() -> Vec<String> {
     vec!["agent-access.".to_string()]
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JiraIssueLinksConfig {
     #[serde(default = "default_jira_dependency_link_type")]
@@ -273,7 +273,7 @@ pub(crate) fn default_jira_dependency_inward() -> String {
     "is blocked by".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JiraCommentVisibilityConfig {
     #[serde(rename = "type")]
@@ -427,6 +427,34 @@ pub static JIRA_BACKEND: BackendRegistration = BackendRegistration::new(
 ]);
 
 impl BackendConfig for JiraProviderConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            tenant_host,
+            cloud_id,
+            egress_proxy: _,
+            allowed_upstream_hosts,
+            attachments,
+            content,
+            search,
+            listing,
+            comments,
+            issue_links,
+            custom_fields,
+        } = self;
+        serde_json::json!({
+            "tenant_host": tenant_host,
+            "cloud_id": cloud_id,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+            "attachments": attachments,
+            "content": content,
+            "search": search,
+            "listing": listing,
+            "comments": comments,
+            "issue_links": issue_links,
+            "custom_fields": custom_fields,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         "jira"
     }

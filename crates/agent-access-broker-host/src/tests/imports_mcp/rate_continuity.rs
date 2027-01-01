@@ -61,7 +61,7 @@ async fn managed_rate_edits_admit_rest_then_mcp_once_each_with_the_original_sess
         });
     })
     .await;
-    let token = admin_token(&fixture);
+    let token = admin_token(&fixture).await;
     let session = initialize(&fixture, "alice", "one").await;
     let (status, result) = fixture
         .invoke("alice", "one", "inspect", "internal", "managed-rate-seed")
@@ -135,7 +135,7 @@ async fn set_inspect(fixture: &Fixture, token: &str, status: &str) {
 #[tokio::test]
 async fn disabled_actions_take_normal_admission_and_discovery_sees_an_enable_after_waiting() {
     let fixture = fixture_http().await;
-    let token = admin_token(&fixture);
+    let token = admin_token(&fixture).await;
     let session = initialize(&fixture, "alice", "one").await;
     set_inspect(&fixture, &token, "disabled").await;
     let state = fixture.broker.state();
@@ -193,17 +193,17 @@ async fn disabled_actions_take_normal_admission_and_discovery_sees_an_enable_aft
     assert!(Arc::ptr_eq(&retained, &state.current()));
 }
 
+struct Release(Arc<crate::state::McpBlockingBarrier>);
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 #[tokio::test]
 async fn mcp_service_detail_selects_the_runtime_published_after_the_host_rebind() {
-    struct Release(Arc<crate::state::McpBlockingBarrier>);
-    impl Drop for Release {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
-
     let fixture = fixture_http_with(|config| config.mcp.protocol_timeout_ms = 20_000).await;
-    let token = admin_token(&fixture);
+    let token = admin_token(&fixture).await;
     let session = initialize(&fixture, "alice", "one").await;
     let current = management(&fixture, &token, Method::GET, "", None).await;
     let mut body = versions(&current);
@@ -244,5 +244,49 @@ async fn mcp_service_detail_selects_the_runtime_published_after_the_host_rebind(
     assert_eq!(detail["limits"]["invocations"]["requests"], 17);
     assert_eq!(detail["limits"]["invocations"]["windowSeconds"], 20);
     assert_eq!(detail["limits"]["invocations"]["countedRequests"], 0);
+    assert!(upstream_calls(&fixture).is_empty());
+}
+
+#[tokio::test]
+async fn mcp_prepared_helper_checks_policy_after_the_identity_wait() {
+    let fixture = fixture_http_with(|config| config.mcp.protocol_timeout_ms = 20_000).await;
+    let session = initialize(&fixture, "alice", "one").await;
+    let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
+    let _release = Release(barrier.clone());
+    *fixture
+        .broker
+        .state()
+        .mcp_preprotocol_barrier
+        .lock()
+        .unwrap() = Some((crate::mcp::PreProtocolPhase::Discovery, barrier.clone()));
+    let pending = fixture.app.clone().oneshot(wire(
+        &fixture,
+        "alice",
+        "one",
+        Some(&session),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"services_describe","arguments":{"service":"one"}
+        }}),
+    ));
+    // The admitted proof is still valid, but this fixture now has a
+    // confirmed-invalid policy. It must not reveal a prepared descriptor.
+    let invalidate = async {
+        barrier.reached.notified().await;
+        fixture.broker.runtime().block_policy_for_test();
+        barrier.release();
+    };
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(Box::pin(pending), Box::pin(invalidate))
+    })
+    .await
+    .unwrap();
+    let response = response.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response_json(response).await,
+        json!({"error":"Managed policy confirmation is unavailable"})
+    );
     assert!(upstream_calls(&fixture).is_empty());
 }

@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 import type { ImportPreviewResult } from "../src/import-types";
 
@@ -66,10 +66,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [execution_context]
 allowed_values = ["internal"]
 default_context = "internal"
@@ -125,13 +122,7 @@ default = { requests = 1000, window = "1m" }
 });
 
 test.afterAll(async ({}, testInfo) => {
-  if (broker && broker.exitCode === null) {
-    const stopped = once(broker, "exit");
-    broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000);
-    await stopped;
-    clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   if (apiServer) await new Promise<void>((resolve) => apiServer.close(() => resolve()));
   await releaseTestRoot(root, testInfo, logs.join(""));
 });

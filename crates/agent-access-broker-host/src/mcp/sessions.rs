@@ -2,6 +2,7 @@
 //! the HTTP edge; this manager binds routing state to the exact credential.
 use super::{Admitted, CURRENT_REQUEST, ProtocolPermits};
 use crate::state::{ReloadableState, RuntimeSnapshot};
+use agent_access_core::postgresql::ownership::TermId;
 use agent_access_core::{AttestedIdentityProof, IdentityFailure};
 use futures_util::Stream;
 use rmcp::{
@@ -48,7 +49,17 @@ impl std::fmt::Display for SessionError {
     }
 }
 impl std::error::Error for SessionError {}
-fn security_profile(config: &agent_access_core::BrokerConfig) -> String {
+fn security_profile(snapshot: &RuntimeSnapshot) -> String {
+    profile_for(
+        snapshot.runtime.config(),
+        snapshot
+            .runtime
+            .managed_store()
+            .map(|store| store.term().id()),
+    )
+}
+
+fn profile_for(config: &agent_access_core::BrokerConfig, term: Option<TermId>) -> String {
     // These internal configuration values are never returned or logged. A hash
     // of their deterministic representation separates transport/identity/context
     // changes from ordinary provider, policy, credential, and audit reloads.
@@ -64,7 +75,12 @@ fn security_profile(config: &agent_access_core::BrokerConfig) -> String {
             &config.identity,
             &config.execution_context,
             &config.broker_tokens,
-            &config.managed_store,
+            config.managed_store.as_ref().map(|store| (
+                store.deployment_id,
+                store.configuration_revision,
+                store.key_set_revision,
+            )),
+            term,
             &config.network.trusted_proxies
         )
     );
@@ -85,8 +101,12 @@ impl Sessions {
         })
     }
     pub async fn reap(&self, snapshot: Arc<RuntimeSnapshot>) {
-        self.reap_config(snapshot.generation, snapshot.runtime.config())
-            .await;
+        self.reap_config(
+            snapshot.generation,
+            snapshot.runtime.config(),
+            security_profile(&snapshot),
+        )
+        .await;
     }
 
     #[cfg(test)]
@@ -109,9 +129,13 @@ impl Sessions {
         }
     }
 
-    async fn reap_config(&self, generation: u64, broker_config: &agent_access_core::BrokerConfig) {
+    async fn reap_config(
+        &self,
+        generation: u64,
+        broker_config: &agent_access_core::BrokerConfig,
+        security_profile: String,
+    ) {
         let config = &broker_config.mcp;
-        let security_profile = security_profile(broker_config);
         let ids: Vec<_> = {
             let bindings = self.bindings.lock().await;
             bindings
@@ -222,18 +246,20 @@ impl Sessions {
                 let background = principal.is_none();
                 #[cfg(test)]
                 let batch_size = batch.len();
-                let current = tokio::task::spawn_blocking(move || {
+                let current = crate::state::spawn_with_permit(async move {
                     let _retained = retained;
                     let _worker = worker;
                     #[cfg(test)]
-                    let barrier = state.wait_mcp_prune_barrier(background, batch_size);
+                    let barrier = state.wait_mcp_prune_barrier(background, batch_size).await;
                     #[cfg(not(test))]
                     let _ = state;
-                    let current = store.batch_proof_current(
-                        &proofs,
-                        &|id| runtime.applications().registration(id),
-                        runtime.access_key_types(),
-                    );
+                    let current = store
+                        .batch_proof_current(
+                            &proofs,
+                            &|id| runtime.applications().registration(id),
+                            runtime.access_key_types(),
+                        )
+                        .await;
                     drop(_worker);
                     drop(_retained);
                     #[cfg(test)]
@@ -269,7 +295,7 @@ impl Sessions {
         if b.view != request.view
             || b.owner != request.owner
             || b.context != request.context.as_str()
-            || b.security_profile != security_profile(request.snapshot.runtime.config())
+            || b.security_profile != security_profile(&request.snapshot)
         {
             return false;
         }
@@ -327,7 +353,7 @@ impl SessionManager for Sessions {
                 generation: request.snapshot.generation,
                 proof: request.identity_pin.proof.clone(),
                 caller_security_epoch: request.identity_pin.caller_security_epoch,
-                security_profile: security_profile(request.snapshot.runtime.config()),
+                security_profile: security_profile(&request.snapshot),
                 created: Instant::now(),
                 used: Instant::now(),
             },
@@ -419,9 +445,13 @@ mod tests {
         let mut config = agent_access_core::parse_broker_config_raw("session-test", "[identity]\nmode=\"anonymous\"\nauthority=\"toml\"\n[policy]\nauthority=\"toml\"\ndefault_decision=\"deny\"\n[limits]\nupload_spool_dir=\"upload-spool\"\n", &std::sync::Arc::new(crate::backend_registry()))
         .unwrap();
         config.mcp.enabled = true;
-        sessions.reap_config(1, &config).await;
+        sessions
+            .reap_config(1, &config, profile_for(&config, None))
+            .await;
         assert!(sessions.bindings.lock().await.contains_key(&id));
-        sessions.reap_config(3, &config).await;
+        sessions
+            .reap_config(3, &config, profile_for(&config, None))
+            .await;
         assert!(!sessions.bindings.lock().await.contains_key(&id));
     }
 }

@@ -176,7 +176,7 @@ async fn unlisted_sign_in_rotation_reuse_and_revocation_open_no_outbound_connect
             for client_id in [client_address.as_str(), UNREGISTERED_ADDRESS, TYPED] {
                 exercise_unlisted_lifecycle(&apps, client_id).await;
             }
-            assert!(application_grant_ids(&apps, UNLISTED_APPLICATION_ID).is_empty());
+            assert!(application_grant_ids(&apps, UNLISTED_APPLICATION_ID).await.is_empty());
             tokio::task::yield_now().await;
         } => {}
     }
@@ -206,7 +206,7 @@ async fn exercise_unlisted_lifecycle(apps: &Apps, client_id: &str) {
     let (status, issued) = exchange(apps, client_id, &fields["code"], VERIFIER, &[]).await;
     assert_eq!(status, StatusCode::OK, "{issued}");
     assert_eq!(issued["scope"], "broker");
-    let grant = issued_grant(apps, &issued);
+    let grant = issued_grant(apps, &issued).await;
     assert!(grant.rotates);
     assert_eq!(grant.client_id.as_deref(), Some(client_id));
     assert_eq!(grant.resource.as_deref(), Some(MCP_RESOURCE));
@@ -221,7 +221,7 @@ async fn exercise_unlisted_lifecycle(apps: &Apps, client_id: &str) {
         refresh_token(&retried) == current,
         "retry must return the current secret"
     );
-    age_retired_token(apps, &grant.id, original, 61);
+    age_retired_token(apps, &grant.id, original, 61).await;
     assert_eq!(
         refresh(apps, client_id, original, &[]).await,
         invalid_grant()
@@ -238,7 +238,7 @@ async fn exercise_unlisted_lifecycle(apps: &Apps, client_id: &str) {
     }
 
     let revocable = sign_in(apps, client_id, None).await;
-    let revocable_grant = issued_grant(apps, &revocable);
+    let revocable_grant = issued_grant(apps, &revocable).await;
     let renewed = renew(apps, client_id, refresh_token(&revocable)).await;
     assert_eq!(
         revoke(apps, client_id, credential(&revocable)).await,
@@ -335,22 +335,34 @@ async fn another_unlisted_client_cannot_exchange_refresh_or_revoke_the_owners_cr
     })
     .await;
     let unrelated = sign_in(&apps, "example-lapsed-unlisted", None).await;
-    let lapsed_grant_id = issued_grant(&apps, &unrelated).id;
+    let lapsed_grant_id = issued_grant(&apps, &unrelated).await.id;
     let code = approve(&apps, TYPED, PORT_RETURN, &[]).await;
-    age_grant(&apps, &lapsed_grant_id);
-    expire_broker_token(&apps, &unrelated, 1);
-    assert!(application_grant_ids(&apps, UNLISTED_APPLICATION_ID).contains(&lapsed_grant_id));
+    age_grant(&apps, &lapsed_grant_id).await;
+    expire_broker_token(&apps, &unrelated, 1).await;
+    assert!(
+        application_grant_ids(&apps, UNLISTED_APPLICATION_ID)
+            .await
+            .contains(&lapsed_grant_id)
+    );
     assert_eq!(
         exchange(&apps, OTHER_TYPED, &code, VERIFIER, &[]).await,
         invalid_grant()
     );
-    assert!(application_grant_ids(&apps, UNLISTED_APPLICATION_ID).contains(&lapsed_grant_id));
+    assert!(
+        application_grant_ids(&apps, UNLISTED_APPLICATION_ID)
+            .await
+            .contains(&lapsed_grant_id)
+    );
     let (status, owner) = exchange(&apps, TYPED, &code, VERIFIER, &[]).await;
     assert_eq!(status, StatusCode::OK, "{owner}");
-    assert!(!application_grant_ids(&apps, UNLISTED_APPLICATION_ID).contains(&lapsed_grant_id));
+    assert!(
+        !application_grant_ids(&apps, UNLISTED_APPLICATION_ID)
+            .await
+            .contains(&lapsed_grant_id)
+    );
     let other = sign_in(&apps, OTHER_TYPED, None).await;
-    let owner_grant = issued_grant(&apps, &owner);
-    let other_grant = issued_grant(&apps, &other);
+    let owner_grant = issued_grant(&apps, &owner).await;
+    let other_grant = issued_grant(&apps, &other).await;
     assert_eq!(owner_grant.access_id, other_grant.access_id);
     assert_eq!(owner_grant.client_id.as_deref(), Some(TYPED));
     assert_eq!(other_grant.client_id.as_deref(), Some(OTHER_TYPED));
@@ -365,8 +377,8 @@ async fn another_unlisted_client_cannot_exchange_refresh_or_revoke_the_owners_cr
             (StatusCode::OK, json!({}))
         );
     }
-    assert_eq!(issued_grant(&apps, &owner), owner_grant);
-    assert_eq!(issued_grant(&apps, &other), other_grant);
+    assert_eq!(issued_grant(&apps, &owner).await, owner_grant);
+    assert_eq!(issued_grant(&apps, &other).await, other_grant);
     assert!(application_audit(&apps, "applications.token.revoked").is_empty());
     for minted in [&owner, &other] {
         assert_eq!(apps.invoke(credential(minted)).await, StatusCode::OK);
@@ -412,7 +424,9 @@ async fn unlisted_rule_preserves_registrations_and_rejects_nonlocal_returns() {
         } else {
             let minted = sign_in(&apps, client_id, None).await;
             assert!(
-                application_grant_ids(&apps, app_id).contains(&issued_grant(&apps, &minted).id)
+                application_grant_ids(&apps, app_id)
+                    .await
+                    .contains(&issued_grant(&apps, &minted).await.id)
             );
         }
     }

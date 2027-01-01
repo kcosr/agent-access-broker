@@ -7,6 +7,21 @@ use crate::{
 };
 
 impl BrokerRuntime {
+    fn resource_validator(
+        &self,
+    ) -> impl Fn(
+        &[ManagedPolicyGrantRecord],
+        &crate::ManagedPolicyRevision,
+        &ManagedPolicySubjectCatalog,
+        &ManagedResourceCatalog,
+    ) -> Result<(), ManagedStoreError> {
+        // A resource edit never changes a grant. All of its transaction's active
+        // references are retained, even if a newer policy preceded this edit.
+        |grants, _, subjects, catalog| {
+            self.validate_managed_policy_candidate_for_store(grants, grants, subjects, catalog)
+        }
+    }
+
     pub(super) fn validate_resource_attributes(
         &self,
         resource_type: &ResourceType,
@@ -25,13 +40,12 @@ impl BrokerRuntime {
             .map_err(ManagedStoreError::InputInvalid)
     }
 
-    pub fn create_managed_resource(
+    pub async fn create_managed_resource(
         &self,
         request: CreateResourceRequest,
     ) -> Result<ManagedCatalogMutationResult<ManagedResourceRecord>, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
         self.resource_types
             .require_new_resources(&request.resource_type)
             .map_err(ManagedStoreError::InputInvalid)?;
@@ -41,22 +55,19 @@ impl BrokerRuntime {
             &request.attributes,
             true,
         )?;
-        let result = store.create_resource(request, |grants, revision, subjects, catalog| {
-            self.validate_managed_policy_candidate_for_store(
-                grants, revision, subjects, catalog, &baseline,
-            )
-        })?;
+        let result = store
+            .create_resource(request, self.resource_validator())
+            .await?;
         self.publish_managed_catalog_result(result)
     }
 
-    pub fn patch_managed_resource(
+    pub async fn patch_managed_resource(
         &self,
         request: PatchResourceRequest,
     ) -> Result<ManagedCatalogMutationResult<ManagedResourceRecord>, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let existing = store.resource(&request.id)?;
+        let existing = store.resource(&request.id).await?;
         if existing.version != request.expected_version {
             return Err(ManagedStoreError::VersionConflict);
         }
@@ -82,74 +93,57 @@ impl BrokerRuntime {
             &request.attributes,
             false,
         )?;
-        let result = store.patch_resource(request, |grants, revision, subjects, catalog| {
-            self.validate_managed_policy_candidate_for_store(
-                grants, revision, subjects, catalog, &baseline,
-            )
-        })?;
+        let result = store
+            .patch_resource(request, self.resource_validator())
+            .await?;
         self.publish_managed_catalog_result(result)
     }
 
-    pub fn delete_managed_resource(
+    pub async fn delete_managed_resource(
         &self,
         request: DeleteResourceRequest,
     ) -> Result<ManagedCatalogMutationResult<()>, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result = store.delete_resource(request, |grants, revision, subjects, catalog| {
-            self.validate_managed_policy_candidate_for_store(
-                grants, revision, subjects, catalog, &baseline,
-            )
-        })?;
+        let result = store
+            .delete_resource(request, self.resource_validator())
+            .await?;
         self.publish_managed_catalog_result(result)
     }
 
-    pub fn create_managed_resource_group(
+    pub async fn create_managed_resource_group(
         &self,
         request: CreateResourceGroupRequest,
     ) -> Result<ManagedCatalogMutationResult<ManagedResourceGroupRecord>, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result =
-            store.create_resource_group(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })?;
+        let result = store
+            .create_resource_group(request, self.resource_validator())
+            .await?;
         self.publish_managed_catalog_result(result)
     }
 
-    pub fn patch_managed_resource_group(
+    pub async fn patch_managed_resource_group(
         &self,
         request: PatchResourceGroupRequest,
     ) -> Result<ManagedCatalogMutationResult<ManagedResourceGroupRecord>, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result =
-            store.patch_resource_group(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })?;
+        let result = store
+            .patch_resource_group(request, self.resource_validator())
+            .await?;
         self.publish_managed_catalog_result(result)
     }
 
-    pub fn delete_managed_resource_group(
+    pub async fn delete_managed_resource_group(
         &self,
         request: DeleteResourceRequest,
     ) -> Result<ManagedCatalogMutationResult<()>, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result =
-            store.delete_resource_group(request, |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            })?;
+        let result = store
+            .delete_resource_group(request, self.resource_validator())
+            .await?;
         self.publish_managed_catalog_result(result)
     }
 
@@ -165,7 +159,8 @@ impl BrokerRuntime {
             result.active_grants.clone(),
             result.catalog.clone(),
         );
-        self.policy_snapshot.store(Arc::new(snapshot));
+        let policy = Arc::new(snapshot);
+        self.with_policy_publication(|| self.swap_managed_policy(policy));
         Ok(result)
     }
 }
@@ -259,7 +254,7 @@ mod tests {
         }
     }
 
-    fn managed_config(path: &Path) -> BrokerConfig {
+    async fn managed_config(_path: &Path) -> BrokerConfig {
         let mut config = super::super::tests::base_fake_config();
         config.identity.authority = "managed".into();
         config.identity.groups.clear();
@@ -267,12 +262,9 @@ mod tests {
         config.policy.resources.clear();
         config.policy.resource_groups.clear();
         config.policy.grants.clear();
-        config.managed_store = Some(crate::ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: path.display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        });
+        crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .configure(&mut config, false);
         config
     }
 
@@ -299,8 +291,8 @@ mod tests {
         ])
         .development_only();
 
-    fn exclusion_test_config(path: &Path) -> BrokerConfig {
-        let mut config = managed_config(path);
+    async fn exclusion_test_config(path: &Path) -> BrokerConfig {
+        let mut config = managed_config(path).await;
         config.providers = crate::ProvidersConfig::new(Arc::new(
             crate::BackendRegistry::new([&EXCLUSION_TEST_BACKEND]).unwrap(),
         ))
@@ -322,11 +314,11 @@ mod tests {
         directory
     }
 
-    #[test]
-    fn unsupported_exclusions_reject_catalog_edits_atomically_without_grant_references() {
+    #[tokio::test]
+    async fn unsupported_exclusions_reject_catalog_edits_atomically_without_grant_references() {
         let directory = exclusion_test_directory();
-        let config = exclusion_test_config(&directory.path().join("policy.sqlite3"));
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let config = exclusion_test_config(&directory.path().join("policy.sqlite3")).await;
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let store = runtime.managed_store.as_ref().unwrap();
         runtime
             .create_managed_resource(CreateResourceRequest {
@@ -342,8 +334,9 @@ mod tests {
                 attributes: Default::default(),
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
-        create_project(&runtime, "supported", "SUPPORTED");
+        create_project(&runtime, "supported", "SUPPORTED").await;
         let create_group = |id: &str, excludes: Vec<String>| CreateResourceGroupRequest {
             id: Some(id.into()),
             name: "Mixed types".into(),
@@ -354,16 +347,17 @@ mod tests {
         // Includes remain legal and supported exclusions work in mixed groups.
         runtime
             .create_managed_resource_group(create_group("mixed", vec!["supported".into()]))
+            .await
             .unwrap();
-        let before = store.load_policy_export().unwrap();
+        let before = store.load_policy_export().await.unwrap();
         let generation = runtime.policy_generation();
         assert!(before.grants.is_empty());
-        let assert_rejected = |error: ManagedStoreError, group: &str, resource: &str| {
+        let assert_rejected = async |error: ManagedStoreError, group: &str, resource: &str| {
             let message = error.to_string();
             assert!(message.contains(group), "{message}");
             assert!(message.contains(resource), "{message}");
             assert!(message.contains("inclusion_only"), "{message}");
-            assert_eq!(store.load_policy_export().unwrap(), before);
+            assert_eq!(store.load_policy_export().await.unwrap(), before);
             assert_eq!(runtime.policy_generation(), generation);
         };
         // Same resource included and excluded, disabled, context-ineligible,
@@ -371,10 +365,12 @@ mod tests {
         assert_rejected(
             runtime
                 .create_managed_resource_group(create_group("invalid", vec!["restricted".into()]))
+                .await
                 .unwrap_err(),
             "invalid",
             "restricted",
-        );
+        )
+        .await;
         assert_rejected(
             runtime
                 .patch_managed_resource_group(PatchResourceGroupRequest {
@@ -385,11 +381,13 @@ mod tests {
                     excluded_resource_ids: Some(vec!["restricted".into()]),
                     updated_by: "test-admin".into(),
                 })
+                .await
                 .unwrap_err(),
             "mixed",
             "restricted",
-        );
-        let before_resource = store.resource("supported").unwrap();
+        )
+        .await;
+        let before_resource = store.resource("supported").await.unwrap();
         assert_rejected(
             runtime
                 .patch_managed_resource(PatchResourceRequest {
@@ -404,22 +402,24 @@ mod tests {
                     attributes: Default::default(),
                     updated_by: "test-admin".into(),
                 })
+                .await
                 .unwrap_err(),
             "mixed",
             "supported",
-        );
-        assert_eq!(store.resource("supported").unwrap(), before_resource);
-        assert_eq!(store.resource_group("mixed").unwrap().version, 1);
+        )
+        .await;
+        assert_eq!(store.resource("supported").await.unwrap(), before_resource);
+        assert_eq!(store.resource_group("mixed").await.unwrap().version, 1);
         assert_eq!(
             runtime.policy_snapshot().resources.resource_groups["mixed"].excluded_resource_ids,
             ["supported"]
         );
     }
 
-    #[test]
-    fn unsupported_exclusions_fail_toml_validation_and_managed_restart_without_grants() {
+    #[tokio::test]
+    async fn unsupported_exclusions_fail_toml_validation_and_managed_restart_without_grants() {
         let directory = exclusion_test_directory();
-        let config = exclusion_test_config(&directory.path().join("policy.sqlite3"));
+        let config = exclusion_test_config(&directory.path().join("policy.sqlite3")).await;
         let resource = ResourceDefinition {
             id: "restricted".into(),
             display_name: None,
@@ -451,7 +451,7 @@ mod tests {
             }),
             "{errors:?}"
         );
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         let store = runtime.managed_store.as_ref().unwrap();
         runtime
             .create_managed_resource(CreateResourceRequest {
@@ -465,6 +465,7 @@ mod tests {
                 attributes: Default::default(),
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         // Seed an invalid historical catalog through the store's structural
         // layer to exercise startup's registry-aware checks independently.
@@ -479,9 +480,10 @@ mod tests {
                 },
                 |_, _, _, _| Ok(()),
             )
+            .await
             .unwrap();
-        let before = store.load_policy_export().unwrap();
-        let errors = match BrokerRuntime::new(config) {
+        let before = store.load_policy_export().await.unwrap();
+        let errors = match BrokerRuntime::new(config).await {
             Err(RuntimeError::Config(ConfigError::Invalid { errors })) => errors,
             Err(error) => panic!("expected resource catalog validation errors, got {error:?}"),
             Ok(_) => panic!("invalid managed catalog must not start"),
@@ -494,10 +496,10 @@ mod tests {
             }),
             "{errors:?}"
         );
-        assert_eq!(store.load_policy_export().unwrap(), before);
+        assert_eq!(store.load_policy_export().await.unwrap(), before);
     }
 
-    fn create_project(runtime: &BrokerRuntime, id: &str, key: &str) {
+    async fn create_project(runtime: &BrokerRuntime, id: &str, key: &str) {
         runtime
             .create_managed_resource(CreateResourceRequest {
                 attributes: Default::default(),
@@ -510,10 +512,11 @@ mod tests {
                 enabled: true,
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
     }
 
-    fn create_grant(runtime: &BrokerRuntime, resources: ResourceSelection) {
+    async fn create_grant(runtime: &BrokerRuntime, resources: ResourceSelection) {
         runtime
             .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
                 grant_id: None,
@@ -528,6 +531,7 @@ mod tests {
                 description: None,
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
     }
 
@@ -600,14 +604,16 @@ mod tests {
             entered: Notify::new(),
             resume: Notify::new(),
         });
-        let mut config = managed_config(&directory.path().join("policy.sqlite3"));
+        let mut config = managed_config(&directory.path().join("policy.sqlite3")).await;
         config.execution_context = Some(crate::ExecutionContextConfig {
             allowed_values: vec!["default".into(), "external".into()],
             default_context: None,
         });
-        let runtime = BrokerRuntime::with_providers(config, vec![provider.clone()]).unwrap();
-        create_project(&runtime, "first", "FIRST");
-        create_project(&runtime, "second", "SECOND");
+        let runtime = BrokerRuntime::with_providers(config, vec![provider.clone()])
+            .await
+            .unwrap();
+        create_project(&runtime, "first", "FIRST").await;
+        create_project(&runtime, "second", "SECOND").await;
         runtime
             .create_managed_resource_group(CreateResourceGroupRequest {
                 id: Some("selected".into()),
@@ -616,12 +622,13 @@ mod tests {
                 excluded_resource_ids: vec![],
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         let selection = ResourceSelection {
             resource_ids: vec![],
             resource_group_ids: vec!["selected".into()],
         };
-        create_grant(&runtime, selection.clone());
+        create_grant(&runtime, selection.clone()).await;
         let identity = token_identity(Some(selection));
         let old_generation = runtime.policy_generation();
         let task_runtime = runtime.clone();
@@ -642,6 +649,7 @@ mod tests {
                 excluded_resource_ids: None,
                 updated_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         assert!(runtime.policy_generation() > old_generation);
         provider.resume.notify_one();
@@ -680,6 +688,7 @@ mod tests {
                 enabled: None,
                 updated_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         assert_eq!(
             invoke_project(&runtime, identity.clone(), "SECOND")
@@ -702,6 +711,7 @@ mod tests {
                 enabled: Some(false),
                 updated_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         assert_eq!(
             invoke_project(&runtime, identity.clone(), "SECOND")
@@ -724,6 +734,7 @@ mod tests {
                 enabled: Some(true),
                 updated_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         runtime
             .patch_managed_resource_group(PatchResourceGroupRequest {
@@ -734,6 +745,7 @@ mod tests {
                 excluded_resource_ids: None,
                 updated_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         assert_eq!(
             invoke_project(&runtime, identity.clone(), "SECOND")
@@ -790,12 +802,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let mut config = managed_config(&directory.path().join("policy.sqlite3"));
+        let mut config = managed_config(&directory.path().join("policy.sqlite3")).await;
         config.execution_context = Some(crate::ExecutionContextConfig {
             allowed_values: vec!["default".into(), "external".into()],
             default_context: None,
         });
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         runtime
             .create_managed_resource(CreateResourceRequest {
                 attributes: Default::default(),
@@ -808,6 +820,7 @@ mod tests {
                 enabled: true,
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         runtime
             .create_managed_resource(CreateResourceRequest {
@@ -823,6 +836,7 @@ mod tests {
                 enabled: false,
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         runtime
             .create_managed_resource_group(CreateResourceGroupRequest {
@@ -832,6 +846,7 @@ mod tests {
                 excluded_resource_ids: vec!["private".into()],
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         runtime
             .create_managed_resource_group(CreateResourceGroupRequest {
@@ -841,12 +856,13 @@ mod tests {
                 excluded_resource_ids: vec![],
                 created_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         let selection = ResourceSelection {
             resource_ids: vec![],
             resource_group_ids: vec!["broad".into(), "overlap".into()],
         };
-        create_grant(&runtime, selection.clone());
+        create_grant(&runtime, selection.clone()).await;
         let identity = token_identity(None);
         assert_eq!(
             invoke_project(&runtime, identity.clone(), "NEWPROJECT")
@@ -883,8 +899,8 @@ mod tests {
                 == 2
         );
     }
-    #[test]
-    fn discovery_managed_label_edit_advances_policy_revision_and_invalidates_cursor() {
+    #[tokio::test]
+    async fn discovery_managed_label_edit_advances_policy_revision_and_invalidates_cursor() {
         let directory = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
@@ -892,20 +908,24 @@ mod tests {
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let runtime =
-            BrokerRuntime::new(managed_config(&directory.path().join("policy.sqlite3"))).unwrap();
-        create_project(&runtime, "first", "FIRST");
-        create_project(&runtime, "second", "SECOND");
+            BrokerRuntime::new(managed_config(&directory.path().join("policy.sqlite3")).await)
+                .await
+                .unwrap();
+        create_project(&runtime, "first", "FIRST").await;
+        create_project(&runtime, "second", "SECOND").await;
         create_grant(
             &runtime,
             ResourceSelection {
                 resource_ids: vec!["first".into(), "second".into()],
                 resource_group_ids: vec![],
             },
-        );
+        )
+        .await;
         let identity = IdentityContext::anonymous();
         let context = ExecutionContext::new("default").unwrap();
         let first = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap()
             .resource_access(&ResourceAccessQuery {
                 limit: Some(1),
@@ -926,10 +946,12 @@ mod tests {
                 enabled: None,
                 updated_by: "test-admin".into(),
             })
+            .await
             .unwrap();
         assert!(runtime.policy_generation() > generation);
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         assert!(
             view.resource_access(&ResourceAccessQuery {

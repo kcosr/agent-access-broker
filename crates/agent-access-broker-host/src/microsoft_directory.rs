@@ -8,7 +8,11 @@ use agent_access_core::microsoft_oidc::renewal::{TokenEndpointBody, TokenEndpoin
 use axum::http::{Request, header};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
 use url::Url;
@@ -59,6 +63,7 @@ type ReadResult<T> = std::result::Result<T, ReadFailure>;
 
 struct Read<'a> {
     provider: &'a MicrosoftOidcProviderRuntime,
+    account_pass: Option<&'a AtomicBool>,
     retries: u8,
     endpoint: Endpoint,
     status: Option<u16>,
@@ -68,6 +73,7 @@ impl<'a> Read<'a> {
     fn new(provider: &'a MicrosoftOidcProviderRuntime) -> Self {
         Self {
             provider,
+            account_pass: None,
             retries: 0,
             endpoint: Endpoint::Token,
             status: None,
@@ -114,6 +120,15 @@ impl<'a> Read<'a> {
         self.endpoint = Endpoint::Token;
         self.status = None;
         let mut cache = self.provider.directory.token.lock().await;
+        // A concurrent reader may have failed to acquire an application
+        // token while this buffered account was waiting for the cache.
+        if self
+            .account_pass
+            .is_some_and(|allowed| !allowed.load(Ordering::Relaxed))
+        {
+            self.endpoint = Endpoint::Caller;
+            return Err(DirectoryError::Unavailable);
+        }
         if let Some((token, until)) = cache.as_ref()
             && *until > Instant::now() + Duration::from_secs(300)
         {
@@ -302,6 +317,17 @@ impl MicrosoftOidcProviderRuntime {
         let mut read = Read::new(self);
         let result = read.one_user(id).await;
         read.finish("user_by_id", result)
+    }
+
+    pub(crate) async fn buffered_directory_user(
+        &self,
+        id: &str,
+        allowed: &AtomicBool,
+    ) -> Option<ReadResult<User>> {
+        let mut read = Read::new(self);
+        read.account_pass = Some(allowed);
+        let result = read.one_user(id).await;
+        (read.endpoint != Endpoint::Caller).then(|| read.finish("user_by_id", result))
     }
 
     pub(crate) async fn search_users(&self, q: &str) -> ReadResult<Vec<User>> {

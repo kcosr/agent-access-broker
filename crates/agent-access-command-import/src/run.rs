@@ -102,6 +102,9 @@ pub(crate) async fn execute(run: Run<'_>) -> Result<Completed, RunFailure> {
         Ok(handle) => handle.outcome().await,
         Err(error) => {
             let (failure, spawn_error) = match error {
+                crate::supervisor::StartError::OwnerUnavailable => {
+                    (RunFailure::OwnerUnavailable, None)
+                }
                 crate::supervisor::StartError::Cancelled => (RunFailure::Cancelled, None),
                 crate::supervisor::StartError::DeadlineExceeded => {
                     (RunFailure::DeadlineBeforeStart, None)
@@ -245,6 +248,7 @@ mod unix {
         /// and closed its pipes in time, whose stdout is the document.
         pub(super) fn of(outcome: &ProcessOutcome) -> Option<Self> {
             Some(match outcome.termination {
+                Termination::Interrupted => Self::Interrupted,
                 Termination::TimedOut => Self::TimedOut,
                 Termination::Killed => Self::Stopped,
                 Termination::OutputExceeded => Self::OutputLimit,
@@ -265,6 +269,10 @@ mod unix {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(unix), allow(dead_code, reason = "commands run on Unix only"))]
 pub(crate) enum RunFailure {
+    /// The original permission lapsed before spawn.
+    OwnerUnavailable,
+    /// The original permission lapsed while the command ran.
+    Interrupted,
     /// The executable could not be started.
     Spawn,
     /// The Broker began shutting down before the process started.
@@ -291,6 +299,8 @@ impl RunFailure {
     /// The violation category the failure log names.
     pub(crate) fn category(self) -> &'static str {
         match self {
+            Self::OwnerUnavailable => "owner_unavailable",
+            Self::Interrupted => "owner_interrupted",
             Self::Spawn => "spawn_failed",
             Self::Cancelled => "shutdown_before_start",
             Self::DeadlineBeforeStart => "deadline_before_start",
@@ -308,7 +318,7 @@ impl RunFailure {
     pub(crate) fn started(self) -> bool {
         !matches!(
             self,
-            Self::Spawn | Self::Cancelled | Self::DeadlineBeforeStart
+            Self::Spawn | Self::OwnerUnavailable | Self::Cancelled | Self::DeadlineBeforeStart
         )
     }
 
@@ -333,6 +343,9 @@ impl RunFailure {
                 ReasonCode::OperationFailed,
                 "The tool could not be started.",
             ),
+            Self::OwnerUnavailable | Self::Interrupted => {
+                return CommandPermit::owner_unavailable();
+            }
             Self::Cancelled | Self::Stopped => (
                 ReasonCode::OperationCancelled,
                 "operation stopped during broker shutdown",

@@ -65,14 +65,17 @@ impl DiscoverySelection<'_> {
 
     /// Select once after admission. Neither a successful resolve nor a
     /// continuation cursor grants authority for a future invocation.
-    pub fn stdio_document(
+    pub async fn stdio_document(
         &self,
         identity: &IdentityContext,
         context: Option<&ExecutionContext>,
         request: &StdioRequest,
     ) -> Result<JsonDocument, StdioError> {
         let services = match context {
-            Some(context) => self.services(identity, context, request.view.service()),
+            Some(context) => {
+                self.services(identity, context, request.view.service())
+                    .await
+            }
             None => Vec::new(),
         };
         let registry = self.mcp_registry(

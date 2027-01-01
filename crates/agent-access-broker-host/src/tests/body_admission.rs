@@ -894,6 +894,7 @@ async fn body_admission_verified_principals_cannot_fill_global_capacity_with_con
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap();
     let polled = Arc::new(tokio::sync::Notify::new());
     let signal = polled.clone();
@@ -995,6 +996,7 @@ async fn body_admission_owner_can_pause_and_revoke_while_compromised_token_holds
                 created_by: "alice".into(),
             },
         )
+        .await
         .unwrap();
     let polled = Arc::new(tokio::sync::Notify::new());
     let signal = polled.clone();

@@ -60,7 +60,7 @@ impl DiscoverySelection<'_> {
             .collect()
     }
 
-    pub fn services(
+    pub async fn services(
         &self,
         identity: &IdentityContext,
         context: &ExecutionContext,
@@ -71,6 +71,7 @@ impl DiscoverySelection<'_> {
         };
         self.runtime()
             .available_service_descriptors(identity, context, snapshot, selected)
+            .await
             .into_iter()
             .filter(|service| service.descriptor.is_invoke())
             .map(|service| {
@@ -82,7 +83,7 @@ impl DiscoverySelection<'_> {
     }
 
     /// The catalog and tool views additionally require the agent token class.
-    pub fn api_services(
+    pub async fn api_services(
         &self,
         identity: &IdentityContext,
         context: &ExecutionContext,
@@ -91,7 +92,7 @@ impl DiscoverySelection<'_> {
         if !Self::allows_api_services(identity) {
             return Vec::new();
         }
-        self.services(identity, context, selected)
+        self.services(identity, context, selected).await
     }
 
     pub fn allows_api_services(identity: &IdentityContext) -> bool {

@@ -21,7 +21,7 @@ pub struct GitlabProviderConfig {
     pub search: GitlabSearchConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitlabUploadLimitsConfig {
     #[serde(default = "default_attachment_max_bytes")]
@@ -42,7 +42,7 @@ impl Default for GitlabUploadLimitsConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitlabWebhooksConfig {
     #[serde(default)]
@@ -51,7 +51,7 @@ pub struct GitlabWebhooksConfig {
     pub allow_disable_ssl_verification: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitlabContentConfig {
     #[serde(default)]
@@ -126,6 +126,30 @@ pub static GITLAB_BACKEND: BackendRegistration = BackendRegistration::new(
 .with_domain_reasons(&[&job_trace::SCAN_EXCEEDED]);
 
 impl BackendConfig for GitlabProviderConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            provisioning,
+            attachments,
+            api_base_url,
+            web_base_url,
+            egress_proxy: _,
+            allowed_upstream_hosts,
+            webhooks,
+            content,
+            search,
+        } = self;
+        serde_json::json!({
+            "provisioning": provisioning,
+            "attachments": attachments,
+            "api_base_url": api_base_url,
+            "web_base_url": web_base_url,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+            "webhooks": webhooks,
+            "content": content,
+            "search": search,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         "gitlab"
     }

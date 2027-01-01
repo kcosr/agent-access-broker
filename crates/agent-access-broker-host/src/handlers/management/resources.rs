@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 /// Own mutation, publication, and supplemental completion audit as one task.
 /// Dropping the HTTP waiter must not drop audit emission after the commit.
-pub(crate) async fn committed_catalog_mutation<T, F>(
+pub(crate) async fn committed_catalog_mutation<T, F, Fut>(
     reloadable: Arc<ReloadableState>,
     context: ManagementContext,
     operation: &'static str,
@@ -38,23 +38,21 @@ pub(crate) async fn committed_catalog_mutation<T, F>(
 ) -> Response
 where
     T: Serialize + Send + Sync + 'static,
-    F: FnOnce(
-            agent_access_core::BrokerRuntime,
-        ) -> Result<
-            agent_access_core::ManagedCatalogMutationResult<T>,
-            agent_access_core::ManagedStoreError,
+    F: FnOnce(agent_access_core::BrokerRuntime) -> Fut + Clone + Send + 'static,
+    Fut: Future<
+            Output = Result<
+                agent_access_core::ManagedCatalogMutationResult<T>,
+                agent_access_core::ManagedStoreError,
+            >,
         > + Send
         + 'static,
 {
     let context = Arc::new(context);
     let owner_context = context.clone();
     let owner_target = target.clone();
-    let owner = tokio::spawn(async move {
+    let owner = crate::state::spawn_with_permit(async move {
         let context = owner_context;
-        match reloadable
-            .managed_policy_mutation_from_snapshot(context.snapshot.clone(), mutate)
-            .await
-        {
+        match context.publish_policy(&reloadable, mutate).await {
             Ok(result) => {
                 management_committed_catalog_audit_completion(&context, operation, &result).await;
                 management_pre_audited_success_response(
@@ -203,7 +201,12 @@ pub(crate) async fn admin_policy_resources_list(
         return management_success_response(&context, operation, target, json!(catalog.resources))
             .await;
     }
-    match management_store_call(&context, move |store| store.resources()).await {
+    match management_store_call(
+        &context,
+        move |store| async move { store.resources().await },
+    )
+    .await
+    {
         Ok(result) => management_success_response(&context, operation, target, json!(result)).await,
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
@@ -253,7 +256,12 @@ pub(crate) async fn admin_policy_resources_get(
             }
         };
     }
-    match management_store_call(&context, move |store| store.resource(&id)).await {
+    match management_store_call(
+        &context,
+        move |store| async move { store.resource(&id).await },
+    )
+    .await
+    {
         Ok(result) => management_success_response(&context, operation, target, json!(result)).await,
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
@@ -282,7 +290,11 @@ pub(crate) async fn admin_policy_resources_used_by(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return toml_used_by_response(&context, operation, &id, false).await;
     }
-    match management_store_call(&context, move |store| store.resource_used_by(&id)).await {
+    match management_store_call(&context, move |store| async move {
+        store.resource_used_by(&id).await
+    })
+    .await
+    {
         Ok(result) => management_success_response(&context, operation, target, json!(result)).await,
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
@@ -330,13 +342,13 @@ async fn reveal_resource_attribute(
         return *response;
     }
     let ring = context.snapshot.runtime.credential_key_ring().cloned();
-    let result = management_store_call(&context, move |store| {
+    let result = management_store_call(&context, move |store| async move {
         let ring = ring.as_ref().ok_or_else(|| {
             agent_access_core::ManagedStoreError::EncryptionKeyMissing(
                 "resource attribute key ring".into(),
             )
         })?;
-        store.reveal_resource_attribute(&id, &attribute, ring)
+        store.reveal_resource_attribute(&id, &attribute, ring).await
     })
     .await;
     match result {
@@ -395,7 +407,7 @@ pub(crate) async fn admin_policy_resources_create(
         context,
         operation,
         target,
-        move |runtime| runtime.create_managed_resource(request),
+        move |runtime| async move { runtime.create_managed_resource(request).await },
     )
     .await
 }
@@ -450,7 +462,7 @@ pub(crate) async fn admin_policy_resources_patch(
         context,
         operation,
         target,
-        move |runtime| runtime.patch_managed_resource(request),
+        move |runtime| async move { runtime.patch_managed_resource(request).await },
     )
     .await
 }
@@ -499,7 +511,7 @@ pub(crate) async fn admin_policy_resources_delete(
         context,
         operation,
         target,
-        move |runtime| runtime.delete_managed_resource(request),
+        move |runtime| async move { runtime.delete_managed_resource(request).await },
     )
     .await
 }
@@ -538,7 +550,11 @@ pub(crate) async fn admin_policy_resource_groups_list(
         )
         .await;
     }
-    match management_store_call(&context, move |store| store.resource_groups()).await {
+    match management_store_call(&context, move |store| async move {
+        store.resource_groups().await
+    })
+    .await
+    {
         Ok(result) => management_success_response(&context, operation, target, json!(result)).await,
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
@@ -592,7 +608,11 @@ pub(crate) async fn admin_policy_resource_groups_get(
             }
         };
     }
-    match management_store_call(&context, move |store| store.resource_group(&id)).await {
+    match management_store_call(&context, move |store| async move {
+        store.resource_group(&id).await
+    })
+    .await
+    {
         Ok(result) => management_success_response(&context, operation, target, json!(result)).await,
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
@@ -621,7 +641,11 @@ pub(crate) async fn admin_policy_resource_groups_used_by(
     if context.snapshot.runtime.config().policy.authority != "managed" {
         return toml_used_by_response(&context, operation, &id, true).await;
     }
-    match management_store_call(&context, move |store| store.resource_group_used_by(&id)).await {
+    match management_store_call(&context, move |store| async move {
+        store.resource_group_used_by(&id).await
+    })
+    .await
+    {
         Ok(result) => management_success_response(&context, operation, target, json!(result)).await,
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
@@ -668,7 +692,7 @@ pub(crate) async fn admin_policy_resource_groups_create(
         context,
         operation,
         target,
-        move |runtime| runtime.create_managed_resource_group(request),
+        move |runtime| async move { runtime.create_managed_resource_group(request).await },
     )
     .await
 }
@@ -719,7 +743,7 @@ pub(crate) async fn admin_policy_resource_groups_patch(
         context,
         operation,
         target,
-        move |runtime| runtime.patch_managed_resource_group(request),
+        move |runtime| async move { runtime.patch_managed_resource_group(request).await },
     )
     .await
 }
@@ -768,7 +792,7 @@ pub(crate) async fn admin_policy_resource_groups_delete(
         context,
         operation,
         target,
-        move |runtime| runtime.delete_managed_resource_group(request),
+        move |runtime| async move { runtime.delete_managed_resource_group(request).await },
     )
     .await
 }
@@ -977,6 +1001,9 @@ pub(crate) async fn admin_policy_effective_access(
         )
         .await;
     }
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     // A previously selected group may now be empty and absent from filtered
     // pickers. The preview only returns scopes for the authorized service.
     match context.snapshot.runtime.preview_policy_resources(
@@ -1040,6 +1067,9 @@ pub(super) async fn token_effective_access_response(
             .await;
         }
     };
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     // A saved token can outlive its current grant access. Preview its current
     // intersection rather than reject selections that disappeared from pickers.
     match context
@@ -1076,10 +1106,10 @@ pub(crate) async fn admin_principal_agent_token_effective_access(
         return *response;
     }
     let principal_for_store = principal.clone();
-    let (record, groups) = match management_store_call(&context, move |store| {
+    let (record, groups) = match management_store_call(&context, move |store| async move {
         Ok((
-            store.principal(&principal_for_store)?,
-            store.policy_groups(&principal_for_store)?,
+            store.principal(&principal_for_store).await?,
+            store.policy_groups(&principal_for_store).await?,
         ))
     })
     .await
@@ -1198,8 +1228,8 @@ async fn toml_used_by_response(
     }
     if context.snapshot.runtime.managed_store().is_some() {
         let id = id.to_string();
-        match management_store_call(context, move |store| {
-            store.token_resource_used_by(&id, is_group, &catalog)
+        match management_store_call(context, move |store| async move {
+            store.token_resource_used_by(&id, is_group, &catalog).await
         })
         .await
         {

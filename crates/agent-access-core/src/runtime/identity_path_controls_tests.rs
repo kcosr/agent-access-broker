@@ -18,6 +18,10 @@ static BACKEND: BackendRegistration = BackendRegistration::new(
 struct PathControlConfig {}
 
 impl BackendConfig for PathControlConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }
@@ -231,9 +235,10 @@ fn inputs_for(action: &str) -> Value {
     }
 }
 
-fn listed_actions(runtime: &BrokerRuntime, identity: &IdentityContext) -> Vec<String> {
+async fn listed_actions(runtime: &BrokerRuntime, identity: &IdentityContext) -> Vec<String> {
     runtime
         .visible_services(identity, &default_execution_context())
+        .await
         .into_iter()
         .flat_map(|service| {
             let capabilities = service.capabilities;
@@ -279,7 +284,9 @@ async fn read_only_token_blocks_writes_before_provider_work_and_preserves_token_
     let mut config = path_control_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     let provider = Arc::new(PathControlProvider::default());
-    let runtime = BrokerRuntime::with_providers(config, vec![Arc::clone(&provider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::clone(&provider)])
+        .await
+        .unwrap();
 
     for action in ["note.write", "status.set", "missing"] {
         let response = invoke_as(&runtime, issued(true), SERVICE, action, inputs_for(action)).await;
@@ -320,21 +327,23 @@ async fn read_only_token_blocks_writes_before_provider_work_and_preserves_token_
     }
 }
 
-#[test]
-fn read_only_token_discovery_and_resource_access_share_the_action_ceiling() {
+#[tokio::test]
+async fn read_only_token_discovery_and_resource_access_share_the_action_ceiling() {
     let runtime = BrokerRuntime::with_providers(
         path_control_config(),
         vec![Arc::new(PathControlProvider::default())],
     )
+    .await
     .unwrap();
     let identity = issued(true);
     let context = default_execution_context();
     assert_eq!(
-        listed_actions(&runtime, &identity),
+        listed_actions(&runtime, &identity).await,
         ["path_controls.echo", "path_controls.status.view"]
     );
     let service = runtime
         .service_capabilities(&identity, &context, SERVICE)
+        .await
         .unwrap();
     assert_eq!(
         service
@@ -344,7 +353,7 @@ fn read_only_token_discovery_and_resource_access_share_the_action_ceiling() {
             .collect::<BTreeSet<_>>(),
         BTreeSet::from(["echo", "status.view"])
     );
-    let catalog = runtime.api_services_for_identity(&identity, &context);
+    let catalog = runtime.api_services_for_identity(&identity, &context).await;
     assert_eq!(catalog.len(), 1);
     assert_eq!(
         catalog[0]
@@ -356,6 +365,7 @@ fn read_only_token_discovery_and_resource_access_share_the_action_ceiling() {
     );
     let discovery = runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap();
     let access = discovery
         .resource_access(&ResourceAccessQuery::default())
@@ -385,17 +395,20 @@ fn read_only_token_discovery_and_resource_access_share_the_action_ceiling() {
     only_writes.policy.grants[1].actions = vec!["status.set".into()];
     let runtime =
         BrokerRuntime::with_providers(only_writes, vec![Arc::new(PathControlProvider::default())])
+            .await
             .unwrap();
-    assert_eq!(listed_actions(&runtime, &issued(false)).len(), 2);
-    assert!(listed_actions(&runtime, &identity).is_empty());
+    assert_eq!(listed_actions(&runtime, &issued(false)).await.len(), 2);
+    assert!(listed_actions(&runtime, &identity).await.is_empty());
     assert!(
         runtime
             .service_discovery(&identity, &context, SERVICE)
+            .await
             .is_none()
     );
     assert!(
         runtime
             .api_services_for_identity(&identity, &context)
+            .await
             .is_empty()
     );
 }
@@ -410,6 +423,7 @@ async fn inherited_read_only_token_gains_later_reads_but_never_writes() {
         config.clone(),
         vec![Arc::new(PathControlProvider::default())],
     )
+    .await
     .unwrap();
     let identity = issued(true);
     let caveats = AgentInvokeTokenCaveats::parse_stored(
@@ -429,13 +443,13 @@ async fn inherited_read_only_token_gains_later_reads_but_never_writes() {
             .access
             .is_empty()
     );
-    assert!(listed_actions(&runtime, &identity).is_empty());
+    assert!(listed_actions(&runtime, &identity).await.is_empty());
 
     runtime
         .policy_snapshot
         .store(Arc::new(PolicySnapshot::from_config(&all_grants, 1)));
     assert_eq!(
-        listed_actions(&runtime, &identity),
+        listed_actions(&runtime, &identity).await,
         ["path_controls.echo", "path_controls.status.view"]
     );
     assert_eq!(
@@ -476,7 +490,7 @@ async fn inherited_read_only_token_gains_later_reads_but_never_writes() {
     runtime
         .policy_snapshot
         .store(Arc::new(PolicySnapshot::from_config(&config, 2)));
-    assert!(listed_actions(&runtime, &identity).is_empty());
+    assert!(listed_actions(&runtime, &identity).await.is_empty());
     assert_eq!(
         invoke_as(&runtime, identity, SERVICE, "echo", project_inputs())
             .await
@@ -485,12 +499,14 @@ async fn inherited_read_only_token_gains_later_reads_but_never_writes() {
     );
 }
 
-#[test]
-fn retained_read_only_token_preview_uses_current_classification_without_rejecting_selections() {
+#[tokio::test]
+async fn retained_read_only_token_preview_uses_current_classification_without_rejecting_selections()
+{
     let mut runtime = BrokerRuntime::with_providers(
         path_control_config(),
         vec![Arc::new(PathControlProvider::default())],
     )
+    .await
     .unwrap();
     let scopes = json!({"readOnly": true, "allowedExecutionContexts": ["default"], "allowedServices": [SERVICE],
         "serviceRestrictions": { SERVICE: {"actions": ["echo", "status.view"]} }});
@@ -535,7 +551,7 @@ fn retained_read_only_token_preview_uses_current_classification_without_rejectin
         .unwrap_err();
     assert_eq!(denial.message, "broker token is read-only");
     assert_eq!(
-        listed_actions(&runtime, &identity),
+        listed_actions(&runtime, &identity).await,
         ["path_controls.status.view"]
     );
 }
@@ -546,10 +562,12 @@ async fn read_only_identity_lists_and_executes_only_reads_and_does_no_work_for_w
     let mut config = path_control_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     let provider = Arc::new(PathControlProvider::default());
-    let runtime = BrokerRuntime::with_providers(config, vec![Arc::clone(&provider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::clone(&provider)])
+        .await
+        .unwrap();
 
     assert_eq!(
-        listed_actions(&runtime, &attested(false)),
+        listed_actions(&runtime, &attested(false)).await,
         [
             "path_controls.echo",
             "path_controls.note.write",
@@ -558,7 +576,7 @@ async fn read_only_identity_lists_and_executes_only_reads_and_does_no_work_for_w
         ]
     );
     assert_eq!(
-        listed_actions(&runtime, &attested(true)),
+        listed_actions(&runtime, &attested(true)).await,
         ["path_controls.echo", "path_controls.status.view"]
     );
 
@@ -656,8 +674,10 @@ async fn read_only_write_denial_precedes_credential_lookup_scope_resolution_and_
     configure_lookup_trace_jira(&mut config);
     configure_lookup_trace_per_user(&mut config, "per-user-token");
     config.policy.grants = vec![lookup_trace_grant("per_user", None, &["project-PROJ"])];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
-    let invoke = |identity| {
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
+    let invoke = async |identity| {
         invoke_as(
             &runtime,
             identity,
@@ -665,6 +685,7 @@ async fn read_only_write_denial_precedes_credential_lookup_scope_resolution_and_
             "issue.view",
             json!({"project": "PROJ", "message": "hello"}),
         )
+        .await
     };
 
     assert_read_only_denial(&invoke(attested(true)).await, "issue.view");
@@ -713,6 +734,7 @@ async fn read_only_ceiling_keeps_the_winning_grant_mode_and_clauses_of_a_read() 
     ];
     let runtime =
         BrokerRuntime::with_providers(config, vec![Arc::new(PathControlProvider::default())])
+            .await
             .unwrap();
     let snapshot = runtime.policy_snapshot();
     let context = default_execution_context();
@@ -761,12 +783,13 @@ async fn read_only_ceiling_keeps_the_winning_grant_mode_and_clauses_of_a_read() 
     assert_eq!(selections[0].1, "service");
 }
 
-#[test]
-fn caveat_helper_and_resource_predicate_agree_for_every_catalog_action() {
+#[tokio::test]
+async fn caveat_helper_and_resource_predicate_agree_for_every_catalog_action() {
     let runtime = BrokerRuntime::with_providers(
         path_control_config(),
         vec![Arc::new(PathControlProvider::default())],
     )
+    .await
     .unwrap();
     let snapshot = runtime.policy_snapshot();
     let context = default_execution_context();
@@ -883,12 +906,13 @@ fn caveat_helper_and_resource_predicate_agree_for_every_catalog_action() {
     assert!(!runtime.action_is_read_only("missing", "echo"));
 }
 
-#[test]
-fn token_preview_and_picker_keep_their_management_boundary() {
+#[tokio::test]
+async fn token_preview_and_picker_keep_their_management_boundary() {
     let runtime = BrokerRuntime::with_providers(
         path_control_config(),
         vec![Arc::new(PathControlProvider::default())],
     )
+    .await
     .unwrap();
     // The proposed token's ceiling is independent of the manager's path.
     for identity in [agent_one_identity(), attested(true)] {
@@ -928,8 +952,9 @@ fn token_preview_and_picker_keep_their_management_boundary() {
 #[tokio::test]
 async fn attested_identity_with_invalid_synthetic_caveats_lists_nothing_and_is_denied() {
     let provider = Arc::new(PathControlProvider::default());
-    let runtime =
-        BrokerRuntime::with_providers(path_control_config(), vec![Arc::clone(&provider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(path_control_config(), vec![Arc::clone(&provider)])
+        .await
+        .unwrap();
     for identity in [
         attested_with(Some(BrokerTokenClass::AgentInvoke), None, true),
         attested_with(
@@ -950,10 +975,11 @@ async fn attested_identity_with_invalid_synthetic_caveats_lists_nothing_and_is_d
         ),
     ] {
         assert!(parsed_agent_invoke_token_caveats(&identity).is_err());
-        assert!(listed_actions(&runtime, &identity).is_empty());
+        assert!(listed_actions(&runtime, &identity).await.is_empty());
         assert!(
             runtime
                 .service_discovery(&identity, &default_execution_context(), SERVICE)
+                .await
                 .is_none()
         );
         for action in ["echo", "note.write"] {
@@ -982,6 +1008,7 @@ async fn missing_descriptor_is_a_write_on_a_read_only_path() {
         path_control_config(),
         vec![Arc::new(PathControlProvider::default())],
     )
+    .await
     .unwrap();
     // The ceiling runs before the descriptor lookup, with the same reason code.
     assert_read_only_denial(

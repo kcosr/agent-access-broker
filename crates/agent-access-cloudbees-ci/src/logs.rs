@@ -492,8 +492,11 @@ impl CloudbeesCiProvider {
                 "build.log.read",
             )
             .await
-            .map_err(|e| {
-                ProviderError::error(e.reason_code(), "CloudBees CI log request failed")
+            .map_err(|e| match e {
+                agent_access_provider::UpstreamError::Authorization(failure) => *failure,
+                other => {
+                    ProviderError::error(other.reason_code(), "CloudBees CI log request failed")
+                }
             })?;
         complete_upstream_trace(&mut response, None);
         match response.status() {

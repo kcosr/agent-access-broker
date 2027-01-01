@@ -17,7 +17,7 @@ async fn openapi_gateway_trusted_fingerprint_reaches_upstream_and_preserves_cont
                 allowed_values: vec!["default".into(), "internal".into()],
                 default_context: Some("default".into()),
             });
-            let path = PathBuf::from(&config.managed_store.as_ref().unwrap().path)
+            let path = PathBuf::from(&config.limits.upload_spool_dir)
                 .with_file_name("trusted-caller.token");
             std::fs::write(&path, CALLER_SECRET).unwrap();
             config.identity.trusted_callers.insert(
@@ -49,6 +49,7 @@ async fn openapi_gateway_trusted_fingerprint_reaches_upstream_and_preserves_cont
         .managed_store()
         .unwrap()
         .reveal_identity_token("alice", runtime.credential_key_ring().unwrap())
+        .await
         .unwrap();
     let fingerprint = format!("sha256:{:x}", Sha256::digest(raw.as_bytes()));
     let caller = format!("Bearer {CALLER_SECRET}");
@@ -111,6 +112,7 @@ async fn openapi_gateway_trusted_fingerprint_reaches_upstream_and_preserves_cont
             &replacement,
             runtime.credential_key_ring().unwrap(),
         )
+        .await
         .unwrap();
     let response = waiting.release().await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -153,7 +155,7 @@ async fn openapi_gateway_explicit_token_keeps_authenticated_caller_epoch_until_d
         UpstreamAuth::Anonymous,
         &["read_item"],
         |config| {
-            let path = PathBuf::from(&config.managed_store.as_ref().unwrap().path)
+            let path = PathBuf::from(&config.limits.upload_spool_dir)
                 .with_file_name("explicit-token-caller.token");
             std::fs::write(&path, CALLER_SECRET).unwrap();
             config.identity.trusted_callers.insert(
@@ -189,7 +191,7 @@ async fn openapi_gateway_explicit_token_keeps_authenticated_caller_epoch_until_d
         request(CALLER_SECRET, "explicit-token-caller-rotated"),
     )
     .await;
-    let path = PathBuf::from(&fixture.seed.config.managed_store.as_ref().unwrap().path)
+    let path = PathBuf::from(&fixture.seed.config.limits.upload_spool_dir)
         .with_file_name("explicit-token-caller.token");
     let previous_mtime = FileTime::from_last_modification_time(&std::fs::metadata(&path).unwrap());
     std::fs::write(&path, REPLACEMENT_CALLER).unwrap();

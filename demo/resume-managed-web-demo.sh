@@ -25,6 +25,8 @@ esac
 
 runtime_config="$base_dir/agent-access-broker.toml"
 credentials_file="$base_dir/credentials.env"
+pg_helper="$repo_root/scripts/local_postgresql.py"
+pg_dir="$base_dir/state/postgresql"
 pid_file="$base_dir/broker.pid"
 log_file="$base_dir/broker.log"
 
@@ -102,7 +104,7 @@ if [[ "$host" == *:* && "$host" != \[*\] ]]; then
 fi
 
 for file in "$runtime_config" "$base_dir/agent-access.toml" \
-  "$base_dir/state/managed-store.sqlite3" "$base_dir/state/audit.sqlite" \
+  "$base_dir/state/postgresql/fixture.json" "$base_dir/state/audit.sqlite" \
   "$base_dir/portal-dist/index.html"; do
   if [[ ! -s "$file" ]]; then
     echo "Missing existing demo file: $file" >&2
@@ -128,21 +130,34 @@ if [[ "$port" == "$gateway_port" ]]; then
 fi
 
 "$broker_bin" --config "$runtime_config" config validate
+python3 "$pg_helper" start "$pg_dir"
+pid=""
+cleanup_failed_start() {
+  if (( $? != 0 )); then
+    if [[ -n "${pid:-}" ]]; then
+      kill "$pid" 2>/dev/null || true
+      rm -f "$pid_file"
+    fi
+    python3 "$pg_helper" stop "$pg_dir"
+  fi
+}
+trap cleanup_failed_start EXIT
 pid="$(RUST_LOG="${RUST_LOG:-agent_access_broker=info,agent_access_core=info,agent_access_provider=info}" \
   python3 "$process_helper" spawn "$log_file" -- \
   "$broker_bin" --config "$runtime_config" serve \
   --listen "$listen_host:$port" --gateway-listen "$listen_host:$gateway_port")"
-trap 'status=$?; if (( status != 0 )); then kill "$pid" 2>/dev/null || true; rm -f "$pid_file"; fi' EXIT
 printf '%s\n' "$pid" > "$pid_file"
 chmod 600 "$pid_file" "$log_file"
 
 for _ in {1..80}; do
   if curl -fsS --max-time 2 -H "X-Agent-Access-Request-Id: demo-resume-health" \
-    "${AGENT_ACCESS_URL%/}/v1/healthz" >/dev/null 2>&1; then
+    "${AGENT_ACCESS_URL%/}/v1/readyz" >/dev/null 2>&1; then
     echo "Resumed populated Agent Access Broker demo"
     echo "Web URL: ${AGENT_ACCESS_URL%/}/ui"
     echo "PID: $pid"
     echo "Log: $log_file"
+    echo "Stop: kill \$(cat \"$pid_file\")"
+    printf 'After Broker exits, stop its database with python3 %q stop %q\n' "$pg_helper" "$pg_dir"
     exit 0
   fi
   if ! kill -0 "$pid" 2>/dev/null; then
@@ -151,5 +166,5 @@ for _ in {1..80}; do
   fi
   sleep 0.25
 done
-echo "Broker did not become healthy; inspect $log_file." >&2
+echo "Broker did not become ready; inspect $log_file." >&2
 exit 1

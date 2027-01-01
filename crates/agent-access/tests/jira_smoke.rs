@@ -1,3 +1,8 @@
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 #[path = "jira_smoke/comment_bodies.rs"]
 mod comment_bodies;
 #[path = "jira_smoke/create_fields.rs"]
@@ -604,8 +609,7 @@ async fn cli_invokes_jira_read_actions_against_stubbed_backend() {
 async fn jira_broker_tokens_bound_issue_links_and_updates() {
     use agent_access_core::{
         BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-        ManagedResourceCatalog, ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode,
-        PrincipalRole, PrincipalWriteRequest,
+        ManagedResourceCatalog, PrincipalRole, PrincipalWriteRequest,
     };
     use serde_json::json;
 
@@ -662,20 +666,10 @@ async fn jira_broker_tokens_bound_issue_links_and_updates() {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([37_u8; 32]),
         )
         .unwrap();
-    let store_path = directory.join("tokens.sqlite");
     let issuance_contexts =
         agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".to_string(),
-            path: store_path.display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let pg = ManagedFixture::new().await;
+    let store = pg.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -691,6 +685,7 @@ async fn jira_broker_tokens_bound_issue_links_and_updates() {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", key.display()),
@@ -710,7 +705,7 @@ async fn jira_broker_tokens_bound_issue_links_and_updates() {
         "resourceGroups": []
     }))
     .unwrap();
-    let issue_token = |name: &str, restriction: serde_json::Value, read_only: bool| {
+    let issue_token = async |name: &str, restriction: serde_json::Value, read_only: bool| {
         store
             .issue_broker_token_with_catalog(
                 &hasher,
@@ -729,10 +724,12 @@ async fn jira_broker_tokens_bound_issue_links_and_updates() {
                 },
                 Some(&catalog),
             )
+            .await
             .unwrap()
             .token
     };
-    let unrestricted_token = issue_token("all-projects", json!({"actions": ["issue.view"]}), false);
+    let unrestricted_token =
+        issue_token("all-projects", json!({"actions": ["issue.view"]}), false).await;
     let scoped_token = issue_token(
         "one-project",
         json!({
@@ -740,14 +737,17 @@ async fn jira_broker_tokens_bound_issue_links_and_updates() {
             "resources": {"resourceIds": ["project-proj"]}
         }),
         false,
-    );
-    let update_token = issue_token("issue update", json!({"actions": ["issue.update"]}), false);
-    let readonly_token = issue_token("read-only", json!({"actions": ["issue.update"]}), true);
+    )
+    .await;
+    let update_token =
+        issue_token("issue update", json!({"actions": ["issue.update"]}), false).await;
+    let readonly_token = issue_token("read-only", json!({"actions": ["issue.update"]}), true).await;
     let retired_token = issue_token(
         "retired setter",
         json!({"actions": ["issue.custom_field.set"]}),
         false,
-    );
+    )
+    .await;
     drop(store);
     // Keep the existing positive PROJ grant as well as the all-projects grant.
     // Universal access is effective coverage, not a single grant shape.
@@ -776,9 +776,7 @@ allowed_values = ["default"]
 default_context = "default"
 
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 
 [broker_tokens]
 hash_key_ref = {hash_key}
@@ -799,12 +797,11 @@ credential_mode = "service"
 execution_contexts = ["default"]
 "#,
         base = base_document,
-        store = toml_string(store_path.display()),
         hash_key = toml_string(format!("file:{}", key.display())),
         key = toml_string(key.display()),
     );
     let broker = application
-        .config_document(document)
+        .managed_document(&pg, document)
         .provider_fixture(
             "jira",
             ProviderFixture::instance(jira_service(

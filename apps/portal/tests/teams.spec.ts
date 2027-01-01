@@ -1,12 +1,11 @@
 import { test, expect, type Page, type TestInfo } from "@playwright/test";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { promises as fs } from "node:fs";
-import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -34,10 +33,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [execution_context]
 allowed_values = ["default", "internal"]
 default_context = "default"
@@ -91,13 +87,7 @@ default = { requests = 1000, window = "1m" }
 });
 
 test.afterAll(async ({}, testInfo) => {
-  if (broker && broker.exitCode === null) {
-    const stopped = once(broker, "exit");
-    broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000);
-    await stopped;
-    clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   await releaseTestRoot(root, testInfo, logs.join(""));
 });
 

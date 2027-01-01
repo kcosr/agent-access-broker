@@ -6,6 +6,7 @@ use super::common::{
     management_success_response, management_write_audit_preflight,
 };
 mod publication;
+use super::publication::{ImportCommit, import_commit};
 use crate::state::{AppState, CatalogBasis};
 use agent_access_core::UnconfirmedImportChange as Unconfirmed;
 use agent_access_core::imports::{
@@ -458,14 +459,14 @@ pub(crate) async fn preview(
         context.snapshot.generation, context.snapshot.config_hash
     );
     let runtime = context.snapshot.runtime.clone();
-    let result = management_store_call(&context, move |store| {
+    let result = management_store_call(&context, move |store| async move {
         let catalog = runtime.imported_catalog();
         let record = catalog.service(&service).ok_or_else(|| invalid("imported service was not found"))?;
-        let preview = store.imported_preview_for(catalog, &service)?.filter(|preview| preview.config_revision == config_revision);
-        let affected = store.imported_grant_summary(&service)?;
+        let preview = store.imported_preview_for(catalog, &service).await?.filter(|preview| preview.config_revision == config_revision);
+        let affected = store.imported_grant_summary(&service).await?;
         let unavailable = runtime.imported_service_unavailable_reason(&service);
         let warnings = preview_scoped_mcp_warnings(&runtime, record, preview.as_ref())?;
-        let type_changes = super::import_types::type_changes(&store, &runtime, record, preview.as_ref())?;
+        let type_changes = super::import_types::type_changes(&store, &runtime, record, preview.as_ref()).await?;
         let mut result = json!({"catalogRevision":catalog.revision,"service":service_view(&runtime, record),"preview":preview,"resourceTypeChanges":type_changes,"affectedGrants":affected.all,"affectedGrantsByAction":affected.by_action,"operatorAllowed":operator_allowed(&runtime,&record.definition),"available":unavailable.is_none(),"unavailableReason":unavailable,"importAuthentication":runtime.import_authentication(),"scopedMcp":import_scoped_mcp(&runtime, &service),"scopedMcpWarnings":warnings});
         if let Some(version) = command_version(record) {
             result["commandVersion"] = json!(version);
@@ -478,6 +479,7 @@ pub(crate) async fn preview(
     }
 }
 
+#[derive(Clone)]
 enum Change {
     Create,
     Update,
@@ -715,7 +717,7 @@ async fn change(
     let owner_operation = operation.clone();
     // Own publication and any completion audit together even if the HTTP
     // response waiter is canceled.
-    let owner = tokio::spawn(async move {
+    let owner = crate::state::spawn_with_permit(async move {
         let context = owner_context;
         let operation = owner_operation.as_str();
         let target = owner_target;
@@ -858,7 +860,7 @@ struct Prepared {
     unconfirmed: Option<Unconfirmed>,
 }
 
-fn prepare_update(
+async fn prepare_update(
     runtime: &BrokerRuntime,
     store: &ManagedStore,
     record: &ImportedServiceRecord,
@@ -987,7 +989,8 @@ fn prepare_update(
             checked_record(runtime, service, &body.versions)?;
             runtime.require_import_destination(&record.definition)?;
             let preview = store
-                .imported_preview_for(runtime.imported_catalog(), service)?
+                .imported_preview_for(runtime.imported_catalog(), service)
+                .await?
                 .ok_or(ManagedStoreError::VersionConflict)?;
             if preview.config_revision != config_revision
                 || preview.manifest_hash != body.manifest_hash
@@ -1353,18 +1356,20 @@ async fn publish_discovery(
     let owner_target = target.clone();
     // Own publication and its completion audit together even if the HTTP
     // response waiter is canceled after a complete discovery observation.
-    let owner = tokio::spawn(async move {
+    let owner = crate::state::spawn_with_permit(async move {
         let context = owner_context;
         let target = owner_target;
+        let basis = CatalogBasis::Prepared;
         let result = context
-            .publish_import(&state.reloadable, CatalogBasis::Prepared, move |runtime| {
+            .publish_import(&state.reloadable, basis, move |runtime| async move {
                 let store = runtime
                     .managed_store()
                     .ok_or_else(|| invalid("import storage unavailable"))?;
                 let mut discovery = discovery;
                 // Type changes can make actions unsupported, so they are
                 // planned before the quarantine is computed.
-                let usage = super::import_types::plan_discovery(store, &record, &mut discovery)?;
+                let usage =
+                    super::import_types::plan_discovery(store, &record, &mut discovery).await?;
                 let quarantine = quarantined_actions(&record, &discovery);
                 let gateway_routes = discovery.gateway_routes.clone();
                 let mut candidate = record;
@@ -1385,7 +1390,9 @@ async fn publish_discovery(
                         action.status = ImportedActionStatus::Quarantined;
                     }
                 }
-                let providers = runtime.prepare_imported_service_change(candidate, None)?;
+                let providers = runtime
+                    .prepare_imported_service_change(candidate, None)
+                    .await?;
                 let manifest = serde_json::to_value(discovery)
                     .map_err(|_| invalid("invalid discovery response"))?;
                 let manifest_bytes = serde_json::to_vec(&manifest)
@@ -1404,23 +1411,24 @@ async fn publish_discovery(
                     quarantine_actions: quarantine,
                     actor,
                 };
-                Ok(Box::new(move |runtime, mut writer| {
-                    writer.discovery_usage = usage;
-                    let store = &runtime.import_writer(writer)?;
-                    let validate = |catalog: &Arc<ImportedCatalog>| {
-                        runtime.with_imported_catalog(catalog.clone(), providers)
-                    };
-                    let mutation = match document {
-                        Some(document) => {
-                            store.write_imported_document_preview(request, &document, validate)
-                        }
-                        None => store.write_imported_preview(request, validate),
-                    }?;
+                Ok(import_commit(move |runtime| async move {
+                    let store = runtime
+                        .managed_store()
+                        .ok_or_else(|| invalid("import storage unavailable"))?;
+                    let mutation = store
+                        .write_prepared_imported_preview(
+                            request,
+                            document.as_ref(),
+                            usage.as_ref(),
+                            |catalog| runtime.with_imported_catalog(catalog.clone(), providers),
+                        )
+                        .await?;
                     // Always publish the committed catalog even if a subsequent metadata read fails.
-                    let response = (|| {
-                        let preview =
-                            store.imported_preview_for(&mutation.catalog, &service_for_store)?;
-                        let affected = store.imported_grant_summary(&service_for_store)?;
+                    let response = async {
+                        let preview = store
+                            .imported_preview_for(&mutation.catalog, &service_for_store)
+                            .await?;
+                        let affected = store.imported_grant_summary(&service_for_store).await?;
                         let mut response =
                             record_result(&mutation.value, &mutation.catalog, &service_for_store);
                         let record = mutation
@@ -1437,12 +1445,14 @@ async fn publish_discovery(
                             &mutation.value,
                             record,
                             preview.as_ref(),
-                        )?;
+                        )
+                        .await?;
                         response["preview"] = json!(preview);
                         response["affectedGrants"] = json!(affected.all);
                         response["affectedGrantsByAction"] = json!(affected.by_action);
                         Ok::<_, ManagedStoreError>(response)
-                    })();
+                    }
+                    .await;
                     Ok((mutation.value, (response, completion)))
                 }))
             })
@@ -1520,6 +1530,7 @@ mod tests {
             definition
         };
         let mut record = ImportedServiceRecord {
+            execution_version: 1,
             gateway_routes: None,
             definition: ImportedServiceDefinition {
                 service: "fixture".into(),

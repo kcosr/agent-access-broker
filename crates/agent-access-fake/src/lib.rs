@@ -200,6 +200,11 @@ pub static FAKE_BACKEND: BackendRegistration = BackendRegistration::new(
 .development_only();
 
 impl BackendConfig for FakeProviderConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {} = self;
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         "fake"
     }

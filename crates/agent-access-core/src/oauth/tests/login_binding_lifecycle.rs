@@ -4,7 +4,6 @@
 //! again inside the install transaction, and the registration fingerprint.
 use super::*;
 use agent_access_provider::{LinkedIdentity, OAuthLoginBinding, OAuthLoginProvider};
-use wiremock::{Request, Respond};
 
 const TENANT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
 const OTHER_TENANT: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
@@ -153,7 +152,7 @@ async fn linked_fixture(
     OAuthManager,
     MockServer,
 ) {
-    let (dir, store, ring) = test_fixture();
+    let (dir, store, ring) = test_fixture().await;
     let server = MockServer::start().await;
     let secret_file = dir.path().join("client-secret");
     std::fs::write(&secret_file, "application-secret").unwrap();
@@ -163,12 +162,12 @@ async fn linked_fixture(
         linked_config(&server, &secret_file, login),
     )
     .unwrap();
-    manager.activate().unwrap();
+    manager.activate().await.unwrap();
     (dir, store, ring, manager, server)
 }
 
 /// Links `user` to the Microsoft sign-in `subject` with `status`.
-fn link(store: &ManagedStore, subject: &str, status: &str) {
+async fn link(store: &ManagedStore, subject: &str, status: &str) {
     test_sql(
         store,
         &format!(
@@ -176,7 +175,7 @@ fn link(store: &ManagedStore, subject: &str, status: &str) {
              INSERT INTO principal_login_methods(login_method_id,principal_id,method,external_provider,external_subject,status,created_at,updated_at,created_by,updated_by)
              VALUES('microsoft','user','oidc','microsoft','{subject}','{status}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','admin');"
         ),
-    );
+    ).await;
 }
 
 fn entra(tenant: &str, object_id: &str) -> String {
@@ -204,16 +203,6 @@ async fn mount_account(server: &MockServer, identities: serde_json::Value) {
         .await;
 }
 
-/// Answers target discovery after running `between`, which lands between
-/// the check after the identity request and the install transaction.
-struct DiscoverAfter<F>(F);
-impl<F: Fn() + Send + Sync + 'static> Respond for DiscoverAfter<F> {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
-        (self.0)();
-        ResponseTemplate::new(200).set_body_json(targets())
-    }
-}
-
 async fn complete(manager: &OAuthManager, state: &str) -> Result<OAuthConnection, OAuthError> {
     manager
         .complete(
@@ -222,7 +211,7 @@ async fn complete(manager: &OAuthManager, state: &str) -> Result<OAuthConnection
             "stub",
             state,
             "one-use-code",
-            runtime(manager),
+            runtime(manager).await,
         )
         .await
 }
@@ -237,8 +226,8 @@ async fn requested(server: &MockServer, route: &str) -> bool {
 }
 
 /// Whether `user` has neither a pending consent nor a connection.
-fn nothing_pending(manager: &OAuthManager) -> bool {
-    match manager.read("user", "stub") {
+async fn nothing_pending(manager: &OAuthManager) -> bool {
+    match manager.read("user", "stub").await {
         Ok(slot) => slot.flows.is_empty() && slot.connection.is_none(),
         Err(OAuthError::ReconnectRequired) => true,
         Err(error) => panic!("{error:?}"),
@@ -253,15 +242,17 @@ fn matching() -> serde_json::Value {
 async fn consent_needs_an_active_microsoft_sign_in_in_the_bound_tenant() {
     let (_dir, store, _ring, manager, server) = linked_fixture(Some(login())).await;
     let binding = binding();
-    let attempt = || {
-        manager.connect(
-            "user",
-            "session",
-            &binding,
-            OAuthConnectIntent::Connect,
-            admission(),
-            runtime(&manager),
-        )
+    let attempt = async || {
+        manager
+            .connect(
+                "user",
+                "session",
+                &binding,
+                OAuthConnectIntent::Connect,
+                admission(),
+                runtime(&manager).await,
+            )
+            .await
     };
     // No Microsoft sign-in, one in another tenant, and a disabled one.
     for linked in [
@@ -270,10 +261,10 @@ async fn consent_needs_an_active_microsoft_sign_in_in_the_bound_tenant() {
         Some((entra(TENANT, OBJECT_ID), "disabled")),
     ] {
         if let Some((subject, status)) = &linked {
-            link(&store, subject, status);
+            link(&store, subject, status).await;
         }
         assert_eq!(
-            manager.check_login_binding("user", "stub"),
+            manager.check_login_binding("user", "stub").await,
             Err(OAuthError::LoginBindingRequired),
             "{linked:?}"
         );
@@ -282,11 +273,11 @@ async fn consent_needs_an_active_microsoft_sign_in_in_the_bound_tenant() {
             Some(OAuthError::LoginBindingRequired),
             "{linked:?}"
         );
-        assert!(nothing_pending(&manager));
+        assert!(nothing_pending(&manager).await);
     }
     // The local-password session does not matter: the linked sign-in does.
-    link(&store, &entra(TENANT, OBJECT_ID), "active");
-    assert_eq!(manager.check_login_binding("user", "stub"), Ok(()));
+    link(&store, &entra(TENANT, OBJECT_ID), "active").await;
+    assert_eq!(manager.check_login_binding("user", "stub").await, Ok(()));
     attempt().await.unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
 }
@@ -294,7 +285,7 @@ async fn consent_needs_an_active_microsoft_sign_in_in_the_bound_tenant() {
 #[tokio::test]
 async fn only_an_account_linked_to_the_owners_sign_in_is_installed() {
     let (_dir, store, _ring, manager, server) = linked_fixture(Some(login())).await;
-    link(&store, &entra(TENANT, OBJECT_ID), "active");
+    link(&store, &entra(TENANT, OBJECT_ID), "active").await;
     for identities in [
         serde_json::json!([]),
         serde_json::json!([{"provider":UPSTREAM_PROVIDER,"extern_uid":OTHER_OBJECT_ID}]),
@@ -315,7 +306,7 @@ async fn only_an_account_linked_to_the_owners_sign_in_is_installed() {
         );
         // Rejected before target discovery, and nothing is installed.
         assert!(!requested(&server, "/targets").await);
-        assert!(nothing_pending(&manager));
+        assert!(nothing_pending(&manager).await);
     }
     server.reset().await;
     mount_account(&server, matching()).await;
@@ -342,25 +333,31 @@ async fn the_install_transaction_rechecks_the_owners_sign_in() {
         ),
     ] {
         let (_dir, store, _ring, manager, server) = linked_fixture(Some(login())).await;
-        link(&store, &entra(TENANT, OBJECT_ID), "active");
+        link(&store, &entra(TENANT, OBJECT_ID), "active").await;
         mount_account(&server, matching()).await;
         let changed = store.clone();
         Mock::given(method("GET"))
             .and(path("/targets"))
-            .respond_with(DiscoverAfter(move || match &between {
-                None => test_sql(
-                    &changed,
-                    "DELETE FROM principal_login_methods WHERE login_method_id='microsoft'",
-                ),
-                Some(subject) => link(&changed, subject, "active"),
-            }))
+            .respond_with(respond_after(
+                async move {
+                    match &between {
+                        None => test_sql(
+                            &changed,
+                            "DELETE FROM principal_login_methods WHERE login_method_id='microsoft'",
+                        )
+                        .await,
+                        Some(subject) => link(&changed, subject, "active").await,
+                    }
+                },
+                ResponseTemplate::new(200).set_body_json(targets()),
+            ))
             .mount(&server)
             .await;
         let state = start(&manager, OAuthConnectIntent::Connect).await;
         assert_eq!(complete(&manager, &state).await.unwrap_err(), expected);
         // The first check passed: discovery ran.
         assert!(requested(&server, "/targets").await);
-        assert!(nothing_pending(&manager));
+        assert!(nothing_pending(&manager).await);
     }
 }
 
@@ -368,7 +365,7 @@ async fn the_install_transaction_rechecks_the_owners_sign_in() {
 async fn enabling_login_binding_changes_the_fingerprint_and_drops_connections() {
     // Off by default: nothing is checked, and the owner needs no sign-in.
     let (dir, store, ring, unbound, server) = linked_fixture(None).await;
-    assert_eq!(unbound.check_login_binding("user", "stub"), Ok(()));
+    assert_eq!(unbound.check_login_binding("user", "stub").await, Ok(()));
     mount_account(&server, serde_json::json!([])).await;
     Mock::given(method("GET"))
         .and(path("/targets"))
@@ -380,6 +377,7 @@ async fn enabling_login_binding_changes_the_fingerprint_and_drops_connections() 
     assert!(
         unbound
             .status("user", "stub")
+            .await
             .unwrap()
             .connection_id
             .is_some()
@@ -392,8 +390,8 @@ async fn enabling_login_binding_changes_the_fingerprint_and_drops_connections() 
         |config: &OAuthConfig| registration_fingerprint(&config.registrations["stub"]);
     assert_ne!(fingerprint(&unbound_config), fingerprint(&bound_config));
     let bound = stub_manager(store.clone(), ring.clone(), bound_config).unwrap();
-    bound.activate().unwrap();
-    let status = bound.status("user", "stub").unwrap();
+    bound.activate().await.unwrap();
+    let status = bound.status("user", "stub").await.unwrap();
     assert_eq!(status.status, OAuthConnectionStatus::Disconnected);
     assert!(status.connection_id.is_none());
 
@@ -408,7 +406,7 @@ async fn enabling_login_binding_changes_the_fingerprint_and_drops_connections() 
 
 #[tokio::test]
 async fn login_binding_needs_a_dialect_that_reports_linked_identities() {
-    let (dir, store, ring) = test_fixture();
+    let (dir, store, ring) = test_fixture().await;
     let server = MockServer::start().await;
     let secret_file = dir.path().join("client-secret");
     std::fs::write(&secret_file, "application-secret").unwrap();

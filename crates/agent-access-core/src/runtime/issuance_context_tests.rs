@@ -5,19 +5,16 @@ use crate::{
     PrincipalAgentTokenIssuanceSetting, PrincipalRole, PrincipalWriteRequest,
 };
 
-fn context_config(contexts: &[&str]) -> BrokerConfig {
+async fn context_config(contexts: &[&str]) -> BrokerConfig {
     let mut config = base_fake_config();
     config.identity.authority = "managed".into();
     config.identity.groups.clear();
     config.policy.grants.clear();
     config.policy.resources.clear();
     config.policy.resource_groups.clear();
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: temp_path("issuance-contexts.sqlite").display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     config.execution_context = Some(crate::ExecutionContextConfig {
         allowed_values: contexts.iter().map(|value| (*value).to_string()).collect(),
         default_context: None,
@@ -25,7 +22,7 @@ fn context_config(contexts: &[&str]) -> BrokerConfig {
     config
 }
 
-fn create_principal(runtime: &BrokerRuntime, setting: PrincipalAgentTokenIssuanceSetting) {
+async fn create_principal(runtime: &BrokerRuntime, setting: PrincipalAgentTokenIssuanceSetting) {
     runtime
         .managed_store()
         .unwrap()
@@ -43,6 +40,7 @@ fn create_principal(runtime: &BrokerRuntime, setting: PrincipalAgentTokenIssuanc
             },
             runtime.execution_context_registry(),
         )
+        .await
         .unwrap();
 }
 
@@ -54,8 +52,8 @@ fn assert_reference_rejected(result: Result<BrokerRuntime, RuntimeError>, owner:
     assert!(message.contains("retired"), "{message}");
 }
 
-#[test]
-fn principal_context_retirement_checks_inactive_owners_under_supported_authorities() {
+#[tokio::test]
+async fn principal_context_retirement_checks_inactive_owners_under_supported_authorities() {
     // TOML identity with managed policy remains an invalid configuration;
     // retirement is independent of policy authority within supported combinations.
     for (identity_authority, policy_authority) in [
@@ -63,10 +61,10 @@ fn principal_context_retirement_checks_inactive_owners_under_supported_authoriti
         ("managed", "toml"),
         ("toml", "toml"),
     ] {
-        let mut config = context_config(&["retired", "retained"]);
+        let mut config = context_config(&["retired", "retained"]).await;
         config.identity.authority = identity_authority.into();
         config.policy.authority = policy_authority.into();
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         create_principal(
             &runtime,
             PrincipalAgentTokenIssuanceSetting::new(
@@ -74,20 +72,22 @@ fn principal_context_retirement_checks_inactive_owners_under_supported_authoriti
                 vec!["retired".into()],
             )
             .unwrap(),
-        );
+        )
+        .await;
         let store = runtime.managed_store().unwrap();
-        store.set_principal_enabled("alice", false).unwrap();
+        store.set_principal_enabled("alice", false).await.unwrap();
         config.execution_context.as_mut().unwrap().allowed_values = vec!["retained".into()];
 
-        assert_reference_rejected(BrokerRuntime::new(config.clone()), "alice");
+        assert_reference_rejected(BrokerRuntime::new(config.clone()).await, "alice");
         assert_reference_rejected(
-            BrokerRuntime::new_for_reload(config.clone(), &runtime),
+            BrokerRuntime::reload_for_test(config.clone(), &runtime).await,
             "alice",
         );
         assert!(runtime.execution_context_registry().contains("retired"));
         assert_eq!(
             store
                 .principal("alice")
+                .await
                 .unwrap()
                 .agent_token_issuance
                 .allowed_execution_contexts,
@@ -111,16 +111,19 @@ fn principal_context_retirement_checks_inactive_owners_under_supported_authoriti
                 },
                 runtime.execution_context_registry(),
             )
+            .await
             .unwrap();
-        let replacement = BrokerRuntime::new_for_reload(config, &runtime).unwrap();
+        let replacement = BrokerRuntime::reload_for_test(config, &runtime)
+            .await
+            .unwrap();
         assert!(!replacement.execution_context_registry().contains("retired"));
     }
 }
 
-#[test]
-fn dormant_group_context_retirement_requires_restore_switch_edit_for_managed_identity() {
-    let config = context_config(&["retired", "retained"]);
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+#[tokio::test]
+async fn dormant_group_context_retirement_requires_restore_switch_edit_for_managed_identity() {
+    let config = context_config(&["retired", "retained"]).await;
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let store = runtime.managed_store().unwrap();
     store
         .create_group(
@@ -138,6 +141,7 @@ fn dormant_group_context_retirement_requires_restore_switch_edit_for_managed_ide
             },
             runtime.execution_context_registry(),
         )
+        .await
         .unwrap();
     store
         .patch_group(
@@ -152,23 +156,32 @@ fn dormant_group_context_retirement_requires_restore_switch_edit_for_managed_ide
             },
             runtime.execution_context_registry(),
         )
+        .await
         .unwrap();
 
     let mut retired = config.clone();
     retired.execution_context.as_mut().unwrap().allowed_values = vec!["retained".into()];
-    assert_reference_rejected(BrokerRuntime::new(retired.clone()), "disabled-readers");
     assert_reference_rejected(
-        BrokerRuntime::new_for_reload(retired.clone(), &runtime),
+        BrokerRuntime::new(retired.clone()).await,
+        "disabled-readers",
+    );
+    assert_reference_rejected(
+        BrokerRuntime::reload_for_test(retired.clone(), &runtime).await,
         "disabled-readers",
     );
 
     retired.identity.authority = "toml".into();
-    let toml_runtime = BrokerRuntime::new_for_reload(retired.clone(), &runtime).unwrap();
-    BrokerRuntime::new(retired.clone()).unwrap();
+    let toml_runtime = BrokerRuntime::reload_for_test(retired.clone(), &runtime)
+        .await
+        .unwrap();
+    BrokerRuntime::new(retired.clone()).await.unwrap();
     retired.identity.authority = "managed".into();
-    assert_reference_rejected(BrokerRuntime::new(retired.clone()), "disabled-readers");
     assert_reference_rejected(
-        BrokerRuntime::new_for_reload(retired.clone(), &toml_runtime),
+        BrokerRuntime::new(retired.clone()).await,
+        "disabled-readers",
+    );
+    assert_reference_rejected(
+        BrokerRuntime::reload_for_test(retired.clone(), &toml_runtime).await,
         "disabled-readers",
     );
     assert_eq!(toml_runtime.config().identity.authority, "toml");
@@ -178,7 +191,9 @@ fn dormant_group_context_retirement_requires_restore_switch_edit_for_managed_ide
             .contains("retired")
     );
 
-    let restored = BrokerRuntime::new_for_reload(config, &toml_runtime).unwrap();
+    let restored = BrokerRuntime::reload_for_test(config, &toml_runtime)
+        .await
+        .unwrap();
     restored
         .managed_store()
         .unwrap()
@@ -194,15 +209,18 @@ fn dormant_group_context_retirement_requires_restore_switch_edit_for_managed_ide
             },
             restored.execution_context_registry(),
         )
+        .await
         .unwrap();
-    let cleaned = BrokerRuntime::new_for_reload(retired, &restored).unwrap();
+    let cleaned = BrokerRuntime::reload_for_test(retired, &restored)
+        .await
+        .unwrap();
     assert!(!cleaned.execution_context_registry().contains("retired"));
 }
 
-#[test]
-fn registry_additions_and_order_change_projection_without_rewriting_policy() {
-    let mut config = context_config(&["sandbox", "production"]);
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+#[tokio::test]
+async fn registry_additions_and_order_change_projection_without_rewriting_policy() {
+    let mut config = context_config(&["sandbox", "production"]).await;
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     create_principal(
         &runtime,
         PrincipalAgentTokenIssuanceSetting::new(
@@ -210,11 +228,13 @@ fn registry_additions_and_order_change_projection_without_rewriting_policy() {
             vec!["sandbox".into(), "production".into()],
         )
         .unwrap(),
-    );
+    )
+    .await;
     let store = runtime.managed_store().unwrap();
-    let saved = store.principal("alice").unwrap();
+    let saved = store.principal("alice").await.unwrap();
     let first = store
         .agent_token_issuance_policy("alice", &runtime.agent_token_issuance_environment())
+        .await
         .unwrap();
     assert_eq!(first.source, AgentTokenIssuanceSource::User);
     assert_eq!(
@@ -228,7 +248,9 @@ fn registry_additions_and_order_change_projection_without_rewriting_policy() {
 
     config.execution_context.as_mut().unwrap().allowed_values =
         vec!["production".into(), "new-context".into(), "sandbox".into()];
-    let replacement = BrokerRuntime::new_for_reload(config, &runtime).unwrap();
+    let replacement = BrokerRuntime::reload_for_test(config, &runtime)
+        .await
+        .unwrap();
     assert_eq!(
         replacement
             .execution_context_registry()
@@ -240,6 +262,7 @@ fn registry_additions_and_order_change_projection_without_rewriting_policy() {
         .managed_store()
         .unwrap()
         .agent_token_issuance_policy("alice", &replacement.agent_token_issuance_environment())
+        .await
         .unwrap();
     assert_eq!(
         after
@@ -249,12 +272,12 @@ fn registry_additions_and_order_change_projection_without_rewriting_policy() {
             .collect::<Vec<_>>(),
         ["production", "sandbox"]
     );
-    assert_eq!(store.principal("alice").unwrap(), saved);
+    assert_eq!(store.principal("alice").await.unwrap(), saved);
 }
 
 #[tokio::test]
 async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_current_grants() {
-    let mut config = context_config(&["default", "other"]);
+    let mut config = context_config(&["default", "other"]).await;
     config.execution_context.as_mut().unwrap().default_context = Some("default".into());
     config.identity.mode = "required".into();
     config.identity.sources = vec![IdentitySourceConfig {
@@ -281,7 +304,7 @@ async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_curr
             write_temp_secret("fixture-service-token").display()
         )),
     );
-    let initial = BrokerRuntime::new(config.clone()).unwrap();
+    let initial = BrokerRuntime::new(config.clone()).await.unwrap();
     create_principal(
         &initial,
         PrincipalAgentTokenIssuanceSetting::new(
@@ -289,7 +312,8 @@ async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_curr
             vec!["default".into()],
         )
         .unwrap(),
-    );
+    )
+    .await;
     config.policy.resources = test_resources();
     config.policy.grants = vec![PolicyGrantConfig {
         subjects: vec!["user:alice".into()],
@@ -311,6 +335,7 @@ async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_curr
             Arc::new(agent_access_fake::FakeProvider),
         )],
     )
+    .await
     .unwrap();
     let store = runtime.managed_store().unwrap();
     let token = store
@@ -325,18 +350,22 @@ async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_curr
             },
             &runtime.agent_token_issuance_environment(),
         )
+        .await
         .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(
         "authorization",
         format!("Bearer {}", token.token).parse().unwrap(),
     );
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
     let options =
         serde_json::to_value(runtime.agent_token_options_for_identity(&identity)).unwrap();
-    let discovery =
-        serde_json::to_value(runtime.visible_services(&identity, &default_execution_context()))
-            .unwrap();
+    let discovery = serde_json::to_value(
+        runtime
+            .visible_services(&identity, &default_execution_context())
+            .await,
+    )
+    .unwrap();
     for (mode, contexts) in [
         (
             PrincipalAgentTokenIssuance::ReadOnly,
@@ -348,7 +377,7 @@ async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_curr
         ),
         (PrincipalAgentTokenIssuance::Disabled, vec![]),
     ] {
-        let before_policy_edit = store.broker_token(&token.record.token_id).unwrap();
+        let before_policy_edit = store.broker_token(&token.record.token_id).await.unwrap();
         store
             .patch_principal_access(
                 PrincipalAccessPatchRequest {
@@ -362,20 +391,25 @@ async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_curr
                 },
                 runtime.execution_context_registry(),
             )
+            .await
             .unwrap();
         assert_eq!(
-            store.broker_token(&token.record.token_id).unwrap(),
+            store.broker_token(&token.record.token_id).await.unwrap(),
             before_policy_edit
         );
-        let current = runtime.resolve_identity(&headers).unwrap();
+        let current = runtime.resolve_identity(&headers).await.unwrap();
         assert_eq!(current.principal, identity.principal);
         assert_eq!(
             serde_json::to_value(runtime.agent_token_options_for_identity(&current)).unwrap(),
             options
         );
         assert_eq!(
-            serde_json::to_value(runtime.visible_services(&current, &default_execution_context()))
-                .unwrap(),
+            serde_json::to_value(
+                runtime
+                    .visible_services(&current, &default_execution_context())
+                    .await
+            )
+            .unwrap(),
             discovery
         );
         let response = runtime
@@ -394,16 +428,19 @@ async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_curr
         assert_eq!(response.envelope.decision, Decision::Allow);
     }
     config.policy.grants.clear();
-    let before_reload = store.broker_token(&token.record.token_id).unwrap();
-    let no_grants = BrokerRuntime::new_for_reload(config, &runtime).unwrap();
+    let before_reload = store.broker_token(&token.record.token_id).await.unwrap();
+    let no_grants = BrokerRuntime::reload_for_test(config, &runtime)
+        .await
+        .unwrap();
     assert_eq!(
-        store.broker_token(&token.record.token_id).unwrap(),
+        store.broker_token(&token.record.token_id).await.unwrap(),
         before_reload
     );
-    let current = no_grants.resolve_identity(&headers).unwrap();
+    let current = no_grants.resolve_identity(&headers).await.unwrap();
     assert!(
         no_grants
             .visible_services(&current, &default_execution_context())
+            .await
             .is_empty()
     );
     let response = no_grants
@@ -423,7 +460,7 @@ async fn issuance_policy_changes_preserve_existing_token_runtime_access_and_curr
         response.envelope.reason_code,
         Some(ReasonCode::ServiceActionDenied.into())
     );
-    let saved = store.broker_token(&token.record.token_id).unwrap();
+    let saved = store.broker_token(&token.record.token_id).await.unwrap();
     assert_eq!(saved.token_hash, token.record.token_hash);
     assert_eq!(saved.scopes, token.record.scopes);
 }

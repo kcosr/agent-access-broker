@@ -69,6 +69,7 @@ async fn admin_browser_session(fixture: &BrowserRateFixture) -> (String, String)
                 actor: "test".to_string(),
             },
         )
+        .await
         .unwrap();
     let login = fixture
         .app
@@ -219,6 +220,7 @@ async fn service_limit_routes_require_a_global_admin_and_browser_csrf_for_writes
             .managed_store()
             .unwrap()
             .list_principal_service_limits("alice")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -398,6 +400,7 @@ async fn service_limit_override_changes_the_next_admission_and_is_audited() {
         .managed_store()
         .unwrap()
         .list_principal_service_limits("alice")
+        .await
         .unwrap();
     assert!(stored.is_empty());
 }
@@ -462,6 +465,7 @@ async fn service_limit_writes_validate_bounds_bodies_services_and_principals() {
             .managed_store()
             .unwrap()
             .list_principal_service_limits("alice")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -570,6 +574,7 @@ async fn service_limits_cover_gateway_services_and_every_principal_kind() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .patch_principal(PrincipalPatchRequest {
@@ -578,6 +583,7 @@ async fn service_limits_cover_gateway_services_and_every_principal_kind() {
             email: None,
             status: Some("disabled".to_string()),
         })
+        .await
         .unwrap();
 
     let listed = response_json(admin_request(&fixture, Method::GET, LIMITS, None).await).await;
@@ -634,15 +640,10 @@ async fn service_limits_cover_gateway_services_and_every_principal_kind() {
 
 #[tokio::test]
 async fn service_limit_routes_are_unavailable_under_toml_identity_authority() {
-    let store_path = temp_path("service-limits-toml-store.sqlite");
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
     let fixture = limit_fixture(|config| {
         set_fake_limit(config, 2, "1m");
-        config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-            kind: "sqlite".to_string(),
-            path: store_path.display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        });
+        database.configure(config, false);
         config.management = agent_access_core::ManagementConfig {
             enabled: true,
             admin_principals: vec!["alice".to_string()],

@@ -83,7 +83,7 @@ fn entra_identity(extern_uid: &str) -> Value {
 
 impl OAuthFixture {
     /// Links alice's Broker account to the Microsoft sign-in `object_id`.
-    fn link_microsoft(&self, object_id: &str) {
+    async fn link_microsoft(&self, object_id: &str) {
         self.runtime
             .managed_store()
             .unwrap()
@@ -92,6 +92,7 @@ impl OAuthFixture {
                 user_object_id: object_id.into(),
                 actor: "test".into(),
             })
+            .await
             .unwrap();
     }
 
@@ -121,7 +122,7 @@ async fn a_gitlab_account_linked_to_the_owners_microsoft_sign_in_connects() {
     let gitlab = MockServer::start().await;
     let consumer = InstanceConsumer::new(&gitlab.uri());
     let fixture = bound_fixture(&gitlab, &consumer).await;
-    fixture.link_microsoft(OBJECT_ID);
+    fixture.link_microsoft(OBJECT_ID).await;
     mount_account(
         &gitlab,
         json!([
@@ -136,7 +137,7 @@ async fn a_gitlab_account_linked_to_the_owners_microsoft_sign_in_connects() {
 
     let (state, callback) = fixture.gitlab_consent().await;
     assert_completion_page(callback, "Authorized", &[&state, "one-use-code"]).await;
-    let status = fixture.gitlab_status();
+    let status = fixture.gitlab_status().await;
     assert_eq!(status.subject_id.as_deref(), Some("42"));
     let (code, body) = fixture
         .invoke("account.view", "gitlab-bound", json!({}))
@@ -149,7 +150,7 @@ async fn a_gitlab_account_not_linked_to_the_owners_sign_in_is_not_installed() {
     let gitlab = MockServer::start().await;
     let consumer = InstanceConsumer::new(&gitlab.uri());
     let fixture = bound_fixture(&gitlab, &consumer).await;
-    fixture.link_microsoft(OBJECT_ID);
+    fixture.link_microsoft(OBJECT_ID).await;
     for identities in [
         // Another person's Entra sign-in.
         json!([entra_identity(OTHER_OBJECT_ID)]),
@@ -179,7 +180,7 @@ async fn a_gitlab_account_not_linked_to_the_owners_sign_in_is_not_installed() {
                 "GET /api/v4/user"
             ]
         );
-        assert!(fixture.gitlab_status().connection_id.is_none());
+        assert!(fixture.gitlab_status().await.connection_id.is_none());
         let (code, body) = fixture
             .invoke("account.view", "gitlab-unbound", json!({}))
             .await;
@@ -226,7 +227,7 @@ async fn without_a_microsoft_sign_in_gitlab_cannot_connect() {
     assert!(gitlab.received_requests().await.unwrap().is_empty());
 
     // Linking alice's Microsoft sign-in is all it takes.
-    fixture.link_microsoft(OBJECT_ID);
+    fixture.link_microsoft(OBJECT_ID).await;
     assert_eq!(fixture.gitlab_row().await["canConnect"], true);
     let (state, callback) = fixture.gitlab_consent().await;
     assert_completion_page(callback, "Authorized", &[&state, "one-use-code"]).await;
@@ -237,7 +238,7 @@ async fn unlinking_the_microsoft_sign_in_during_consent_prevents_the_install() {
     let gitlab = MockServer::start().await;
     let consumer = InstanceConsumer::new(&gitlab.uri());
     let fixture = bound_fixture(&gitlab, &consumer).await;
-    fixture.link_microsoft(OBJECT_ID);
+    fixture.link_microsoft(OBJECT_ID).await;
     mount_account(&gitlab, json!([entra_identity(OBJECT_ID)])).await;
     let connect = fixture
         .browser(
@@ -267,6 +268,7 @@ async fn unlinking_the_microsoft_sign_in_during_consent_prevents_the_install() {
         .managed_store()
         .unwrap()
         .unlink_oidc_login_method("alice", "admin")
+        .await
         .unwrap();
     let callback = fixture
         .browser(
@@ -286,7 +288,7 @@ async fn unlinking_the_microsoft_sign_in_during_consent_prevents_the_install() {
     let body = response_json(callback).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["message"], "oauth_login_binding_required");
-    assert!(fixture.gitlab_status().connection_id.is_none());
+    assert!(fixture.gitlab_status().await.connection_id.is_none());
 }
 
 /// The bound production sample's offline validation errors about

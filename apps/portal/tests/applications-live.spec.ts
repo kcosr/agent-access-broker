@@ -4,13 +4,12 @@
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type Response as PlaywrightResponse, type Route } from "@playwright/test";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ApplicationAccess, ConfigStatusResult } from "../src/types";
 import { brokerBinary, portalDist, repoRoot } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 test.describe.configure({ mode: "serial" });
@@ -108,13 +107,7 @@ test.afterEach(async ({}, testInfo) => {
 test.afterAll(async ({}, testInfo) => {
   await person?.close();
   await administrator?.close();
-  if (broker && broker.exitCode === null) {
-    const exited = once(broker, "exit");
-    broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000);
-    await exited;
-    clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   await releaseTestRoot(root, testInfo, logs.join(""));
 });
 
@@ -185,10 +178,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [execution_context]
 allowed_values = ["default"]
 default_context = "default"
@@ -896,12 +886,18 @@ test("a reload that narrows the registration ends its tokens, and a request for 
   const initialStatus = admin.waitForResponse(statusUrl);
   await admin.goto(`${baseUrl}/ui/admin/system`);
   const before = await expectRuntime(await initialStatus);
+  const storage = admin.getByRole("region", { name: "PostgreSQL cache and connections" });
+  await expect(storage).toContainText("Request cache");
+  await expect(storage).toContainText(/\d+ of \d+ allocated/);
+  await expect(storage).toContainText("Policy and imports");
+  await expect(storage).not.toContainText("New requests requiring this policy are refused");
   await admin.getByRole("button", { name: "Reload config", exact: true }).click();
   const refreshedStatus = admin.waitForResponse(statusUrl);
   await admin.getByRole("alertdialog", { name: "Reload broker configuration?", exact: true }).getByRole("button", { name: "Reload config", exact: true }).click();
   // The reload reports the write-capable token it ended.
   await expect(admin.getByText("Config reloaded · generation 2. Ended application tokens: example-runner 1 (registration narrowed)", { exact: true })).toBeVisible();
   await expect(admin.getByRole("region", { name: "Last reload", exact: true })).toContainText("Applied");
+  await expect(storage).toContainText("Ordinary data pool");
   const after = await expectRuntime(await refreshedStatus);
   expect(after).toEqual({ ...before, generation: before.generation + 1 });
   // Neither answer returns the browser to the address the operator removed.

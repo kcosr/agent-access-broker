@@ -304,17 +304,19 @@ pub(crate) async fn microsoft_oidc_start(
     .to_rfc3339_opts(SecondsFormat::Secs, true);
     let max_pending_flows = u64::from(provider.config().max_pending_flows());
     let created = snapshot
-        .managed_store_call(move |store| {
-            store.create_oidc_flow(OidcFlowCreateRequest {
-                state_hash,
-                browser_binding_hash: binding_hash,
-                provider_generation,
-                encrypted_payload,
-                encryption_nonce,
-                return_path: return_to,
-                expires_at,
-                max_pending_flows,
-            })
+        .managed_store_call(move |store| async move {
+            store
+                .create_oidc_flow(OidcFlowCreateRequest {
+                    state_hash,
+                    browser_binding_hash: binding_hash,
+                    provider_generation,
+                    encrypted_payload,
+                    encryption_nonce,
+                    return_path: return_to,
+                    expires_at,
+                    max_pending_flows,
+                })
+                .await
         })
         .await;
     if created.is_err() {
@@ -473,13 +475,15 @@ pub(crate) async fn microsoft_oidc_callback(
     }
     .to_string();
     let flow = match snapshot
-        .managed_store_call(move |store| {
-            store.claim_oidc_flow(OidcFlowClaimRequest {
-                state_hash,
-                browser_binding_hash: binding_hash,
-                provider_generation,
-                outcome_code,
-            })
+        .managed_store_call(move |store| async move {
+            store
+                .claim_oidc_flow(OidcFlowClaimRequest {
+                    state_hash,
+                    browser_binding_hash: binding_hash,
+                    provider_generation,
+                    outcome_code,
+                })
+                .await
         })
         .await
     {
@@ -722,14 +726,16 @@ pub(crate) async fn microsoft_oidc_callback(
                 .now()
                 .to_rfc3339_opts(SecondsFormat::Secs, true);
             let watermark = snapshot
-                .managed_store_call(move |store| {
-                    store.record_trusted_incomplete_oidc_callback(
-                        &external_subject,
-                        flow.flow_sequence,
-                        provider_generation,
-                        &observed_at,
-                        issued_at,
-                    )
+                .managed_store_call(move |store| async move {
+                    store
+                        .record_trusted_incomplete_oidc_callback(
+                            &external_subject,
+                            flow.flow_sequence,
+                            provider_generation,
+                            &observed_at,
+                            issued_at,
+                        )
+                        .await
                 })
                 .await;
             match watermark {
@@ -797,13 +803,15 @@ pub(crate) async fn microsoft_oidc_callback(
         let token_email = email.clone();
         let jit = provider.config().jit_provisioning();
         let targets = snapshot
-            .managed_store_call(move |store| {
-                store.sign_in_read_targets(
-                    provider_generation,
-                    &subject,
-                    token_email.as_deref(),
-                    jit,
-                )
+            .managed_store_call(move |store| async move {
+                store
+                    .sign_in_read_targets(
+                        provider_generation,
+                        &subject,
+                        token_email.as_deref(),
+                        jit,
+                    )
+                    .await
             })
             .await;
         match targets {
@@ -876,7 +884,7 @@ pub(crate) async fn microsoft_oidc_callback(
         .clone();
     let fallback_request_id = request_id.clone();
     let fallback_broker_request_id = broker_request_id.clone();
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let _lease = lease;
             let _permit = source_permit;
@@ -893,7 +901,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 // reload, rejecting a stale key-ring snapshot before JIT can encrypt inventory.
                 let completion = state
                     .reloadable
-                    .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+                    .token_store_call_from_snapshot(snapshot.clone(), move |runtime| async move {
                         let store = runtime.managed_store().ok_or_else(|| {
                             ManagedStoreError::Unavailable("managed store is unavailable".into())
                         })?;
@@ -923,27 +931,29 @@ pub(crate) async fn microsoft_oidc_callback(
                         } else {
                             callback_now
                         };
-                        store.complete_oidc_login(
-                            &token_hasher,
-                            OidcCompleteLoginRequest {
-                                directory,
-                                flow_sequence: flow.flow_sequence,
-                                provider_generation,
-                                external_subject,
-                                external_group_ids,
-                                jit_provisioning,
-                                jit_principal_id: format!("usr-{}", Uuid::new_v4()),
-                                display_name,
-                                email,
-                                evidence_at,
-                                callback_now,
-                                method_created_at,
-                                session_ttl_seconds,
-                                created_by: "oidc-microsoft".to_string(),
-                                issued_at,
-                                membership_renewal,
-                            },
-                        )
+                        store
+                            .complete_oidc_login(
+                                &token_hasher,
+                                OidcCompleteLoginRequest {
+                                    directory,
+                                    flow_sequence: flow.flow_sequence,
+                                    provider_generation,
+                                    external_subject,
+                                    external_group_ids,
+                                    jit_provisioning,
+                                    jit_principal_id: format!("usr-{}", Uuid::new_v4()),
+                                    display_name,
+                                    email,
+                                    evidence_at,
+                                    callback_now,
+                                    method_created_at,
+                                    session_ttl_seconds,
+                                    created_by: "oidc-microsoft".to_string(),
+                                    issued_at,
+                                    membership_renewal,
+                                },
+                            )
+                            .await
                     })
                     .await;
                 let result = match completion {

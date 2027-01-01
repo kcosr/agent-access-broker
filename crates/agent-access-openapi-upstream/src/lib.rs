@@ -283,11 +283,12 @@ impl ImportedAdapter for OpenApiAdapter {
                                 .with_authorizations(authorization.as_slice()),
                         )
                         .await
-                        .map_err(|error| {
-                            ProviderError::error(
+                        .map_err(|error| match error {
+                            UpstreamError::Authorization(failure) => *failure,
+                            error => ProviderError::error(
                                 error.reason_code(),
                                 "OpenAPI document request failed",
-                            )
+                            ),
                         })?;
                     let status = response.status().as_u16();
                     complete_upstream_trace(&mut response, None);
@@ -470,6 +471,10 @@ impl Provider for OpenApiProvider {
                 call = call.with_authorization(authorization);
             }
             let mut response = self.client.send(upstream, call).await.map_err(|error| {
+                if let UpstreamError::Authorization(failure) = error {
+                    dispatched = false;
+                    return *failure;
+                }
                 if matches!(
                     error,
                     UpstreamError::NotAllowed | UpstreamError::NotSent { .. }

@@ -593,6 +593,7 @@ const unsupportedResponse = {
 
 for (const [reason, response, expected] of [
   ["unsupported queries", unsupportedResponse, unsupported],
+  ["a store outage", { status: 503, json: { ok: false, reasonCode: "audit_store_unavailable", error: { message: "Unavailable" } } }, "Audit history is temporarily unavailable"],
   ["other failures", { status: 500, json: { ok: false, reasonCode: "operation_failed", error: { message: "The audit query failed" } } }, "The audit query failed"]
 ] as const) {
   test(`audit history explains ${reason} and retries without showing an empty result`, async ({ page }) => {

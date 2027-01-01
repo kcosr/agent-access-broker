@@ -6,7 +6,7 @@
 
 use crate::{
     AUDIT_TIMELINE_MAX_ITEMS, AuditActionFilter, AuditEventFilters, AuditEventsQuery,
-    AuditPosition, AuditSearch, AuditSearchTerm, AuditVisibility,
+    AuditPosition, AuditSearch, AuditSearchTerm, AuditTieBreaker, AuditVisibility,
 };
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
@@ -123,15 +123,21 @@ impl Predicate {
         }
     }
 
-    fn after(&mut self, position: AuditPosition) {
+    fn after(&mut self, position: AuditPosition) -> rusqlite::Result<()> {
+        let AuditTieBreaker::Sqlite(id) = position.id else {
+            return Err(rusqlite::Error::ToSqlConversionFailure(
+                "expected a SQLite audit position".into(),
+            ));
+        };
         self.push(
             "ts_us <= ? AND (ts_us < ? OR id < ?)",
             [
                 SqlValue::Integer(position.ts_us),
                 SqlValue::Integer(position.ts_us),
-                SqlValue::Integer(position.id),
+                SqlValue::Integer(id),
             ],
         );
+        Ok(())
     }
 }
 
@@ -162,12 +168,12 @@ pub(super) fn fts5_query(search: &AuditSearch) -> String {
 /// to learn whether another page follows. The page's IDs are chosen first,
 /// from index entries where the filters allow, so ordering never carries
 /// record JSON; only the page's records are then read.
-pub(super) fn list_sql(query: &AuditEventsQuery) -> (String, Vec<SqlValue>) {
+pub(super) fn list_sql(query: &AuditEventsQuery) -> rusqlite::Result<(String, Vec<SqlValue>)> {
     let mut predicate = Predicate::default();
     predicate.visibility(&query.visibility);
     predicate.filters(&query.filters);
     if let Some(after) = query.after {
-        predicate.after(after);
+        predicate.after(after)?;
     }
     let sql = format!(
         "SELECT id, ts_us, record_json FROM audit_events WHERE id IN (\
@@ -177,20 +183,20 @@ pub(super) fn list_sql(query: &AuditEventsQuery) -> (String, Vec<SqlValue>) {
     );
     let mut values = predicate.values;
     values.push(SqlValue::Integer(query.limit as i64 + 1));
-    (sql, values)
+    Ok((sql, values))
 }
 
 pub(super) fn list_events(
     conn: &Connection,
     query: &AuditEventsQuery,
 ) -> rusqlite::Result<StoredPage> {
-    let (sql, values) = list_sql(query);
+    let (sql, values) = list_sql(query)?;
     let mut statement = conn.prepare(&sql)?;
     let mut rows = statement
         .query_map(rusqlite::params_from_iter(values), |row| {
             Ok((
                 AuditPosition {
-                    id: row.get(0)?,
+                    id: AuditTieBreaker::Sqlite(row.get(0)?),
                     ts_us: row.get(1)?,
                 },
                 row.get::<_, String>(2)?,

@@ -13,7 +13,7 @@ pub(super) async fn admin_request(
     uri: &str,
     request_id: &str,
 ) -> (StatusCode, Value) {
-    let token = admin_token(fixture, BrokerTokenClass::Admin).token;
+    let token = admin_token(fixture, BrokerTokenClass::Admin).await.token;
     let response = authed_json_request(
         fixture.app.clone(),
         method,
@@ -29,7 +29,7 @@ pub(super) async fn admin_request(
     (response.status(), response_json(response).await)
 }
 
-fn role(
+async fn role(
     fixture: &OAuthFixture,
     principal: &str,
     role: Option<PrincipalRole>,
@@ -52,6 +52,7 @@ fn role(
             )
             .unwrap(),
         )
+        .await
         .unwrap();
 }
 
@@ -110,6 +111,7 @@ async fn admin_oauth_role_gates_preserve_connection_on_denied_disconnect() {
             )
             .unwrap(),
         )
+        .await
         .unwrap();
     let (session, csrf) = admin_session(&fixture, false).await;
     for (assigned, can_read) in [
@@ -117,7 +119,7 @@ async fn admin_oauth_role_gates_preserve_connection_on_denied_disconnect() {
         (PrincipalRole::User, false),
         (PrincipalRole::ServicePolicyManager, false),
     ] {
-        role(&fixture, "admin", Some(assigned), None);
+        role(&fixture, "admin", Some(assigned), None).await;
         let (status, body) = cookie(&fixture, (&session, None), Method::GET, LIST, None).await;
         assert_eq!(
             status,
@@ -143,14 +145,15 @@ async fn admin_oauth_role_gates_preserve_connection_on_denied_disconnect() {
                 .oauth_manager()
                 .unwrap()
                 .status("alice", "stub")
+                .await
                 .unwrap()
                 .connection_id
                 .is_some()
         );
     }
-    role(&fixture, "admin", Some(PrincipalRole::Admin), None);
+    role(&fixture, "admin", Some(PrincipalRole::Admin), None).await;
     for class in [BrokerTokenClass::UserManage, BrokerTokenClass::AgentInvoke] {
-        let token = admin_token(&fixture, class).token;
+        let token = admin_token(&fixture, class).await.token;
         for (method, path) in [(Method::GET, LIST), (Method::DELETE, DELETE)] {
             let response = authed_json_request(
                 fixture.app.clone(),
@@ -178,6 +181,7 @@ async fn admin_oauth_role_gates_preserve_connection_on_denied_disconnect() {
             .oauth_manager()
             .unwrap()
             .status("alice", "stub")
+            .await
             .unwrap()
             .connection_id
             .is_some()
@@ -208,7 +212,7 @@ async fn administrator_disconnect_works_without_target_self_service_and_invalida
         )
         .await
         .unwrap();
-    role(&fixture, "alice", None, Some(false));
+    role(&fixture, "alice", None, Some(false)).await;
     let response = fixture
         .browser(
             Method::DELETE,
@@ -243,9 +247,9 @@ async fn administrator_disconnect_works_without_target_self_service_and_invalida
         response["result"],
         json!({"disconnected": true, "remoteRevocation": "not_requested"})
     );
-    assert_eq!(manager.validate_lease(&lease), Err(OAuthError::Stale));
+    assert_eq!(manager.validate_lease(&lease).await, Err(OAuthError::Stale));
     assert_eq!(
-        manager.status("alice", "stub").unwrap().status,
+        manager.status("alice", "stub").await.unwrap().status,
         agent_access_core::OAuthConnectionStatus::Disconnected
     );
     assert_eq!(
@@ -282,21 +286,14 @@ async fn administrator_disconnect_works_without_target_self_service_and_invalida
 #[tokio::test]
 async fn admin_delete_never_connected_owner_leaves_no_oauth_slot() {
     let fixture = oauth_fixture().await;
-    let database = rusqlite::Connection::open_with_flags(
-        &fixture.config.managed_store.as_ref().unwrap().path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    let database = agent_access_core::postgresql::test_support::test_client(
+        fixture.config.postgresql.as_ref().unwrap(),
     )
-    .unwrap();
-    let slot_count = || {
-        database
-            .query_row(
-                "SELECT COUNT(*) FROM oauth_slots WHERE owner_principal_id = ?1 AND registration_id = ?2",
-                ["alice", "stub"],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
+    .await;
+    let slot_count = async || {
+        database.query_one("SELECT COUNT(*) FROM oauth_slots WHERE owner_principal_id = $1 AND registration_id = $2", &[&"alice", &"stub"]).await.unwrap().get::<_, i64>(0)
     };
-    assert_eq!(slot_count(), 0);
+    assert_eq!(slot_count().await, 0);
     for request_id in ["admin-never-connected", "admin-never-connected-repeat"] {
         let (status, response) = admin_request(&fixture, Method::DELETE, DELETE, request_id).await;
         assert_eq!(status, StatusCode::OK, "{response}");
@@ -304,7 +301,11 @@ async fn admin_delete_never_connected_owner_leaves_no_oauth_slot() {
             response["result"],
             json!({"disconnected": true, "remoteRevocation": "not_requested"})
         );
-        assert_eq!(slot_count(), 0, "a no-op disconnect must not create a slot");
+        assert_eq!(
+            slot_count().await,
+            0,
+            "a no-op disconnect must not create a slot"
+        );
     }
     assert!(fixture.server.received_requests().await.unwrap().is_empty());
 }
@@ -328,6 +329,7 @@ async fn admin_delete_without_a_connection_preserves_pending_initial_consent() {
             .oauth_manager()
             .unwrap()
             .status("alice", "stub")
+            .await
             .unwrap()
             .connection_id
             .is_some()
@@ -346,6 +348,7 @@ async fn admin_list_keeps_connected_registrations_after_grant_and_consumer_loss(
                 expected_version: 1,
                 updated_by: "admin".into(),
             })
+            .await
             .unwrap();
         if remove_consumer {
             let mut changed = fixture.config.clone();
@@ -400,12 +403,14 @@ async fn admin_disconnect_targets_an_owner_without_changing_other_owners() {
             description: None,
             created_by: "test".into(),
         })
+        .await
         .unwrap();
     (fixture.cookie, fixture.csrf) = admin_session(&fixture, false).await;
     fixture.connect("second-owner-consent").await;
     let manager = fixture.runtime.oauth_manager().unwrap();
     let other = manager
         .status("admin", "stub")
+        .await
         .unwrap()
         .connection_id
         .unwrap();
@@ -418,6 +423,7 @@ async fn admin_disconnect_targets_an_owner_without_changing_other_owners() {
     assert!(
         manager
             .status("alice", "stub")
+            .await
             .unwrap()
             .connection_id
             .is_none()
@@ -425,6 +431,7 @@ async fn admin_disconnect_targets_an_owner_without_changing_other_owners() {
     assert_eq!(
         manager
             .status("admin", "stub")
+            .await
             .unwrap()
             .connection_id
             .as_deref(),
@@ -462,11 +469,13 @@ async fn admin_oauth_reports_unknown_targets_and_corrupt_status_without_hiding_f
         response["target"],
         json!({"principal":"alice","registration":"unknown"})
     );
-    let conn =
-        rusqlite::Connection::open(&fixture.config.managed_store.as_ref().unwrap().path).unwrap();
-    conn.execute("UPDATE oauth_slots SET ciphertext = zeroblob(length(ciphertext)) WHERE owner_principal_id = 'alice'", []).unwrap();
+    let conn = agent_access_core::postgresql::test_support::test_client(
+        fixture.config.postgresql.as_ref().unwrap(),
+    )
+    .await;
+    conn.execute("UPDATE oauth_slots SET ciphertext = decode(repeat('00', length(ciphertext)), 'hex') WHERE owner_principal_id = 'alice'", &[]).await.unwrap();
     let (status, response) = admin_request(&fixture, Method::GET, LIST, "corrupt-status").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-    assert_eq!(response["error"]["message"], "oauth_storage_unavailable");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+    assert_eq!(response["error"]["message"], "oauth_storage_invalid");
     assert_eq!(response["target"], json!({"principal":"alice"}));
 }

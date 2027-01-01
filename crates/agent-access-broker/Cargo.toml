@@ -29,7 +29,7 @@ agent-access-sonarqube = { path = "../agent-access-sonarqube" }
 
 [dev-dependencies]
 agent-access-broker-host = { path = "../agent-access-broker-host", features = ["test-support"] }
-agent-access-core = { path = "../agent-access-core" }
+agent-access-core = { path = "../agent-access-core", features = ["test-support"] }
 base64.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

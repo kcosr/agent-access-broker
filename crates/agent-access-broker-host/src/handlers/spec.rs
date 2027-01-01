@@ -198,6 +198,7 @@ async fn spec_document_response(
             .snapshot
             .runtime
             .admit_agent_invoke_execution_context(&context.identity, execution_context)
+            .and_then(|()| context.snapshot.runtime.require_policy())
         {
             let broker_request_id = new_broker_request_id();
             observability::record_broker_request_id(&broker_request_id);
@@ -249,7 +250,7 @@ async fn spec_document_response(
         );
     }
     let failure_request_id = context.request_id.clone();
-    let response = tokio::task::spawn_blocking(move || {
+    let response = crate::state::spawn_with_permit(async move {
         // This is the single discovery decision, after identity and authority
         // waits and before the first credential read. Do not resolve indices
         // against another runtime after it.
@@ -264,11 +265,14 @@ async fn spec_document_response(
             restrict_management_authority(selected.runtime(), authority);
         }
         let rendered = if let Some(request) = query.stdio.as_ref() {
-            match selected.stdio_document(
-                &context.identity,
-                context.execution_context.as_ref(),
-                request,
-            ) {
+            match selected
+                .stdio_document(
+                    &context.identity,
+                    context.execution_context.as_ref(),
+                    request,
+                )
+                .await
+            {
                 Ok(doc) => Some(doc),
                 Err(agent_access_core::mcp::StdioError::HiddenService(service)) => {
                     return Ok(Some(
@@ -295,7 +299,7 @@ async fn spec_document_response(
             }
         } else {
             let access = access_for_authority(&context, &query, managed.as_ref());
-            render_document(&context, &access, &selected, auth, document)
+            render_document(&context, &access, &selected, auth, document).await
         };
         let rendered = rendered.and_then(json_body).map(|mut response| {
             let headers = response.headers_mut();
@@ -310,16 +314,12 @@ async fn spec_document_response(
     .await;
     match response {
         Ok(Ok(Some(response))) => response,
-        Ok(Err(error)) if error.reason_code() == ReasonCode::VersionConflict => {
-            envelope_response(spec_error_envelope(
-                failure_request_id,
-                new_broker_request_id(),
-                document,
-                ReasonCode::VersionConflict,
-                &error.message,
-            ))
-            .into_response()
-        }
+        Ok(Err(error)) => super::data::discovery_selection_error(
+            failure_request_id,
+            "spec".into(),
+            document.into(),
+            error,
+        ),
         _ => envelope_response(discovery_unavailable_envelope(failure_request_id)).into_response(),
     }
 }
@@ -482,13 +482,16 @@ async fn spec_access(
             "visibility must be caller or all",
         )));
     }
-    // A caller-only stdio request never includes management routes.
-    if query.stdio.is_some() {
-        return Ok((access_for_authority(context, query, None), None));
-    }
-    let managed = read_management_authority(&context.snapshot, &context.identity)
-        .await
-        .ok();
+    // An agent token can never obtain management visibility. This applies
+    // even if its principal is also an administrator. Stdio only needs the caller catalog.
+    let managed =
+        if query.stdio.is_some() || token_class(context) == Some(BrokerTokenClass::AgentInvoke) {
+            None
+        } else {
+            read_management_authority(&context.snapshot, &context.identity)
+                .await
+                .ok()
+        };
     // Role and token class determine the requested view. The raw per-service
     // authority must still be restricted after selecting the current catalog.
     Ok((
@@ -503,9 +506,9 @@ fn access_for_authority(
     managed: Option<&ManagedManagementAuthority>,
 ) -> SpecAccess {
     let visibility_all_requested = visibility_all_requested(query);
+    let class = token_class(context);
     let enabled = context.snapshot.runtime.config().management.enabled;
     let config = &context.snapshot.runtime.config().management;
-    let class = token_class(context);
     let browser = context.browser_session.is_some();
     let classless_admin = class.is_none()
         && config.allow_classless_admin_identities
@@ -554,7 +557,7 @@ fn access_for_authority(
     }
 }
 
-fn render_document(
+async fn render_document(
     context: &SpecContext,
     access: &SpecAccess,
     selected: &agent_access_core::DiscoverySelection<'_>,
@@ -565,7 +568,9 @@ fn render_document(
     let selected_services = if access.visibility_all {
         selected.all_services()
     } else if let Some(execution) = context.execution_context.as_ref() {
-        selected.api_services(&context.identity, execution, None)
+        selected
+            .api_services(&context.identity, execution, None)
+            .await
     } else {
         Vec::new()
     };

@@ -19,14 +19,15 @@ fn jira_config() -> BrokerConfig {
     config
 }
 
-fn summary(runtime: &BrokerRuntime) -> DiscoveredService {
+async fn summary(runtime: &BrokerRuntime) -> DiscoveredService {
     runtime
         .service_capabilities(&agent_one_identity(), &default_execution_context(), "jira")
+        .await
         .unwrap()
 }
 
-#[test]
-fn mcp_service_projection_and_access_share_one_credential_observation() {
+#[tokio::test]
+async fn mcp_service_projection_and_access_share_one_credential_observation() {
     let config = jira_config();
     let path = config.credentials.service["jira"]
         .token_ref
@@ -35,11 +36,13 @@ fn mcp_service_projection_and_access_share_one_credential_observation() {
         .strip_prefix("file:")
         .unwrap()
         .to_owned();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let context = default_execution_context();
     let selected = runtime.discovery_selection().unwrap();
-    let (services, access) = selected.services_with_discovery(&identity, &context, None, "jira");
+    let (services, access) = selected
+        .services_with_discovery(&identity, &context, None, "jira")
+        .await;
     let access = access.unwrap();
     let jira = services
         .iter()
@@ -59,8 +62,9 @@ fn mcp_service_projection_and_access_share_one_credential_observation() {
 
     // No observation survives into another request.
     let next = runtime.discovery_selection().unwrap();
-    let (services, access) =
-        next.services_with_discovery(&identity, &context, Some("jira"), "jira");
+    let (services, access) = next
+        .services_with_discovery(&identity, &context, Some("jira"), "jira")
+        .await;
     assert!(services[0].actions.is_empty());
     let access = access.unwrap();
     assert!(
@@ -77,8 +81,8 @@ fn mcp_service_projection_and_access_share_one_credential_observation() {
     assert!(page.access.is_empty());
 }
 
-#[test]
-fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing() {
+#[tokio::test]
+async fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing() {
     let config = jira_config();
     let path = config.credentials.service["jira"]
         .token_ref
@@ -87,13 +91,13 @@ fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing()
         .strip_prefix("file:")
         .unwrap()
         .to_owned();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert_eq!(
-        summary(&runtime).availability.state,
+        summary(&runtime).await.availability.state,
         AvailabilityState::Available
     );
     fs::remove_file(&path).unwrap();
-    let service = summary(&runtime);
+    let service = summary(&runtime).await;
     assert_eq!(service.availability.state, AvailabilityState::Unavailable);
     assert_eq!(
         service.availability.requirements[0].credential_mode,
@@ -110,6 +114,7 @@ fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing()
     let selection = runtime.discovery_selection().unwrap();
     let prepared = selection
         .services(&identity, &context, Some("jira"))
+        .await
         .pop()
         .unwrap()
         .prepared()
@@ -121,6 +126,7 @@ fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing()
     assert!(prepared.actions.is_empty());
     let discovery = runtime
         .service_discovery(&identity, &context, "jira")
+        .await
         .unwrap();
     assert!(
         discovery
@@ -133,7 +139,7 @@ fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing()
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
     assert!(resources.registered_resources.items.is_empty() && resources.access.is_empty());
-    let catalog = runtime.api_services_for_identity(&identity, &context);
+    let catalog = runtime.api_services_for_identity(&identity, &context).await;
     assert_eq!(catalog.len(), 1);
     assert!(catalog[0].actions.is_empty());
     assert!(
@@ -144,28 +150,29 @@ fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_missing()
     for value in ["  ", "restored-synthetic-token"] {
         fs::write(&path, value).unwrap();
         assert_eq!(
-            summary(&runtime).actions.is_empty(),
+            summary(&runtime).await.actions.is_empty(),
             value.trim().is_empty()
         );
     }
 }
 
-#[test]
-fn discovery_retains_usable_resource_regions_without_falling_back_from_personal_grants() {
+#[tokio::test]
+async fn discovery_retains_usable_resource_regions_without_falling_back_from_personal_grants() {
     let mut config = jira_config();
     configure_lookup_trace_missing_per_user(&mut config, "other-users-token");
     let mut personal = lookup_trace_grant("per_user", None, &["project-ENG"]);
     personal.subjects = vec!["user:agent-one".into()];
     config.policy.grants.push(personal);
     let personal_store = config.credentials.per_user["jira"].path.clone().unwrap();
-    let runtime = BrokerRuntime::new(config).unwrap();
-    let service = summary(&runtime);
+    let runtime = BrokerRuntime::new(config).await.unwrap();
+    let service = summary(&runtime).await;
     assert_eq!(service.availability.state, AvailabilityState::Partial);
     assert_eq!(service.availability.requirements[0].resolution, "user");
     let identity = agent_one_identity();
     let context = default_execution_context();
     let view = runtime
         .service_discovery(&identity, &context, "jira")
+        .await
         .unwrap();
     assert!(
         view.actions(Some("ENG"), None, None)
@@ -213,12 +220,13 @@ fn discovery_retains_usable_resource_regions_without_falling_back_from_personal_
         .replace("other-agent", "agent-one");
     fs::write(personal_store, material).unwrap();
     assert_eq!(
-        summary(&runtime).availability.state,
+        summary(&runtime).await.availability.state,
         AvailabilityState::Available
     );
     assert_eq!(
         runtime
             .service_discovery(&identity, &context, "jira")
+            .await
             .unwrap()
             .actions(Some("ENG"), None, None)
             .unwrap()
@@ -227,8 +235,8 @@ fn discovery_retains_usable_resource_regions_without_falling_back_from_personal_
     );
 }
 
-#[test]
-fn discovery_includes_pre_scope_lookup_dependency_for_personal_regions() {
+#[tokio::test]
+async fn discovery_includes_pre_scope_lookup_dependency_for_personal_regions() {
     let mut config = jira_config();
     configure_lookup_trace_per_user(&mut config, "personal-token");
     let lookup_path = config.credentials.lookup["jira"]
@@ -241,9 +249,9 @@ fn discovery_includes_pre_scope_lookup_dependency_for_personal_regions() {
     let mut personal = lookup_trace_grant("per_user", None, &["project-ENG"]);
     personal.subjects = vec!["user:agent-one".into()];
     config.policy.grants.push(personal);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     fs::remove_file(lookup_path).unwrap();
-    let service = summary(&runtime);
+    let service = summary(&runtime).await;
     assert!(service.actions.is_empty());
     assert_eq!(service.availability.requirements.len(), 1);
     assert_eq!(
@@ -252,8 +260,8 @@ fn discovery_includes_pre_scope_lookup_dependency_for_personal_regions() {
     );
 }
 
-#[test]
-fn discovery_search_preserves_action_wide_winning_credential_mode() {
+#[tokio::test]
+async fn discovery_search_preserves_action_wide_winning_credential_mode() {
     let mut config = jira_config();
     configure_lookup_trace_missing_per_user(&mut config, "other-users-token");
     config.policy.grants[0].actions = vec!["search".into()];
@@ -261,19 +269,19 @@ fn discovery_search_preserves_action_wide_winning_credential_mode() {
     personal.actions = vec!["search".into()];
     personal.subjects = vec!["user:agent-one".into()];
     config.policy.grants.push(personal);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert_eq!(
-        summary(&runtime).availability.state,
+        summary(&runtime).await.availability.state,
         AvailabilityState::Unavailable
     );
     assert!(
-        summary(&runtime).actions.is_empty(),
+        summary(&runtime).await.actions.is_empty(),
         "shared OPS grant must not revive a search selecting personal authority"
     );
 }
 
-#[test]
-fn discovery_filters_broad_coverage_and_invalidates_resource_cursors() {
+#[tokio::test]
+async fn discovery_filters_broad_coverage_and_invalidates_resource_cursors() {
     let mut config = jira_config();
     configure_lookup_trace_missing_per_user(&mut config, "other-users-token");
     config.policy.grants[0].resources = resource_selection(&["project-all"]);
@@ -287,11 +295,12 @@ fn discovery_filters_broad_coverage_and_invalidates_resource_cursors() {
         .strip_prefix("file:")
         .unwrap()
         .to_owned();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let context = default_execution_context();
     let page = runtime
         .service_discovery(&identity, &context, "jira")
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery {
             limit: Some(1),
@@ -307,6 +316,7 @@ fn discovery_filters_broad_coverage_and_invalidates_resource_cursors() {
     fs::remove_file(path).unwrap();
     let unavailable = runtime
         .service_discovery(&identity, &context, "jira")
+        .await
         .unwrap();
     let empty = unavailable
         .resource_access(&ResourceAccessQuery::default())
@@ -324,8 +334,8 @@ fn discovery_filters_broad_coverage_and_invalidates_resource_cursors() {
     );
 }
 
-#[test]
-fn discovery_cursor_rejects_an_availability_only_change_from_real_local_credentials() {
+#[tokio::test]
+async fn discovery_cursor_rejects_an_availability_only_change_from_real_local_credentials() {
     let mut config = jira_config();
     configure_lookup_trace_missing_per_user(&mut config, "other-users-token");
     config.policy.grants[0].resources = resource_selection(&["project-all"]);
@@ -333,7 +343,7 @@ fn discovery_cursor_rejects_an_availability_only_change_from_real_local_credenti
     personal.subjects = vec!["user:agent-one".into()];
     config.policy.grants.push(personal);
     let store_path = config.credentials.per_user["jira"].path.clone().unwrap();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let context = default_execution_context();
     let query = ResourceAccessQuery {
@@ -342,6 +352,7 @@ fn discovery_cursor_rejects_an_availability_only_change_from_real_local_credenti
     };
     let before = runtime
         .service_discovery(&identity, &context, "jira")
+        .await
         .unwrap()
         .resource_access(&query)
         .unwrap();
@@ -361,6 +372,7 @@ fn discovery_cursor_rejects_an_availability_only_change_from_real_local_credenti
     fs::write(store_path, "invalid credential store JSON").unwrap();
     let discovery = runtime
         .service_discovery(&identity, &context, "jira")
+        .await
         .unwrap();
     let after = discovery.resource_access(&query).unwrap();
     assert_eq!(
@@ -390,32 +402,29 @@ fn discovery_cursor_rejects_an_availability_only_change_from_real_local_credenti
     );
 }
 
-#[test]
-fn discovery_does_not_require_dummy_credentials_for_services_without_execution_credentials() {
+#[tokio::test]
+async fn discovery_does_not_require_dummy_credentials_for_services_without_execution_credentials() {
     let mut config = base_fake_config();
     config.credentials.service.clear();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let service = runtime
         .service_capabilities(
             &IdentityContext::anonymous(),
             &default_execution_context(),
             "fake",
         )
+        .await
         .unwrap();
     assert_eq!(service.availability.state, AvailabilityState::Available);
     assert_eq!(service.actions.len(), 1);
 }
 
-#[test]
-fn discovery_checks_managed_material_without_recording_use_and_fails_closed_on_store_error() {
+#[tokio::test]
+async fn discovery_checks_managed_material_without_recording_use_and_fails_closed_on_store_error() {
     let mut config = jira_config();
-    let store_path = temp_path("discovery.sqlite");
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     config.credentials.connections.insert(
         "jira".into(),
         crate::ConnectionConfig {
@@ -439,16 +448,28 @@ fn discovery_checks_managed_material_without_recording_use_and_fails_closed_on_s
         },
     );
     config.policy.grants[0].credential_mode = "per_user".into();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     // The managed user's kind selects the connection's token.
-    let summary = |runtime: &BrokerRuntime| {
+    let summary = async |runtime: &BrokerRuntime| {
         let identity = IdentityContext {
             principal_kind: Some(crate::PrincipalKind::User),
             ..agent_one_identity()
         };
-        runtime
-            .service_capabilities(&identity, &default_execution_context(), "jira")
-            .unwrap()
+        let context = default_execution_context();
+        let expected = runtime
+            .service_capabilities(&identity, &context, "jira")
+            .await
+            .unwrap();
+        let selection = runtime.discovery_selection().unwrap();
+        let visible = selection.services(&identity, &context, Some("jira")).await;
+        let prepared = visible[0].prepared().unwrap();
+        // The prepared view must match the owned projection even when the
+        // credential is missing, disabled, expired or unreadable.
+        assert_eq!(
+            serde_json::to_vec(&prepared).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        expected
     };
     let store = runtime.managed_store().unwrap();
     store
@@ -466,8 +487,9 @@ fn discovery_checks_managed_material_without_recording_use_and_fails_closed_on_s
             },
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    assert!(summary(&runtime).actions.is_empty());
+    assert!(summary(&runtime).await.actions.is_empty());
     let request = crate::CredentialWriteRequest {
         owner_principal_id: "agent-one".into(),
         service: "jira".into(),
@@ -484,20 +506,28 @@ fn discovery_checks_managed_material_without_recording_use_and_fails_closed_on_s
             request.clone(),
             crate::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     assert_eq!(
-        summary(&runtime).availability.state,
+        summary(&runtime).await.availability.state,
         AvailabilityState::Available
     );
-    let conn = rusqlite::Connection::open(store_path).unwrap();
+    let conn =
+        crate::postgresql::test_support::test_client(runtime.config.postgresql.as_ref().unwrap())
+            .await;
     let last_used: Option<String> = conn
-        .query_row("SELECT last_used_at FROM credentials", [], |row| row.get(0))
-        .unwrap();
+        .query_one("SELECT last_used_at FROM main.credentials", &[])
+        .await
+        .unwrap()
+        .get(0);
     assert!(last_used.is_none());
     // Execution eligibility does not require self-service, and discovery must not either.
-    conn.execute("UPDATE credentials SET status = 'disabled'", [])
+    conn.execute("UPDATE main.credentials SET status = 'disabled'", &[])
+        .await
         .unwrap();
-    assert!(summary(&runtime).actions.is_empty());
+    let disabled = summary(&runtime).await;
+    assert_eq!(disabled.availability.state, AvailabilityState::Unavailable);
+    assert!(disabled.actions.is_empty());
     store
         .upsert_user_credential(
             runtime.credential_key_ring().unwrap(),
@@ -507,11 +537,22 @@ fn discovery_checks_managed_material_without_recording_use_and_fails_closed_on_s
             },
             crate::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
-    assert!(summary(&runtime).actions.is_empty());
-    conn.execute("DROP TABLE credentials", []).unwrap();
-    let service = summary(&runtime);
+    assert!(summary(&runtime).await.actions.is_empty());
+    conn.batch_execute("ALTER TABLE main.credentials RENAME TO missing_credentials")
+        .await
+        .unwrap();
+    let service = summary(&runtime).await;
     assert_eq!(service.availability.state, AvailabilityState::Unknown);
+    assert_eq!(
+        service.availability.requirements[0].resolution,
+        "administrator"
+    );
+    assert_eq!(
+        service.availability.requirements[0].reason,
+        "operation_failed"
+    );
     assert!(service.actions.is_empty());
 }
 
@@ -554,11 +595,12 @@ async fn native_input_denials_before_policy_follow_caller_discovery() {
         .strip_prefix("file:")
         .unwrap()
         .to_owned();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let context = default_execution_context();
-    let listed = |identity: &IdentityContext| {
+    let listed = async |identity: &IdentityContext| {
         runtime
             .api_services_for_identity(identity, &context)
+            .await
             .iter()
             .any(|service| {
                 service
@@ -568,7 +610,7 @@ async fn native_input_denials_before_policy_follow_caller_discovery() {
             })
     };
 
-    assert!(listed(&agent_one_identity()));
+    assert!(listed(&agent_one_identity()).await);
     assert_eq!(
         issue_view_denial(&runtime, agent_one_identity()).await,
         "jira.issue.view inputs are invalid: inputs.issue must be a string"
@@ -582,13 +624,97 @@ async fn native_input_denials_before_policy_follow_caller_discovery() {
             "resources": {"resourceIds": ["project-OTHER"]}
         }}
     }));
-    assert!(!listed(&restricted));
+    assert!(!listed(&restricted).await);
     assert_eq!(issue_view_denial(&runtime, restricted).await, PROVIDER);
 
     fs::remove_file(&token).unwrap();
-    assert!(!listed(&agent_one_identity()));
+    assert!(!listed(&agent_one_identity()).await);
     assert_eq!(
         issue_view_denial(&runtime, agent_one_identity()).await,
         PROVIDER
     );
+}
+
+#[tokio::test]
+async fn discovery_checks_confirmation_before_selection_and_keeps_admitted_bytes() {
+    let mut config = managed_policy_fake_config().await;
+    seed_managed_policy_grant(
+        &config,
+        ManagedPolicyGrantSeed {
+            grant_id: "visible",
+            grant_order: 0,
+            subjects: vec!["group:anonymous"],
+            service: "fake",
+            actions: vec!["echo"],
+            resources: json!({"resourceIds":["fake-project-TEST"]}),
+            credential_mode: "service",
+            priority: None,
+            version: 1,
+            generation: 7,
+        },
+    )
+    .await;
+    // The test owner already exists. Bind a new driver with an age limit
+    // to that same owner, as in the live registration tests.
+    let owner = configured_store(&config);
+    let settings = config.postgresql.as_mut().unwrap();
+    settings.policy_max_age = Some(Duration::from_secs(30));
+    let driver = crate::postgresql::driver::Driver::new(settings);
+    let store = Arc::new(crate::StorageScope::new(driver)).bind(owner.term().clone());
+    let inputs = RuntimeInputs::from_process(&config, false, None, false, None).unwrap();
+    let runtime = BrokerRuntime::new_with_audit_registry(
+        config,
+        Arc::new(AuditRuntimeRegistry::new()),
+        Some(store),
+        &inputs,
+    )
+    .await
+    .unwrap();
+    let caller = IdentityContext::anonymous();
+    let context = default_execution_context();
+    let assert_unavailable = || {
+        assert_eq!(
+            runtime.discovery_selection().err().unwrap().reason_code(),
+            ReasonCode::ManagedStoreUnavailable
+        );
+        let admin = runtime.ungoverned_discovery_selection().unwrap();
+        assert_eq!(admin.all_services().len(), 1);
+        assert!(admin.policy_service_names(&caller, &context).is_empty());
+    };
+    runtime.publish_policy_versions();
+    assert_unavailable();
+    runtime
+        .managed_store()
+        .unwrap()
+        .activate_request_snapshot()
+        .await;
+    // The read confirmed a pair. A matching grant generation alone
+    // cannot authorize a different catalog even while that read is fresh.
+    let mut mismatched = runtime.clone();
+    Arc::make_mut(&mut mismatched.imported_catalog).revision += 1;
+    assert_eq!(
+        mismatched
+            .discovery_selection()
+            .err()
+            .unwrap()
+            .reason_code(),
+        ReasonCode::ManagedStoreUnavailable
+    );
+    let admitted = runtime.discovery_selection().unwrap();
+    assert_eq!(
+        admitted.policy_service_names(&caller, &context),
+        BTreeSet::from(["fake"])
+    );
+    let capability = admitted
+        .services(&caller, &context, Some("fake"))
+        .await
+        .pop()
+        .unwrap()
+        .prepared()
+        .unwrap();
+    let bytes = serde_json::to_vec(&capability).unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_unavailable();
+    assert_eq!(serde_json::to_vec(&capability).unwrap(), bytes);
 }

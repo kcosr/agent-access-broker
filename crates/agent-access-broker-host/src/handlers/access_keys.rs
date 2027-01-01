@@ -707,7 +707,7 @@ pub(crate) async fn resolve(
         return resolution.refuse(ReasonCode::InputInvalid, "credential value is malformed");
     }
     let runtime = resolution.snapshot.runtime.clone();
-    // The lookup runs in a blocking task that outlives a cancelled request,
+    // The lookup owner can outlive a cancelled request,
     // so it holds the route's capacity itself until it returns.
     let lookup_permit = permit.clone();
     let charge = resolution.charge.clone();
@@ -721,28 +721,37 @@ pub(crate) async fn resolve(
     let reloadable = state.reloadable.clone();
     let looked_up = resolution
         .snapshot
-        .managed_store_call(move |_| {
+        .managed_store_call(move |_| async move {
             #[cfg(test)]
             if let Some(barrier) = &barrier {
-                barrier.wait();
+                barrier.wait_async().await;
             }
             // Access keys use their keyed hash; identity tokens arrive as
             // fingerprints. An indexed read locates either credential,
             // and resolution does not write any identity-token state.
             let observed = match credential {
-                ResolveRequest::AccessKey(token) if ordered => reloadable
-                    .with_current_caller_security(|current| {
-                        reauthenticate(current, &headers, caller.name())?
-                            .authorize(ResolutionKind::AccessKey)?;
-                        Ok(current.runtime.resolve_access_key_ordered(&token).map(
-                            |(stamp, answer)| (ResolvedCredential::AccessKey(answer), Some(stamp)),
-                        ))
-                    }),
+                ResolveRequest::AccessKey(token) if ordered => {
+                    reloadable
+                        .with_current_caller_security(move |current| async move {
+                            reauthenticate(&current, &headers, caller.name())?
+                                .authorize(ResolutionKind::AccessKey)?;
+                            Ok(current
+                                .runtime
+                                .resolve_access_key_ordered(&token)
+                                .await
+                                .map(|(stamp, answer)| {
+                                    (ResolvedCredential::AccessKey(answer), Some(stamp))
+                                }))
+                        })
+                        .await
+                }
                 ResolveRequest::AccessKey(token) => Ok(runtime
                     .resolve_access_key(&token)
+                    .await
                     .map(|answer| (ResolvedCredential::AccessKey(answer), None))),
                 ResolveRequest::IdentityToken(fingerprint) => Ok(runtime
                     .resolve_identity_token_fingerprint(&fingerprint)
+                    .await
                     .map(|answer| (ResolvedCredential::IdentityToken(answer), None))),
             };
             // A key no store holds, and a lookup that failed, is a request

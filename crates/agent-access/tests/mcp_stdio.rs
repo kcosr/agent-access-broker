@@ -1,5 +1,8 @@
 //! Exercise the published stdio command through a real broker, including its
 //! caller-filtered catalog and resource authorization (not a mock MCP handler).
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
 #[path = "mcp_stdio/advertisement.rs"]
 mod advertisement;
 #[path = "mcp_stdio/documentation.rs"]

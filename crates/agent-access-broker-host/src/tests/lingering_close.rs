@@ -353,7 +353,7 @@ async fn assert_concurrency_limited(response: axum::response::Response) {
     );
 }
 
-async fn wait_until(mut done: impl FnMut() -> bool) {
+pub(super) async fn wait_until(mut done: impl FnMut() -> bool) {
     tokio::time::timeout(STEP, async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -654,7 +654,7 @@ async fn a_refused_push_is_read_to_its_end_so_the_client_gets_the_refusal() {
     }
 }
 
-fn push_request_through_router(
+pub(super) fn push_request_through_router(
     request_id: &str,
     token: &str,
     body: Body,
@@ -747,7 +747,7 @@ const EARLY_READ: usize = 64 * 1024;
 /// How an [`EarlyOrigin`] answers its one pack POST before the whole pack has
 /// arrived.
 #[derive(Clone, Copy)]
-enum EarlyAnswer {
+pub(super) enum EarlyAnswer {
     /// Reads at least [`EARLY_READ`] body bytes, answers 413 and then reads
     /// nothing more until told to close the connection.
     RefuseThenStall,
@@ -770,7 +770,7 @@ const EARLY_REPORT: &[u8] = b"unpack ok\n";
 /// An HTTPS Git origin that answers one pack POST before the whole pack has
 /// arrived, counting the body bytes it receives: raw for a refusal, decoded
 /// for an accepted pack.
-struct EarlyOrigin {
+pub(super) struct EarlyOrigin {
     base_url: String,
     read: Arc<AtomicUsize>,
     ended: Arc<std::sync::atomic::AtomicBool>,
@@ -779,7 +779,7 @@ struct EarlyOrigin {
 }
 
 impl EarlyOrigin {
-    fn start(answer: EarlyAnswer) -> Self {
+    pub(super) fn start(answer: EarlyAnswer) -> Self {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         use std::io::{BufRead, Read, Write};
         let fixture = |name: &str| {
@@ -937,7 +937,7 @@ impl EarlyOrigin {
     }
 
     /// Closes the connection and waits until it is closed.
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         let _ = self.close.send(());
         self.thread.take().unwrap().join().unwrap();
     }
@@ -952,23 +952,28 @@ async fn early_origin_gateway_with_body_timeout(
     origin: &EarlyOrigin,
     timeout_ms: Option<u64>,
 ) -> GatewayRouterFixture {
-    let base_url = origin.base_url.clone();
     push_gateway(|config| {
-        let gateway = config.gateways.get_mut("gitlab_git").unwrap();
-        gateway.upstream_base_url = base_url.clone();
-        gateway.allowed_upstream_hosts = vec![format!("{base_url}/**")];
-        config.network.outbound_tls = agent_access_core::OutboundTlsConfig {
-            trust: agent_access_core::OutboundTlsTrustMode::Custom,
-            ca_certificate: Some(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../agent-access-core/tests/fixtures/outbound-tls/ca-a.pem"),
-            ),
-        };
+        configure_early_origin(config, origin);
         if let Some(timeout_ms) = timeout_ms {
             config.limits.request_body_timeout_ms = timeout_ms;
         }
     })
     .await
+}
+
+pub(super) fn configure_early_origin(config: &mut BrokerConfig, origin: &EarlyOrigin) {
+    let base_url = origin.base_url.clone();
+    let gateway = config.gateways.get_mut("gitlab_git").unwrap();
+    gateway.request_body_max_bytes = Some(64 * 1024 * 1024);
+    gateway.upstream_base_url = base_url.clone();
+    gateway.allowed_upstream_hosts = vec![format!("{base_url}/**")];
+    config.network.outbound_tls = agent_access_core::OutboundTlsConfig {
+        trust: agent_access_core::OutboundTlsTrustMode::Custom,
+        ca_certificate: Some(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../agent-access-core/tests/fixtures/outbound-tls/ca-a.pem"),
+        ),
+    };
 }
 
 /// An upstream that answers a push early, before the whole pack was sent,
@@ -1473,14 +1478,14 @@ async fn a_push_held_by_an_upstream_that_stopped_reading_ends_at_the_lingering_d
 
 /// Keep frames ready so the transport stalls writing to the origin, never
 /// waiting for its next ingress frame. Far larger than both socket buffers.
-fn ready_pack() -> Body {
+pub(super) fn ready_pack() -> Body {
     let frames = std::iter::once(Bytes::from(push_prefix("refs/heads/feature")))
         .chain(std::iter::repeat_n(Bytes::from(vec![b'x'; 16384]), 2048))
         .map(Ok::<_, std::io::Error>);
     Body::from_stream(stream::iter(frames))
 }
 
-async fn check_stalled_refusal(response: axum::response::Response) {
+pub(super) async fn check_stalled_refusal(response: axum::response::Response) {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let answer = axum::body::to_bytes(response.into_body(), 65536)
         .await

@@ -178,16 +178,18 @@ impl BrokerRuntime {
             .cloned()
             .ok_or_else(import_control_unavailable)?;
         let selected = record.clone();
-        let (execution, transport, versions, retained_document) =
-            managed_store_blocking(move || {
-                let service = &selected.definition.service;
-                let versions = store.imported_discovery_credential_versions(
+        let (execution, transport, versions, retained_document) = async move {
+            let service = &selected.definition.service;
+            let versions = store
+                .imported_discovery_credential_versions(
                     service,
                     selected.version,
                     contract.requirement(ImportedCredentialPurpose::Execution),
-                )?;
-                let slot = |purpose| {
-                    store.resolve_imported_secret(
+                )
+                .await?;
+            let slot = async |purpose| {
+                store
+                    .resolve_imported_secret(
                         service,
                         purpose,
                         selected
@@ -199,71 +201,71 @@ impl BrokerRuntime {
                             .requirement(purpose)
                             .ok_or(ManagedStoreError::CredentialNotFound)?,
                     )
-                };
-                use crate::imports::ImportedDiscoveryAuthentication::{Delegated, Static};
-                let execution = match &selected.definition.discovery {
-                    ImportedDiscoveryCredential::Anonymous => {
-                        crate::imports::ImportedDiscoveryAuthentication::Anonymous
-                    }
-                    ImportedDiscoveryCredential::Execution => {
-                        Static(slot(ImportedCredentialPurpose::Execution)?)
-                    }
-                    ImportedDiscoveryCredential::Slot => {
-                        Static(slot(ImportedCredentialPurpose::Discovery)?)
-                    }
-                    ImportedDiscoveryCredential::PerUser { principal } => {
-                        if let Some(credential) = oauth_lease {
-                            Delegated(credential)
-                        } else {
-                            let candidate = store
-                                .resolve_user_credential_for_verification_with_imported_contract(
-                                    &ring,
-                                    principal,
-                                    service,
-                                    "default",
-                                    &[contract
-                                        .requirement(ImportedCredentialPurpose::Execution)
-                                        .ok_or(ManagedStoreError::CredentialNotFound)?
-                                        .require_kind()?
-                                        .personal_profile()
-                                        .to_string()],
-                                    crate::CredentialManagementPurpose::Administrative,
-                                    contract.requirement(ImportedCredentialPurpose::Execution),
-                                )?;
-                            if versions.get(&format!("user:{principal}"))
-                                != Some(&candidate.target.material_version)
-                            {
-                                return Err(ManagedStoreError::VersionConflict);
-                            }
-                            Static(candidate.credential)
+                    .await
+            };
+            use crate::imports::ImportedDiscoveryAuthentication::{Delegated, Static};
+            let execution = match &selected.definition.discovery {
+                ImportedDiscoveryCredential::Anonymous => {
+                    crate::imports::ImportedDiscoveryAuthentication::Anonymous
+                }
+                ImportedDiscoveryCredential::Execution => {
+                    Static(slot(ImportedCredentialPurpose::Execution).await?)
+                }
+                ImportedDiscoveryCredential::Slot => {
+                    Static(slot(ImportedCredentialPurpose::Discovery).await?)
+                }
+                ImportedDiscoveryCredential::PerUser { principal } => {
+                    if let Some(credential) = oauth_lease {
+                        Delegated(credential)
+                    } else {
+                        let candidate = store
+                            .resolve_user_credential_for_verification_with_imported_contract(
+                                &ring,
+                                principal,
+                                service,
+                                "default",
+                                &[contract
+                                    .requirement(ImportedCredentialPurpose::Execution)
+                                    .ok_or(ManagedStoreError::CredentialNotFound)?
+                                    .require_kind()?
+                                    .personal_profile()
+                                    .to_string()],
+                                crate::CredentialManagementPurpose::Administrative,
+                                contract.requirement(ImportedCredentialPurpose::Execution),
+                            )
+                            .await?;
+                        if versions.get(&format!("user:{principal}"))
+                            != Some(&candidate.target.material_version)
+                        {
+                            return Err(ManagedStoreError::VersionConflict);
                         }
+                        Static(candidate.credential)
                     }
-                };
-                let transport = selected
-                    .definition
-                    .transport_auth
-                    .then(|| slot(ImportedCredentialPurpose::Transport))
-                    .transpose()?;
-                let document = match source {
-                    ImportedDiscoverySource::Remote => None,
-                    ImportedDiscoverySource::StoredDocument if supplied_document.is_some() => None,
-                    ImportedDiscoverySource::StoredDocument => {
-                        Some(store.imported_document(&selected)?)
-                    }
-                };
-                Ok((execution, transport, versions, document))
-            })
-            .await
-            .map_err(ImportPreparationError::from)?;
+                }
+            };
+            let transport = if selected.definition.transport_auth {
+                Some(slot(ImportedCredentialPurpose::Transport).await?)
+            } else {
+                None
+            };
+            let document = match source {
+                ImportedDiscoverySource::Remote => None,
+                ImportedDiscoverySource::StoredDocument if supplied_document.is_some() => None,
+                ImportedDiscoverySource::StoredDocument => {
+                    Some(store.imported_document(&selected).await?)
+                }
+            };
+            Ok((execution, transport, versions, document))
+        }
+        .await
+        .map_err(ImportPreparationError::from)?;
         let adapter = self
             .config
             .providers
             .registry()
             .imported_adapter(&record.definition.adapter_kind)
             .ok_or_else(import_control_unavailable)?;
-        let clients = self.network.client_factory(ClientCaller::ImportAdapter {
-            kind: adapter.kind(),
-        });
+        let clients = self.network.client_factory(ClientCaller::ImportControl);
         let host = agent_access_provider::host::build_context(
             self.network.limits(),
             &clients,

@@ -11,11 +11,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    async fn new() -> Self {
         let directory = TempDir::new().unwrap();
         #[cfg(unix)]
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let mut config = managed_policy_fake_config(&directory.path().join("managed.sqlite"));
+        let mut config = managed_policy_fake_config().await;
         config.identity.mode = "required".into();
         let direct_secret_path = directory.path().join("direct.token");
         for (name, credential, transport, namespace) in [
@@ -56,7 +56,7 @@ impl Fixture {
                 },
             );
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let store = runtime.managed_store().unwrap();
         store
             .create_principal(
@@ -73,9 +73,11 @@ impl Fixture {
                 },
                 &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         store
             .create_username_binding("human-alice", "linux", "Alice", false, "operator")
+            .await
             .unwrap();
         Self {
             _directory: directory,
@@ -133,9 +135,9 @@ fn trusted_user_shared_bearer_parser_checks_both_carriers_exactly() {
     }
 }
 
-#[test]
-fn trusted_user_direct_and_relay_resolve_exact_human_with_invocation_authority() {
-    let fixture = Fixture::new();
+#[tokio::test]
+async fn trusted_user_direct_and_relay_resolve_exact_human_with_invocation_authority() {
+    let fixture = Fixture::new().await;
     for direct in [false, true] {
         let headers = Fixture::headers(direct, "Alice");
         let admission = fixture.runtime.admit_mcp_ingress(&headers).unwrap();
@@ -144,6 +146,7 @@ fn trusted_user_direct_and_relay_resolve_exact_human_with_invocation_authority()
         let resolved = fixture
             .runtime
             .resolve_admitted_identity_with_proof(&headers, &admission)
+            .await
             .unwrap();
         assert_eq!(resolved.identity.principal, "human-alice");
         assert_eq!(
@@ -166,15 +169,16 @@ fn trusted_user_direct_and_relay_resolve_exact_human_with_invocation_authority()
             fixture
                 .runtime
                 .resolve_admitted_identity(&wrong_case, &admission)
+                .await
                 .unwrap_err(),
             IdentityFailure::AssertionDenied
         );
     }
 }
 
-#[test]
-fn trusted_user_rejects_competing_carriers_and_malformed_subject_before_lookup() {
-    let fixture = Fixture::new();
+#[tokio::test]
+async fn trusted_user_rejects_competing_carriers_and_malformed_subject_before_lookup() {
+    let fixture = Fixture::new().await;
     for (name, value) in [
         (
             CALLER_AUTHORIZATION_HEADER,
@@ -221,9 +225,9 @@ fn trusted_user_rejects_competing_carriers_and_malformed_subject_before_lookup()
     );
 }
 
-#[test]
-fn trusted_user_transport_and_capability_errors_never_fall_back() {
-    let fixture = Fixture::new();
+#[tokio::test]
+async fn trusted_user_transport_and_capability_errors_never_fall_back() {
+    let fixture = Fixture::new().await;
     let mut missing = HeaderMap::new();
     missing.insert(USER_HEADER, "Alice".parse().unwrap());
     assert_eq!(
@@ -283,20 +287,22 @@ fn trusted_user_transport_and_capability_errors_never_fall_back() {
     }
 }
 
-#[test]
-fn trusted_user_proof_revalidation_rejects_pause_aba_and_caller_rotation() {
-    let fixture = Fixture::new();
+#[tokio::test]
+async fn trusted_user_proof_revalidation_rejects_pause_aba_and_caller_rotation() {
+    let fixture = Fixture::new().await;
     let headers = Fixture::headers(true, "Alice");
     let admission = fixture.runtime.admit_mcp_ingress(&headers).unwrap();
     let proof = fixture
         .runtime
         .resolve_admitted_identity_with_proof(&headers, &admission)
+        .await
         .unwrap()
         .proof
         .unwrap();
     let store = fixture.runtime.managed_store().unwrap();
     store
         .create_username_binding("human-alice", "linux", "Alias", false, "operator")
+        .await
         .unwrap();
     let alias_headers = Fixture::headers(true, "Alias");
     let alias_admission = fixture.runtime.admit_mcp_ingress(&alias_headers).unwrap();
@@ -304,33 +310,39 @@ fn trusted_user_proof_revalidation_rejects_pause_aba_and_caller_rotation() {
         fixture
             .runtime
             .revalidate_admitted_identity(&proof, &alias_admission)
+            .await
             .unwrap_err(),
         IdentityFailure::AssertionDenied
     );
-    let gate = store.identity_access("human-alice").unwrap();
+    let gate = store.identity_access("human-alice").await.unwrap();
     let paused = store
         .set_identity_access_paused("human-alice", true, gate.version, "operator")
+        .await
         .unwrap();
     assert_eq!(
         fixture
             .runtime
             .revalidate_admitted_identity(&proof, &admission)
+            .await
             .unwrap_err(),
         IdentityFailure::AssertionDenied
     );
     store
         .set_identity_access_paused("human-alice", false, paused.version, "operator")
+        .await
         .unwrap();
     assert_eq!(
         fixture
             .runtime
             .revalidate_admitted_identity(&proof, &admission)
+            .await
             .unwrap_err(),
         IdentityFailure::AssertionDenied
     );
     let refreshed = fixture
         .runtime
         .resolve_admitted_identity_with_proof(&headers, &admission)
+        .await
         .unwrap()
         .proof
         .unwrap();
@@ -338,6 +350,7 @@ fn trusted_user_proof_revalidation_rejects_pause_aba_and_caller_rotation() {
         fixture
             .runtime
             .revalidate_admitted_identity(&refreshed, &admission)
+            .await
             .is_ok()
     );
     let config = (*fixture.runtime.config).clone();
@@ -346,7 +359,7 @@ fn trusted_user_proof_revalidation_rejects_pause_aba_and_caller_rotation() {
         "fixture-rotated-caller-credential",
     )
     .unwrap();
-    let rotated = BrokerRuntime::new(config).unwrap();
+    let rotated = BrokerRuntime::new(config).await.unwrap();
     assert_ne!(
         rotated.caller_security_binding(),
         fixture.runtime.caller_security_binding()
@@ -354,6 +367,7 @@ fn trusted_user_proof_revalidation_rejects_pause_aba_and_caller_rotation() {
     assert_eq!(
         rotated
             .revalidate_admitted_identity(&refreshed, &admission)
+            .await
             .unwrap_err(),
         IdentityFailure::AssertionDenied
     );
@@ -366,9 +380,9 @@ fn trusted_user_proof_revalidation_rejects_pause_aba_and_caller_rotation() {
     );
 }
 
-#[test]
-fn trusted_user_loaded_secret_validation_rejects_ambiguous_credentials() {
-    let fixture = Fixture::new();
+#[tokio::test]
+async fn trusted_user_loaded_secret_validation_rejects_ambiguous_credentials() {
+    let fixture = Fixture::new().await;
     let mut config = (*fixture.runtime.config).clone();
     config.identity.sources = vec![static_bearer_source_config(
         "static",
@@ -376,7 +390,7 @@ fn trusted_user_loaded_secret_validation_rejects_ambiguous_credentials() {
         vec![format!("file:{}", fixture.direct_secret_path.display())],
     )];
     assert_runtime_config_error_contains(
-        BrokerRuntime::new(config.clone()),
+        BrokerRuntime::new(config.clone()).await,
         "identity.sources.static.type static_principals is only valid when identity.authority = toml",
     );
     // The configured authority currently excludes static sources from managed
@@ -405,12 +419,16 @@ fn trusted_user_loaded_secret_validation_rejects_ambiguous_credentials() {
         &"x".repeat(8193),
     ] {
         fs::write(&fixture.direct_secret_path, secret).unwrap();
-        assert!(BrokerRuntime::new((*fixture.runtime.config).clone()).is_err());
+        assert!(
+            BrokerRuntime::new((*fixture.runtime.config).clone())
+                .await
+                .is_err()
+        );
     }
 }
 
-#[test]
-fn trusted_user_hop_by_hop_hygiene_includes_alternate_principal_carriers() {
+#[tokio::test]
+async fn trusted_user_hop_by_hop_hygiene_includes_alternate_principal_carriers() {
     let mut config = base_fake_config();
     let token_path = write_temp_secret("fixture-principal-credential");
     let mut source = static_bearer_source_config(
@@ -420,7 +438,7 @@ fn trusted_user_hop_by_hop_hygiene_includes_alternate_principal_carriers() {
     );
     source.header = "x-custom-principal".into();
     config.identity.sources.push(source);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut competing = Fixture::headers(true, "Alice");
     competing.insert(
         "x-custom-principal",
@@ -463,24 +481,30 @@ fn trusted_user_hop_by_hop_hygiene_includes_alternate_principal_carriers() {
 
 #[tokio::test]
 async fn trusted_user_unavailable_is_canonical_retryable_admission_error() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::new().await;
     let headers = Fixture::headers(true, "Alice");
     let admission = fixture.runtime.admit_mcp_ingress(&headers).unwrap();
     let proof = fixture
         .runtime
         .resolve_admitted_identity_with_proof(&headers, &admission)
+        .await
         .unwrap()
         .proof
         .unwrap();
-    let store_path = &fixture.runtime.config.managed_store.as_ref().unwrap().path;
-    rusqlite::Connection::open(store_path)
-        .unwrap()
-        .execute_batch("DROP TABLE principal_username_bindings")
-        .unwrap();
+    let conn = crate::postgresql::test_support::test_client(
+        fixture.runtime.config.postgresql.as_ref().unwrap(),
+    )
+    .await;
+    conn.batch_execute(
+        "ALTER TABLE main.principal_username_bindings RENAME TO unavailable_bindings",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         fixture
             .runtime
             .resolve_admitted_identity(&headers, &admission)
+            .await
             .unwrap_err(),
         IdentityFailure::Unavailable
     );
@@ -488,6 +512,7 @@ async fn trusted_user_unavailable_is_canonical_retryable_admission_error() {
         fixture
             .runtime
             .revalidate_admitted_identity(&proof, &admission)
+            .await
             .unwrap_err(),
         IdentityFailure::Unavailable
     );

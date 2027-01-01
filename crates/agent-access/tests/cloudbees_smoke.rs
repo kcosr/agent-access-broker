@@ -1,3 +1,6 @@
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
 #[path = "cloudbees_smoke/credentials.rs"]
 mod credentials;
 #[path = "cloudbees_smoke/job_list.rs"]

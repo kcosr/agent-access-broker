@@ -17,17 +17,19 @@ fn basic_definition() -> ImportedServiceDefinition {
     definition
 }
 
-#[test]
-fn imported_basic_slots_reject_decryptable_wrong_kind_and_invalid_material() {
-    let (_temp, _config, store, ring) = fixture();
+#[tokio::test]
+async fn imported_basic_slots_reject_decryptable_wrong_kind_and_invalid_material() {
+    let (_temp, _config, store, ring) = fixture().await;
     let catalog = store
         .create_imported_service(basic_definition(), "admin", accept)
+        .await
         .unwrap()
         .catalog;
     let mut write = slot(&catalog, " secret: é ");
     write.username = Some(" Ålice ".into());
     let catalog = store
         .write_imported_secret_for_test(write, &ring, |catalog, _| accept(catalog))
+        .await
         .unwrap()
         .catalog;
     let version = &catalog.services[0].slot_versions[&ImportedCredentialPurpose::Execution];
@@ -40,6 +42,7 @@ fn imported_basic_slots_reject_decryptable_wrong_kind_and_invalid_material() {
             &ring,
             &requirement,
         )
+        .await
         .unwrap();
     assert_eq!(
         original,
@@ -61,17 +64,19 @@ fn imported_basic_slots_reject_decryptable_wrong_kind_and_invalid_material() {
         ("bearer_token", "decryptable-wrong-kind".to_string()),
     ] {
         {
-            let conn = store.connection.lock().unwrap();
-            let mut row = secret_row(&conn, "observability", "execution")
+            let conn = store.pg_client().await;
+            let mut row = secret_row(&store.test_writer().await, "observability", "execution")
+                .await
                 .unwrap()
                 .unwrap();
             row.credential_kind = kind.into();
             let encrypted = encrypt(&ring, &row, &plaintext).unwrap();
-            conn.execute("UPDATE imported_secret_material SET credential_kind=?1,nonce=?2,ciphertext=?3 WHERE service='observability' AND purpose='execution'",params![kind,encrypted.nonce,encrypted.ciphertext]).unwrap();
+            conn.execute("UPDATE imported_secret_material SET credential_kind=$1,nonce=$2,ciphertext=$3 WHERE service='observability' AND purpose='execution'",&[&kind, &encrypted.nonce, &encrypted.ciphertext]).await.unwrap();
             assert_eq!(
                 decrypt(
                     &ring,
-                    &secret_row(&conn, "observability", "execution")
+                    &secret_row(&store.test_writer().await, "observability", "execution")
+                        .await
                         .unwrap()
                         .unwrap()
                 )
@@ -80,23 +85,26 @@ fn imported_basic_slots_reject_decryptable_wrong_kind_and_invalid_material() {
             );
         }
         assert!(matches!(
-            store.resolve_imported_secret(
-                "observability",
-                ImportedCredentialPurpose::Execution,
-                version,
-                &ring,
-                &requirement
-            ),
+            store
+                .resolve_imported_secret(
+                    "observability",
+                    ImportedCredentialPurpose::Execution,
+                    version,
+                    &ring,
+                    &requirement
+                )
+                .await,
             Err(ManagedStoreError::CredentialInvalid(_))
         ));
     }
 }
 
-#[test]
-fn imported_personal_basic_invalid_plaintext_fails_availability_execution_and_verification() {
-    let (_temp, _config, store, ring) = fixture();
+#[tokio::test]
+async fn imported_personal_basic_invalid_plaintext_fails_availability_execution_and_verification() {
+    let (_temp, _config, store, ring) = fixture().await;
     store
         .create_imported_service(basic_definition(), "admin", accept)
+        .await
         .unwrap();
     let request = CredentialWriteRequest {
         owner_principal_id: "admin".into(),
@@ -109,11 +117,13 @@ fn imported_personal_basic_invalid_plaintext_fails_availability_execution_and_ve
         actor: "admin".into(),
     };
     assert!(matches!(
-        store.upsert_user_credential(
-            &ring,
-            request.clone(),
-            CredentialManagementPurpose::Administrative
-        ),
+        store
+            .upsert_user_credential(
+                &ring,
+                request.clone(),
+                CredentialManagementPurpose::Administrative
+            )
+            .await,
         Err(ManagedStoreError::VersionConflict)
     ));
     store
@@ -122,6 +132,7 @@ fn imported_personal_basic_invalid_plaintext_fails_availability_execution_and_ve
             request,
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     let requirement = crate::imports::ImportedCredentialRequirement::http_basic();
     let profiles = vec!["username-token".into()];
@@ -134,10 +145,12 @@ fn imported_personal_basic_invalid_plaintext_fails_availability_execution_and_ve
             &profiles,
             Some(&requirement),
         )
+        .await
         .unwrap();
     assert!(
         store
             .resolve_user_credential(&ring, "admin", "observability", "default", &profiles)
+            .await
             .is_err()
     );
     for secret in [
@@ -145,57 +158,74 @@ fn imported_personal_basic_invalid_plaintext_fails_availability_execution_and_ve
         json!({"username":"alice","token":"control\u{85}"}),
     ] {
         {
-            let conn = store.connection.lock().unwrap();
-            let row =
-                encrypted_credential_by_tuple(&conn, "admin", "observability", "default").unwrap();
+            let conn = store.pg_client().await;
+            let row = encrypted_credential_by_tuple(
+                &store.test_writer().await,
+                "admin",
+                "observability",
+                "default",
+            )
+            .await
+            .unwrap();
             let encrypted = ring.encrypt(&secret, &credential_aad(&row)).unwrap();
-            conn.execute("UPDATE credential_secret_material SET secret_nonce=?1,secret_ciphertext=?2 WHERE secret_ref=?3",params![encrypted.nonce,encrypted.ciphertext,row.secret_ref]).unwrap();
+            conn.execute("UPDATE credential_secret_material SET secret_nonce=$1,secret_ciphertext=$2 WHERE secret_ref=$3",&[&encrypted.nonce, &encrypted.ciphertext, &row.secret_ref]).await.unwrap();
         }
         assert!(matches!(
-            store.check_user_credential_with_imported_contract(
-                &ring,
-                "admin",
-                "observability",
-                "default",
-                &profiles,
-                Some(&requirement)
-            ),
+            store
+                .check_user_credential_with_imported_contract(
+                    &ring,
+                    "admin",
+                    "observability",
+                    "default",
+                    &profiles,
+                    Some(&requirement)
+                )
+                .await,
             Err(ManagedStoreError::CredentialInvalid(_))
         ));
         assert!(matches!(
-            store.resolve_user_credential_with_imported_contract(
-                &ring,
-                "admin",
-                "observability",
-                "default",
-                &profiles,
-                Some(&requirement)
-            ),
+            store
+                .resolve_user_credential_with_imported_contract(
+                    &ring,
+                    "admin",
+                    "observability",
+                    "default",
+                    &profiles,
+                    Some(&requirement)
+                )
+                .await,
             Err(ManagedStoreError::CredentialInvalid(_))
         ));
         assert!(matches!(
-            store.resolve_user_credential_for_verification_with_imported_contract(
-                &ring,
-                "admin",
-                "observability",
-                "default",
-                &profiles,
-                CredentialManagementPurpose::Administrative,
-                Some(&requirement)
-            ),
+            store
+                .resolve_user_credential_for_verification_with_imported_contract(
+                    &ring,
+                    "admin",
+                    "observability",
+                    "default",
+                    &profiles,
+                    CredentialManagementPurpose::Administrative,
+                    Some(&requirement)
+                )
+                .await,
             Err(ManagedStoreError::CredentialInvalid(_))
         ));
-        let conn = store.connection.lock().unwrap();
-        let metadata =
-            credential_metadata_by_tuple(&conn, "admin", "observability", "default").unwrap();
+        let metadata = credential_metadata_by_tuple(
+            &store.test_writer().await,
+            "admin",
+            "observability",
+            "default",
+        )
+        .await
+        .unwrap();
         assert!(metadata.last_used_at.is_none());
         assert!(metadata.last_verified_at.is_none());
     }
 }
 
-#[test]
-fn imported_basic_does_not_narrow_native_or_command_personal_plaintext() {
-    let (_temp, _config, store, ring) = fixture();
+#[tokio::test]
+async fn imported_basic_does_not_narrow_native_or_command_personal_plaintext() {
+    let (_temp, _config, store, ring) = fixture().await;
     let username = "  alice:region\u{85} ";
     let token = " opaque\nü ";
     let request = |service: &str| CredentialWriteRequest {
@@ -219,10 +249,12 @@ fn imported_basic_does_not_narrow_native_or_command_personal_plaintext() {
             request("jira"),
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     assert_eq!(
         store
             .resolve_user_credential(&ring, "admin", "jira", "default", &profiles)
+            .await
             .unwrap(),
         expected
     );
@@ -232,6 +264,7 @@ fn imported_basic_does_not_narrow_native_or_command_personal_plaintext() {
             "admin",
             accept,
         )
+        .await
         .unwrap();
     accept_command(
         &store,
@@ -239,6 +272,7 @@ fn imported_basic_does_not_narrow_native_or_command_personal_plaintext() {
             ImportedCredentialKind::UsernameToken,
         ))),
     )
+    .await
     .unwrap();
     store
         .upsert_user_credential_for_test(
@@ -246,6 +280,7 @@ fn imported_basic_does_not_narrow_native_or_command_personal_plaintext() {
             request("ticketing"),
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     let requirement = crate::imports::ImportedCredentialRequirement::command_stdin(
         ImportedCredentialKind::UsernameToken,
@@ -260,16 +295,18 @@ fn imported_basic_does_not_narrow_native_or_command_personal_plaintext() {
                 &profiles,
                 Some(&requirement),
             )
+            .await
             .unwrap(),
         expected
     );
 }
 
-#[test]
-fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_and_revision() {
-    let (_temp, _config, store, ring) = fixture();
+#[tokio::test]
+async fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_and_revision() {
+    let (_temp, _config, store, ring) = fixture().await;
     let catalog = store
         .create_imported_service(basic_definition(), "admin", accept)
+        .await
         .unwrap()
         .catalog;
     let proof = crate::PreparedImportedCredentialContract::for_test(
@@ -341,13 +378,102 @@ fn imported_prepared_contract_rejects_changed_definition_metadata_purpose_and_re
     ));
     let changed = store
         .update_imported_service(update(&catalog), accept)
+        .await
         .unwrap()
         .catalog;
     let mut request = slot(&changed, "token");
     request.username = Some("alice".into());
     assert!(matches!(
-        store.write_imported_secret(request, &ring, &proof, |catalog, _| accept(catalog)),
+        store
+            .write_imported_secret(request, &ring, &proof, |catalog, _| accept(catalog))
+            .await,
         Err(ManagedStoreError::VersionConflict)
     ));
-    assert!(store.active_credential_key_ids().unwrap().is_empty());
+    assert!(store.active_credential_key_ids().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn missing_imported_credential_preserves_live_error_order_when_disconnected() {
+    let (_temp, _config, store, ring) = fixture().await;
+    store
+        .create_imported_service(basic_definition(), "admin", accept)
+        .await
+        .unwrap();
+    let hasher = BrokerTokenHasher {
+        key: Arc::new([7; 32]),
+    };
+    let token = store
+        .issue_broker_token(
+            &hasher,
+            BrokerTokenIssueRequest {
+                principal_id: "admin".into(),
+                name: "snapshot".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes: json!({"readOnly":false,"allowedExecutionContexts":["default"]}),
+                expires_at: None,
+                created_by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let check = || async {
+        let profiles = ["username-token".to_owned()];
+        // Omit the required contract and leave the active credential absent.
+        // Execution locks the row first, discovery checks the contract first.
+        assert!(matches!(
+            store
+                .resolve_user_credential(&ring, "admin", "observability", "default", &profiles)
+                .await,
+            Err(ManagedStoreError::CredentialNotFound)
+        ));
+        assert!(matches!(
+            store
+                .check_user_credential_with_imported_contract(
+                    &ring,
+                    "admin",
+                    "observability",
+                    "default",
+                    &profiles,
+                    None,
+                )
+                .await,
+            Err(ManagedStoreError::CredentialInvalid(_))
+        ));
+        let requirement = crate::imports::ImportedCredentialRequirement::http_basic();
+        assert!(matches!(
+            store
+                .check_user_credential_with_imported_contract(
+                    &ring,
+                    "admin",
+                    "observability",
+                    "default",
+                    &profiles,
+                    Some(&requirement),
+                )
+                .await,
+            Err(ManagedStoreError::CredentialNotFound)
+        ));
+    };
+    check().await;
+    store.activate_request_snapshot().await;
+    let _control = store.disconnect_for_test().await;
+    store
+        .term()
+        .admit()
+        .unwrap()
+        .scope(async {
+            let (identity, admission) = store
+                .resolve_broker_token_for_request(&hasher, &token.token)
+                .await
+                .unwrap();
+            store
+                .test_snapshot_credential_selection(
+                    &identity,
+                    admission.expect("snapshot admission"),
+                    check(),
+                )
+                .await;
+        })
+        .await;
 }

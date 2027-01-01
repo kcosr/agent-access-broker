@@ -1,11 +1,12 @@
 //! Synthetic GitLab HTTP and managed identity setup for the search acceptance tests.
 //! Every provider request goes through the production assembly and HTTP transport.
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker, RunningBroker};
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
     GroupWriteRequest, LocalPasswordHasher, LocalPasswordWriteRequest, ManagedResourceCatalog,
-    ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode, PrincipalAccessPatchRequest,
-    PrincipalRole, PrincipalWriteRequest,
+    PrincipalAccessPatchRequest, PrincipalRole, PrincipalWriteRequest,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Method, StatusCode};
@@ -412,17 +413,8 @@ impl Fixture {
         directory.secret_file("personal-store.json", json!({"credentials":[{"principal":"alice","type":"bearer_token","token_ref":personal_token}]}).to_string()).unwrap();
         let issuance_contexts =
             agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-        let store = ManagedStore::open(
-            &ManagedStoreConfig {
-                kind: "sqlite".into(),
-                path: directory.join("store.sqlite").display().to_string(),
-                require_registered_principal_for_invocation: false,
-                auto_migrate: true,
-            },
-            &issuance_contexts,
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let pg = ManagedFixture::new().await;
+        let store = pg.store();
         store
             .create_principal(
                 PrincipalWriteRequest {
@@ -438,6 +430,7 @@ impl Fixture {
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
         store
             .patch_principal_access(
@@ -450,6 +443,7 @@ impl Fixture {
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
         store
             .create_principal(
@@ -466,6 +460,7 @@ impl Fixture {
                 },
                 &issuance_contexts,
             )
+            .await
             .unwrap();
         store
             .enable_local_password(
@@ -479,6 +474,7 @@ impl Fixture {
                     actor: "test".into(),
                 },
             )
+            .await
             .unwrap();
         for group in ["list-members", "list-nonmembers"] {
             store
@@ -493,9 +489,13 @@ impl Fixture {
                     },
                     &issuance_contexts,
                 )
+                .await
                 .unwrap();
         }
-        store.add_group("alice", "list-members", "test").unwrap();
+        store
+            .add_group("alice", "list-members", "test")
+            .await
+            .unwrap();
         let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
             hash_key_ref: hash_key,
             ..BrokerTokensConfig::default()
@@ -511,7 +511,7 @@ impl Fixture {
             "resourceGroups":[]
         }))
         .unwrap();
-        let issue = |name: &str, restrictions: Option<Value>| {
+        let issue = async |name: &str, restrictions: Option<Value>| {
             let mut scopes = json!({"allowedExecutionContexts":["default"],"readOnly":false});
             if let Some(restrictions) = restrictions {
                 scopes["allowedServices"] = json!(["gitlab"]);
@@ -530,18 +530,21 @@ impl Fixture {
                     },
                     Some(&catalog),
                 )
+                .await
                 .unwrap()
         };
-        let unrestricted = issue("search", None);
+        let unrestricted = issue("search", None).await;
         let narrow_token = issue(
             "one repository",
             Some(json!({"actions":ACTIONS,"resources":{"resourceIds":["api"]}})),
         )
+        .await
         .token;
         let discovery_token = issue(
             "discovery only",
             Some(json!({"actions":["project.search"]})),
         )
+        .await
         .token;
         drop(store);
         let document = document(
@@ -551,7 +554,11 @@ impl Fixture {
             mode,
             actions,
         );
-        let broker = application.config_document(document).start().await.unwrap();
+        let broker = application
+            .managed_document(&pg, document)
+            .start()
+            .await
+            .unwrap();
         let client_config = directory.join("client.toml");
         let token_path = directory
             .secret_file("agent-token", &unrestricted.token)
@@ -817,10 +824,8 @@ type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
 [managed_store]
-type = "sqlite"
-path = {store:?}
+type = "postgresql"
 require_registered_principal_for_invocation = false
-auto_migrate = true
 [management]
 enabled = true
 [broker_tokens]
@@ -904,7 +909,6 @@ upload_spool_dir = {spool:?}
 type = "jsonl"
 path = {audit:?}
 "#,
-        store = directory.join("store.sqlite").display().to_string(),
         hash_key = reference("hash-key"),
         encryption_key = directory.join("encryption-key").display().to_string(),
         csrf_key = reference("csrf-key"),

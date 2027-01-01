@@ -4,13 +4,13 @@ use rmcp::model::Tool;
 use sha2::{Digest, Sha256};
 
 impl Handler {
-    pub(super) fn tools(
+    pub(super) async fn tools(
         &self,
         request: &Admitted,
+        selection: &DiscoverySelection<'_>,
         cursor: Option<&str>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let selection = Self::selection(request)?;
-        let projection = Self::project(request, &selection, None)?;
+        let projection = Self::project(request, selection, None).await?;
         let tools = projection.registry.tools();
         let config = &selection.runtime().config().mcp;
         let fingerprint = catalog_fingerprint(

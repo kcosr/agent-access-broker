@@ -79,27 +79,51 @@ impl BrokerRuntime {
         Ok(())
     }
 
+    /// Sample both handles while the confirmation lock excludes publication.
+    /// Keep the lock out of grant selection, provider work and credentials.
     pub(super) fn decision_context(
         &self,
     ) -> Result<(Option<Active>, Arc<PolicySnapshot>), ProviderError> {
-        let live = self.current_managed_runtime();
-        let snapshot = if let Some(current) = &live {
-            current.policy_snapshot()
-        } else if self.managed_decisions.current.get().is_none() {
-            self.policy_snapshot()
-        } else {
-            self.managed_decisions
-                .retired
-                .get()
-                .map(|(policy, _)| policy.clone())
-                .ok_or_else(|| {
-                    ProviderError::deny(
-                        ReasonCode::VersionConflict,
-                        "authorization owner retired before authorization",
-                    )
-                    .with_result(json!({"executionState":"not_dispatched","retrySafe":true}))
-                })?
+        let capture = || {
+            let live = self.current_managed_runtime();
+            let retired = self.managed_decisions.retired.get();
+            let detached = live.is_none()
+                && retired.is_none()
+                && self.managed_decisions.current.get().is_some();
+            let (snapshot, catalog) = if let Some(current) = &live {
+                (current.policy_snapshot(), current.import_catalog_revision())
+            } else if let Some((policy, catalog)) = retired {
+                (policy.clone(), *catalog)
+            } else {
+                (self.policy_snapshot(), self.import_catalog_revision())
+            };
+            let versions = crate::postgresql::schema::PolicyVersions {
+                generation: snapshot.generation(),
+                catalog,
+            };
+            (versions, (live, snapshot, detached))
         };
+        let (available, (live, snapshot, detached)) = if let Some(store) = self
+            .managed_store()
+            .filter(|_| self.config().policy.authority == "managed")
+        {
+            store.with_current_policy(capture)
+        } else {
+            (true, capture().1)
+        };
+        if detached {
+            return Err(ProviderError::deny(
+                ReasonCode::VersionConflict,
+                "authorization owner retired before authorization",
+            )
+            .with_result(json!({"executionState":"not_dispatched","retrySafe":true})));
+        }
+        if !available {
+            return Err(ProviderError::error(
+                ReasonCode::ManagedStoreUnavailable,
+                "managed policy confirmation is unavailable",
+            ));
+        }
         Ok((live, snapshot))
     }
 

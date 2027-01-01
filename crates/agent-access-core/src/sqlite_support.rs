@@ -307,19 +307,6 @@ fn rollback_migration_transaction(conn: &Connection) {
     let _ = conn.execute_batch("ROLLBACK");
 }
 
-/// The checksum of an ordered catalog: the SHA-256 of its migration
-/// checksums joined by `:`.
-pub(crate) fn catalog_checksum<E, C>(migrations: &[SqliteMigration<E, C>]) -> String {
-    sha256_hex(
-        migrations
-            .iter()
-            .map(|migration| migration.checksum)
-            .collect::<Vec<_>>()
-            .join(":")
-            .as_bytes(),
-    )
-}
-
 pub(crate) fn migrations_table_exists(conn: &Connection) -> Result<bool, SqliteAdmissionError> {
     sqlite_object_exists(conn, "table", SCHEMA_MIGRATIONS_TABLE)
 }
@@ -680,28 +667,6 @@ pub(crate) fn run_foreign_key_check(
             "{} foreign key check failed",
             label.name
         )));
-    }
-    Ok(())
-}
-
-/// `PRAGMA quick_check`. Its cost grows with the database size.
-pub(crate) fn run_quick_check(
-    conn: &Connection,
-    label: SqliteStoreLabel,
-) -> Result<(), SqliteAdmissionError> {
-    let mut statement = conn
-        .prepare("PRAGMA quick_check")
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_unavailable)?;
-    for row in rows {
-        if row.map_err(sql_unavailable)? != "ok" {
-            return Err(SqliteAdmissionError::SchemaInvalid(format!(
-                "{} quick check failed",
-                label.name
-            )));
-        }
     }
     Ok(())
 }

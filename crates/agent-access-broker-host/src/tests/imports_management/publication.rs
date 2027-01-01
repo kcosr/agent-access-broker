@@ -52,8 +52,8 @@ impl HeldEdit {
 
 #[tokio::test]
 async fn grant_disable_commits_during_preparation_and_survives_catalog_publication() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let first = broker.state().current();
@@ -85,9 +85,15 @@ async fn grant_disable_commits_during_preparation_and_survives_catalog_publicati
             .as_u64()
             .unwrap()
     );
+    assert_alice_revoked_and_bob_retained(&app, &fixture).await;
+    drop((first, current, app));
+    broker.stop().await;
+}
+
+async fn assert_alice_revoked_and_bob_retained(app: &Router, fixture: &Fixture) {
     for (principal, expected) in [("alice", StatusCode::FORBIDDEN), ("bob", StatusCode::OK)] {
         let (status, body) = request(
-            &app,
+            app,
             &fixture.tokens[principal],
             Method::POST,
             "/v1/invoke/observability/inspect",
@@ -96,14 +102,154 @@ async fn grant_disable_commits_during_preparation_and_survives_catalog_publicati
         .await;
         assert_eq!(status, expected, "{body}");
     }
-    drop((first, current, app));
+}
+
+// The managed fixture owns its term but starts no background monitor.
+// Drive the real observer until the peer commit is visible to the host,
+// while the prepared PATCH still holds the local import turn.
+async fn observe_peer_commit(
+    state: &crate::state::ReloadableState,
+    store: &ManagedStore,
+    generation: u64,
+    catalog: u64,
+) {
+    tokio::select! {
+        result = timeout(WAIT, store.await_policy_catch_up(generation, catalog)) => {
+            result.expect("peer publication timed out").unwrap();
+        }
+        () = store.monitor_policy(
+            &state.policy_mutation_lock,
+            || state.current().runtime.clone(),
+            |runtime, evidence| {
+                let Some(next) = state.publish_managed_catalog(&state.current(), runtime, Some(evidence))
+                else { return false; };
+                next.runtime.warn_aggregate_mcp_names();
+                true
+            },
+        ) => panic!("monitor stopped before publication"),
+    }
+    assert!(state.portal_import_publishers.try_lock().is_err());
+    let current = state.current();
+    assert_eq!(current.runtime.policy_generation(), generation);
+    assert_eq!(current.runtime.import_catalog_revision(), catalog);
+}
+
+async fn last_receipt(store: &ManagedStore) -> String {
+    store
+        .pg_client()
+        .await
+        .query_one(
+            "SELECT operation_id::text FROM main.broker_mutation WHERE singleton",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+async fn versioned_edit_rejects_an_observed_catalog_winner_without_a_commit() {
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let initial = state.current();
+    initial.runtime.publish_policy_versions();
+    let store = initial.runtime.managed_store().unwrap();
+    let generation = initial.runtime.policy_generation();
+    let catalog = initial.runtime.import_catalog_revision();
+    let held = HeldEdit::rename(&broker, &token).await;
+
+    // A different service moves only the catalog precondition. The edited
+    // service's version remains correct, so it alone cannot detect this race.
+    let mut peer = definition();
+    peer.service = "toolbox".into();
+    store
+        .create_imported_service(peer, "admin", |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&initial, &state.current()));
+    observe_peer_commit(&state, store, generation, catalog + 1).await;
+    let observed = state.current();
+    assert!(!Arc::ptr_eq(&initial, &observed));
+    assert!(observed.same_lifecycle(&initial));
+    let winner = observed.runtime.imported_catalog();
+    assert!(winner.service("toolbox").is_some());
+    assert_eq!(
+        winner.service("observability"),
+        initial.runtime.imported_catalog().service("observability")
+    );
+    let receipt = last_receipt(store).await;
+
+    let (status, body) = held.finish().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reasonCode"], "version_conflict");
+    assert!(Arc::ptr_eq(&observed, &state.current()));
+    assert!(last_receipt(store).await == receipt);
+    assert_eq!(store.imported_catalog().await.unwrap(), *winner);
+    drop((initial, observed, state));
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn versioned_edit_keeps_an_observed_policy_winner_and_commits_once() {
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let initial = state.current();
+    initial.runtime.publish_policy_versions();
+    let store = initial.runtime.managed_store().unwrap();
+    let generation = initial.runtime.policy_generation();
+    let catalog = initial.runtime.import_catalog_revision();
+    let version = initial
+        .runtime
+        .imported_catalog()
+        .service("observability")
+        .unwrap()
+        .version;
+    let held = HeldEdit::rename(&broker, &token).await;
+
+    // Commit through the store without the host's local publication.
+    store
+        .disable_policy_grant(
+            ManagedPolicyGrantStatusRequest {
+                grant_id: "import-alice".into(),
+                expected_version: 1,
+                updated_by: "admin".into(),
+            },
+            |_, _, _, _| Ok(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.runtime.policy_generation(), generation);
+    observe_peer_commit(&state, store, generation + 1, catalog).await;
+    assert!(Arc::ptr_eq(&initial, &state.current()));
+    let receipt = last_receipt(store).await;
+
+    let (status, body) = held.finish().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(last_receipt(store).await != receipt);
+    let current = state.current();
+    assert_eq!(current.runtime.policy_generation(), generation + 1);
+    assert_eq!(current.runtime.import_catalog_revision(), catalog + 1);
+    let published = current.runtime.imported_catalog();
+    let edited = published.service("observability").unwrap();
+    assert_eq!(edited.version, version + 1);
+    assert_eq!(edited.definition.display_name, "New observations");
+    assert_eq!(store.imported_catalog().await.unwrap(), *published);
+    let grant = store.policy_grant("import-alice").await.unwrap();
+    assert_eq!(grant.version, 2);
+    assert_eq!(grant.status, "disabled");
+    assert_alice_revoked_and_bob_retained(&broker.app(), &fixture).await;
+    drop((initial, current, state));
     broker.stop().await;
 }
 
 #[tokio::test]
 async fn uncontended_preparation_does_not_outlive_its_admin_token() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let first = broker.state().current();
     let store = first.runtime.managed_store().unwrap();
@@ -112,16 +258,17 @@ async fn uncontended_preparation_does_not_outlive_its_admin_token() {
             &BrokerTokenHasher::load(fixture.config.broker_tokens.as_ref().unwrap()).unwrap(),
             &token,
         )
+        .await
         .unwrap()
         .token_id;
     let held = HeldEdit::rename(&broker, &token).await;
-    store.revoke_broker_token(&id, "admin").unwrap();
+    store.revoke_broker_token(&id, "admin").await.unwrap();
     let (status, body) = held.finish().await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["reasonCode"], "broker_token_revoked");
     assert!(Arc::ptr_eq(&first, &broker.state().current()));
     assert_eq!(
-        store.imported_catalog().unwrap(),
+        store.imported_catalog().await.unwrap(),
         *first.runtime.imported_catalog()
     );
     drop(first);
@@ -130,8 +277,8 @@ async fn uncontended_preparation_does_not_outlive_its_admin_token() {
 
 #[tokio::test]
 async fn winning_file_reload_rejects_the_prepared_import_before_commit() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let first = broker.state().current();
     let held = HeldEdit::rename(&broker, &token).await;
@@ -153,6 +300,7 @@ async fn winning_file_reload_rejects_the_prepared_import_before_commit() {
             .managed_store()
             .unwrap()
             .imported_catalog()
+            .await
             .unwrap(),
         *first.runtime.imported_catalog()
     );
@@ -162,13 +310,14 @@ async fn winning_file_reload_rejects_the_prepared_import_before_commit() {
 
 #[tokio::test]
 async fn unconfirmed_acceptance_checks_grants_added_during_preparation() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     for grant in fixture
         .runtime
         .managed_store()
         .unwrap()
         .policy_grants()
+        .await
         .unwrap()
     {
         fixture
@@ -178,6 +327,7 @@ async fn unconfirmed_acceptance_checks_grants_added_during_preparation() {
                 expected_version: grant.version,
                 updated_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
     let broker = import_broker(&fixture.config).await;
@@ -209,7 +359,7 @@ async fn unconfirmed_acceptance_checks_grants_added_during_preparation() {
         WAIT,
         broker
             .state()
-            .managed_policy_mutation_from_snapshot(first.clone(), |runtime| {
+            .managed_policy_mutation_from_snapshot(first.clone(), |runtime| async move {
                 runtime
                     .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
                         grant_id: Some("pending-inspect".into()),
@@ -224,6 +374,7 @@ async fn unconfirmed_acceptance_checks_grants_added_during_preparation() {
                         description: None,
                         created_by: "admin".into(),
                     })
+                    .await
                     .map(|_| ())
             }),
     )
@@ -249,6 +400,7 @@ async fn unconfirmed_acceptance_checks_grants_added_during_preparation() {
             .managed_store()
             .unwrap()
             .imported_catalog()
+            .await
             .unwrap(),
         *first.runtime.imported_catalog()
     );
@@ -282,7 +434,7 @@ async fn remote_discovery_can_publish_after_the_request_body_deadline() {
         .expect(1)
         .mount(&server)
         .await;
-    let mut fixture = fixture();
+    let mut fixture = fixture().await;
     fixture.config.limits.request_body_timeout_ms = 200;
     fixture
         .config
@@ -294,7 +446,7 @@ async fn remote_discovery_can_publish_after_the_request_body_deadline() {
         .imports
         .allowed_endpoints
         .extend([api.clone(), document.clone()]);
-    let token = admin_token(&fixture);
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let app = broker.app();
     let mut record = definition();
@@ -333,10 +485,10 @@ async fn remote_discovery_can_publish_after_the_request_body_deadline() {
 }
 
 /// With imports turned off, a configured classless administrator can still
-/// clean up an existing import. This also requires the original SQLite role.
+/// clean up an existing import. This also requires the active database role.
 #[tokio::test]
 async fn classless_cleanup_still_requires_the_active_store_admin() {
-    let mut fixture = fixture();
+    let mut fixture = fixture().await;
     let config = &mut fixture.config;
     config.imports.enabled = false;
     config.identity.authority = "toml".into();
@@ -387,8 +539,8 @@ async fn classless_cleanup_still_requires_the_active_store_admin() {
 
 #[tokio::test]
 async fn service_detail_pairs_the_live_limit_with_the_selected_catalog_and_rejects_retirement() {
-    let fixture = fixture();
-    let token = admin_token(&fixture);
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
     let broker = import_broker(&fixture.config).await;
     let admitted = broker.state().current();
     let mut headers = axum::http::HeaderMap::new();
@@ -398,16 +550,26 @@ async fn service_detail_pairs_the_live_limit_with_the_selected_catalog_and_rejec
             .parse()
             .unwrap(),
     );
-    let identity = admitted.runtime.resolve_identity(&headers).unwrap();
+    let permit = admitted
+        .runtime
+        .managed_store()
+        .unwrap()
+        .term()
+        .admit()
+        .unwrap();
+    let identity = permit
+        .scope(admitted.runtime.resolve_identity(&headers))
+        .await
+        .unwrap();
     let context = ExecutionContext::new("default").unwrap();
     let select = || {
-        crate::handlers::data::select_service_detail(
+        permit.scope(crate::handlers::data::select_service_detail(
             &admitted.runtime,
             &identity,
             &context,
             "observability",
             "held-detail".into(),
-        )
+        ))
     };
     let current = detail(&broker.app(), &token, "observability").await;
     let mut patch = versions(&current);
@@ -420,7 +582,7 @@ async fn service_detail_pairs_the_live_limit_with_the_selected_catalog_and_rejec
 
     // The host still owns the earlier admission. Selection follows the active
     // catalog and carries its rate resolver into the subsequent live read.
-    let (selected, capabilities) = select().unwrap();
+    let (selected, capabilities) = select().await.unwrap();
     assert_eq!(
         serde_json::to_value(capabilities).unwrap()["displayName"],
         "Rate-limited observations"
@@ -437,6 +599,7 @@ async fn service_detail_pairs_the_live_limit_with_the_selected_catalog_and_rejec
     config.limits.max_concurrent_requests += 1;
     timeout(WAIT, broker.reload_config(&config)).await.unwrap();
     let retired = select()
+        .await
         .err()
         .expect("admitted catalog is no longer current");
     assert_eq!(retired.status(), StatusCode::CONFLICT);
@@ -444,6 +607,113 @@ async fn service_detail_pairs_the_live_limit_with_the_selected_catalog_and_rejec
         response_json(*retired).await["reasonCode"],
         "version_conflict"
     );
-    drop((selected, admitted));
+    drop((selected, admitted, permit));
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn disconnected_import_waiter_keeps_its_turn_until_publication() {
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let before = state.current();
+    let held = HeldEdit::rename(&broker, &token).await;
+    held.response.abort();
+    assert!(held.response.await.unwrap_err().is_cancelled());
+    assert!(state.portal_import_publishers.try_lock().is_err());
+    assert!(state.policy_mutation_lock.try_lock().is_ok());
+    held.barrier.release.add_permits(1);
+    let turn = timeout(WAIT, state.portal_import_publishers.lock())
+        .await
+        .unwrap();
+    let current = state.current();
+    assert_eq!(
+        current.runtime.import_catalog_revision(),
+        before.runtime.import_catalog_revision() + 1
+    );
+    assert_eq!(
+        current
+            .runtime
+            .imported_catalog()
+            .service("observability")
+            .unwrap()
+            .definition
+            .display_name,
+        "New observations"
+    );
+    assert_eq!(
+        current
+            .runtime
+            .managed_store()
+            .unwrap()
+            .imported_catalog()
+            .await
+            .unwrap(),
+        *current.runtime.imported_catalog()
+    );
+    drop(turn);
+    drop((current, before, state));
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn unversioned_create_reprepares_if_another_catalog_wins_during_preparation() {
+    let fixture = fixture().await;
+    let token = admin_token(&fixture).await;
+    let broker = import_broker(&fixture.config).await;
+    let state = broker.state();
+    let before = state.current();
+    let revision = before.runtime.import_catalog_revision();
+    let mut draft = definition();
+    draft.service = "toolbox".into();
+    let held = HeldEdit::begin(
+        &broker,
+        &token,
+        Method::POST,
+        "/v1/admin/imports",
+        json!(draft),
+    )
+    .await;
+    // Simulate a catalog publication outside the local portal queue.
+    state
+        .imported_service_mutation(before, |runtime| async move {
+            let mut other = runtime
+                .imported_catalog()
+                .service("observability")
+                .unwrap()
+                .clone();
+            other.definition.service = "other_import".into();
+            other.status = ImportedServiceStatus::Draft;
+            other.actions.clear();
+            other.slot_versions.clear();
+            let providers = runtime
+                .prepare_imported_service_change(other.clone(), None)
+                .await?;
+            let winner = runtime
+                .managed_store()
+                .unwrap()
+                .create_imported_service(other.definition, "admin", |catalog| {
+                    runtime.with_imported_catalog(catalog.clone(), providers)
+                })
+                .await?;
+            Ok((winner.value, ()))
+        })
+        .await
+        .unwrap();
+    let (status, body) = held.finish().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let current = state.current();
+    assert_eq!(current.runtime.import_catalog_revision(), revision + 2);
+    for service in ["toolbox", "other_import"] {
+        assert!(
+            current
+                .runtime
+                .imported_catalog()
+                .service(service)
+                .is_some()
+        );
+    }
+    drop((current, state));
     broker.stop().await;
 }

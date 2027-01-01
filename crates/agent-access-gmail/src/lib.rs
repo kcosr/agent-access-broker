@@ -51,6 +51,11 @@ pub static GMAIL_BACKEND: BackendRegistration = BackendRegistration::new(
     parse_backend_config::<GmailConfig>,
 );
 impl BackendConfig for GmailConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {} = self;
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         "gmail"
     }
@@ -240,6 +245,15 @@ impl GmailProvider {
                 )
                 .await
                 .map_err(|e| {
+                    if let UpstreamError::Authorization(failure) = e {
+                        // The current attempt was refused before sending.
+                        // A previous attempt here could only have returned 401.
+                        return if mutation.is_some() && method != Method::GET {
+                            failure.with_mutation_receipt(MutationReceipt::not_applied())
+                        } else {
+                            *failure
+                        };
+                    }
                     if method == Method::GET {
                         return ProviderError::error(e.reason_code(), "Gmail request failed");
                     }
@@ -268,12 +282,19 @@ impl GmailProvider {
             budget.last_status = Some(response.status().as_u16());
             // A 401 explicitly rejected authentication. Only that response may
             // repeat an operation; transport errors, 403, 429 and 5xx never do.
-            if response.status().as_u16() == 401 && attempt == 1 {
-                complete_upstream_trace(&mut response, Some(ReasonCode::CredentialInvalid.into()));
-                credential.recover_after_unauthorized().await?;
-                continue;
-            }
             let status = response.status().as_u16();
+            if status == 401 {
+                complete_upstream_trace(&mut response, Some(ReasonCode::CredentialInvalid.into()));
+                drop(response);
+                // Fence even the last attempt, including a detail request
+                // whose earlier page already consumed the shared recovery.
+                credential.mark_rejected(access.version()).await?;
+                if attempt == 1 {
+                    credential.recover_after_unauthorized().await?;
+                    continue;
+                }
+                return Err(api_error(status, &Value::Null, None));
+            }
             let trace = take_upstream_trace(&mut response);
             let result = if !(200..300).contains(&status) {
                 let retry_after = UpstreamRetryAfter::from_headers(response.headers());
@@ -577,6 +598,11 @@ impl Provider for GmailProvider {
         let result = tokio::time::timeout(DEADLINE, self.execute(&invocation, &mut budget))
             .await
             .unwrap_or_else(|_| {
+                // The last completed response explicitly rejected the request.
+                // A later send clears this status before it can go in flight.
+                if budget.last_status == Some(401) {
+                    return Err(api_error(401, &Value::Null, None));
+                }
                 let error = ProviderError::error(
                     ReasonCode::UpstreamTimeout,
                     if mutation { "Gmail operation exceeded its deadline; mutation outcome may be unknown, inspect before retrying" } else { "Gmail operation exceeded its deadline" },

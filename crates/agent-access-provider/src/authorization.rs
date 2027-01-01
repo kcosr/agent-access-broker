@@ -131,6 +131,9 @@ pub enum CredentialPlacementError {
 pub struct UpstreamAuthorization {
     name: HeaderName,
     value: Presented,
+    // Opaque access version, never the bearer. Keep it on the exact header
+    // so recovery cannot authorize a request built with an older lease.
+    pub(crate) delegated_version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -152,7 +155,11 @@ impl UpstreamAuthorization {
             }
             Err(_) => Presented::Unrepresentable(text),
         };
-        Self { name, value }
+        Self {
+            name,
+            value,
+            delegated_version: None,
+        }
     }
 
     /// `request` with this authorization's header, replacing any value it

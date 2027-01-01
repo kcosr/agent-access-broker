@@ -14,7 +14,7 @@ actions and exposes typed wrappers for supported services.
 
 ## Ground Rules
 
-- Preserve deferred audit delivery for SQLite and JSONL. Submit redacted
+- Preserve deferred audit delivery for PostgreSQL, SQLite and JSONL. Submit redacted
   records immediately to the shared bounded writer. Ordinary work must never
   wait for capacity, probe the writer, withhold a result or replay an action
   for audit. Submit each existing phase independently, including completions
@@ -27,7 +27,8 @@ actions and exposes typed wrappers for supported services.
   before decryption within one second total. On failure or uncertainty return
   503 `audit_unavailable` without plaintext. Never interpret an attempt as
   proof of release.
-- Keep destination safety, schema checks and state locks at admission.
+- Keep local destination safety, schema checks and state locks at admission.
+  Check the PostgreSQL audit schema, UUID and role within each transaction.
   Exercise stalled writers, recovery without requests, shutdown, reload and
   history visibility. Tests that inspect eventual records should wait for the
   expected event with a deadline. Never assume a response flushes the writer.
@@ -489,11 +490,37 @@ Token commit and completion submission belong to the cancellation-resistant
 mutation owner. Return a committed secret even when audit delivery fails.
 Never retry issuance automatically.
 
+## Managed deployments
+
+Use PostgreSQL for live managed storage. Change `postgresql/schema` and the
+checksummed ledger for schema changes. Keep `postgresql/import/sqlite` frozen
+for offline source verification. Configure one audit destination. Keep SQLite
+and JSONL private to each host. For shared PostgreSQL history, keep
+`broker_audit`, its roles, transactions and reader and writer pools separate
+from managed access. Measure the audit type, store UUID and policy in
+approval and exclude endpoint and credential settings. A change to the type
+or UUID requires restart and stopped approval in managed deployments.
+Keep delivery independent of activation, reload publication, lease renewal,
+readiness and retirement. Drain actual operations before surrendering
+authority. Exercise takeover with stalled storage. Confirm that old writers
+drain to their original destination and shared queries handle late commits.
+Check the role and recovery procedures in `docs/postgresql-audit.md`.
+Use private PostgreSQL 16 or later fixtures for managed tests. Set
+`AGENT_ACCESS_TEST_PG_BIN` to the directory containing `postgres`, `initdb`
+and `pg_ctl` when the tools are outside `PATH`. See `docs/testing.md`.
+
+Keep managed calls asynchronous. Complete each transaction on ordinary
+success and refusal. Preserve the ordering of the transaction guard, the
+ownership check and application SQL. An uncertain commit cannot justify
+a replay or publishing unconfirmed authority. Keep the current operation's
+admission through spawned work and check authority before each outbound
+effect. Count it through cancellation, completion and shutdown.
+
 ## Application access
 
 `docs/applications.md` is the contract for applications
 (`[applications.<id>]`, `[unlisted_applications]`, `applications_config.rs`,
-`managed_store/application_access.rs`, migrations `037`, `041`, `042` and `043`, host
+`managed_store/application_access.rs`, `managed_store/application_refresh.rs`, host
 `handlers/applications.rs` and `handlers/management/application_access.rs`).
 The confidential client's wire contract is fixed, including authorization
 code with PKCE S256, `client_secret_basic`, non-rotating refresh tokens,
@@ -851,7 +878,7 @@ clients. `docs/testing.md` lists the portal's unit, real-Broker and mocked cover
 ## Usernames and access keys
 
 Access keys (`aab_ak_` plus 43 characters of `[A-Za-z0-9_-]`,
-`managed_store/access_keys.rs`, migrations `040` and `041`) are presented to a
+`managed_store/access_keys.rs`, `postgresql/schema/business.sql`) are presented to a
 resolving service and never authenticate a Broker caller directly. They live in
 `access_keys`, apart from `broker_tokens`: never store one as a `broker_tokens`
 row or add a token class for it. Caller-credential checks never look in that
@@ -1443,6 +1470,10 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
 
 ## Layout
 
+- `tools/sqlite-rollback/` contains standalone recovery tooling for isolated
+  SQLite copies. Keep it independent of Broker runtime and storage code.
+  Run `python3 -B tools/sqlite-rollback/test_rollback.py` after changing it.
+
 - `crates/agent-access-git-http`: the linked Git gateway protocol. It owns strict
   nested Git configuration, descriptors, smart HTTP paths, packet/ref/capability
   validation and credential-verification advertisement checks. The assembly
@@ -1727,7 +1758,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   composition (`src/composition.rs`), the assembly identity it checks against
   that composition (`src/identity.rs`) and the build status derived from both
   (`src/build_status.rs`), the broker application (`src/application.rs`:
-  command parsing, `config validate`, `audit verify`, exit statuses) and its
+  command parsing, `config validate`, `store`, `audit`, exit statuses) and its
   `serve` lifecycle (`src/lifecycle.rs`: logging, listeners, signals, reload, and
   bounded shutdown; `src/http_server.rs` serves each listener's connections and
   owns their tasks; `src/listener_tls.rs` loads bounded operator-provided TLS
@@ -1839,8 +1870,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   asset. The capture inventory covers the retained guide images; public
   manifests omit private host paths, credentials, and browser session state.
 - `agent-access-broker.production.sample.toml`: minimal managed production
-  baseline, with required identity, protected key/state paths, SQLite audit,
-  disabled steady-state bootstrap/migrations, and no provider grants.
+  baseline, with required identity, PostgreSQL, protected keys and state,
+  local SQLite audit, disabled initial administrator and no provider grants.
 - `docs/administrator-guide.md`: administrator bootstrap, principal onboarding,
   credential modes, resources/grants, service delegation, usernames and
   access keys, access review, and offboarding.
@@ -1877,10 +1908,14 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   dialects (including their administrator setup and scopes, and Atlassian's
   connection table, per-product registrations, quota and lifecycle), separate
   test provider, consent, refresh recovery, and connection boundaries.
+- `docs/postgresql-commands.md` covers setup, import, verification and
+  approval. `docs/availability.md` covers process ownership, standby routing,
+  client recovery and failure modes.
 - `docs/database.md`: managed-store database schema, token hashing, access
   keys and usernames, credential encryption, key readiness, rewrap,
-  lifecycle, and backup/recovery model, plus the separate SQLite audit
-  database.
+  lifecycle, backup and recovery, and the separate audit databases.
+- `docs/postgresql-audit.md` covers provisioning, grants, verification,
+  migration, retention and recovery for shared audit history.
 - `docs/resources.md`: typed resources, flat include/exclude resource groups,
   execution contexts, live grant/token references, effective access, and catalog
   administration.
@@ -2054,7 +2089,8 @@ Unix signal, native release-provenance, listener TLS, and notice checks. It
 writes `qualification.json`, per-gate logs, and generated Rust notices. Missing
 required prerequisites or failed gates prevent passing qualification; optional
 OAuth/live-provider exclusions and platform applicability are recorded. Preflight
-requires Python 3.11+ and its SQLite 3.43+ library with working FTS5
+requires PostgreSQL server tools and libpq for an isolated TLS and SCRAM
+probe, Python 3.11+ and its SQLite 3.43+ library with working FTS5
 `contentless_delete`, the `nightly-2026-07-13` toolchain and `cargo-public-api`
 0.52.0 for the public API gate, cargo-nextest 0.9.150 or newer for the Rust
 test gate, and `openssl` on `PATH` for Unix listener TLS. Preflight also requires

@@ -29,8 +29,8 @@ mod scopes;
 
 use agent_access_core::CommandImportConfig;
 use agent_access_core::imports::{
-    AdapterDiscoveryError, CommandAcquireError, CommandInvocation, CommandProcessFacts,
-    CommandProvider, CommandSecrets, CommandVerification, ImportEndpointForm,
+    AdapterDiscoveryError, CommandAcquireError, CommandInvocation, CommandPermit,
+    CommandProcessFacts, CommandProvider, CommandSecrets, CommandVerification, ImportEndpointForm,
     ImportedActionAuthority, ImportedActionDefinition, ImportedAdapter, ImportedAdapterContext,
     ImportedAdapterRegistration, ImportedAuthMechanism, ImportedBindingStatus, ImportedDiscovery,
     ImportedDiscoveryAuthentication, ImportedDiscoveryCredential, ImportedProvider,
@@ -256,17 +256,22 @@ impl ImportedAdapter for CommandAdapter {
                 .unwrap_or(DISCOVERY_DEADLINE)
                 .min(DISCOVERY_DEADLINE);
         let limit = usize::try_from(command.max_concurrent).unwrap_or(usize::MAX);
-        let permit =
-            registry
-                .acquire(&name, limit, deadline)
-                .await
-                .map_err(|error| match error {
-                    CommandAcquireError::Closed => discovery_failure(
-                        ReasonCode::OperationCancelled,
-                        "the Broker is shutting down",
-                    ),
-                    CommandAcquireError::DeadlineExceeded => describe_timeout(),
-                })?;
+        let permit = registry
+            .acquire(&name, limit, deadline)
+            .await
+            .map_err(|error| match error {
+                CommandAcquireError::Closed => discovery_failure(
+                    ReasonCode::OperationCancelled,
+                    "the Broker is shutting down",
+                ),
+                CommandAcquireError::OwnerUnavailable => {
+                    AdapterDiscoveryError::Failed(CommandPermit::owner_unavailable())
+                }
+                CommandAcquireError::DeadlineExceeded => describe_timeout(),
+            })?
+            .authorize_launch(deadline)
+            .await
+            .map_err(AdapterDiscoveryError::Failed)?;
         let output = run::execute(run::Run {
             service: &definition.service,
             command: &command,
@@ -284,6 +289,9 @@ impl ImportedAdapter for CommandAdapter {
                 ReasonCode::OperationFailed,
                 "the command could not be started",
             ),
+            RunFailure::OwnerUnavailable | RunFailure::Interrupted => {
+                AdapterDiscoveryError::Failed(CommandPermit::owner_unavailable())
+            }
             RunFailure::Cancelled | RunFailure::Stopped => discovery_failure(
                 ReasonCode::OperationCancelled,
                 "the Broker is shutting down",

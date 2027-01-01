@@ -38,6 +38,8 @@ pub(crate) struct SupervisionLimits {
 /// Why no process was started. Either way nothing ran: `not_applied`.
 #[derive(Debug)]
 pub(crate) enum StartError {
+    /// The managed launch is no longer authorized.
+    OwnerUnavailable,
     /// The Broker is shutting down (`operation_cancelled`).
     Cancelled,
     /// The command deadline passed before the spawn (`upstream_timeout`).
@@ -49,6 +51,8 @@ pub(crate) enum StartError {
 /// How a started process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Termination {
+    /// The owner suspended after the command started.
+    Interrupted,
     /// The leader exited and the pipes closed within the post-exit drain.
     Exited,
     /// The command deadline passed and the group was killed.
@@ -193,6 +197,9 @@ pub(crate) fn start<P: SupervisedProcess, S: GroupSignals>(
     if Instant::now() >= limits.deadline {
         return Err(StartError::DeadlineExceeded);
     }
+    if !live.can_spawn() {
+        return Err(StartError::OwnerUnavailable);
+    }
     let mut process = match spawn() {
         Ok(process) => process,
         Err(error) => {
@@ -216,7 +223,7 @@ pub(crate) fn start<P: SupervisedProcess, S: GroupSignals>(
     // task first runs, so dropping the task unpolled still kills the group.
     let owned = Owned {
         process,
-        _live: live,
+        live,
         lock: Arc::clone(&lock),
     };
     tokio::spawn(supervise(
@@ -241,7 +248,7 @@ pub(crate) fn start<P: SupervisedProcess, S: GroupSignals>(
 struct Owned<P: SupervisedProcess, S: GroupSignals> {
     process: P,
     /// The registration and its permit, held until dropped.
-    _live: LiveCommandProcess,
+    live: LiveCommandProcess,
     lock: Arc<SignalLock<S>>,
 }
 
@@ -294,14 +301,25 @@ async fn supervise<P: SupervisedProcess, S: GroupSignals>(
         let (mut writing, mut reading_stdout, mut reading_stderr, mut timing) =
             (true, true, true, true);
         let exited = {
+            // The supervisor owns its cancellation independently of the
+            // HTTP waiter. Stop feeding stdin on either cutoff and keep
+            // ownership until the leader is reaped and pipes are drained.
+            let interrupted = owned.live.interrupted();
+            tokio::pin!(interrupted);
             let exit = owned.process.exited();
             tokio::pin!(exit);
             loop {
                 tokio::select! {
                     biased;
                     result = &mut exit => break result,
+                    () = &mut interrupted, if timing => {
+                        timing = false;
+                        writing = false;
+                        lock.kill(KillCause::Interrupted);
+                    }
                     () = &mut deadline, if timing => {
                         timing = false;
+                        writing = false;
                         lock.kill(KillCause::Deadline);
                     }
                     () = &mut writer, if writing => writing = false,
@@ -341,6 +359,7 @@ async fn supervise<P: SupervisedProcess, S: GroupSignals>(
     // is already released and records no kill cause.
     let termination = match (observed, lock.kill_cause()) {
         (false, _) => Termination::Unobserved,
+        (true, Some(KillCause::Interrupted)) => Termination::Interrupted,
         (true, Some(KillCause::Deadline)) => Termination::TimedOut,
         (true, Some(KillCause::OutputExceeded)) => Termination::OutputExceeded,
         (true, Some(KillCause::Requested)) => Termination::Killed,

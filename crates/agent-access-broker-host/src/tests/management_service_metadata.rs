@@ -23,7 +23,7 @@ async fn metadata_fixture() -> MetadataFixture {
 /// [`metadata_fixture`] with `configure` applied to the broker configuration.
 async fn metadata_fixture_with(configure: impl FnOnce(&mut BrokerConfig)) -> MetadataFixture {
     let hash_key_path = temp_path("service-metadata-hash-key");
-    let store_path = temp_path("service-metadata-store.sqlite");
+
     let audit_path = temp_path("service-metadata.audit.sqlite");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([41_u8; 32])).unwrap();
 
@@ -46,13 +46,8 @@ async fn metadata_fixture_with(configure: impl FnOnce(&mut BrokerConfig)) -> Met
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management.enabled = true;
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
@@ -110,12 +105,7 @@ async fn metadata_fixture_with(configure: impl FnOnce(&mut BrokerConfig)) -> Met
         ),
     ];
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     for principal in ["alice", "admin", "auditor"] {
         store
             .create_principal(
@@ -132,6 +122,7 @@ async fn metadata_fixture_with(configure: impl FnOnce(&mut BrokerConfig)) -> Met
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     for (principal, role) in [
@@ -149,11 +140,12 @@ async fn metadata_fixture_with(configure: impl FnOnce(&mut BrokerConfig)) -> Met
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, token_class: agent_access_core::BrokerTokenClass| {
+    let issue = async |principal: &str, token_class: agent_access_core::BrokerTokenClass| {
         store
             .issue_broker_token(
                 &hasher,
@@ -166,12 +158,13 @@ async fn metadata_fixture_with(configure: impl FnOnce(&mut BrokerConfig)) -> Met
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let alice_user_token = issue("alice", agent_access_core::BrokerTokenClass::UserManage);
-    let admin_token = issue("admin", agent_access_core::BrokerTokenClass::Admin);
-    let auditor_token = issue("auditor", agent_access_core::BrokerTokenClass::Admin);
+    let alice_user_token = issue("alice", agent_access_core::BrokerTokenClass::UserManage).await;
+    let admin_token = issue("admin", agent_access_core::BrokerTokenClass::Admin).await;
+    let auditor_token = issue("auditor", agent_access_core::BrokerTokenClass::Admin).await;
     drop(store);
 
     configure(&mut config);
@@ -483,7 +476,12 @@ async fn resource_locations_are_offline_normalization_for_admins_and_auditors() 
     let runtime = fixture._broker.runtime();
     let audit_path = Path::new(&runtime.config().audit.as_ref().unwrap().path);
     let audit_before = read_audit_records(audit_path);
-    let revision = runtime.managed_store().unwrap().policy_revision().unwrap();
+    let revision = runtime
+        .managed_store()
+        .unwrap()
+        .policy_revision()
+        .await
+        .unwrap();
     for token in [&fixture.admin_token, &fixture.auditor_token] {
         let locations =
             management_result(&fixture.app, token, "/v1/admin/policy/resource-locations").await;
@@ -574,7 +572,12 @@ async fn resource_locations_are_offline_normalization_for_admins_and_auditors() 
         }
     }
     assert_eq!(
-        runtime.managed_store().unwrap().policy_revision().unwrap(),
+        runtime
+            .managed_store()
+            .unwrap()
+            .policy_revision()
+            .await
+            .unwrap(),
         revision
     );
     assert!(
@@ -582,6 +585,7 @@ async fn resource_locations_are_offline_normalization_for_admins_and_auditors() 
             .managed_store()
             .unwrap()
             .resources()
+            .await
             .unwrap()
             .is_empty()
     );
@@ -696,6 +700,7 @@ async fn resource_location_scope_is_checked_before_service_settings_and_agent_to
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     for (method, path, body) in [
@@ -746,6 +751,7 @@ async fn resource_location_normalization_rejects_removed_fields_without_echoing_
             .managed_store()
             .unwrap()
             .resources()
+            .await
             .unwrap()
             .is_empty()
     );
@@ -875,6 +881,7 @@ async fn resource_browser_urls_persist_as_versioned_navigation_metadata() {
         .managed_store()
         .unwrap()
         .resource("browser-link")
+        .await
         .unwrap();
     assert_eq!(stored.definition.browser_url.as_deref(), Some(original));
     let audit = read_audit_text(Path::new(&runtime.config().audit.as_ref().unwrap().path));

@@ -16,10 +16,13 @@ fn mcp_resource_type(
         .transpose()
 }
 
-pub(super) fn prepare(request: &Admitted, message: &Value) -> Result<PreparedDiscovery, ErrorData> {
+pub(super) async fn prepare(
+    request: &Admitted,
+    message: &Value,
+    selection: &DiscoverySelection<'_>,
+) -> Result<PreparedDiscovery, ErrorData> {
     let params = serde_json::from_value::<CallToolRequestParams>(message["params"].clone())
         .map_err(|_| ErrorData::invalid_params("Invalid discovery parameters", None))?;
-    let selection = Handler::selection(request)?;
     let args = params.arguments.unwrap_or_default();
     // This hint retains clauses for a single target. The registry and the
     // helper's validated scope still determine whether it can be used.
@@ -29,7 +32,7 @@ pub(super) fn prepare(request: &Admitted, message: &Value) -> Result<PreparedDis
         }
         _ => None,
     };
-    let projection = Handler::project(request, &selection, inspect)?;
+    let projection = Handler::project(request, selection, inspect).await?;
     let invalid = || ErrorData::invalid_params("Unknown or unavailable HTTP MCP tool", None);
     let tool = projection
         .registry
@@ -45,7 +48,7 @@ pub(super) fn prepare(request: &Admitted, message: &Value) -> Result<PreparedDis
             text,
         ))));
     }
-    Ok(match run(request, &selection, &projection, *helper, args) {
+    Ok(match run(request, selection, &projection, *helper, args) {
         Ok(reply) => reply,
         Err("resource_access_too_complex") if *helper == HelperKind::ResourceAccessDescribe => {
             PreparedDiscovery::helper(Ok(output::resource_access_too_complex(text)))

@@ -7,7 +7,9 @@ pub(in crate::runtime) type ActionFences = BTreeMap<String, BTreeMap<String, Arc
 
 impl ImportedServiceRecord {
     pub(crate) fn same_service_execution(&self, next: &Self) -> bool {
-        self.status == next.status
+        next.version >= self.version
+            && self.version >= next.execution_version
+            && self.status == next.status
             && self.same_execution_contract(&next.definition, next.accepted_metadata.as_ref())
             && self.gateway_routes == next.gateway_routes
             && [Execution, Transport]

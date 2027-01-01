@@ -10,7 +10,7 @@ const ADMIN_WRITE: &str = "/v1/admin/groups";
 const GROUP: &str = r#"{"groupId":"reviewers"}"#;
 
 /// A `user_manage` or `agent_invoke` broker token issued to the admin.
-pub(super) fn admin_token(
+pub(super) async fn admin_token(
     fixture: &OAuthFixture,
     token_class: BrokerTokenClass,
 ) -> agent_access_core::IssuedBrokerToken {
@@ -34,6 +34,7 @@ pub(super) fn admin_token(
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
 }
 
@@ -52,9 +53,12 @@ pub(super) async fn admin_session(
         password_change_required: change_required,
         actor: "test".into(),
     };
-    match store.enable_local_password(hasher, password()) {
+    match store.enable_local_password(hasher, password()).await {
         Err(agent_access_core::ManagedStoreError::LocalPasswordAlreadyEnabled) => {
-            store.reset_local_password(hasher, password()).unwrap();
+            store
+                .reset_local_password(hasher, password())
+                .await
+                .unwrap();
         }
         enabled => {
             enabled.unwrap();
@@ -155,7 +159,9 @@ fn catalog_routes(catalog: &Value) -> (bool, bool) {
 #[tokio::test]
 async fn admin_user_manage_bearer_token_is_not_a_browser_session() {
     let fixture = oauth_fixture().await;
-    let token = admin_token(&fixture, BrokerTokenClass::UserManage).token;
+    let token = admin_token(&fixture, BrokerTokenClass::UserManage)
+        .await
+        .token;
 
     // No administration with the `user_manage` class, and no browser-only
     // OAuth connection routes, in admission or in the catalog.
@@ -192,7 +198,9 @@ async fn admin_user_manage_bearer_token_is_not_a_browser_session() {
     assert_eq!(catalog_routes(&catalog), (false, false));
 
     // Nor is it held to the session's CSRF check or forced password change.
-    let agent_token = admin_token(&fixture, BrokerTokenClass::AgentInvoke).record;
+    let agent_token = admin_token(&fixture, BrokerTokenClass::AgentInvoke)
+        .await
+        .record;
     let (status, paused) = bearer(
         &fixture,
         &token,
@@ -287,7 +295,9 @@ async fn identity_sources_cannot_take_the_browser_session_name() {
         );
         assert_eq!(fixture.broker.state().current().generation, generation);
     }
-    let token = admin_token(&fixture, BrokerTokenClass::UserManage).token;
+    let token = admin_token(&fixture, BrokerTokenClass::UserManage)
+        .await
+        .token;
     let (status, response) = bearer(&fixture, &token, Method::GET, ADMIN_READ, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
     assert_eq!(response["reasonCode"], "broker_token_class_denied");

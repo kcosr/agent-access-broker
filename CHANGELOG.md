@@ -14,6 +14,93 @@ All notable changes to this project are documented in this file.
 
 ### Removed
 
+## [0.5.0] - 2026-12-31
+
+### Breaking Changes
+
+- **Managed access requires PostgreSQL 16 or later.** Back up the SQLite
+  installation and keys. Prepare the source through migration `046` with the
+  [SQLite upgrade build](docs/postgresql-commands.md#import-a-stopped-sqlite-copy).
+  Stop all writers, import a checked copy into a fresh database and verify
+  before admitting traffic. Replace managed file and automatic migration
+  settings with the PostgreSQL connection and deployment settings. Upgrade
+  Broker, CLI and portal together. Existing audit files stay on their
+  original hosts. Static configurations can still run without a managed
+  database. For an existing PostgreSQL preview, stop every candidate,
+  back up the database and keys, and run `agent-access-broker store migrate`
+  as the schema owner. Verify `002_import_execution_version` and complete
+  [stopped approval](docs/postgresql-commands.md#migrate-or-approve-a-stopped-installation)
+  for audit policy and store identity before restarting. See
+  [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#170](https://github.com/kcosr/agent-access-broker/pull/170), [#184](https://github.com/kcosr/agent-access-broker/pull/184))
+
+- **Update Rust host test fixtures.** With `test-support`, an
+  `ImportedServiceRecord` literal needs `execution_version`. Set it to
+  the service version for a new fixture. The field is internal dispatch
+  evidence and stays out of the HTTP and CLI JSON.
+  ([#184](https://github.com/kcosr/agent-access-broker/pull/184))
+
+- **Update provider SDK implementations.** Implement `deployment_settings`
+  on backend and gateway configurations and make `DelegatedLease::mark_rejected`
+  asynchronous. Record the rejected version before recovery. Keep the
+  transport intact, inspect `route()` and propagate `UpstreamError::Authorization`.
+  Host implementations must accept the presented delegated access version
+  in `TransferAuthority::start`, retain transfer authority and await the async
+  managed-store APIs. See the [provider SDK](docs/provider-sdk.md).
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
+
+### Added
+
+- [SQLite recovery tools](tools/sqlite-rollback/README.md) export managed
+  policy, compare an isolated backup and apply reviewed changes. Reconcile
+  credentials and authentication separately before restoring traffic.
+  ([#195](https://github.com/kcosr/agent-access-broker/pull/195))
+
+- **Shared PostgreSQL audit history.** Select one audit destination and
+  [provision its schema and roles](docs/postgresql-audit.md) separately
+  from managed access. The portal and CLI can query committed history
+  after takeover. Schedule `audit prune` with a separate retention login.
+  Switching type or store UUID requires restart and, on managed deployments,
+  stopped approval. Earlier local records are not transferred.
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170))
+
+- **One or more Brokers can share a managed deployment.** Route only to
+  the ready owner. Standbys take over automatically on release or expiry.
+  Brokers preload [request snapshots](docs/availability.md#request-snapshots)
+  for local and Microsoft Entra accounts, including application-issued
+  agent tokens. Eligible Git, native API, MCP and OpenAPI requests can
+  continue through a brief database interruption while group evidence
+  and credentials remain valid. Token and credential usage times
+  for these requests are approximate. Tune [snapshot checks, refresh and
+  expiry](docs/configuration.md#request-snapshot-checks) per instance.
+  The owner refreshes grants, resources and imported services in place.
+  Compatible calls continue while it validates a replacement. A service
+  disabled and enabled again cannot revive an older prepared operation.
+  Set `[postgresql].policy_max_age` to refuse new work requiring managed
+  policy when confirmation expires. Inspect cache age, policy confirmation
+  and ordinary data pool use in **Admin → System** or `admin config status`.
+  Tune the pool with `[postgresql].max_data_connections`
+  (default `8`, range `1`–`64`). Per-domain snapshot revision counters enable
+  incremental owner reloads, and a partial active-token index accelerates
+  active-token scans on `main.broker_tokens`.
+  If a write receipt changes unexpectedly or disappears during recovery,
+  the Broker stops serving until a fresh activation. Reconcile uncertain
+  writes before retrying. See
+  [availability and recovery](docs/availability.md).
+  ([#170](https://github.com/kcosr/agent-access-broker/pull/170), [#178](https://github.com/kcosr/agent-access-broker/pull/178), [#180](https://github.com/kcosr/agent-access-broker/pull/180), [#183](https://github.com/kcosr/agent-access-broker/pull/183), [#184](https://github.com/kcosr/agent-access-broker/pull/184))
+
+### Changed
+
+- PostgreSQL reload errors, logs and
+  [candidate verification](docs/postgresql-commands.md#verify-a-deployment)
+  explain configuration revision mismatches and the next required revision.
+  **Admin > System** refreshes status after a failed reload.
+  ([#202](https://github.com/kcosr/agent-access-broker/pull/202))
+
+- Automatic PostgreSQL refresh prepares discovery schemas for imported
+  services and reuses unchanged service records.
+  ([#187](https://github.com/kcosr/agent-access-broker/pull/187), [#190](https://github.com/kcosr/agent-access-broker/pull/190))
+
 ## [0.4.0] - 2026-12-31
 
 ### Breaking Changes

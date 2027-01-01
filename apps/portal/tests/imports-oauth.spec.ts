@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { openOAuthWindow, preservePortalDocument } from "./support/oauth-window";
 import { releaseTestRoot } from "./support/test-root";
 import type { OAuthConnectionTarget } from "../src/types";
@@ -104,10 +104,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [execution_context]
 allowed_values = ["internal"]
 default_context = "internal"
@@ -182,10 +179,7 @@ default = { requests = 1000, window = "1m" }
 });
 
 test.afterAll(async ({}, testInfo) => {
-  if (broker?.pid && broker.exitCode === null) {
-    const stopped = once(broker, "exit"); broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000); await stopped; clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   if (issuerServer) await new Promise<void>((resolve) => issuerServer.close(() => resolve()));
   await releaseTestRoot(root, testInfo, logs.join(""));
 });
@@ -342,7 +336,8 @@ test("administrator connects an OAuth discovery draft, reviews tools and explici
   await dialog.getByRole("button", { name: "Accept selected tools" }).click(); await expect(dialog).not.toBeVisible();
   await page.getByRole("button", { name: "Enable", exact: true }).click();
   await page.getByRole("alertdialog", { name: "Enable metrics?", exact: true }).getByRole("button", { name: "Enable service" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
+  await expect(page.getByRole("button", { name: "Disable", exact: true })).toBeVisible();
   await managementRequest(page, "/v1/admin/policy/grants", { grantId: "metrics-user", service: "metrics", subjects: ["user:admin"], actions: ["query", "update"], credentialMode: "per_user", executionContexts: ["internal"], resources: { resourceIds: [], resourceGroupIds: [] }, status: "active" });
   await managementRequest(page, "/v1/admin/principals/admin/access", { agentTokenIssuance: { mode: "write_capable", allowedExecutionContexts: ["internal"] } }, "PATCH");
   const issued = await managementRequest(page, "/v1/tokens", { readOnly: false, name: "oauth-browser-agent", ttl: "8h", allowedServices: ["metrics"], allowedExecutionContexts: ["internal"] }) as { token: string };

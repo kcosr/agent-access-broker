@@ -1,5 +1,6 @@
 //! Installed application discovery, renewal and sign-in removal against a real Broker.
 use super::{admin_cli, document, seed, write_fixture_secrets};
+use crate::managed_fixture::{ManagedBroker, ManagedFixture, with_endpoint};
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker, RunningBroker};
 use agent_access_provider::REQUEST_ID_HEADER;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -539,11 +540,12 @@ async fn start_application_broker(
     let origin = application.public_url();
     let directory = application.directory().clone();
     write_fixture_secrets(&directory);
+    let pg = ManagedFixture::new().await;
     directory
-        .secret_file("admin.token", seed(&directory))
+        .secret_file("admin.token", seed(&pg, &directory).await)
         .unwrap();
     application
-        .config_document(config(&directory, &origin))
+        .managed_document(&pg, config(&directory, &origin))
         .start()
         .await
         .unwrap()
@@ -763,8 +765,14 @@ async fn unlisted_clients_discover_sign_in_renew_and_remove_from_account() {
     }
     assert_eq!(portal.application_access().await["access"], json!([]));
 
+    let current: toml::Value =
+        toml::from_str(&std::fs::read_to_string(broker.config_path()).unwrap()).unwrap();
     broker
-        .rewrite_config(unlisted_document(broker.directory(), &origin, false))
+        .rewrite_config(with_endpoint(
+            unlisted_document(broker.directory(), &origin, false),
+            current["managed_store"]["deployment_id"].as_str().unwrap(),
+            &current["postgresql"],
+        ))
         .unwrap();
     let reloaded = broker.reload().await.unwrap();
     assert!(reloaded.is_success(), "{reloaded:?}");

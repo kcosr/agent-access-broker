@@ -1,8 +1,9 @@
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use super::*;
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    ManagedResourceCatalog, ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode, PrincipalRole,
-    PrincipalWriteRequest,
+    ManagedResourceCatalog, PrincipalRole, PrincipalWriteRequest,
 };
 use serde_json::{Value, json};
 
@@ -116,12 +117,6 @@ async fn personal_broker(
             .to_string(),
         )
         .unwrap();
-    let store_config = ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory.join("personal.sqlite").display().to_string(),
-        require_registered_principal_for_invocation: true,
-        auto_migrate: true,
-    };
     let encryption_key = directory
         .secret_file(
             "personal-encryption-key",
@@ -137,9 +132,7 @@ header = "Authorization"
 scheme = "Bearer"
 
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 require_registered_principal_for_invocation = true
 
 [credential_encryption]
@@ -173,18 +166,13 @@ name = "Spaces except Bob"
 included_resource_ids = ["all-spaces"]
 excluded_resource_ids = ["space-bob"]
 "#,
-        store = toml_string(&store_config.path),
         credentials = toml_string(credentials.display()),
         encryption_key = toml_string(encryption_key.display()),
     ));
     let issuance_contexts =
         agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &store_config,
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let pg = ManagedFixture::new().await;
+    let store = pg.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -200,6 +188,7 @@ excluded_resource_ids = ["space-bob"]
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!(
@@ -216,7 +205,7 @@ excluded_resource_ids = ["space-bob"]
             "selector":{"kind":"exact", "value":"~alice"}, "allowedExecutionContexts":["default"], "enabled":true}],
         "resourceGroups":[]
     })).unwrap();
-    let issue = |restricted: bool| {
+    let issue = async |restricted: bool| {
         let mut scopes = json!({"allowedServices":["confluence"], "allowedExecutionContexts":["default"], "readOnly":false});
         if restricted {
             scopes["serviceRestrictions"] = json!({"confluence":{
@@ -242,14 +231,15 @@ excluded_resource_ids = ["space-bob"]
                 },
                 Some(&catalog),
             )
+            .await
             .unwrap()
             .token
     };
-    let token = issue(false);
-    let restricted = issue(true);
+    let token = issue(false).await;
+    let restricted = issue(true).await;
     drop(store);
     let broker = application
-        .config_document(document)
+        .managed_document(&pg, document)
         .provider_fixture("confluence", confluence_fixture(backend))
         .start()
         .await

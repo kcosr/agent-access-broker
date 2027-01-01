@@ -95,7 +95,7 @@ impl MediaTypeDeclaration {
 /// the documented keys of a table that rejects unknown keys, so adding one is
 /// a configuration contract change every renderer and validator must handle.
 /// Build it from [`Default`] with struct update syntax or deserialize it.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaTypePolicyConfig {
     #[serde(default = "default_allow")]

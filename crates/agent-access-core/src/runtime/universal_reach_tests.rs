@@ -27,6 +27,10 @@ static BACKEND: BackendRegistration = BackendRegistration::new(
 struct FixtureConfig;
 
 impl BackendConfig for FixtureConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }
@@ -173,8 +177,8 @@ fn config() -> BrokerConfig {
     config
 }
 
-fn runtime_with_personal_mode(config: BrokerConfig, provisioned: bool) -> BrokerRuntime {
-    let mut runtime = BrokerRuntime::new(config).unwrap();
+async fn runtime_with_personal_mode(config: BrokerConfig, provisioned: bool) -> BrokerRuntime {
+    let mut runtime = BrokerRuntime::new(config).await.unwrap();
     if provisioned {
         // These policy-only tests never load or acquire this material.
         let mut credentials = (*runtime.effective_credentials).clone();
@@ -224,10 +228,10 @@ fn token(resources: Option<ResourceSelection>) -> ParsedAgentInvokeTokenCaveats<
     }
 }
 
-#[test]
-fn positive_grants_and_restored_local_exclusions_cover_the_universe() {
+#[tokio::test]
+async fn positive_grants_and_restored_local_exclusions_cover_the_universe() {
     let mut config = config();
-    let runtime = runtime_with_personal_mode(config.clone(), true);
+    let runtime = runtime_with_personal_mode(config.clone(), true).await;
     for grants in [
         config.policy.grants.clone(),
         vec![
@@ -260,11 +264,11 @@ fn positive_grants_and_restored_local_exclusions_cover_the_universe() {
     }
 }
 
-#[test]
-fn other_modes_remain_precedence_competitors_even_when_unavailable() {
+#[tokio::test]
+async fn other_modes_remain_precedence_competitors_even_when_unavailable() {
     for provisioned in [false, true] {
         let mut config = config();
-        let runtime = runtime_with_personal_mode(config.clone(), provisioned);
+        let runtime = runtime_with_personal_mode(config.clone(), provisioned).await;
         for (subject, priority, expected) in [
             ("group:anonymous", -1, true),
             ("group:anonymous", 0, false),
@@ -285,10 +289,10 @@ fn other_modes_remain_precedence_competitors_even_when_unavailable() {
     }
 }
 
-#[test]
-fn disabled_context_ineligible_and_unknown_exclusions_remain_real_gaps() {
+#[tokio::test]
+async fn disabled_context_ineligible_and_unknown_exclusions_remain_real_gaps() {
     let base = config();
-    let runtime = runtime_with_personal_mode(base.clone(), false);
+    let runtime = runtime_with_personal_mode(base.clone(), false).await;
     for excluded in ["beta", "uncreated"] {
         for restriction in ["enabled", "disabled", "external"] {
             let mut config = base.clone();
@@ -362,10 +366,10 @@ fn disabled_context_ineligible_and_unknown_exclusions_remain_real_gaps() {
     ));
 }
 
-#[test]
-fn caller_ceilings_and_the_admitted_snapshot_are_preserved() {
+#[tokio::test]
+async fn caller_ceilings_and_the_admitted_snapshot_are_preserved() {
     let config = config();
-    let runtime = runtime_with_personal_mode(config.clone(), false);
+    let runtime = runtime_with_personal_mode(config.clone(), false).await;
     let broad = runtime.policy_snapshot();
     assert!(reach(&runtime, &broad, "service", Some(&token(None))));
     assert!(reach(
@@ -432,7 +436,7 @@ fn caller_ceilings_and_the_admitted_snapshot_are_preserved() {
         !reach(&runtime, &narrow, "service", None),
         "must use the passed admission snapshot, not runtime's broader current snapshot"
     );
-    let narrow_runtime = runtime_with_personal_mode(narrowed, false);
+    let narrow_runtime = runtime_with_personal_mode(narrowed, false).await;
     assert!(reach(&narrow_runtime, &broad, "service", None));
 }
 
@@ -444,7 +448,7 @@ async fn real_admission_sets_the_proof_without_expanding_source_authority() {
     ] {
         let mut config = config();
         config.policy.grants[0].resources = resources;
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         for action in [ACTION, "plain"] {
             let response = runtime
                 .invoke(
@@ -475,8 +479,8 @@ async fn real_admission_sets_the_proof_without_expanding_source_authority() {
     }
 }
 
-#[test]
-fn generated_exact_selector_partitions_match_ordinary_policy_selection() {
+#[tokio::test]
+async fn generated_exact_selector_partitions_match_ordinary_policy_selection() {
     let base = config();
     let choices = [
         selection(&["all"], &[]),
@@ -494,7 +498,7 @@ fn generated_exact_selector_partitions_match_ordinary_policy_selection() {
     for provisioned in [false, true] {
         // Each runtime starts from the valid service-only configuration.
         // Generated grants live only in the independently supplied snapshots.
-        let runtime = runtime_with_personal_mode(base.clone(), provisioned);
+        let runtime = runtime_with_personal_mode(base.clone(), provisioned).await;
         let mut config = base.clone();
         for left in &choices {
             for right in &choices {

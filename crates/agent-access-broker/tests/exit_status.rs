@@ -49,6 +49,9 @@ fn configuration_errors_exit_three_from_every_command() {
         let validate = run(config, &["config", "validate"]);
         assert_eq!(validate.status.code(), Some(3), "{}", describe(&validate));
 
+        let store = run(config, &["store", "verify"]);
+        assert_eq!(store.status.code(), Some(3), "{}", describe(&store));
+
         let serve = run(config, &["serve", "--listen", "127.0.0.1:0"]);
         assert_eq!(serve.status.code(), Some(3), "{}", describe(&serve));
         assert_error_rendering(&serve);

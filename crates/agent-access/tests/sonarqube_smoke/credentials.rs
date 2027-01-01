@@ -17,7 +17,10 @@ const OWNER_TOKEN: &str = "fixture-sonar-personal-bearer";
 const COMMENT: &str = "issue.comment.add";
 const COMMENT_TEXT: &str = "  PRIVATE_PERSONAL_SONAR_COMMENT &=+ ☀  ";
 
-fn configure_credentials(directory: &FixtureDir, config: &mut toml::Value) -> [String; 5] {
+async fn configure_credentials(
+    directory: &FixtureDir,
+    config: &mut toml::Value,
+) -> (Option<ManagedFixture>, [String; 5]) {
     let credentials = config["credentials"].as_table_mut().unwrap();
     credentials.insert(
         "connections".into(),
@@ -65,42 +68,47 @@ fn configure_credentials(directory: &FixtureDir, config: &mut toml::Value) -> [S
     ])
     .unwrap();
 
-    let (store, contexts, hasher) = configure_managed_token_store(directory, config);
+    let (pg, contexts, hasher) = configure_managed_token_store(directory, config).await;
+    let store = pg.store();
     for (principal, role) in [
         (OWNER, PrincipalRole::User),
         (PEER, PrincipalRole::User),
         (ADMIN, PrincipalRole::Admin),
     ] {
-        create_fixture_principal(&store, &contexts, principal, role);
+        create_fixture_principal(&store, &contexts, principal, role).await;
     }
     let invoke_scopes = json!({
         "readOnly": false,
         "allowedServices": ["sonarqube"],
         "allowedExecutionContexts": ["default"]
     });
-    [
+    let mut issued = Vec::with_capacity(5);
+    for (principal, token_class, scopes) in [
         (OWNER, BrokerTokenClass::AgentInvoke, invoke_scopes.clone()),
         (OWNER, BrokerTokenClass::UserManage, json!({})),
         (PEER, BrokerTokenClass::AgentInvoke, invoke_scopes),
         (PEER, BrokerTokenClass::UserManage, json!({})),
         (ADMIN, BrokerTokenClass::Admin, json!({})),
-    ]
-    .map(|(principal, token_class, scopes)| {
-        store
-            .issue_broker_token(
-                &hasher,
-                BrokerTokenIssueRequest {
-                    principal_id: principal.into(),
-                    name: "SonarQube smoke".into(),
-                    token_class,
-                    scopes,
-                    expires_at: None,
-                    created_by: "test".into(),
-                },
-            )
-            .unwrap()
-            .token
-    })
+    ] {
+        issued.push(
+            store
+                .issue_broker_token(
+                    &hasher,
+                    BrokerTokenIssueRequest {
+                        principal_id: principal.into(),
+                        name: "SonarQube smoke".into(),
+                        token_class,
+                        scopes,
+                        expires_at: None,
+                        created_by: "test".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .token,
+        );
+    }
+    (Some(pg), issued.try_into().unwrap())
 }
 
 async fn manage_credentials(
@@ -358,8 +366,8 @@ async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_win
 #[tokio::test]
 async fn verifies_private_project_access_only_for_the_stored_owner_and_personal_grant() {
     let (fixture, [_, owner_manage, _, peer_manage, admin_manage]) =
-        SonarFixture::start_configured(&[COMMENT], |directory, config| {
-            let tokens = configure_credentials(directory, config);
+        SonarFixture::start_configured(&[COMMENT], async |directory, config| {
+            let tokens = configure_credentials(directory, config).await;
             config["policy"]["resource_groups"]
                 .as_array_mut()
                 .unwrap()

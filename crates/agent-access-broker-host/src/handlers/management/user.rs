@@ -59,8 +59,10 @@ pub(crate) async fn user_tokens_list(
         }
     };
     let principal = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        store.list_self_agent_tokens(&principal, query.include_revoked, query.include_expired)
+    match management_store_call(&context, move |store| async move {
+        store
+            .list_self_agent_tokens(&principal, query.include_revoked, query.include_expired)
+            .await
     })
     .await
     {
@@ -87,6 +89,9 @@ pub(crate) async fn user_token_options(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     let options = context
         .snapshot
         .runtime
@@ -169,6 +174,9 @@ pub(crate) async fn user_token_issue(
         )
         .await;
     };
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     let options = context
         .snapshot
         .runtime
@@ -242,19 +250,21 @@ pub(crate) async fn user_token_issue(
         operation,
         target,
         true,
-        move |store, catalog, environment| {
-            store.issue_self_agent_token_with_catalog(
-                &hasher,
-                SelfAgentTokenIssueRequest {
-                    principal_id: principal_for_store,
-                    name: body.name,
-                    scopes,
-                    expires_at,
-                    created_by: actor,
-                },
-                &environment,
-                catalog.as_ref(),
-            )
+        move |store, catalog, environment| async move {
+            store
+                .issue_self_agent_token_with_catalog(
+                    &hasher,
+                    SelfAgentTokenIssueRequest {
+                        principal_id: principal_for_store,
+                        name: body.name,
+                        scopes,
+                        expires_at,
+                        created_by: actor,
+                    },
+                    &environment,
+                    catalog.as_ref(),
+                )
+                .await
         },
         |token| json!(token),
     )
@@ -290,8 +300,10 @@ pub(crate) async fn user_token_get(
     }));
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
-    match management_store_call(&context, move |store| {
-        store.self_agent_token(&principal, &token_id_for_store)
+    match management_store_call(&context, move |store| async move {
+        store
+            .self_agent_token(&principal, &token_id_for_store)
+            .await
     })
     .await
     {
@@ -342,9 +354,10 @@ pub(crate) async fn user_token_revoke(
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
+    match management_store_call(&context, move |store| async move {
         store
             .revoke_self_agent_token(&principal, &token_id_for_store, &actor)
+            .await
             .inspect(|_| on_commit())
     })
     .await
@@ -399,7 +412,7 @@ pub(crate) async fn user_token_pause(
     let principal = context.identity.principal.clone();
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
+    match management_store_call(&context, move |store| async move {
         store
             .pause_principal_agent_token(
                 &principal,
@@ -407,6 +420,7 @@ pub(crate) async fn user_token_pause(
                 &actor,
                 agent_access_core::AgentTokenManagementPurpose::Personal,
             )
+            .await
             .inspect(|_| on_commit())
     })
     .await
@@ -464,7 +478,7 @@ pub(crate) async fn user_token_resume(
     match super::common::management_token_store_call(
         &state,
         &context,
-        move |store, catalog, _environment| {
+        move |store, catalog, _environment| async move {
             store
                 .resume_principal_agent_token_with_catalog(
                     &principal,
@@ -473,6 +487,7 @@ pub(crate) async fn user_token_resume(
                     catalog.as_ref(),
                     agent_access_core::AgentTokenManagementPurpose::Personal,
                 )
+                .await
                 .inspect(|_| on_commit())
         },
     )
@@ -537,26 +552,32 @@ pub(crate) async fn user_credentials_list(
         .iter()
         .map(|(connection, _)| connection.clone())
         .collect::<BTreeSet<_>>();
-    let stored = match management_store_call(&context, move |store| {
-        let rows = store.list_credentials(Some(&principal))?;
+    let stored = match management_store_call(&context, move |store| async move {
+        let rows = store.list_credentials(Some(&principal)).await?;
         if access != CredentialAccess::ClasslessOwner {
             return Ok((rows, None));
         }
         let right = "credentials:self:read_metadata";
         let mut readable_connections = BTreeSet::new();
         for connection in token_connections {
-            if store.has_credential_right(
-                &principal,
-                right,
-                &connection,
-                agent_access_core::CONNECTION_CREDENTIAL_NAME,
-            )? {
+            if store
+                .has_credential_right(
+                    &principal,
+                    right,
+                    &connection,
+                    agent_access_core::CONNECTION_CREDENTIAL_NAME,
+                )
+                .await?
+            {
                 readable_connections.insert(connection);
             }
         }
         let mut readable_rows = Vec::new();
         for row in rows {
-            if store.has_credential_right(&principal, right, &row.service, &row.name)? {
+            if store
+                .has_credential_right(&principal, right, &row.service, &row.name)
+                .await?
+            {
                 readable_rows.push(row);
             }
         }
@@ -570,12 +591,16 @@ pub(crate) async fn user_credentials_list(
         }
     };
     let (rows, readable_connections) = stored;
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     let result = connections::credential_list(
         runtime,
         &context.identity,
         rows,
         readable_connections.as_ref(),
-    );
+    )
+    .await;
     management_success_response(&context, operation, None, json!(result)).await
 }
 
@@ -598,6 +623,9 @@ pub(crate) async fn user_credential_targets(
         Err(response) => return *response,
     };
     let runtime = &context.snapshot.runtime;
+    if let Err(response) = context.require_policy(operation, None).await {
+        return *response;
+    }
     let candidates = connections::connection_ids(runtime)
         .into_iter()
         .filter_map(|connection| {
@@ -614,15 +642,18 @@ pub(crate) async fn user_credential_targets(
     } else {
         // Classless callers set up what their write rights cover.
         let principal = context.identity.principal.clone();
-        match management_store_call(&context, move |store| {
+        match management_store_call(&context, move |store| async move {
             let mut allowed = Vec::new();
             for (target, _) in candidates {
-                if store.has_credential_right(
-                    &principal,
-                    "credentials:self:write",
-                    &target.connection,
-                    agent_access_core::CONNECTION_CREDENTIAL_NAME,
-                )? {
+                if store
+                    .has_credential_right(
+                        &principal,
+                        "credentials:self:write",
+                        &target.connection,
+                        agent_access_core::CONNECTION_CREDENTIAL_NAME,
+                    )
+                    .await?
+                {
                     allowed.push(target);
                 }
             }
@@ -802,17 +833,19 @@ pub(crate) async fn user_retained_credential_delete(
     if personal_access(&context) == CredentialAccess::ClasslessOwner {
         let principal = context.identity.principal.clone();
         let credential_id = credential_id.clone();
-        if let Err(error) = management_store_call(&context, move |store| {
-            let credential = store.credential_by_id(&credential_id)?;
+        if let Err(error) = management_store_call(&context, move |store| async move {
+            let credential = store.credential_by_id(&credential_id).await?;
             if credential.owner_principal != principal {
                 return Err(agent_access_core::ManagedStoreError::CredentialNotFound);
             }
-            store.require_credential_right(
-                &principal,
-                "credentials:self:delete",
-                &credential.service,
-                &credential.name,
-            )
+            store
+                .require_credential_right(
+                    &principal,
+                    "credentials:self:delete",
+                    &credential.service,
+                    &credential.name,
+                )
+                .await
         })
         .await
         {
@@ -823,9 +856,10 @@ pub(crate) async fn user_retained_credential_delete(
     let active =
         connections::active_token_rows(&context.snapshot.runtime, context.identity.principal_kind);
     let principal = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
+    match management_store_call(&context, move |store| async move {
         store
             .delete_retained_user_credential(&credential_id, &principal, &active, purpose)
+            .await
             .inspect(|_| on_commit())
     })
     .await

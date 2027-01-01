@@ -52,8 +52,9 @@ test.each([
   [401, "identity_required"],
   [502, "upstream_connection_failed"],
   [503, "managed_store_unavailable"],
+  [503, "managed_store_outcome_unknown"],
   [504, "operation_timeout"]
-] as const)("structured %i errors preserve the server's reason and identifiers", async (status, reasonCode) => {
+] as const)("structured HTTP %i errors preserve %s and request identifiers", async (status, reasonCode) => {
   const body = { ok: false, reasonCode, requestId: "client", brokerRequestId: "fixture", error: { message: "Broker error" } };
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(body, { status })));
   await expect(brokerApi.session()).rejects.toMatchObject({

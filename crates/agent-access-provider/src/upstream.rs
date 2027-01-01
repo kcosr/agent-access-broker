@@ -7,6 +7,10 @@
 //!
 //! Backends own their protocol (URLs, authentication scheme, status and body
 //! handling); they build clients and send requests through this module.
+mod transfer;
+#[cfg(test)]
+mod transfer_tests;
+
 use crate::authorization::{AuthorizationPosition, attach};
 use crate::correlation::apply_current_correlation_headers;
 use crate::host::{ClientTransportSpec, UpstreamClientFactory};
@@ -126,7 +130,8 @@ pub enum UpstreamError {
     Transport(String),
     #[error("upstream redirect is invalid")]
     Redirect,
-    /// The [`RedirectAuthorizer`] of a redirect chain returned this failure
+    /// The host refused ownership at the send boundary, or the
+    /// [`RedirectAuthorizer`] of a redirect chain returned this failure
     /// for its next authorized hop, such as a delegated lease that needs a
     /// reconnect. That hop was never sent. Report the failure itself.
     #[error("upstream authorization is unavailable")]
@@ -446,6 +451,7 @@ fn escapes_when_decoded(segment: &str) -> bool {
 #[derive(Clone)]
 pub struct UpstreamClient {
     client: reqwest::Client,
+    authority: Option<Arc<dyn crate::host::TransferAuthority>>,
     route: EgressRoute,
     provider: &'static str,
     base: Url,
@@ -472,7 +478,7 @@ impl UpstreamClient {
         spec: UpstreamClientSpec<'_>,
         clients: &dyn UpstreamClientFactory,
     ) -> Result<Self, ProviderBuildError> {
-        let (client, route) = clients
+        let transport = clients
             .build_client(&ClientTransportSpec::new(
                 spec.label,
                 spec.provider,
@@ -480,11 +486,11 @@ impl UpstreamClient {
                 spec.egress,
                 spec.profile,
             ))
-            .map_err(|error| ProviderBuildError::client(spec.label, error))?
-            .into_parts();
+            .map_err(|error| ProviderBuildError::client(spec.label, error))?;
         Ok(Self {
-            client,
-            route,
+            client: transport.client,
+            route: transport.route,
+            authority: transport.authority,
             provider: spec.provider,
             base: spec.base.clone(),
             allowed_upstream_hosts: spec.allowed_upstream_hosts.into(),
@@ -582,10 +588,11 @@ impl UpstreamClient {
         };
         let (request, trace) =
             self.prepare(request, call, AuthorizationPosition::AfterCorrelation, None)?;
-        if let Err(error) = self.debit_request_budget(call) {
-            return Err(trace.fail(error));
-        }
-        let mut send = Box::pin(self.client.execute(request));
+        let dispatch = match self.authorize_dispatch(call).await {
+            Ok(dispatch) => dispatch,
+            Err(error) => return Err(trace.fail(error)),
+        };
+        let mut send = Box::pin(dispatch.send(&self.client, request));
         loop {
             let deadline = *progress.borrow_and_update() + idle_timeout;
             tokio::select! {
@@ -717,10 +724,11 @@ impl UpstreamClient {
         scope: Option<&Url>,
     ) -> Result<Response, UpstreamError> {
         let (request, trace) = self.prepare(request, call, position, scope)?;
-        if let Err(error) = self.debit_request_budget(call) {
-            return Err(trace.fail(error));
-        }
-        let send = self.client.execute(request);
+        let dispatch = match self.authorize_dispatch(call).await {
+            Ok(dispatch) => dispatch,
+            Err(error) => return Err(trace.fail(error)),
+        };
+        let send = dispatch.send(&self.client, request);
         let response = match deadline {
             Some(deadline) => match tokio::time::timeout(deadline, send).await {
                 Ok(response) => response,
@@ -999,7 +1007,11 @@ impl TraceEvent {
         });
     }
 
-    fn finish(mut self, response: reqwest::Result<Response>) -> Result<Response, UpstreamError> {
+    fn finish(mut self, response: transfer::Outcome) -> Result<Response, UpstreamError> {
+        let response = match response {
+            Ok(response) => response,
+            Err(interrupted) => return Err(self.fail(interrupted)),
+        };
         match response {
             Ok(mut response) => {
                 self.status = Some(response.status().as_u16());

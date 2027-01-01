@@ -4,7 +4,7 @@
 //! passed as configured. No generation writes a certificate file.
 use super::tests::{base_fake_config, temp_path, test_temp_dir};
 use super::*;
-use crate::{OutboundTlsConfig, OutboundTlsTrustMode};
+use crate::{OutboundTlsConfig, OutboundTlsTrustMode, network::EgressProxyEnvironment};
 use std::ffi::OsString;
 use std::time::SystemTime;
 
@@ -81,8 +81,10 @@ fn trusting(
 }
 
 /// A startup runtime that captured an empty proxy environment.
-fn without_proxies(config: BrokerConfig) -> BrokerRuntime {
-    BrokerRuntime::new_with_egress_environment(config, EgressProxyEnvironment::empty()).unwrap()
+async fn without_proxies(config: BrokerConfig) -> BrokerRuntime {
+    BrokerRuntime::new_with_egress_environment(config, EgressProxyEnvironment::empty())
+        .await
+        .unwrap()
 }
 
 fn request(runtime: &BrokerRuntime) -> Value {
@@ -107,8 +109,8 @@ fn trust_variables(
         .collect()
 }
 
-#[test]
-fn each_trust_mode_passes_the_configured_path_as_is() {
+#[tokio::test]
+async fn each_trust_mode_passes_the_configured_path_as_is() {
     let custom = ca_file(temp_path("corporate-ca.pem"), ROOT_A);
     // An unnormalized spelling shows the path is passed exactly as configured.
     let directory = test_temp_dir();
@@ -133,7 +135,7 @@ fn each_trust_mode_passes_the_configured_path_as_is() {
         ),
         (OutboundTlsTrustMode::System, "system", None),
     ] {
-        let runtime = without_proxies(trusting(base_fake_config(), trust, path));
+        let runtime = without_proxies(trusting(base_fake_config(), trust, path)).await;
         assert_eq!(
             request(&runtime),
             json!({
@@ -166,8 +168,8 @@ fn each_trust_mode_passes_the_configured_path_as_is() {
     );
 }
 
-#[test]
-fn reloads_take_the_trust_settings_of_the_new_generation() {
+#[tokio::test]
+async fn reloads_take_the_trust_settings_of_the_new_generation() {
     let a = ca_file(temp_path("ca-a.pem"), ROOT_A);
     let b = ca_file(temp_path("ca-b.pem"), ROOT_B);
     let (a_before, b_before) = (observe(&a), observe(&b));
@@ -176,14 +178,15 @@ fn reloads_take_the_trust_settings_of_the_new_generation() {
         config.clone(),
         OutboundTlsTrustMode::Custom,
         Some(&a),
-    ));
+    ))
+    .await;
     // A call admitted by the startup generation keeps its settings.
     let held = Arc::clone(startup.inherited_network());
     let held_request = request(&startup);
     assert_eq!(held_request["trust"], "custom");
     assert_eq!(held_request["caCertificate"], a.to_str().unwrap());
 
-    let reloaded = BrokerRuntime::new_for_reload(
+    let reloaded = BrokerRuntime::reload_for_test(
         trusting(
             config.clone(),
             OutboundTlsTrustMode::SystemPlusCustom,
@@ -191,6 +194,7 @@ fn reloads_take_the_trust_settings_of_the_new_generation() {
         ),
         &startup,
     )
+    .await
     .unwrap();
     assert_eq!(
         request(&reloaded),
@@ -208,19 +212,21 @@ fn reloads_take_the_trust_settings_of_the_new_generation() {
     assert_eq!(serde_json::to_value(held.wire()).unwrap(), held_request);
     assert_eq!(request(&startup), held_request);
 
-    let system = BrokerRuntime::new_for_reload(
+    let system = BrokerRuntime::reload_for_test(
         trusting(config.clone(), OutboundTlsTrustMode::System, None),
         &reloaded,
     )
+    .await
     .unwrap();
     assert_eq!(request(&system)["trust"], "system");
     assert_eq!(request(&system)["caCertificate"], Value::Null);
     assert!(system.inherited_network().environment().is_empty());
 
-    let back = BrokerRuntime::new_for_reload(
+    let back = BrokerRuntime::reload_for_test(
         trusting(config, OutboundTlsTrustMode::Custom, Some(&a)),
         &system,
     )
+    .await
     .unwrap();
     assert_eq!(request(&back), held_request);
     assert_eq!(
@@ -233,8 +239,8 @@ fn reloads_take_the_trust_settings_of_the_new_generation() {
     assert_eq!((observe(&a), observe(&b)), (a_before, b_before));
 }
 
-#[test]
-fn the_runtime_exports_the_captured_proxy_route() {
+#[tokio::test]
+async fn the_runtime_exports_the_captured_proxy_route() {
     let ca = ca_file(temp_path("corporate-ca.pem"), ROOT_A);
     let mut config = trusting(
         base_fake_config(),
@@ -255,7 +261,9 @@ fn the_runtime_exports_the_captured_proxy_route() {
         })
     })
     .unwrap();
-    let runtime = BrokerRuntime::new_with_egress_environment(config.clone(), environment).unwrap();
+    let runtime = BrokerRuntime::new_with_egress_environment(config.clone(), environment)
+        .await
+        .unwrap();
     let expected = json!({
         "proxy": {
             "url": "https://env-proxy.example:8443",
@@ -295,7 +303,9 @@ fn the_runtime_exports_the_captured_proxy_route() {
 
     // A reload keeps the environment captured at startup.
     config.network.egress_proxy = None;
-    let reloaded = BrokerRuntime::new_for_reload(config.clone(), &runtime).unwrap();
+    let reloaded = BrokerRuntime::reload_for_test(config.clone(), &runtime)
+        .await
+        .unwrap();
     assert_eq!(request(&reloaded), expected);
 
     // Without an environment proxy, the global proxy is the route.
@@ -304,7 +314,7 @@ fn the_runtime_exports_the_captured_proxy_route() {
         username_ref: None,
         password_ref: None,
     });
-    let global = without_proxies(config);
+    let global = without_proxies(config).await;
     assert_eq!(
         request(&global)["proxy"],
         json!({"url": "http://global-proxy.example:3128"})

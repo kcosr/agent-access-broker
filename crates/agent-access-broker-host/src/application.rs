@@ -1,14 +1,18 @@
-//! The broker application: command parsing, the configuration and audit
-//! commands, and the `serve` process around [`crate::lifecycle`].
+//! Broker command parsing, configuration checks, store administration and
+//! the `serve` process around [`crate::lifecycle`].
+mod audit;
+mod reports;
+mod store;
+pub(crate) use reports::read_release_approval;
+
 use crate::BrokerBuildStatus;
 use crate::composition::{BrokerComposition, CompositionError};
 use crate::identity::AssemblyIdentity;
 use crate::lifecycle::{self, ServeControl, ServeOptions};
 use crate::listener_tls::{ListenerTlsFiles, TlsIdentityFiles};
 use agent_access_core::{
-    AuditStoreType, AuditVerifyReport, BrokerConfig, ConfigError, HostConfigError, RuntimeError,
-    StateLockSet, load_broker_config, resolve_node_id, validate_broker_config,
-    validate_broker_config_file, verify_sqlite_audit_database,
+    AuditVerifyReport, BrokerConfig, ConfigError, HostConfigError, RuntimeError, StateLockSet,
+    resolve_node_id, validate_broker_config_file, verify_sqlite_audit_database,
 };
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
@@ -86,9 +90,8 @@ impl BrokerApplication {
             Command::Config {
                 command: ConfigCommand::Validate,
             } => self.validate_config(&config_path),
-            Command::Audit {
-                command: AuditCommand::Verify,
-            } => self.verify_audit(&config_path),
+            Command::Audit { command } => self.audit(command, &config_path),
+            Command::Store(args) => self.store(*args, &config_path),
             Command::Serve(args) => match args.into_options(config_path) {
                 Ok(options) => self.serve(options),
                 Err(error) => BrokerExit::failed(error),
@@ -127,46 +130,6 @@ impl BrokerApplication {
         }
     }
 
-    /// `audit verify`: checks the SQLite audit database while holding the
-    /// audit state lock, so no broker may own the store. Exits 1 when a check
-    /// finds a problem and 2 when audit is not `type = "sqlite"`.
-    fn verify_audit(&self, config_path: &Path) -> BrokerExit {
-        let config = match load_broker_config(config_path, self.composition.registry())
-            .and_then(|config| validate_broker_config(&config).map(|()| config))
-        {
-            Ok(config) => config,
-            Err(error) => return config_error(&error),
-        };
-        let Some(audit) = config
-            .audit
-            .as_ref()
-            .filter(|audit| audit.kind == AuditStoreType::Sqlite)
-        else {
-            let configured = match &config.audit {
-                Some(audit) => format!("audit.type = \"{}\"", audit.kind.as_str()),
-                None => "audit is disabled".to_string(),
-            };
-            eprintln!("audit verify requires [audit] type = \"sqlite\"; {configured}");
-            return BrokerExit::status(EXIT_USAGE);
-        };
-        match verify_locked_audit_database(
-            &config,
-            config_path,
-            &self.status,
-            Path::new(&audit.path),
-        ) {
-            Ok(true) => {
-                println!("audit database verified");
-                BrokerExit::status(EXIT_SUCCESS)
-            }
-            Ok(false) => {
-                eprintln!("audit database verification found problems");
-                BrokerExit::status(EXIT_FAILURE)
-            }
-            Err(error) => BrokerExit::failed(error),
-        }
-    }
-
     /// `serve` as a process: a multi-thread runtime running the lifecycle with
     /// process signals and the process-global log subscriber.
     fn serve(&self, options: ServeOptions) -> BrokerExit {
@@ -186,7 +149,8 @@ impl BrokerApplication {
         ));
         runtime.shutdown_timeout(shutdown_timeout);
         match result {
-            Ok(_drained) => BrokerExit::status(EXIT_SUCCESS),
+            Ok(report) if report.is_clean() => BrokerExit::status(EXIT_SUCCESS),
+            Ok(_) => BrokerExit::failed(anyhow::anyhow!("broker shutdown did not drain cleanly")),
             Err(error) => BrokerExit::failed(error),
         }
     }
@@ -343,11 +307,13 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Offline audit store commands; the broker must be stopped.
+    /// Administer the configured SQLite or PostgreSQL audit database.
     Audit {
         #[command(subcommand)]
-        command: AuditCommand,
+        command: audit::AuditCommand,
     },
+    /// Provision and verify managed storage. Use the same listener flags as serve.
+    Store(Box<store::StoreArgs>),
     Serve(Box<ServeArgs>),
 }
 
@@ -363,15 +329,8 @@ enum ConfigCommand {
     Validate,
 }
 
-#[derive(Debug, Subcommand)]
-enum AuditCommand {
-    /// Checks the SQLite audit database: schema, `PRAGMA integrity_check`,
-    /// and the full-text index integrity check.
-    Verify,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
-struct ServeArgs {
+struct ListenerArgs {
     #[arg(long, default_value = DEFAULT_LISTEN)]
     listen: SocketAddr,
     #[arg(long)]
@@ -383,13 +342,23 @@ struct ServeArgs {
     tls: ListenerTlsArgs,
     #[arg(long)]
     max_http_body_hard_cap_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+struct ServeArgs {
+    #[command(flatten)]
+    listeners: ListenerArgs,
+    /// Private release request to check on SIGUSR2 instead of reloading settings.
+    /// If the file is absent, SIGUSR2 reloads settings normally.
+    #[arg(long)]
+    release_approval: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
     reload_timeout_ms: u64,
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
     shutdown_timeout_ms: u64,
 }
 
-impl Default for ServeArgs {
+impl Default for ListenerArgs {
     fn default() -> Self {
         Self {
             listen: DEFAULT_LISTEN.parse().expect("default listen address"),
@@ -397,6 +366,15 @@ impl Default for ServeArgs {
             local_socket: None,
             tls: ListenerTlsArgs::default(),
             max_http_body_hard_cap_bytes: None,
+        }
+    }
+}
+
+impl Default for ServeArgs {
+    fn default() -> Self {
+        Self {
+            listeners: ListenerArgs::default(),
+            release_approval: None,
             reload_timeout_ms: DEFAULT_TIMEOUT_MS,
             shutdown_timeout_ms: DEFAULT_TIMEOUT_MS,
         }
@@ -481,13 +459,15 @@ impl ListenerTlsArgs {
 
 impl ServeArgs {
     fn into_options(self, config_path: PathBuf) -> anyhow::Result<ServeOptions> {
+        let args = self.listeners;
         Ok(ServeOptions {
             config_path,
-            listen: self.listen,
-            gateway_listen: self.gateway_listen,
-            local_socket: self.local_socket,
-            listener_tls_files: self.tls.into_files()?,
-            body_hard_cap: self.max_http_body_hard_cap_bytes,
+            release_approval: self.release_approval,
+            listen: args.listen,
+            gateway_listen: args.gateway_listen,
+            local_socket: args.local_socket,
+            listener_tls_files: args.tls.into_files()?,
+            body_hard_cap: args.max_http_body_hard_cap_bytes,
             reload_timeout: Duration::from_millis(self.reload_timeout_ms),
             shutdown_timeout: Duration::from_millis(self.shutdown_timeout_ms),
         })
@@ -738,7 +718,7 @@ default_decision = "deny"
     }
 
     #[test]
-    fn audit_verify_exits_two_without_sqlite_audit_and_three_for_invalid_config() {
+    fn audit_verify_exits_two_without_queryable_audit_and_three_for_invalid_config() {
         let directory = tempfile::tempdir().unwrap();
         let disabled = write_config(directory.path(), &minimal_config(directory.path()));
         assert_eq!(
@@ -750,6 +730,83 @@ default_decision = "deny"
             run(&["--config", invalid.to_str().unwrap(), "audit", "verify"]),
             3
         );
+    }
+
+    #[test]
+    fn audit_postgresql_commands_use_the_audit_identity_and_separate_roles() {
+        use agent_access_core::postgresql::test_support::{Database, test_client};
+        use uuid::Uuid;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = write_config(directory.path(), &minimal_config(directory.path()));
+        let run_audit = |name| run(&["--config", config.to_str().unwrap(), "audit", name]);
+        for command in ["init", "migrate", "prune"] {
+            assert_eq!(run_audit(command), EXIT_USAGE);
+        }
+        let db = Database::new_blocking();
+        let endpoint = db.config();
+        let write = |role: &str, id: Option<Uuid>| {
+            let id = id
+                .map(|id| format!("store_id = \"{id}\""))
+                .unwrap_or_default();
+            let raw = format!(
+                r#"{base}
+[audit]
+type = "postgresql"
+{id}
+
+[audit.postgresql]
+host = {host:?}
+port = {port}
+database = {database:?}
+user = {role:?}
+ca_file = {ca:?}
+password_file = {password:?}
+"#,
+                base = minimal_config(directory.path()),
+                host = endpoint.host,
+                port = endpoint.port,
+                database = endpoint.database,
+                ca = endpoint.ca_file.as_ref().unwrap(),
+                password = endpoint.password_file.as_ref().unwrap(),
+            );
+            write_config(directory.path(), &raw);
+        };
+        let id = Uuid::new_v4();
+        write("broker", None);
+        assert_eq!(run_audit("init"), EXIT_CONFIG);
+        write("broker", Some(id));
+        assert_eq!(run_audit("init"), EXIT_SUCCESS);
+        assert_eq!(run_audit("init"), EXIT_FAILURE);
+        assert_eq!(run_audit("migrate"), EXIT_SUCCESS);
+        assert_eq!(run_audit("verify"), EXIT_SUCCESS);
+        assert_eq!(run_audit("prune"), EXIT_FAILURE);
+        write("broker", Some(Uuid::new_v4()));
+        assert_eq!(run_audit("verify"), EXIT_FAILURE);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = runtime.block_on(test_client(endpoint));
+        runtime
+            .block_on(client.batch_execute(
+                "GRANT USAGE ON SCHEMA broker_audit TO broker_service;
+                 GRANT SELECT ON ALL TABLES IN SCHEMA broker_audit TO broker_service;
+                 GRANT INSERT ON broker_audit.events TO broker_service",
+            ))
+            .unwrap();
+        write("broker_service", Some(id));
+        assert_eq!(run_audit("verify"), EXIT_SUCCESS);
+        assert_eq!(run_audit("migrate"), EXIT_FAILURE);
+        assert_eq!(run_audit("prune"), EXIT_FAILURE);
+        runtime
+            .block_on(client.batch_execute(
+                "REVOKE INSERT ON broker_audit.events FROM broker_service;
+                 GRANT DELETE ON broker_audit.events TO broker_service",
+            ))
+            .unwrap();
+        assert_eq!(run_audit("prune"), EXIT_SUCCESS);
+        assert!(!directory.path().join("spool").exists());
     }
 
     #[test]

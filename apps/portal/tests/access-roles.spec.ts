@@ -3,14 +3,30 @@ import { createServer, type Server } from "node:http";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
-import type { PrincipalRole } from "../src/types";
+import type { ManagedStorageStatus, PrincipalRole } from "../src/types";
 import { portalDist } from "./support/binaries";
 
 let server: Server;
 let baseUrl: string;
 const envelope = (result: unknown) => ({ ok: true, result });
 const principal = (id = "target") => ({ principalId: id, kind: "user", role: "user", selfServiceEnabled: true, displayName: id, groups: [], status: "active", createdAt: "2026-09-29T00:00:00Z", updatedAt: "2026-09-29T00:00:00Z", createdBy: "admin", signInMethods: { localPassword: "active", microsoft: "absent" }, agentTokenIssuance: { mode: "inherit", allowedExecutionContexts: [] }, agentTokenIssuancePolicy: { source: "default", contexts: [] }, groupMemberships: [], policyReferenceSections: [], activePolicyGroupSubjects: [] });
-const config = { identityAuthority: "managed", policyAuthority: "managed", nodeId: "broker-west", generation: 1, policyGeneration: 42, loadedAt: "2026-09-29T00:00:00Z", configHash: "fixture" };
+const storage: ManagedStorageStatus = {
+  sampledAt: "2026-09-29T12:01:22Z",
+  requestSnapshot: {
+    state: "present", fullReadAgeMs: 82000, dirtyKeys: 3, reloadFailed: 0,
+    pollIntervalMs: 5000, refreshIntervalMs: 240000, maxAgeMs: 300000
+  },
+  dataPool: { size: 4, maxSize: 8, available: 3, waiting: 0 },
+  policyConfirmation: { state: "confirmed", available: true, ageMs: 7000, maxAgeMs: null }
+};
+const config = {
+  nodeId: "broker-west", policyGeneration: 42, managedStorage: storage,
+  identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: "2026-09-29T00:00:00Z", configHash: "fixture",
+  ownership: {
+    role: "serving", generation: 19, approvedConfigurationRevision: 8, appliedConfigurationRevision: 8,
+    keySetRevision: 5, admissionRevision: 14, lastRenewalAgeMs: 300, reconciliation: "complete"
+  }
+};
 const catalog = { services: [{ service: "jira", displayName: "Jira", surface: "http", actions: [{ action: "read", description: "Read", readOnly: true, requiredScopeTypes: [], credentialModes: ["service"] }], resourceScopes: {}, configuredCredentialModes: ["service"] }], subjects: { users: [], groups: [], anonymous: false }, resources: [], resourceGroups: [], executionContexts: { allowedValues: ["default"], defaultContext: "default" } };
 const options = { policyGeneration: 1, agentTokenIssuancePolicy: { source: "user", contexts: [{ executionContext: "default", mode: "write_capable", groupIds: [] }] }, executionContexts: ["default"], services: [], resources: [], resourceGroups: [] };
 const grant = { grantRef: "managed-read", grantId: "managed-read", writable: true, version: 1, subjects: ["user:target"], service: "jira", actions: ["read"], credentialMode: "service", executionContexts: ["default"], status: "active", resources: { resourceIds: [], resourceGroupIds: [] } };
@@ -123,6 +139,10 @@ test("Auditor inspects managed grants, principals, tokens and system without adm
   const runtime = page.getByRole("region", { name: "Runtime", exact: true });
   await expect(runtime.getByText("broker-west", { exact: true })).toBeVisible();
   await expect(runtime.getByText("42", { exact: true })).toBeVisible();
+  await expect(page.getByText("PostgreSQL ownership", { exact: true })).toBeVisible();
+  await expect(page.getByText("300 ms before refresh", { exact: true })).toBeVisible();
+  await expect(page.getByText("Last confirmed 7s before sample", { exact: true })).toBeVisible();
+  await expect(page.getByText("Complete", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Reload config", exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/tokens`);
   await expect(page.getByRole("button", { name: "Issue token", exact: true }).first()).toBeEnabled();
@@ -536,11 +556,108 @@ test("the identity token is the first, undeletable access path and its toggles s
   expect(errors).toEqual([]);
 });
 
+test("System shows the serving lease alongside a PostgreSQL audit outage", async ({ page }) => {
+  await fixture(page, "admin", false);
+  await page.route("**/v1/admin/config/status", (route) => route.fulfill({
+    json: envelope({
+      ...config,
+      audit: {
+        type: "postgresql",
+        delivery: {
+          healthy: false, lastSuccessAt: null, pending: 5, pendingBytes: 2048, oldestPendingMs: 1500,
+          retries: 8, dropped: 3, droppedPrivileged: 1, uncertain: 2
+        }
+      }
+    })
+  }));
+  await page.goto(`${baseUrl}/ui/admin/system`);
+  await expect(page.getByText("Serving", { exact: true })).toBeVisible();
+  await expect(page.getByText("PostgreSQL", { exact: true })).toBeVisible();
+  await expect(page.getByText("Unhealthy", { exact: true })).toBeVisible();
+  await expect(page.getByText("Uncertain writes", { exact: true })).toBeVisible();
+});
+
+test("System refreshes the local cache and pool sample and hides it on failure", async ({ page }) => {
+  await fixture(page, "admin", false);
+  let sample = storage;
+  let failed = false;
+  let reads = 0;
+  await page.route("**/v1/admin/config/status", (route) => {
+    reads++;
+    return route.fulfill(failed
+      ? { status: 503, json: { ok: false, error: { message: "Status unavailable" } } }
+      : { json: envelope({ ...config, managedStorage: sample }) });
+  });
+  await page.goto(`${baseUrl}/ui/admin/system`);
+  const section = page.getByRole("region", { name: "PostgreSQL cache and connections" });
+  const refresh = page.getByRole("button", { name: "Refresh", exact: true });
+  await expect(section).toContainText("Full read 1m 22s before sample · 3 keys use live lookups");
+  await expect(section).toContainText("4 of 8 allocated · 3 available · 0 waiting");
+  await expect(section.locator("time")).toHaveAttribute("datetime", storage.sampledAt);
+  expect(reads).toBe(1);
+  sample = {
+    ...storage,
+    requestSnapshot: { ...storage.requestSnapshot, state: "absent", fullReadAgeMs: null, dirtyKeys: null },
+    policyConfirmation: { state: "pending", available: false, ageMs: null, maxAgeMs: 120000 }
+  };
+  await refresh.click();
+  await expect(section).toContainText("No snapshot · Using live lookups");
+  await expect(section).toContainText("Awaiting confirmation · Limit 2m");
+  await expect(section).toContainText("New requests requiring this policy are refused");
+  sample = { ...storage, policyConfirmation: { state: "delayed", available: true, ageMs: 127000, maxAgeMs: null } };
+  await refresh.click();
+  await expect(section).toContainText("Check delayed Last confirmed 2m 7s before sample");
+  await expect(section).not.toContainText("refused");
+  sample = { ...storage, policyConfirmation: { state: "delayed", available: false, ageMs: 129000, maxAgeMs: null } };
+  await refresh.click();
+  await expect(section).toContainText("Check delayed Last confirmed 2m 9s before sample");
+  await expect(section).toContainText("New requests requiring this policy are refused");
+  sample = {
+    ...storage,
+    requestSnapshot: { ...storage.requestSnapshot, state: "expired", fullReadAgeMs: 311000, dirtyKeys: 0 },
+    policyConfirmation: { state: "expired", available: false, ageMs: 127000, maxAgeMs: 120000 }
+  };
+  await refresh.click();
+  await expect(section).toContainText("Full read 5m 11s before sample · Using live lookups");
+  await expect(section).toContainText("Expired Last confirmed 2m 7s before sample · Limit 2m");
+  await expect(section).toContainText("New requests requiring this policy are refused");
+  await page.setViewportSize({ width: 360, height: 740 });
+  expect(await section.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1)).toBe(true);
+  failed = true;
+  await refresh.click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(section).toHaveCount(0);
+  expect(reads).toBe(6);
+});
+
+test("System distinguishes the owner lease from a static runtime", async ({ page }) => {
+  await fixture(page, "admin", false);
+  let managed = true;
+  await page.route("**/v1/admin/config/status", (route) => route.fulfill({
+    json: envelope({
+      ...config,
+      policyAuthority: "toml",
+      managedStorage: managed ? { ...storage, policyConfirmation: null } : null,
+      ownership: managed ? { ...config.ownership, reconciliation: "pending" } : null
+    })
+  }));
+  await page.goto(`${baseUrl}/ui/admin/system`);
+  await expect(page.getByText("Pending", { exact: true })).toBeVisible();
+  await expect(page.getByText("19", { exact: true })).toBeVisible();
+  await expect(page.getByText("Request cache", { exact: true })).toBeVisible();
+  await expect(page.getByText("Policy and imports", { exact: true })).toHaveCount(0);
+  managed = false;
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByText("PostgreSQL ownership", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Request cache", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Runtime", { exact: true })).toBeVisible();
+});
+
 for (const { outcome, status, reasonCode, message } of [
   { outcome: "Rejected", status: 400, reasonCode: "config_validation_failed", message: "Configuration is invalid" },
-  { outcome: "Failed", status: 503, reasonCode: "config_admission_failed", message: "Configuration could not be applied" },
+  { outcome: "Failed", status: 503, reasonCode: "config_admission_failed", message: "Shared settings require revision 9" },
   { outcome: "status unavailable", status: 503, reasonCode: "managed_store_unavailable", message: "Reload outcome unconfirmed" },
-  { outcome: "forbidden", status: 403, reasonCode: "management_denied", message: "Administrator access required" },
+  { outcome: "forbidden", status: 403, reasonCode: "admin_required", message: "Administrator access required" },
   { outcome: "Applied", status: 504, reasonCode: null, message: "The broker is temporarily unavailable (HTTP 504). Check the broker or its reverse proxy." }
 ]) {
   test(`System keeps the reload error and refreshes status only for an authorized attempt (${outcome})`, async ({ page }) => {
@@ -560,7 +677,7 @@ for (const { outcome, status, reasonCode, message } of [
       refreshes++;
       const generation = outcome === "Applied" ? 2 : 1;
       const lastReloadAttempt = {
-        trigger: "admin_http", attemptedAt: "2026-09-29T12:01:22Z", reasonCode,
+        trigger: "admin_http", attemptedAt: storage.sampledAt, reasonCode,
         decision: outcome === "Applied" ? "allow" : outcome === "Rejected" ? "deny" : "error",
         previousGeneration: 1, activeGeneration: generation, message: outcome === "Applied" ? null : message
       };
@@ -575,6 +692,7 @@ for (const { outcome, status, reasonCode, message } of [
     await dialog.getByRole("button", { name: "Cancel" }).click();
     if (outcome === "status unavailable") {
       await expect(page.getByRole("alert")).toContainText("Status unavailable");
+      await expect(page.getByRole("region", { name: "PostgreSQL ownership" })).toHaveCount(0);
     } else {
       await expect(lastReload).toContainText(outcome === "forbidden" ? "No reload attempts" : outcome);
       if (outcome === "Rejected" || outcome === "Failed") await expect(lastReload).toContainText(message);

@@ -84,8 +84,8 @@ fn tag_entry(value: &Value) -> Option<&Value> {
         .find(|entry| entry["action"] == TAG)
 }
 
-#[test]
-fn compound_access_keeps_options_constituent_and_previews_combined() {
+#[tokio::test]
+async fn compound_access_keeps_options_constituent_and_previews_combined() {
     let mut config = config();
     config.policy.grants = vec![
         grant(
@@ -96,7 +96,7 @@ fn compound_access_keeps_options_constituent_and_previews_combined() {
         ),
         grant(TAG, "service", &["repository-sip-service"], 0),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let options = runtime.agent_token_options_for_identity(&identity);
     let service = options
@@ -136,6 +136,7 @@ fn compound_access_keeps_options_constituent_and_previews_combined() {
     assert!(preview["access"][0].get("projectionStatus").is_none());
     let page = runtime
         .service_discovery(&identity, &default_execution_context(), SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery {
             action: Some(TAG.into()),
@@ -157,11 +158,11 @@ fn compound_access_keeps_options_constituent_and_previews_combined() {
     assert!(serde_json::from_value::<EffectiveAccessPreview>(both).is_ok());
 }
 
-#[test]
-fn tag_only_setup_options_do_not_claim_effective_access_or_require_push_selection() {
+#[tokio::test]
+async fn tag_only_setup_options_do_not_claim_effective_access_or_require_push_selection() {
     let mut config = config();
     config.policy.grants = vec![grant(TAG, "service", &["repository-sip-service"], 0)];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let options = runtime.agent_token_options_for_identity(&identity);
     let service = options
@@ -182,6 +183,7 @@ fn tag_only_setup_options_do_not_claim_effective_access_or_require_push_selectio
     );
     let page = runtime
         .service_discovery(&identity, &default_execution_context(), SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
@@ -238,10 +240,10 @@ fn variants(action: &str) -> Vec<Vec<PolicyGrantConfig>> {
     variants
 }
 
-#[test]
-fn compound_projection_matches_independent_policy_for_finite_rank_mode_ceiling_matrix() {
+#[tokio::test]
+async fn compound_projection_matches_independent_policy_for_finite_rank_mode_ceiling_matrix() {
     let base = config();
-    let runtime = BrokerRuntime::new(base.clone()).unwrap();
+    let runtime = BrokerRuntime::new(base.clone()).await.unwrap();
     let identity = agent_one_identity();
     let context = default_execution_context();
     let tokens = [
@@ -328,8 +330,8 @@ fn compound_projection_matches_independent_policy_for_finite_rank_mode_ceiling_m
     assert_eq!(checked, 5_202);
 }
 
-#[test]
-fn compound_projection_complexity_is_unknown_and_never_partial() {
+#[tokio::test]
+async fn compound_projection_complexity_is_unknown_and_never_partial() {
     let mut config = config();
     let mut ids = Vec::new();
     for index in 0..96 {
@@ -359,7 +361,7 @@ fn compound_projection_complexity_is_unknown_and_never_partial() {
             ]
         })
         .collect();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let start = std::time::Instant::now();
     let preview = view(&runtime, &caveats(None, None, false));
     let tag = tag_entry(&preview).unwrap();
@@ -370,6 +372,7 @@ fn compound_projection_complexity_is_unknown_and_never_partial() {
     let context = default_execution_context();
     let page = runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery {
             action: Some(TAG.into()),
@@ -407,14 +410,14 @@ fn compound_projection_complexity_is_unknown_and_never_partial() {
     );
 }
 
-#[test]
-fn compound_usable_access_requires_the_one_selected_credential_while_setup_stays_available() {
+#[tokio::test]
+async fn compound_usable_access_requires_the_one_selected_credential_while_setup_stays_available() {
     let mut config = config();
     config.policy.grants = vec![
         grant(PUSH, "per_user", &["repository-sip-service"], 0),
         grant(TAG, "per_user", &["repository-sip-service"], 0),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     assert!(tag_entry(&view(&runtime, &caveats(None, None, false))).is_some());
     let options = runtime.agent_token_options_for_identity(&identity);
@@ -431,6 +434,7 @@ fn compound_usable_access_requires_the_one_selected_credential_while_setup_stays
     let context = default_execution_context();
     let page = runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
@@ -439,8 +443,8 @@ fn compound_usable_access_requires_the_one_selected_credential_while_setup_stays
     assert_eq!(page.availability.state, AvailabilityState::Unavailable);
 }
 
-#[test]
-fn compound_projection_retains_disabled_exclusions_and_context_ineligible_boundaries() {
+#[tokio::test]
+async fn compound_projection_retains_disabled_exclusions_and_context_ineligible_boundaries() {
     let mut config = config();
     config.policy.grants = vec![
         grant(PUSH, "service", &["repository-namespace-sip"], 0),
@@ -454,7 +458,7 @@ fn compound_projection_retains_disabled_exclusions_and_context_ineligible_bounda
         .find(|resource| resource.id == "repository-sip-service")
         .unwrap()
         .enabled = false;
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let snapshot = runtime.policy_snapshot();
     let identity = agent_one_identity();
     let context = default_execution_context();
@@ -479,8 +483,8 @@ fn compound_projection_retains_disabled_exclusions_and_context_ineligible_bounda
     );
 }
 
-#[test]
-fn compound_effective_visibility_uses_singletons_after_union_of_precedence_blockers() {
+#[tokio::test]
+async fn compound_effective_visibility_uses_singletons_after_union_of_precedence_blockers() {
     let mut config = config();
     config.policy.grants = vec![
         grant(
@@ -498,20 +502,21 @@ fn compound_effective_visibility_uses_singletons_after_union_of_precedence_block
             0,
         ),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert!(tag_entry(&view(&runtime, &caveats(None, None, false))).is_none());
     let identity = agent_one_identity();
     let context = default_execution_context();
     let page = runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
     assert!(page.access.iter().all(|entry| entry.action() != TAG));
 }
 
-#[test]
-fn compound_resource_coverage_never_names_an_exclusion_from_a_competing_mode() {
+#[tokio::test]
+async fn compound_resource_coverage_never_names_an_exclusion_from_a_competing_mode() {
     let mut config = config();
     let mut competitor = grant(PUSH, "per_user", &[], 1);
     competitor.resources.resource_group_ids = vec!["sip-except-service".into()];
@@ -527,11 +532,12 @@ fn compound_resource_coverage_never_names_an_exclusion_from_a_competing_mode() {
         .find(|resource| resource.id == "repository-sip-service")
         .unwrap()
         .enabled = false;
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let context = default_execution_context();
     let discovery = runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap();
     for action in [PUSH, TAG] {
         let page = discovery
@@ -560,19 +566,20 @@ fn compound_resource_coverage_never_names_an_exclusion_from_a_competing_mode() {
     assert!(reach.iter().any(|clause| clause.matches("sip/service")));
 }
 
-#[test]
-fn compound_resource_coverage_omits_exact_entries_contained_by_unrestricted_namespace() {
+#[tokio::test]
+async fn compound_resource_coverage_omits_exact_entries_contained_by_unrestricted_namespace() {
     let mut config = config();
     config.policy.grants = vec![
         grant(PUSH, "service", &["repository-all"], 0),
         grant(TAG, "service", &["repository-namespace-sip"], 0),
         grant(TAG, "service", &["repository-sip-service"], 0),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let context = default_execution_context();
     let page = runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery {
             action: Some(TAG.into()),
@@ -596,8 +603,8 @@ fn compound_resource_coverage_omits_exact_entries_contained_by_unrestricted_name
     );
 }
 
-#[test]
-fn compound_coverage_completes_for_512_repositories_in_group_and_individual_grants() {
+#[tokio::test]
+async fn compound_coverage_completes_for_512_repositories_in_group_and_individual_grants() {
     for individual_grants in [false, true] {
         let mut config = config();
         let mut ids = Vec::new();
@@ -645,7 +652,7 @@ fn compound_coverage_completes_for_512_repositories_in_group_and_individual_gran
                 })
                 .collect();
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let identity = agent_one_identity();
         let context = default_execution_context();
         let start = std::time::Instant::now();
@@ -669,6 +676,7 @@ fn compound_coverage_completes_for_512_repositories_in_group_and_individual_gran
         let start = std::time::Instant::now();
         let page = runtime
             .service_discovery(&identity, &context, SERVICE)
+            .await
             .unwrap()
             .resource_access(&ResourceAccessQuery {
                 action: Some(TAG.into()),
@@ -720,10 +728,12 @@ fn independent_projection_grants(count: usize, namespaces: bool) -> BrokerConfig
     config
 }
 
-#[test]
-fn compound_namespace_preview_completes_without_resource_disclosure_work() {
+#[tokio::test]
+async fn compound_namespace_preview_completes_without_resource_disclosure_work() {
     for count in [128, 64] {
-        let runtime = BrokerRuntime::new(independent_projection_grants(count, true)).unwrap();
+        let runtime = BrokerRuntime::new(independent_projection_grants(count, true))
+            .await
+            .unwrap();
         let identity = agent_one_identity();
         let context = default_execution_context();
         let preview = runtime
@@ -751,6 +761,7 @@ fn compound_namespace_preview_completes_without_resource_disclosure_work() {
         );
         let page = runtime
             .service_discovery(&identity, &context, SERVICE)
+            .await
             .unwrap()
             .resource_access(&ResourceAccessQuery {
                 action: Some(TAG.into()),
@@ -772,8 +783,8 @@ fn compound_namespace_preview_completes_without_resource_disclosure_work() {
     }
 }
 
-#[test]
-fn compound_exact_views_complete_with_a_higher_band_competitor() {
+#[tokio::test]
+async fn compound_exact_views_complete_with_a_higher_band_competitor() {
     let mut config = independent_projection_grants(96, false);
     for grant in config
         .policy
@@ -790,7 +801,7 @@ fn compound_exact_views_complete_with_a_higher_band_competitor() {
         .policy
         .grants
         .push(grant(PUSH, "per_user", &["repository-sip-service"], 1));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let context = default_execution_context();
     let preview = runtime
@@ -813,6 +824,7 @@ fn compound_exact_views_complete_with_a_higher_band_competitor() {
     assert!(!clauses.iter().any(|clause| clause.matches("sip/service")));
     let page = runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery {
             action: Some(TAG.into()),
@@ -840,8 +852,8 @@ fn compound_exact_views_complete_with_a_higher_band_competitor() {
     );
 }
 
-#[test]
-fn compound_disclosure_candidates_cannot_borrow_reach_from_a_different_mode() {
+#[tokio::test]
+async fn compound_disclosure_candidates_cannot_borrow_reach_from_a_different_mode() {
     let mut config = config();
     configure_lookup_trace_per_user_for_service(&mut config, SERVICE, "synthetic-mode-token");
     config
@@ -875,11 +887,12 @@ fn compound_disclosure_candidates_cannot_borrow_reach_from_a_different_mode() {
             0,
         ),
     ]);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     let context = default_execution_context();
     let page = runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery {
             action: Some(TAG.into()),
@@ -908,8 +921,8 @@ fn compound_disclosure_candidates_cannot_borrow_reach_from_a_different_mode() {
     );
 }
 
-#[test]
-fn compound_disclosure_uses_only_ready_modes_and_proves_restriction_over_their_union() {
+#[tokio::test]
+async fn compound_disclosure_uses_only_ready_modes_and_proves_restriction_over_their_union() {
     for personal_ready in [false, true] {
         let mut config = config();
         if personal_ready {
@@ -939,11 +952,12 @@ fn compound_disclosure_uses_only_ready_modes_and_proves_restriction_over_their_u
                 ]
             })
             .collect();
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let identity = agent_one_identity();
         let context = default_execution_context();
         let page = runtime
             .service_discovery(&identity, &context, SERVICE)
+            .await
             .unwrap()
             .resource_access(&ResourceAccessQuery {
                 action: Some(TAG.into()),
@@ -964,11 +978,12 @@ fn compound_disclosure_uses_only_ready_modes_and_proves_restriction_over_their_u
     }
 }
 
-fn tag_resource_access(runtime: &BrokerRuntime) -> ResourceAccessDescription {
+async fn tag_resource_access(runtime: &BrokerRuntime) -> ResourceAccessDescription {
     let identity = agent_one_identity();
     let context = default_execution_context();
     runtime
         .service_discovery(&identity, &context, SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery {
             action: Some(TAG.into()),
@@ -977,7 +992,7 @@ fn tag_resource_access(runtime: &BrokerRuntime) -> ResourceAccessDescription {
         .unwrap()
 }
 
-fn assert_unready_compound_mode_preserves_ready_budget(unready_mode: &str) {
+async fn assert_unready_compound_mode_preserves_ready_budget(unready_mode: &str) {
     let mut config = config();
     let ready_mode = if unready_mode == "service" {
         configure_lookup_trace_per_user_for_service(&mut config, SERVICE, "synthetic-ready-token");
@@ -1017,7 +1032,7 @@ fn assert_unready_compound_mode_preserves_ready_budget(unready_mode: &str) {
             grant(TAG, unready_mode, &[&id], 0),
         ]);
     }
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     if unready_mode == "service" {
         // Keep the configured mode eligible while making its material unavailable.
         std::fs::remove_file(shared_secret).unwrap();
@@ -1038,7 +1053,7 @@ fn assert_unready_compound_mode_preserves_ready_budget(unready_mode: &str) {
             .is_err(),
         "the unavailable mode must actually exhaust its projection budget"
     );
-    let page = tag_resource_access(&runtime);
+    let page = tag_resource_access(&runtime).await;
     assert_eq!(page.availability.state, AvailabilityState::Partial);
     assert!(
         page.availability
@@ -1077,18 +1092,18 @@ fn assert_unready_compound_mode_preserves_ready_budget(unready_mode: &str) {
     );
 }
 
-#[test]
-fn compound_unready_personal_mode_preserves_ready_service_budget() {
-    assert_unready_compound_mode_preserves_ready_budget("per_user");
+#[tokio::test]
+async fn compound_unready_personal_mode_preserves_ready_service_budget() {
+    assert_unready_compound_mode_preserves_ready_budget("per_user").await;
 }
 
-#[test]
-fn compound_unready_service_mode_preserves_ready_personal_budget() {
-    assert_unready_compound_mode_preserves_ready_budget("service");
+#[tokio::test]
+async fn compound_unready_service_mode_preserves_ready_personal_budget() {
+    assert_unready_compound_mode_preserves_ready_budget("service").await;
 }
 
-#[test]
-fn compound_unready_mode_does_not_add_its_finite_spend_to_the_ready_mode() {
+#[tokio::test]
+async fn compound_unready_mode_does_not_add_its_finite_spend_to_the_ready_mode() {
     let mut config = config();
     let repository_count = 512;
     for mode in ["service", "per_user"] {
@@ -1126,10 +1141,10 @@ fn compound_unready_mode_does_not_add_its_finite_spend_to_the_ready_mode() {
             SERVICE,
             "synthetic-ready-token",
         );
-        let page = tag_resource_access(&BrokerRuntime::new(isolated).unwrap());
+        let page = tag_resource_access(&BrokerRuntime::new(isolated).await.unwrap()).await;
         assert_eq!(page.access[0].coverage().unwrap().len(), repository_count);
     }
-    let page = tag_resource_access(&BrokerRuntime::new(config.clone()).unwrap());
+    let page = tag_resource_access(&BrokerRuntime::new(config.clone()).await.unwrap()).await;
     assert_eq!(page.availability.state, AvailabilityState::Partial);
     let coverage = page.access[0]
         .coverage()
@@ -1147,7 +1162,7 @@ fn compound_unready_mode_does_not_add_its_finite_spend_to_the_ready_mode() {
     // Both usable modes still share one entry budget: accepting one mode must
     // preserve its spend when the next mode is evaluated.
     configure_lookup_trace_per_user_for_service(&mut config, SERVICE, "synthetic-ready-token");
-    let page = tag_resource_access(&BrokerRuntime::new(config).unwrap());
+    let page = tag_resource_access(&BrokerRuntime::new(config).await.unwrap()).await;
     assert!(page.access[0].coverage().is_none());
     assert!(page.registered_resources.items.is_empty());
     assert_eq!(

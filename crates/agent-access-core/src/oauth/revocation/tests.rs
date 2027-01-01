@@ -255,3 +255,52 @@ fn a_family_keeps_each_token_once_within_bounds() {
     family.members[0].tries = MAX_TRIES + 1;
     assert!(!family.well_formed());
 }
+
+#[test]
+fn late_successor_over_capacity_keeps_the_attempt_and_retry_schedule() {
+    let mut family = material(
+        (0..MAX_MEMBERS - 1)
+            .map(|i| member(&format!("member-{i}"), MemberOutcome::Pending, 2))
+            .collect(),
+    );
+    family.members[0].not_before = 900;
+    family.refresh_awaited_until = Some(130);
+    let mut record = row(family);
+    record.refresh_attempt = Some("attempt".into());
+    let outcome = |refresh: &str| FencedRefresh::Succeeded {
+        refresh: Some(refresh.into()),
+        access: "new-access".into(),
+    };
+    assert!(settle_outcome(&mut record, outcome("new-refresh"), 100).is_err());
+    assert_eq!(record.refresh_attempt.as_deref(), Some("attempt"));
+    let unchanged = record.material.as_ref().unwrap();
+    assert_eq!(unchanged.refresh_awaited_until, Some(130));
+    assert_eq!(unchanged.members.len(), MAX_MEMBERS - 1);
+    // A token already present consumes no additional space.
+    settle_outcome(&mut record, outcome("member-0"), 101).unwrap();
+    assert!(record.refresh_attempt.is_none());
+    assert_eq!(not_before(&record, "member-0"), 900);
+    assert_eq!(not_before(&record, "new-access"), 101);
+    assert_eq!(record.material.as_ref().unwrap().members.len(), MAX_MEMBERS);
+}
+
+#[test]
+fn late_successor_reopens_completed_unknown_family_without_restoring_access() {
+    let mut record = row(RevocationMaterial::new());
+    record.material = None;
+    record.state = RemoteRevocation::Unconfirmed;
+    record.refresh_attempt = Some("attempt".into());
+    settle_outcome(
+        &mut record,
+        FencedRefresh::Succeeded {
+            refresh: Some("successor".into()),
+            access: "access".into(),
+        },
+        150,
+    )
+    .unwrap();
+    assert_eq!(record.state, RemoteRevocation::Unconfirmed);
+    assert!(record.refresh_attempt.is_none());
+    assert_eq!(record.due_at, 150);
+    assert_eq!(record.material.as_ref().unwrap().members.len(), 2);
+}

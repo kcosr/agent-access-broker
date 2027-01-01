@@ -125,6 +125,8 @@ impl GroupSignals for OsSignals {
 /// Why a supervisor's process group was killed, first cause first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KillCause {
+    /// The transfer reached its term's cutoff or was suspended.
+    Interrupted,
     /// The command deadline passed.
     Deadline,
     /// Stdout exceeded `max_output_bytes`.

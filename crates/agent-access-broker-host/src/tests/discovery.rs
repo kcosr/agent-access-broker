@@ -403,7 +403,8 @@ async fn prepared_discovery_responses_keep_lengths_and_caller_visibility() {
         let context = agent_access_core::ExecutionContext::new("default").unwrap();
         let visible = snapshot
             .runtime
-            .service_capabilities(&caller, &context, "fake");
+            .service_capabilities(&caller, &context, "fake")
+            .await;
         assert_eq!(visible.is_some(), granted);
         let services = serde_json::to_value(visible.as_slice()).unwrap();
         for uri in [

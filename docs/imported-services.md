@@ -257,7 +257,7 @@ request fails with a version conflict. Refresh the record and review again. A pr
 also expires after configuration changes or selected discovery-credential rotation.
 A canceled HTTP response waiter does not abandon a committed catalog publication.
 
-A label change keeps compatible operations running, including calls already
+A service label change keeps compatible operations running, including calls already
 waiting for admission. A change to the imported rate recalculates eligibility
 within each original deadline. Calls can still receive a rate refusal if the
 new limit leaves no eligible turn in that time.
@@ -268,6 +268,14 @@ action, routing and credentials independently before dispatch. Disabling a
 service or quarantining an action prevents affected pending work from using
 the old selection. The Broker never redirects a prepared call to a new account
 or endpoint. A configuration reload and shutdown still cancel pending admission.
+
+The PostgreSQL service row records the version of the last service-wide
+execution change. An off/on transition invalidates prepared work even
+when the Broker observes only the final enabled state. Changed action
+versions, including an accepted edit to that action's description, require
+a new selection for the affected action. Unchanged actions and other
+services keep their existing admission. See [policy confirmation](availability.md#policy-confirmation)
+and the [stopped migration instructions](postgresql-commands.md#migrate-or-approve-a-stopped-installation).
 
 ### Classification and read-only identity access
 

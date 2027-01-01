@@ -148,6 +148,12 @@ where
 pub trait BackendConfig: Any + Debug + Send + Sync {
     fn kind(&self) -> &'static str;
 
+    /// Shared settings after applying defaults. Return an object containing
+    /// only integers, booleans, strings, nulls, arrays and objects. The host
+    /// handles egress proxies separately. Never include credentials, secret
+    /// references or local paths. Identify each secret by its logical slot.
+    fn deployment_settings(&self) -> serde_json::Value;
+
     /// Checks this configuration against the rest of the broker
     /// configuration. Messages name fields under `providers.<kind>`.
     fn validate(&self, context: &ValidationContext<'_>, errors: &mut Vec<String>);

@@ -3,11 +3,16 @@
 //! service with the minted agent token through the real `agent-access`
 //! binary, and an administrator narrows and removes the access with the
 //! `admin principals application-access` commands.
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker};
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    LocalPasswordHasher, LocalPasswordWriteRequest, ManagedStore, ManagedStoreConfig,
-    ManagedStoreOpenMode, PrincipalAccessPatchRequest, PrincipalRole, PrincipalWriteRequest,
+    LocalPasswordHasher, LocalPasswordWriteRequest, PrincipalAccessPatchRequest, PrincipalRole,
+    PrincipalWriteRequest,
 };
 use agent_access_provider::REQUEST_ID_HEADER;
 use base64::Engine;
@@ -69,9 +74,7 @@ header = "Authorization"
 scheme = "Bearer"
 
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 
 [management]
 enabled = true
@@ -133,7 +136,6 @@ path = {audit}
 [limits]
 upload_spool_dir = {spool}
 "#,
-        store = toml_string(directory.join("store.sqlite").display()),
         hash_key = secret_ref("hash-key"),
         encryption_key = toml_string(directory.join("encryption-key").display()),
         csrf_key = secret_ref("csrf-key"),
@@ -147,19 +149,9 @@ upload_spool_dir = {spool}
 
 /// Seeds the administrator and alice, who signs in with a local password,
 /// and returns the administrator's token.
-fn seed(directory: &FixtureDir) -> String {
+async fn seed(pg: &ManagedFixture, directory: &FixtureDir) -> String {
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: directory.join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = pg.store();
     for (principal, display_name) in [("admin", None), ("alice", Some("Alex Example"))] {
         store
             .create_principal(
@@ -177,6 +169,7 @@ fn seed(directory: &FixtureDir) -> String {
                 },
                 &contexts,
             )
+            .await
             .unwrap();
     }
     store
@@ -190,6 +183,7 @@ fn seed(directory: &FixtureDir) -> String {
             },
             &contexts,
         )
+        .await
         .unwrap();
     let pepper = format!("file:{}", directory.join("pepper").display());
     store
@@ -203,6 +197,7 @@ fn seed(directory: &FixtureDir) -> String {
                 actor: "test".into(),
             },
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", directory.join("hash-key").display()),
@@ -221,6 +216,7 @@ fn seed(directory: &FixtureDir) -> String {
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -270,11 +266,12 @@ async fn an_application_connects_a_person_invokes_and_is_administered() {
     .unwrap();
     let directory = application.directory().clone();
     write_fixture_secrets(&directory);
+    let pg = ManagedFixture::new().await;
     let admin_token = directory
-        .secret_file("admin.token", seed(&directory))
+        .secret_file("admin.token", seed(&pg, &directory).await)
         .unwrap();
     let broker = application
-        .config_document(document(&directory))
+        .managed_document(&pg, document(&directory))
         .start()
         .await
         .unwrap();

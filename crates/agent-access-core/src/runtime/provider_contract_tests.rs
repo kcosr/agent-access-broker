@@ -107,7 +107,7 @@ impl Provider for OutcomeProvider {
     }
 }
 
-fn runtime(outcomes: Outcomes, audit_path: Option<&Path>) -> BrokerRuntime {
+async fn runtime(outcomes: Outcomes, audit_path: Option<&Path>) -> BrokerRuntime {
     let mut config = base_fake_config();
     // The linked test backends, with this fake registration in place of
     // the shipped one.
@@ -129,7 +129,9 @@ fn runtime(outcomes: Outcomes, audit_path: Option<&Path>) -> BrokerRuntime {
             path.display().to_string(),
         ));
     }
-    BrokerRuntime::with_providers(config, vec![Arc::new(OutcomeProvider(outcomes))]).unwrap()
+    BrokerRuntime::with_providers(config, vec![Arc::new(OutcomeProvider(outcomes))])
+        .await
+        .unwrap()
 }
 
 fn operation() -> GovernedOperationContext {
@@ -152,7 +154,10 @@ fn request() -> InvokeRequest {
 }
 
 async fn invoke(outcomes: Outcomes) -> (u16, Value) {
-    let response = runtime(outcomes, None).invoke(operation(), request()).await;
+    let response = runtime(outcomes, None)
+        .await
+        .invoke(operation(), request())
+        .await;
     (
         response.status,
         serde_json::to_value(&response.envelope).unwrap(),
@@ -160,7 +165,7 @@ async fn invoke(outcomes: Outcomes) -> (u16, Value) {
 }
 
 async fn admit(outcomes: Outcomes) -> Result<(), (u16, Value)> {
-    let runtime = runtime(outcomes, None);
+    let runtime = runtime(outcomes, None).await;
     let prepared = runtime
         .begin_invoke(operation(), request())
         .await
@@ -176,6 +181,7 @@ async fn admit(outcomes: Outcomes) -> Result<(), (u16, Value)> {
 
 async fn verify(outcomes: Outcomes) -> Result<(), ProviderError> {
     runtime(outcomes, None)
+        .await
         .verify_execution_credential(
             "fake",
             &agent_access_provider::test_support::bearer_credential("token"),
@@ -507,7 +513,8 @@ async fn stream_failure(failure: ProviderStreamError) -> (ProviderStreamError, V
             ..Outcomes::default()
         },
         Some(&audit_path),
-    );
+    )
+    .await;
     let mut response = runtime.invoke_required_stream(operation(), request()).await;
     assert_eq!(response.status, 200, "{:?}", response.envelope);
     let ProviderResultStreamSource::Stream(stream) = response.stream.take().unwrap().source else {

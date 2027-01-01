@@ -109,7 +109,7 @@ impl Provider for InstanceConsumer {
         let mut access = self.pinned(credential).await?;
         if request.inputs()["recover"] == true {
             // As after an upstream 401: reject this access and replace it once.
-            credential.mark_rejected(access.version())?;
+            credential.mark_rejected(access.version()).await?;
             credential.recover_after_unauthorized().await?;
             access = self.pinned(credential).await?;
         }
@@ -275,11 +275,12 @@ impl OAuthFixture {
         (state, callback)
     }
 
-    fn gitlab_status(&self) -> agent_access_core::OAuthConnection {
+    async fn gitlab_status(&self) -> agent_access_core::OAuthConnection {
         self.runtime
             .oauth_manager()
             .unwrap()
             .status("alice", "gitlab")
+            .await
             .unwrap()
     }
 }
@@ -310,7 +311,7 @@ async fn gitlab_consent_reads_token_info_and_refresh_keeps_the_granted_scopes() 
         header(&requests[1], "authorization"),
         Some("Bearer gitlab-access-1")
     );
-    let status = fixture.gitlab_status();
+    let status = fixture.gitlab_status().await;
     assert!(status.connection_id.is_some());
     assert_eq!(status.subject_id.as_deref(), Some("42"));
     assert_eq!(status.display_name.as_deref(), Some("alice"));
@@ -374,7 +375,7 @@ async fn gitlab_consent_reads_token_info_and_refresh_keeps_the_granted_scopes() 
     assert_eq!(versions.len(), 3, "{versions:?}");
     assert_eq!(versions[0], versions[1]);
     assert_ne!(versions[1], versions[2]);
-    let status = fixture.gitlab_status();
+    let status = fixture.gitlab_status().await;
     assert_eq!(status.subject_id.as_deref(), Some("42"));
     assert_eq!(status.targets.len(), 1);
     assert_eq!(status.targets[0].scopes, granted);
@@ -399,7 +400,7 @@ async fn a_token_info_failure_fails_the_gitlab_install_and_stores_nothing() {
         routes(&gitlab).await,
         ["POST /oauth/token", "GET /oauth/token/info"]
     );
-    let connection = fixture.gitlab_status();
+    let connection = fixture.gitlab_status().await;
     assert!(connection.connection_id.is_none());
     assert!(connection.targets.is_empty());
     let (code, body) = fixture
@@ -412,7 +413,7 @@ async fn a_token_info_failure_fails_the_gitlab_install_and_stores_nothing() {
     mount_exchange(&gitlab, token_info_scopes()).await;
     let (state, callback) = fixture.gitlab_consent().await;
     assert_completion_page(callback, "Authorized", &[&state, "one-use-code"]).await;
-    assert!(fixture.gitlab_status().connection_id.is_some());
+    assert!(fixture.gitlab_status().await.connection_id.is_some());
 }
 
 /// The production sample with GitLab REST and a GitLab Git gateway on

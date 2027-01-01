@@ -8,12 +8,16 @@ import json
 from pathlib import Path
 import platform
 import sqlite3
+import subprocess
 import sys
+import tempfile
 
 if sys.version_info < (3, 11):
     raise SystemExit("Release qualification requires Python 3.11 or newer")
 
 import tomllib
+
+from local_postgresql import LocalPostgres
 
 
 class PrerequisiteError(Exception):
@@ -42,6 +46,32 @@ def check_sqlite():
             "contentless-delete tables for the required audit-demo tests"
         ) from None
     return {"sqliteVersion": sqlite3.sqlite_version, "fts5": True, "contentlessDelete": True}
+
+
+def check_postgresql():
+    """Exercise the same isolated server, TLS and client used by the real-service tests."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="broker-release-") as root:
+            server = LocalPostgres(Path(root) / "postgresql")
+            server.create()
+            try:
+                rows = server.query(
+                    "SELECT current_setting('server_version_num') FROM pg_stat_ssl "
+                    "WHERE pid = pg_backend_pid() AND ssl AND inet_server_addr() = '127.0.0.1' "
+                    "AND current_user = 'broker' AND current_setting('is_superuser') = 'off'"
+                )
+                if len(rows) != 1 or int(rows[0][0]) < 160000:
+                    raise PrerequisiteError("Expected a private PostgreSQL 16+ connection using TLS")
+                return {"postgresqlVersionNumber": int(rows[0][0]),
+                        "postgresqlBin": str(server.bin), "postgresqlTls": True}
+            finally:
+                server.stop()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        raise PrerequisiteError(
+            "Release qualification requires PostgreSQL 16+ server tools, OpenSSL and libpq "
+            "for a temporary loopback database with TLS and SCRAM. Run as a non-root user "
+            "and set AGENT_ACCESS_TEST_PG_BIN to the server bin directory."
+        ) from None
 
 
 def included_configs(config, path):
@@ -122,7 +152,7 @@ def check_cargo_configs(paths):
 
 def check_prerequisites(cargo_configs):
     return {"pythonVersion": platform.python_version(), **check_sqlite(),
-            "cargoConfigs": check_cargo_configs(cargo_configs)}
+            "cargoConfigs": check_cargo_configs(cargo_configs), **check_postgresql()}
 
 
 def main(argv=None):

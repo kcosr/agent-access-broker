@@ -14,7 +14,7 @@ pub(crate) struct GitModuleConfig {
     pub(crate) git: Option<GitConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GitConfig {
     #[serde(default)]
@@ -79,6 +79,11 @@ fn is_git_ref_pattern(value: &str) -> bool {
 }
 
 impl GatewayConfig for GitModuleConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self { git } = self;
+        serde_json::json!({"git": git})
+    }
+
     fn validate(&self, context: &GatewayServiceContext, errors: &mut Vec<String>) {
         let Some(git) = self.git.as_ref() else {
             errors.push(format!(

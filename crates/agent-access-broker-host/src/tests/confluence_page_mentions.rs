@@ -138,7 +138,7 @@ pub(super) async fn mount_page(
     space: &str,
     bearer: &str,
     directory_status: u16,
-    lose_access: bool,
+    release_error: Option<u16>,
 ) {
     let page = format!("{V2}/pages/123456");
     let mut data = metadata();
@@ -147,7 +147,7 @@ pub(super) async fn mount_page(
             .and(path(&page))
             .and(query_param_is_missing("body-format"))
     };
-    if lose_access {
+    if let Some(status) = release_error {
         metadata()
             .respond_with(ResponseTemplate::new(200).set_body_json(&data))
             .with_priority(1)
@@ -155,7 +155,7 @@ pub(super) async fn mount_page(
             .mount(server)
             .await;
         metadata()
-            .respond_with(ResponseTemplate::new(404))
+            .respond_with(ResponseTemplate::new(status))
             .mount(server)
             .await;
     } else {
@@ -303,11 +303,11 @@ fn assert_private_data_absent(text: &str) {
     }
 }
 
-fn complete() -> Value {
+pub(super) fn complete() -> Value {
     json!({"status":"complete","users":[{"accountId":"backup-88","displayName":"Backup Example"}]})
 }
 
-fn assert_contacts(result: &Value, resolved: bool) {
+pub(super) fn assert_contacts(result: &Value, resolved: bool) {
     assert_eq!(result["id"], "123456");
     assert_eq!(result["version"], 7);
     assert_eq!(
@@ -366,7 +366,7 @@ async fn migrated_adf_contacts_keep_the_page_label_without_directory_authority()
         &["storage", "atlas_doc_format"],
     )
     .await;
-    mount_page(&server, "ENG", SERVICE, 200, false).await;
+    mount_page(&server, "ENG", SERVICE, 200, None).await;
     let cell = |kind, value: Value| json!({"type":kind,"content":[{"type":"paragraph","content":[value]}]});
     let table = json!({"type":"table","content":[{"type":"tableRow","content":[
         cell("tableHeader",json!({"type":"text","text":"Owner"})),
@@ -421,7 +421,7 @@ async fn directory_and_properties_are_independent_opt_ins() {
     for resolve in [false, true] {
         let server = MockServer::start().await;
         let fixture = fixture(&server, PAGE, Companion::Matching).await;
-        mount_page(&server, "ENG", SERVICE, 200, false).await;
+        mount_page(&server, "ENG", SERVICE, 200, None).await;
         let mut inputs = json!({"pageId":"123456"});
         if resolve {
             inputs["resolveMentions"] = json!(true);
@@ -459,7 +459,7 @@ async fn directory_and_properties_are_independent_opt_ins() {
 async fn page_properties_are_local_even_when_the_directory_is_granted() {
     let server = MockServer::start().await;
     let fixture = fixture(&server, PAGE, Companion::Matching).await;
-    mount_page(&server, "ENG", SERVICE, 200, false).await;
+    mount_page(&server, "ENG", SERVICE, 200, None).await;
     let envelope = invoke(
         &fixture,
         PAGE,
@@ -481,7 +481,7 @@ async fn page_properties_are_local_even_when_the_directory_is_granted() {
 async fn mcp_page_and_direct_http_share_the_same_bounded_lookup_behavior() {
     let server = MockServer::start().await;
     let fixture = fixture(&server, PAGE, Companion::Matching).await;
-    mount_page(&server, "ENG", SERVICE, 200, false).await;
+    mount_page(&server, "ENG", SERVICE, 200, None).await;
     let session = fixture.initialize().await;
     let response = fixture.call(
         &session, 10, &tool_name("confluence", PAGE),
@@ -532,7 +532,7 @@ async fn missing_mismatched_or_unproved_companions_preserve_only_the_authorized_
     for companion in [Companion::Missing, Companion::Personal, Companion::Subtree] {
         let server = MockServer::start().await;
         let fixture = fixture(&server, PAGE, companion).await;
-        mount_page(&server, "ENG", SERVICE, 200, false).await;
+        mount_page(&server, "ENG", SERVICE, 200, None).await;
         let envelope = invoke(
             &fixture,
             PAGE,
@@ -559,7 +559,7 @@ async fn direct_read_requires_matching_page_view_proof_before_the_body() {
     for companion in [Companion::Missing, Companion::Personal, Companion::Subtree] {
         let server = MockServer::start().await;
         let fixture = fixture(&server, MENTIONS, companion).await;
-        mount_page(&server, "ENG", SERVICE, 200, false).await;
+        mount_page(&server, "ENG", SERVICE, 200, None).await;
         let envelope = invoke(
             &fixture,
             MENTIONS,
@@ -585,7 +585,7 @@ async fn both_reads_withhold_all_results_on_lost_access_after_the_directory_atte
     ] {
         let server = MockServer::start().await;
         let fixture = fixture(&server, action, Companion::Matching).await;
-        mount_page(&server, "ENG", SERVICE, directory_status, true).await;
+        mount_page(&server, "ENG", SERVICE, directory_status, Some(404)).await;
         let envelope = invoke(&fixture, action, inputs, StatusCode::FORBIDDEN).await;
         assert_eq!(envelope["reasonCode"], "scope_unresolved");
         assert!(envelope.get("result").is_none());

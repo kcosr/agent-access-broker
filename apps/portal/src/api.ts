@@ -164,8 +164,8 @@ async function parseJson<T>(response: Response): Promise<T | null> {
   try {
     return JSON.parse(text) as T;
   } catch {
-    // A reverse proxy may return an empty body or its own error page.
-    // Keep structured Broker errors on the normal envelope path.
+    // During a handoff the listener can return an empty response or the
+    // proxy can serve its own HTML. Preserve structured Broker errors above.
     if (outage) {
       throw new ApiError(
         `The broker is temporarily unavailable (HTTP ${response.status}). Check the broker or its reverse proxy.`,

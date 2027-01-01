@@ -31,6 +31,10 @@ fn parse_fixture(value: toml::Value) -> Result<Arc<dyn ProtocolConfig>, String> 
     Ok(Arc::new(HttpFixture))
 }
 impl ProtocolConfig for HttpFixture {
+    fn deployment_settings(&self) -> serde_json::Value {
+        json!({})
+    }
+
     fn validate(&self, _: &GatewayServiceContext, _: &mut Vec<String>) {}
     fn descriptor(&self, context: &GatewayServiceContext) -> ServiceDescriptor {
         ServiceDescriptor::new(&context.service, &context.display_name)
@@ -199,7 +203,7 @@ impl GatewayRequest for HttpRequest {
     }
 }
 
-fn runtime_fixture(
+async fn runtime_fixture(
     upstream: &str,
     directory: &std::path::Path,
 ) -> (BrokerRuntime, Arc<crate::state::ReloadableState>, String) {
@@ -263,20 +267,10 @@ fn runtime_fixture(
         hash_key_ref: format!("file:{}", hash_key.display()),
         ..Default::default()
     });
-    let store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory.join("managed.sqlite").display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = agent_access_core::ManagedStore::open(
-        &store_config,
-        &contexts,
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -292,6 +286,7 @@ fn runtime_fixture(
             },
             &contexts,
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
@@ -300,7 +295,7 @@ fn runtime_fixture(
         token_class: agent_access_core::BrokerTokenClass::AgentInvoke,
         scopes: json!({"allowedServices":["api_one", "api_two"],"readOnly":false,"allowedExecutionContexts":["default"]}),
         expires_at: None, created_by: "test".into(),
-    }).unwrap();
+    }).await.unwrap();
     drop(store);
     config.network.outbound_tls = agent_access_core::OutboundTlsConfig {
         trust: agent_access_core::OutboundTlsTrustMode::Custom,
@@ -313,7 +308,7 @@ fn runtime_fixture(
     )
     .unwrap();
     let registry = config.providers.registry().clone();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let snapshot = RuntimeSnapshot::new(
         1,
         "sha256:generic-gateway-fixture".into(),
@@ -353,7 +348,8 @@ async fn credential_free_http_protocol_uses_bearer_identity_and_passes_raw_respo
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
-    let (runtime, state, authorization) = runtime_fixture(&format!("https://{address}"), &temp);
+    let (runtime, state, authorization) =
+        runtime_fixture(&format!("https://{address}"), &temp).await;
     let upstream = tokio::task::spawn_blocking(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         let (stream, _) = loop {
@@ -469,7 +465,8 @@ async fn invalid_module_plans_and_local_outcomes_never_dispatch() {
         let (runtime, state, authorization) = runtime_fixture(
             &format!("https://{}", listener.local_addr().unwrap()),
             &temp,
-        );
+        )
+        .await;
         let response = crate::router::build_gateway_router(state)
             .oneshot(request(Method::GET, path, &authorization, body))
             .await
@@ -640,7 +637,8 @@ async fn known_length_over_cap_is_denied_before_protocol_inspection_or_upstream_
     let (runtime, state, authorization) = runtime_fixture(
         &format!("https://{}", listener.local_addr().unwrap()),
         &temp,
-    );
+    )
+    .await;
     let body = Body::from_stream(
         stream::iter([b"one!", b"two!", b"end!"])
             .map(|bytes| Ok::<_, io::Error>(Bytes::copy_from_slice(bytes))),
@@ -712,7 +710,8 @@ fn tls_server() -> Arc<rustls::ServerConfig> {
 #[tokio::test]
 async fn one_kind_has_independent_service_identity_and_local_domain_reasons() {
     let temp = crate::tests::test_temp_dir();
-    let (runtime, state, authorization) = runtime_fixture("https://unused.example.test", &temp);
+    let (runtime, state, authorization) =
+        runtime_fixture("https://unused.example.test", &temp).await;
     for (host, service) in [
         ("api.example.test", "api_one"),
         ("api-two.example.test", "api_two"),
@@ -745,7 +744,7 @@ async fn one_kind_has_independent_service_identity_and_local_domain_reasons() {
 #[tokio::test]
 async fn scoped_classification_requires_the_declared_resource_dimension() {
     let temp = crate::tests::test_temp_dir();
-    let (runtime, _, _) = runtime_fixture("https://unused.example.test", &temp);
+    let (runtime, _, _) = runtime_fixture("https://unused.example.test", &temp).await;
     let matched = MatchedGateway {
         service: "api_one".into(),
         config: runtime.gateway_config("api_one").unwrap().clone(),
@@ -938,7 +937,7 @@ async fn framing_completion_needs_no_extra_body_poll_and_releases_capacity() {
         let temp = crate::tests::test_temp_dir();
         let response = format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{bytes}").into_bytes();
         let (url, ready, upstream) = tls_origin(Some(response));
-        let (runtime, state, authorization) = runtime_fixture(&url, &temp);
+        let (runtime, state, authorization) = runtime_fixture(&url, &temp).await;
         ready.send(()).unwrap();
         let response = crate::router::build_gateway_router(state.clone())
             .oneshot(request(
@@ -1047,7 +1046,7 @@ async fn upstream_content_length_is_validated_and_canonicalized_before_completio
             "HTTP/1.1 {status} Fixture\r\nContent-Length: {length}\r\nConnection: close, Content-Length\r\n\r\n{payload}"
         );
         let (url, ready, upstream) = tls_origin(Some(response.into_bytes()));
-        let (runtime, state, authorization) = runtime_fixture(&url, &temp);
+        let (runtime, state, authorization) = runtime_fixture(&url, &temp).await;
         ready.send(()).unwrap();
         let response = crate::router::build_gateway_router(state)
             .oneshot(request(
@@ -1116,7 +1115,7 @@ async fn assert_raw_response_framing(content_length: Option<usize>) {
         "HTTP/1.1 200 OK\r\n{length}Transfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n4\r\nmore\r\n5\r\n-data\r\n0\r\n\r\n"
     );
     let (url, ready, upstream) = tls_origin(Some(response.into_bytes()));
-    let (runtime, state, authorization) = runtime_fixture(&url, &temp);
+    let (runtime, state, authorization) = runtime_fixture(&url, &temp).await;
     ready.send(()).unwrap();
     let response = crate::router::build_gateway_router(state.clone())
         .oneshot(request(
@@ -1191,7 +1190,7 @@ async fn assert_raw_response_framing(content_length: Option<usize>) {
 async fn a_committed_request_with_lost_response_is_never_replayed() {
     let temp = crate::tests::test_temp_dir();
     let (url, ready, upstream) = tls_origin(None);
-    let (runtime, state, authorization) = runtime_fixture(&url, &temp);
+    let (runtime, state, authorization) = runtime_fixture(&url, &temp).await;
     ready.send(()).unwrap();
     let response = crate::router::build_gateway_router(state.clone())
         .oneshot(request(
@@ -1250,7 +1249,8 @@ fn bounded_retry_after_is_owned_by_the_host_only_on_429() {
 async fn unlinked_gateway_reload_preserves_the_current_instance_and_unsupported_probes_fail_locally()
  {
     let temp = crate::tests::test_temp_dir();
-    let (runtime, state, authorization) = runtime_fixture("https://unused.example.test", &temp);
+    let (runtime, state, authorization) =
+        runtime_fixture("https://unused.example.test", &temp).await;
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".into(),
         None,
@@ -1411,7 +1411,7 @@ fn connection_nominated_response_headers_are_removed_for_default_and_validator_p
 #[tokio::test]
 async fn classified_head_audit_rejects_invalid_shapes_size_and_host_lifecycle_spoofing() {
     let temp = crate::tests::test_temp_dir();
-    let (runtime, _, _) = runtime_fixture("https://unused.example.test", &temp);
+    let (runtime, _, _) = runtime_fixture("https://unused.example.test", &temp).await;
     let matched = MatchedGateway {
         service: "api_one".into(),
         config: runtime.gateway_config("api_one").unwrap().clone(),
@@ -1444,7 +1444,7 @@ async fn generic_refused_connection_records_zero_handoff_without_execution_uncer
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}", listener.local_addr().unwrap());
     drop(listener);
-    let (runtime, state, authorization) = runtime_fixture(&url, &temp);
+    let (runtime, state, authorization) = runtime_fixture(&url, &temp).await;
     // Preflight inspects these bytes, but no byte can reach a refused listener.
     let response = crate::router::build_gateway_router(state)
         .oneshot(request(
@@ -1515,7 +1515,8 @@ fn valid_connection_nominations_are_removed_despite_invalid_sibling_tokens() {
 #[tokio::test]
 async fn gateway_module_cannot_promote_supplements_or_assert_undeclared_requirements() {
     let temp = crate::tests::test_temp_dir();
-    let (runtime, state, authorization) = runtime_fixture("https://unused.example.test", &temp);
+    let (runtime, state, authorization) =
+        runtime_fixture("https://unused.example.test", &temp).await;
     for path in [
         "/supplemental-primary",
         "/required-unknown",

@@ -176,7 +176,7 @@ impl DelegatedLease for Lease {
         self.failure.clone().map_or(Ok(()), Err)
     }
 
-    fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
         panic!("directory access must never reject a page credential")
     }
 

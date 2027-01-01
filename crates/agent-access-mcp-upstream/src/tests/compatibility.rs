@@ -1606,8 +1606,8 @@ impl DelegatedLease for ChangingBindingLease {
     fn binding_identity(&self) -> DelegatedBindingId {
         self.inner.binding_identity()
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
-        self.inner.mark_rejected(version)
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+        self.inner.mark_rejected(version).await
     }
     fn access(&self) -> DelegatedAccess {
         self.inner.access()

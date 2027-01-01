@@ -27,7 +27,7 @@ const TOKEN_SCOPES: &[&str] = &[
     "self_rotate",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GitlabProvisioningConfig {
     pub enabled: bool,
@@ -311,6 +311,12 @@ fn provisioning_failure(error: GitlabBackendError, mutation: Option<&Value>) -> 
         return provisioning_failure(*error, None);
     }
     // Every provisioning action performs at most one write, after its reads.
+    if mutation.is_some()
+        && let GitlabBackendError::Credential(ref failure) = error
+        && is_transfer_refusal(failure)
+    {
+        return gitlab_backend_error(error).with_mutation_receipt(MutationReceipt::not_applied());
+    }
     if let (GitlabBackendError::NotSent { timed_out }, Some(_)) = (&error, mutation) {
         return mutation_not_sent(*timed_out);
     }

@@ -146,6 +146,24 @@ fn default_max_upload_bytes() -> u64 {
 }
 
 impl BackendConfig for ConformanceConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            base_url,
+            allowed_upstream_hosts,
+            egress_proxy: _,
+            max_upload_bytes,
+            endpoints,
+            shelves,
+        } = self;
+        serde_json::json!({
+            "base_url": base_url,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+            "max_upload_bytes": max_upload_bytes,
+            "endpoints": endpoints,
+            "shelves": shelves,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }
@@ -580,13 +598,19 @@ fn upload_inputs(inputs: &Value, max_bytes: u64) -> Result<UploadInputs, Provide
 }
 
 fn upstream_error(error: UpstreamError) -> ProviderError {
-    ProviderError::error(error.reason_code(), "conformance upstream request failed")
+    match error {
+        agent_access_provider::UpstreamError::Authorization(failure) => *failure,
+        other => ProviderError::error(other.reason_code(), "conformance upstream request failed"),
+    }
 }
 
 /// The failure of an action's only write: a request the SDK proved never
 /// reached the upstream also reports that nothing was applied.
 fn write_error(error: UpstreamError) -> ProviderError {
-    let unsent = matches!(error, UpstreamError::NotSent { .. });
+    let unsent = matches!(
+        error,
+        UpstreamError::NotSent { .. } | UpstreamError::Authorization(_)
+    );
     let failure = upstream_error(error);
     if unsent {
         failure.with_mutation_receipt(MutationReceipt::not_applied())
@@ -1270,6 +1294,35 @@ mod tests {
     fn provider(base_url: &str, limits: ProviderLimits) -> ConformanceProvider {
         ConformanceProvider::build(&config(base_url), &TestHost::with_limits(limits).context())
             .unwrap()
+    }
+
+    #[test]
+    fn managed_transfer_refusal_keeps_host_origin_and_marks_only_a_write_unsent() {
+        use agent_access_provider::host::{HostPort, port_failure};
+
+        let refusal = port_failure(
+            HostPort::ManagedTransfer,
+            ProviderError::error(
+                ReasonCode::ManagedStoreUnavailable,
+                "outbound request owner unavailable",
+            ),
+        );
+        let denied = || UpstreamError::Authorization(Box::new(refusal.clone()));
+        let read = upstream_error(denied());
+        assert_eq!(
+            read.reason_code().host_port(),
+            Some(HostPort::ManagedTransfer)
+        );
+        assert_eq!(read, refusal);
+        let write = write_error(denied());
+        assert_eq!(
+            write.reason_code().host_port(),
+            Some(HostPort::ManagedTransfer)
+        );
+        assert_eq!(
+            write,
+            refusal.with_mutation_receipt(MutationReceipt::not_applied())
+        );
     }
 
     #[test]

@@ -144,7 +144,11 @@ impl BrokerRuntime {
                 .unwrap_or_default(),
             started: Instant::now(),
         };
-        let preparation = AssertUnwindSafe(self.prepare_invoke(context, request)).catch_unwind();
+        // Keep preparation and execution out of the owner's inline state.
+        // Large credential futures would otherwise be copied through every
+        // cancellation, panic and task-local wrapper on the worker stack.
+        let preparation =
+            AssertUnwindSafe(Box::pin(self.prepare_invoke(context, request))).catch_unwind();
         let prepared = tokio::select! {
             biased;
             message = control.interrupted(true) => Err(Box::new(PreparationFailure::new(fallback.clone(), Err(interrupted_error(message, false))))),
@@ -179,7 +183,11 @@ impl BrokerRuntime {
                     let execution =
                         AssertUnwindSafe(agent_access_provider::host::with_provider_finalization(
                             finalization.clone(),
-                            self.execute_prepared_invoke(prepared, body_parts, require_stream),
+                            Box::pin(self.execute_prepared_invoke(
+                                prepared,
+                                body_parts,
+                                require_stream,
+                            )),
                         ))
                         .catch_unwind();
                     tokio::pin!(execution);
@@ -367,11 +375,11 @@ mod tests {
             outcome
         }
     }
-    fn fixture(provider: Arc<ControlledProvider>) -> (BrokerRuntime, TempDir) {
-        fixture_with_audit_capacity(provider, None)
+    async fn fixture(provider: Arc<ControlledProvider>) -> (BrokerRuntime, TempDir) {
+        fixture_with_audit_capacity(provider, None).await
     }
 
-    fn fixture_with_audit_capacity(
+    async fn fixture_with_audit_capacity(
         provider: Arc<ControlledProvider>,
         capacity: Option<u32>,
     ) -> (BrokerRuntime, TempDir) {
@@ -398,7 +406,9 @@ mod tests {
         }
         config.limits.upload_spool_dir = dir.path().join("spool").display().to_string();
         (
-            BrokerRuntime::with_providers(config, vec![provider]).unwrap(),
+            BrokerRuntime::with_providers(config, vec![provider])
+                .await
+                .unwrap(),
             dir,
         )
     }
@@ -444,7 +454,7 @@ mod tests {
         for action in ["echo", "missing"] {
             let provider = ControlledProvider::new(false, false);
             provider.complete.add_permits(1);
-            let (runtime, dir) = fixture(provider);
+            let (runtime, dir) = fixture(provider).await;
             let mut context = context();
             context.operation.action = action.into();
             context.admission = Some(InvocationAdmissionAudit::admitted(true, 19));
@@ -487,7 +497,7 @@ mod tests {
                 "cancelled",
             ),
         ] {
-            let (runtime, dir) = fixture(ControlledProvider::new(false, false));
+            let (runtime, dir) = fixture(ControlledProvider::new(false, false)).await;
             let mut context = context();
             context.admission = Some(admission);
             let response = runtime
@@ -517,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_during_preparation_prevents_dispatch_and_finalizes_once() {
         let provider = ControlledProvider::new(true, false);
-        let (runtime, dir) = fixture(provider.clone());
+        let (runtime, dir) = fixture(provider.clone()).await;
         let control = InvocationControl::default();
         let operation = {
             let runtime = runtime.clone();
@@ -559,7 +569,7 @@ mod tests {
     #[tokio::test]
     async fn deadline_includes_preparation_and_prevents_provider_dispatch() {
         let provider = ControlledProvider::new(true, false);
-        let (runtime, dir) = fixture(provider.clone());
+        let (runtime, dir) = fixture(provider.clone()).await;
         let control = InvocationControl::new(Some(Duration::from_secs(5)));
         let operation = {
             let runtime = runtime.clone();
@@ -590,7 +600,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_after_dispatch_preserves_completion_and_terminal_audit() {
         let provider = ControlledProvider::new(false, false);
-        let (runtime, dir) = fixture(provider.clone());
+        let (runtime, dir) = fixture(provider.clone()).await;
         let control = InvocationControl::default();
         let operation = {
             let runtime = runtime.clone();
@@ -615,7 +625,7 @@ mod tests {
     #[tokio::test]
     async fn deadline_after_dispatch_reports_unknown_and_audits_once() {
         let provider = ControlledProvider::new(false, false);
-        let (runtime, dir) = fixture(provider.clone());
+        let (runtime, dir) = fixture(provider.clone()).await;
         let control = InvocationControl::new(Some(Duration::from_secs(5)));
         let operation = {
             let runtime = runtime.clone();
@@ -644,7 +654,7 @@ mod tests {
     async fn finalization_deadline_preserves_known_success_and_failure() {
         for mode in [FinalizationMode::Success, FinalizationMode::Failure] {
             let provider = ControlledProvider::finalizing(mode);
-            let (runtime, dir) = fixture(provider.clone());
+            let (runtime, dir) = fixture(provider.clone()).await;
             let control = InvocationControl::new(Some(Duration::from_secs(1)));
             let operation = {
                 let runtime = runtime.clone();
@@ -695,7 +705,7 @@ mod tests {
             (FinalizationMode::Unmarked, 1),
         ] {
             let provider = ControlledProvider::finalizing(mode);
-            let (runtime, dir) = fixture(provider.clone());
+            let (runtime, dir) = fixture(provider.clone()).await;
             let control = InvocationControl::new(Some(Duration::from_secs(1)));
             let operation = {
                 let runtime = runtime.clone();
@@ -742,7 +752,7 @@ mod tests {
     #[tokio::test]
     async fn forced_shutdown_during_finalization_never_polls_cleanup_again() {
         let provider = ControlledProvider::finalizing(FinalizationMode::Success);
-        let (runtime, dir) = fixture(provider.clone());
+        let (runtime, dir) = fixture(provider.clone()).await;
         let control = InvocationControl::new(Some(Duration::from_secs(60)));
         let operation = {
             let runtime = runtime.clone();
@@ -784,7 +794,7 @@ mod tests {
     #[tokio::test]
     async fn provider_panic_is_owned_and_finalized_without_replay() {
         let provider = ControlledProvider::new(false, true);
-        let (runtime, dir) = fixture(provider.clone());
+        let (runtime, dir) = fixture(provider.clone()).await;
         runtime.local_state_readiness().await.unwrap();
         let response = runtime
             .invoke_owned(context(), request(), InvocationControl::default(), false)
@@ -812,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_two_administrative_reveals_can_request_confirmation() {
-        let (runtime, dir) = fixture(ControlledProvider::new(false, false));
+        let (runtime, dir) = fixture(ControlledProvider::new(false, false)).await;
         let mut record = reveal_attempt();
         record.action = "admin.principals.identity_token.generate".into();
         assert!(runtime.confirm_reveal_audit(&record).await.is_err());
@@ -864,7 +874,7 @@ mod tests {
     #[tokio::test]
     async fn known_audit_outage_preserves_owned_provider_errors_and_dispatch_count() {
         let provider = ControlledProvider::finalizing(FinalizationMode::Failure);
-        let (runtime, dir) = fixture(provider.clone());
+        let (runtime, dir) = fixture(provider.clone()).await;
         break_audit(&runtime, &dir).await;
         let control = InvocationControl::new(Some(Duration::from_secs(1)));
         let response = runtime
@@ -890,7 +900,7 @@ mod tests {
     #[tokio::test]
     async fn audit_outage_after_dispatch_preserves_the_complete_provider_outcome() {
         let provider = ControlledProvider::new(false, false);
-        let (runtime, dir) = fixture(provider.clone());
+        let (runtime, dir) = fixture(provider.clone()).await;
         let operation = {
             let runtime = runtime.clone();
             tokio::spawn(async move {
@@ -950,7 +960,7 @@ mod tests {
     #[tokio::test]
     async fn paused_raw_write_holds_no_audit_capacity_and_records_both_phases() {
         let provider = ControlledProvider::raw_write(false);
-        let (runtime, dir) = fixture_with_audit_capacity(provider.clone(), Some(1));
+        let (runtime, dir) = fixture_with_audit_capacity(provider.clone(), Some(1)).await;
         let control = InvocationControl::default();
         let operation = {
             let runtime = runtime.clone();
@@ -1014,7 +1024,7 @@ mod tests {
     #[tokio::test]
     async fn saturated_start_queue_preserves_raw_write_and_independent_completion() {
         let provider = ControlledProvider::raw_write(true);
-        let (runtime, dir) = fixture_with_audit_capacity(provider.clone(), Some(1));
+        let (runtime, dir) = fixture_with_audit_capacity(provider.clone(), Some(1)).await;
         let control = InvocationControl::default();
         let operation = {
             let runtime = runtime.clone();

@@ -1,6 +1,9 @@
 //! Independent acceptance of repository discovery and native content search.
 //! Real CLI and HTTP MCP clients exercise the production Broker/GitLab assembly;
 //! only GitLab's HTTP responses and credentials are synthetic.
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
 #[path = "gitlab_search_smoke/fixture.rs"]
 mod fixture;
 

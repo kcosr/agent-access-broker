@@ -9864,3 +9864,46 @@ fn search_clause_projection_restores_exact_values_and_rejects_namespaces() {
 }
 #[path = "tests/content_output.rs"]
 mod content_output;
+
+#[test]
+fn managed_transfer_refusal_proves_only_the_first_mutation_was_not_sent() {
+    use agent_access_provider::host::{HostPort, port_failure};
+
+    let refusal = port_failure(
+        HostPort::ManagedTransfer,
+        ProviderError::error(
+            ReasonCode::ManagedStoreUnavailable,
+            "outbound request owner unavailable",
+        ),
+    );
+    let backend_error = || {
+        crate::backend::jira_upstream_error(agent_access_provider::UpstreamError::Authorization(
+            Box::new(refusal.clone()),
+        ))
+    };
+    let read = jira_backend_error(backend_error());
+    assert_eq!(read, refusal);
+    assert_eq!(
+        read.reason_code().host_port(),
+        Some(HostPort::ManagedTransfer)
+    );
+
+    let first = JiraWrite::new(json!({})).failed(backend_error());
+    let later = read.unverified_after_atlassian_write("mutation_readback", json!({}));
+
+    assert_eq!(
+        first.reason_code().host_port(),
+        Some(HostPort::ManagedTransfer)
+    );
+    assert_eq!(
+        first,
+        refusal.with_mutation_receipt(MutationReceipt::not_applied())
+    );
+    assert_eq!(
+        later.reason_code().host_port(),
+        Some(HostPort::ManagedTransfer)
+    );
+    let receipt = later.result.as_deref().unwrap();
+    assert_eq!(receipt["mutationStatus"], "applied_unverified");
+    assert_eq!(receipt["retrySafe"], false);
+}

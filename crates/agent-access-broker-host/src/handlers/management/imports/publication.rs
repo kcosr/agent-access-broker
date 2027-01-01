@@ -1,74 +1,6 @@
 //! Offline import preparation returns one transaction to run against the
 //! serialized current policy. Nothing in preparation may write to the store.
 use super::*;
-use crate::state::{CatalogBasis, ReloadableState};
-use tokio::time::Instant;
-
-type Commit<T> = Box<
-    dyn FnOnce(BrokerRuntime, PreparedImportWriter) -> Result<(BrokerRuntime, T), ManagedStoreError>
-        + Send,
->;
-
-impl ManagementContext {
-    fn import_writer(&self, deadline: Instant) -> Result<PreparedImportWriter, ManagedStoreError> {
-        if !matches!(self.policy_write_scope, Some(PolicyWriteScope::Global)) {
-            return Err(ManagedStoreError::RightMissing);
-        }
-        let source = self.identity.source.as_ref();
-        let token = source.and_then(|source| source.token_id.as_deref());
-        let credential = match (
-            source.and_then(|source| source.token_class.as_ref()),
-            self.browser_session.as_ref(),
-        ) {
-            (Some(BrokerTokenClass::Admin), None) => ImportCredential::AdminToken(
-                token
-                    .ok_or(ManagedStoreError::BrokerTokenNotFound)?
-                    .to_owned(),
-            ),
-            (Some(BrokerTokenClass::UserManage), Some(session))
-                if Some(session.token_id()) == token =>
-            {
-                ImportCredential::BrowserSession(session.token_id().to_owned())
-            }
-            (None, None) if self.principal_role.is_none() => ImportCredential::Classless,
-            _ => return Err(ManagedStoreError::BrokerTokenClassDenied),
-        };
-        Ok(PreparedImportWriter {
-            credential,
-            principal: self.identity.principal.clone(),
-            deadline,
-            unconfirmed: None,
-            discovery_usage: None,
-        })
-    }
-
-    pub(super) async fn publish_import<T, F>(
-        &self,
-        state: &Arc<ReloadableState>,
-        basis: CatalogBasis,
-        prepare: F,
-    ) -> Result<T, ManagedStoreError>
-    where
-        T: Send + 'static,
-        F: FnOnce(BrokerRuntime) -> Result<Commit<T>, ManagedStoreError> + Send + 'static,
-    {
-        // Body receipt and any remote discovery have finished. One publication
-        // budget now covers the import queue, preparation and writer admission.
-        let deadline = Instant::now() + state.reload_timeout;
-        let writer = self.import_writer(deadline)?;
-        state
-            .prepare_imported_service_mutation(
-                self.snapshot.clone(),
-                basis,
-                deadline,
-                move |runtime| {
-                    let commit = prepare(runtime)?;
-                    Ok(move |current: BrokerRuntime| commit(current, writer))
-                },
-            )
-            .await
-    }
-}
 
 fn import_store(runtime: &BrokerRuntime) -> Result<&ManagedStore, ManagedStoreError> {
     runtime
@@ -78,14 +10,14 @@ fn import_store(runtime: &BrokerRuntime) -> Result<&ManagedStore, ManagedStoreEr
 
 type ChangeResult = Result<(Value, Option<Value>), (&'static str, Vec<ClassificationChange>)>;
 
-pub(super) fn prepare_change(
+pub(super) async fn prepare_change(
     runtime: BrokerRuntime,
     change: Change,
     body: Bytes,
     service: Option<String>,
     actor: String,
     config_revision: String,
-) -> Result<Commit<ChangeResult>, ManagedStoreError> {
+) -> Result<ImportCommit<ChangeResult>, ManagedStoreError> {
     let store = import_store(&runtime)?;
     match change {
         Change::Create => {
@@ -96,6 +28,7 @@ pub(super) fn prepare_change(
             let service = definition.service.clone();
             let gateway_routes = runtime.initial_imported_gateway_routes(&definition)?;
             let record = ImportedServiceRecord {
+                execution_version: 1,
                 gateway_routes: gateway_routes
                     .as_ref()
                     .map(|routes| imports::ImportedGatewayRouteRecord::next(None, routes.clone()))
@@ -113,15 +46,19 @@ pub(super) fn prepare_change(
                 updated_at: String::new(),
                 updated_by: actor.clone(),
             };
-            let providers = runtime.prepare_imported_service_change(record, None)?;
-            Ok(Box::new(move |runtime, writer| {
-                let store = runtime.import_writer(writer)?;
-                let mutation = store.create_imported_service_with_routes(
-                    definition,
-                    gateway_routes,
-                    &actor,
-                    |catalog| runtime.with_imported_catalog(catalog.clone(), providers),
-                )?;
+            let providers = runtime
+                .prepare_imported_service_change(record, None)
+                .await?;
+            Ok(import_commit(move |runtime| async move {
+                let store = import_store(&runtime)?;
+                let mutation = store
+                    .create_imported_service_with_routes(
+                        definition,
+                        gateway_routes,
+                        &actor,
+                        |catalog| runtime.with_imported_catalog(catalog.clone(), providers),
+                    )
+                    .await?;
                 let response = record_result(&mutation.value, &mutation.catalog, &service);
                 Ok((mutation.value, Ok((response, None))))
             }))
@@ -139,7 +76,9 @@ pub(super) fn prepare_change(
             record.slot_versions.insert(purpose, "pending".into());
             let override_token =
                 (purpose == ImportedCredentialPurpose::Transport).then(|| Some(body.token.clone()));
-            let providers = runtime.prepare_imported_service_change(record, override_token)?;
+            let providers = runtime
+                .prepare_imported_service_change(record, override_token)
+                .await?;
             let request = ImportedSecretWriteRequest {
                 service: service.clone(),
                 purpose,
@@ -149,21 +88,23 @@ pub(super) fn prepare_change(
                 username: body.username,
                 actor,
             };
-            Ok(Box::new(move |runtime, writer| {
-                let store = runtime.import_writer(writer)?;
-                let mutation = store.write_imported_secret(
-                    request,
-                    runtime
-                        .credential_key_ring()
-                        .ok_or_else(|| invalid("import encryption is unavailable"))?,
-                    &contract,
-                    |catalog, proof| {
-                        runtime.with_imported_catalog(
-                            catalog.clone(),
-                            providers.bind_secret_write(proof)?,
-                        )
-                    },
-                )?;
+            Ok(import_commit(move |runtime| async move {
+                let store = import_store(&runtime)?;
+                let mutation = store
+                    .write_imported_secret(
+                        request,
+                        runtime
+                            .credential_key_ring()
+                            .ok_or_else(|| invalid("import encryption is unavailable"))?,
+                        &contract,
+                        |catalog, proof| {
+                            runtime.with_imported_catalog(
+                                catalog.clone(),
+                                providers.bind_secret_write(proof)?,
+                            )
+                        },
+                    )
+                    .await?;
                 let response = record_result(&mutation.value, &mutation.catalog, &service);
                 Ok((mutation.value, Ok((response, None))))
             }))
@@ -173,10 +114,12 @@ pub(super) fn prepare_change(
             let versions = parse_versions(body)?;
             let mut record = checked_record(&runtime, &service, &versions)?.clone();
             record.slot_versions.remove(&purpose);
-            let providers = runtime.prepare_imported_service_change(
-                record,
-                (purpose == ImportedCredentialPurpose::Transport).then_some(None),
-            )?;
+            let providers = runtime
+                .prepare_imported_service_change(
+                    record,
+                    (purpose == ImportedCredentialPurpose::Transport).then_some(None),
+                )
+                .await?;
             let request = ImportedSecretDeleteRequest {
                 service: service.clone(),
                 purpose,
@@ -184,11 +127,13 @@ pub(super) fn prepare_change(
                 expected_catalog_revision: versions.expected_catalog_revision,
                 actor,
             };
-            Ok(Box::new(move |runtime, writer| {
-                let store = runtime.import_writer(writer)?;
-                let mutation = store.delete_imported_secret(request, |catalog| {
-                    runtime.with_imported_catalog(catalog.clone(), providers)
-                })?;
+            Ok(import_commit(move |runtime| async move {
+                let store = import_store(&runtime)?;
+                let mutation = store
+                    .delete_imported_secret(request, |catalog| {
+                        runtime.with_imported_catalog(catalog.clone(), providers)
+                    })
+                    .await?;
                 let response = record_result(&mutation.value, &mutation.catalog, &service);
                 Ok((mutation.value, Ok((response, None))))
             }))
@@ -203,7 +148,8 @@ pub(super) fn prepare_change(
                 request,
                 classification_changes,
                 unconfirmed,
-            } = prepare_update(&runtime, store, record, actor, &config_revision, body, kind)?;
+            } = prepare_update(&runtime, store, record, actor, &config_revision, body, kind)
+                .await?;
             let previous_metadata = record.accepted_metadata.clone();
             let mut document = record.document.clone();
             if record.status == ImportedServiceStatus::Draft
@@ -237,6 +183,7 @@ pub(super) fn prepare_change(
                 },
                 document,
                 version: record.version,
+                execution_version: record.execution_version,
                 slot_versions: record.slot_versions.clone(),
                 gateway_routes: record.gateway_routes.clone(),
                 created_at: record.created_at.clone(),
@@ -244,21 +191,24 @@ pub(super) fn prepare_change(
                 updated_at: record.updated_at.clone(),
                 updated_by: record.updated_by.clone(),
             };
-            let providers = runtime.prepare_imported_service_change(candidate, None);
+            let providers = runtime
+                .prepare_imported_service_change(candidate, None)
+                .await;
             let accepted_metadata = request
                 .accepted_preview
                 .as_ref()
                 .and_then(|acceptance| acceptance.accepted_metadata.clone());
-            Ok(Box::new(move |runtime, mut writer| {
-                writer.unconfirmed = unconfirmed;
-                let (mutation, effects) =
-                    match runtime.commit_imported_service_update(request, providers, writer)? {
-                        PreparedImportOutcome::ConfirmationRequired(message) => {
-                            let changes = classification_changes.ok_or_else(|| invalid(message))?;
-                            return Ok((runtime, Err((message, changes))));
-                        }
-                        PreparedImportOutcome::Committed(result, effects) => (result, effects),
-                    };
+            Ok(import_commit(move |runtime| async move {
+                let (mutation, effects) = match runtime
+                    .commit_imported_service_update(request, providers, unconfirmed)
+                    .await?
+                {
+                    PreparedImportOutcome::ConfirmationRequired(message) => {
+                        let changes = classification_changes.ok_or_else(|| invalid(message))?;
+                        return Ok((runtime, Err((message, changes))));
+                    }
+                    PreparedImportOutcome::Committed(result, effects) => (result, effects),
+                };
                 let mut response = record_result(&mutation.value, &mutation.catalog, &service);
                 if !effects.is_empty() {
                     response["resourceTypeEffects"] = json!(effects);

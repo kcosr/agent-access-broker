@@ -524,6 +524,7 @@ export const DIRECTORY_LIMIT_MESSAGE = "This group exceeds the limit of 10,000 m
 export function errorMessage(error: unknown) {
   if (error instanceof ApiError) {
     switch (error.reasonCode) {
+      case "managed_store_outcome_unknown": return "The broker could not confirm whether the change was saved. Check the current state before trying again.";
       case "directory_unavailable": return "Microsoft directory information is unavailable. Try again.";
       case "directory_object_not_found": return "Microsoft could not find this directory object.";
       case "directory_not_security_group": return "The selected Microsoft group is not a security group.";
