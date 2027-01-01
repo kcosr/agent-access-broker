@@ -29,12 +29,12 @@ vi.mock("../src/data/queries", () => ({
   useAdminOAuthConnections: () => ({ data: [], isError: false, error: null, refetch: vi.fn() }),
   useOAuthConnections: () => ({ data: mocks.oauth, isError: false, error: null, refetch: vi.fn() })
 }));
-import { CredentialDrawer, CredentialRows, CredentialToolbar, useCredentialList } from "../src/features/credentials/credential-list";
+import { CredentialDrawer, CredentialRows, CredentialToolbar, credentialCounts, credentialRows, useCredentialList } from "../src/features/credentials/credential-list";
 
 const stamp = { createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z", createdBy: "viewer", updatedBy: "viewer" };
 const rest = { service: "gitlab", displayName: "GitLab REST", credentialVerificationSupported: true, credentialVerificationInputs: [] };
 const metrics = { service: "metrics", displayName: "Metrics", credentialVerificationSupported: true, credentialVerificationInputs: [] };
-const token = { credentialId: "credential-ci", ownerPrincipal: "viewer", ownerKind: "user", connection: "ci", profile: "ci-token", label: null, credentialKind: "bearer_token", metadata: {}, status: "active", verificationStatus: "upstream_verified", lastVerifiedAt: stamp.updatedAt, ...stamp };
+const token = { credentialId: "credential-ci", ownerPrincipal: "viewer", ownerKind: "user", connection: "ci", profile: "ci-token", label: null, credentialKind: "bearer_token", metadata: {}, expiration: "unknown" as const, status: "active", verificationStatus: "upstream_verified", lastVerifiedAt: stamp.updatedAt, ...stamp };
 const credentials: CredentialList = {
   connections: [{ connection: "ci", displayName: "CI", method: "token", consumers: [], otherConsumers: 0, tokenProfiles: [{ profile: "ci-token", label: null, credentialKind: "bearer_token", inputSchema: { connection: "ci", profile: "ci-token", credentialKind: "bearer_token", fields: [] } }], registration: null, remoteRevocation: null, credential: token }],
   retained: []
@@ -89,9 +89,27 @@ function columnHeaders(html: string) {
 const DANGER_BADGE = '<span class="wb-badge wb-tone-danger" title="';
 
 describe("the Credentials list", () => {
+  test("counts expiration, verification and OAuth trouble only once per row", () => {
+    const saved = { ...token, verificationStatus: "verification_failed", expiration: "expiring_soon" as const, metadata: { expiresAt: stamp.updatedAt } };
+    const list = { connections: [{ ...credentials.connections[0], credential: saved }], retained: [] };
+    const oauth = gitlab("unconfirmed", connection("reconnect_required"));
+    expect(credentialCounts(credentialRows([], list, [oauth])).attention).toBe(2);
+    saved.verificationStatus = "upstream_verified";
+    expect(credentialCounts(credentialRows([], list, [])).attention).toBe(1);
+    saved.status = "disabled";
+    expect(credentialCounts(credentialRows([], list, [])).attention).toBe(0);
+  });
+
+  test("operator action offers help without a reconnect button", () => {
+    const html = render([gitlab("not_requested", connection("operator_action_required"))], "oauth:gitlab");
+    expect(statusCell(tableRow(html, "oauth:gitlab"))).toContain("Operator action required");
+    expect(drawer(html)).toContain("Contact your administrator.");
+    expect(html).not.toContain(">Reconnect</");
+  });
+
   test("has no Permissions column; permissions and connect availability stay in the drawer and the Connect tooltip", () => {
     const html = render([gitlab("not_requested", connection("ready")), imported], "oauth:metrics");
-    expect(columnHeaders(html)).toEqual(["Status", "Connection", "Used by", "Method", "Verified", "Row actions"]);
+    expect(columnHeaders(html)).toEqual(["Status", "Connection", "Used by", "Method", "Verified", "Expiration", "Row actions"]);
     const metricsRow = tableRow(html, "oauth:metrics");
     const gitlabRow = tableRow(html, "oauth:gitlab");
     for (const absent of ["Server-default permissions", "Known scopes", "Reconnect requires an active grant", "Connect your account to authorize"]) {

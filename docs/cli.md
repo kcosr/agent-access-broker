@@ -44,6 +44,11 @@ in pages of up to 100. Each discovery response must fit 16 MiB. Larger
 catalogs can span pages, subject to the 64 MiB limit for all tools in the
 selected view. A call resolves the exact tool name without listing first.
 
+The [`broker_whoami` helper](mcp.md#check-the-current-connection) takes `{}`
+and returns the caller's access summary. On a service connection, the Broker
+narrows the read to that service. An optional absolute `outputPath` saves the
+validated summary and returns a local file receipt.
+
 Add `--include-text-copy=false` for clients that read `structuredContent`:
 all tool results then return `content: []` with the complete structured result,
 error flag and metadata. The startup option accepts literal `true` or `false`,
@@ -226,6 +231,15 @@ program rather than displaying or logging it.
   path-only `readOnlyAccess` behind fingerprint-aware ingress and, for a person
   with a Microsoft sign-in, [`microsoftMembership`](http-api.md#microsoft-membership-renewal)
   (membership source, deadline, `renewalEnabled` and renewal state).
+- `auth status --access` — makes one authenticated `GET /v1/me?include=access`
+  request and prints only the caller's `access` object, matching aggregate
+  [`broker_whoami`](mcp.md#check-the-current-connection). Check `status` and
+  `incompleteSources` before interpreting counts. `profile.expiresAt` applies
+  to the presented credential. `credentials` and `notifications` include
+  up to 20 entries each, with totals in `credentialSummary.total` and
+  `notificationCount`. A missing block reports “Upgrade the Broker” on stderr
+  and exits `5` with empty stdout. A mismatched scope also fails without
+  printing a profile.
 - `auth token status` — locally inspects the configured `identity.token_file`
   and effective token source without printing token material. A leading `~` in
   the configured token file is shown after expansion to the current user's home
@@ -334,8 +348,8 @@ JSON and text output. Optional `limits.aggregate` gives the shared service cap;
 `limits.invocations.availableImmediately` and `nextAdmission*` estimate joint
 eligibility after accepted waiters, and `blockingScope` identifies a personal or
 shared constraint when immediate capacity is unavailable. Observations are
-process-local estimates, not reservations; anonymous detail omits them and lists
-remain static. See [live service limits](http-api.md#live-service-limits) and the
+process-local estimates. Anonymous detail and service lists omit live limits.
+See [live service limits](http-api.md#live-service-limits) and the
 [shared-usage disclosure](security-model.md#residual-risks).
 An empty compact list is `{"services":[]}`.
 `availability` reports local credential readiness. Missing or unusable credentials
@@ -344,6 +358,14 @@ empty actions and safe setup requirements. Partial services retain only usable
 access. Unknown readiness also hides affected capabilities. Resolve the reported
 user/administrator requirement and refresh discovery. No upstream check or OAuth
 refresh occurs while listing. See [availability](http-api.md#credential-availability).
+
+When a visible grant selects a personal credential, summaries and details
+include `personalCredential` with `kind`, `state`, `expiration` and `expiresAt`.
+An `unknown` expiration means the date is unspecified. `never` records an
+explicit choice and `managed` indicates OAuth. A dated token stops working
+in the Broker at `expiresAt`. Service-only grants expose no personal date.
+Install the matching CLI before upgrading the Broker because the compact
+summary validator rejects unknown fields.
 
 ### `resource-access`
 
@@ -664,7 +686,7 @@ literal or alternate token sources").
   token you can store now, each with the token profiles (token types) it
   accepts from you in `tokenProfiles`, their labels and input forms.
 - `credentials inspect <connection>` — `GET /v1/credentials/connections/{connection}`.
-- `credentials put <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY> | --verify-controller <ALIAS> --verify-job <FULL-NAME>]`
+- `credentials put <connection> [--profile <PROFILE>] [field flags] [--expires-at <TS> | --never] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY> | --verify-controller <ALIAS> --verify-job <FULL-NAME>]`
   — fetches the broker-owned input schema of the chosen profile first
   (`GET /v1/credentials/connections/{connection}/input-schema`, with
   `?profile=...` when `--profile` is set), builds the secret body from the field
@@ -698,6 +720,31 @@ literal or alternate token sources").
   `DELETE /v1/credentials/retained/{credentialId}`, for a retained row that
   `credentials list` shows. A connection's active token is deleted with
   `credentials delete <connection>` instead.
+
+Each saved token in `credentials list`, `credentials inspect` and the
+corresponding administrator commands has a computed `expiration`. A dated
+token moves from `scheduled` to `expiring_soon` at seven days (168 hours)
+remaining and to `expired` at the cutoff. The original date is in
+`metadata.expiresAt`. An undated token reports `unknown` or `never`.
+
+Choose at most one expiration option with `credentials put` or
+`admin credentials put` each time you save a token.
+
+- Use `--expires-at 2028-01-08T12:00:00Z` to set the time when the Broker
+  stops using it. Match the provider's expiration if known, or set an
+  earlier cutoff. Include an RFC 3339 offset such as `Z` or `+05:30`.
+  Up to nine fractional digits are supported. A past cutoff saves an
+  already expired token. The setting leaves the provider's date unchanged.
+- Use `--never` when the provider issued a token without an expiration.
+  This sets `metadata.neverExpires` to `true`.
+- Omit both flags if you do not know the expiration. This clears any
+  previous cutoff or declaration on replacement.
+
+To change any choice, submit all required fields again. You can resubmit
+the same token. A successful save resets verification. If an old record
+contains a malformed cutoff, the Broker reports `unknown`, refuses use
+with `credential_invalid` and requires replacement. An absent or null date
+alone remains usable.
 
 OAuth connections are connected and disconnected only in the portal, with a
 signed-in browser session; `credentials list` shows their method as `oauth`,
@@ -1168,9 +1215,9 @@ the same effective group.
   token-boundary JSON file flag.
   Pause and resume likewise accept only `agent_invoke`; authentication,
   management, and browser-session backing tokens cannot be paused.
-- `admin credentials list <principal> | list-stored [--principal <PRINCIPAL>] | targets <principal> | inspect <principal> <connection> | put <principal> <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY> | --verify-controller <ALIAS> --verify-job <FULL-NAME>] | delete <principal> <connection> | verify <principal> <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY> | --controller <ALIAS> --job <FULL-NAME>] | inspect-by-id <credential-id> | delete-by-id <credential-id> | rewrap --from-key <ID> --to-key <ID>`.
+- `admin credentials list <principal> | list-stored [--principal <PRINCIPAL>] | targets <principal> | inspect <principal> <connection> | put <principal> <connection> [--profile <PROFILE>] [field flags] [--expires-at <TS> | --never] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY> | --verify-controller <ALIAS> --verify-job <FULL-NAME>] | delete <principal> <connection> | verify <principal> <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY> | --controller <ALIAS> --job <FULL-NAME>] | inspect-by-id <credential-id> | delete-by-id <credential-id> | rewrap --from-key <ID> --to-key <ID>`.
   `admin credentials put` mirrors the self-service `credentials put` field-source
-  set, `--profile` choice and `--verify` follow-up, with a leading `<principal>`
+  set, `--profile` choice, expiration options and `--verify` follow-up, with a leading `<principal>`
   positional; the principal's kind decides which profiles it accepts, and
   `targets <principal>` lists them. It uses
   the `/v1/admin/principals/{principal}/credentials/connections/{connection}`
@@ -1398,7 +1445,7 @@ Field sources:
 - `--field-stdin name` — read one field from stdin (only one stdin field source
   is allowed across the whole command).
 - Convenience aliases: `--username`, `--username-env`, and
-  `--username-file`, plus `--profile`, `--display-name`, `--expires-at`,
+  `--username-file`, plus `--profile`, `--display-name`, `--expires-at`, `--never`,
   `--verify`, `--verify-service`, `--verify-repository`,
   `--verify-project-key`, `--verify-controller`, and `--verify-job`.
 

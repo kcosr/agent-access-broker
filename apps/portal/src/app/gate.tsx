@@ -9,6 +9,7 @@ import { useSession } from "./session";
 import { SignInPage } from "./sign-in";
 import { landingPath } from "./spaces";
 import { PortalPage } from "./top-bar";
+import { OwnerAccessProvider } from "./owner-access";
 
 function BootScreen() {
   return (
@@ -43,6 +44,9 @@ export function PortalGate() {
   if (!session.authenticated) return <SignInPage />;
   if (session.passwordChangeRequired && route?.tab !== "account") return <AccountPage />;
   if (route?.allow && !route.allow(session)) return <NotFoundPage />;
+  if (route?.space === "self" && !session.passwordChangeRequired) {
+    return <OwnerAccessProvider key={capabilityKey(session)}><Outlet /></OwnerAccessProvider>;
+  }
   return <Outlet key={capabilityKey(session)} />;
 }
 

@@ -2,6 +2,64 @@
 // The control-plane ownership check is outside BUSINESS_READS.
 
 #[tokio::test]
+async fn owner_agent_deadlines_batch_live_personal_metadata_only() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    create_alice(&store).await;
+    let now = DateTime::parse_from_rfc3339("2027-01-01T12:00:00Z")
+        .unwrap()
+        .to_utc();
+    let client = store.pg_client().await;
+    client
+        .batch_execute(
+            "INSERT INTO broker_tokens(token_id, token_hash, principal_id, name, token_class,
+                        scopes_json, created_at, expires_at, created_by, revoked_at, revoked_by,
+                        paused_at, paused_by, application_access_id)
+         SELECT 'example-'||i, 'digest-'||i, 'alice', 'Example '||i,
+                CASE WHEN i=5 THEN 'user_manage' ELSE 'agent_invoke' END,
+                '{}', '2026-12-30T07:00:00Z',
+                CASE WHEN i=1 THEN NULL WHEN i=2 THEN '2027-01-01T19:00:00+07:00'
+                     ELSE '2027-01-01T07:00:00.000000001-05:00' END, 'admin',
+                CASE WHEN i=3 THEN '2026-12-31T00:00:00Z' END, CASE WHEN i=3 THEN 'admin' END,
+                CASE WHEN i=4 THEN '2026-12-31T00:00:00Z' END, CASE WHEN i=4 THEN 'admin' END,
+                CASE WHEN i=6 THEN 'unresolved-application' END
+         FROM generate_series(1,300) i",
+        )
+        .await
+        .unwrap();
+    let facts = query::BUSINESS_READS
+        .scope(std::cell::RefCell::default(), async {
+            let facts = store.agent_deadlines("alice", now).await.unwrap();
+            query::BUSINESS_READS.with(|reads| {
+                let reads = reads.borrow();
+                assert_eq!(reads.len(), 2);
+                assert!(
+                    reads
+                        .iter()
+                        .all(|sql| !sql.contains("token_hash") && !sql.contains("scopes_json"))
+                );
+            });
+            facts
+        })
+        .await;
+    assert_eq!(facts.len(), 294);
+    assert!(facts.iter().all(|item| item.created_at == now - Duration::hours(53)));
+    assert!(
+        facts
+            .iter()
+            .all(|item| item.expires_at == now + Duration::nanoseconds(1))
+    );
+    assert!(
+        store
+            .agent_deadlines("alice", now + Duration::nanoseconds(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn credential_rewrap_commits_whole_pages_and_resumes_by_key() {
     let store = crate::postgresql::test_support::ManagedFixture::new()
         .await

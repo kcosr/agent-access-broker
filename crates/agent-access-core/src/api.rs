@@ -1035,12 +1035,32 @@ pub fn route_path_params(route: &str) -> Vec<RouteParamSpec> {
 
 fn discovery_route_specs() -> Vec<HttpRouteSpec> {
     vec![
-        get_route(
-            "/v1/me",
-            "me",
-            RouteAccess::Authenticated,
-            ResponseKind::RawJson,
-        ),
+        HttpRouteSpec {
+            query_params: vec![
+                RouteParamSpec {
+                    name: "include".into(),
+                    required: false,
+                    schema: json!({"type":"string","const":"access","description":"Include personal access status and reminders for this authenticated caller."}),
+                },
+                RouteParamSpec {
+                    name: "service".into(),
+                    required: false,
+                    schema: {
+                        let mut schema = service_name_schema();
+                        schema["description"] = json!(
+                            "Narrow the caller access read to one visible service. Requires include=access. Unavailable on browser account reads."
+                        );
+                        schema
+                    },
+                },
+            ],
+            ..get_route(
+                "/v1/me",
+                "me",
+                RouteAccess::Authenticated,
+                ResponseKind::RawJson,
+            )
+        },
         get_route(
             "/v1/broker/status",
             "broker.status",
@@ -1153,7 +1173,28 @@ fn discovery_route(
 }
 
 fn route_response_schema(route: &HttpRouteSpec, resource_type_ids: &[String]) -> Value {
+    use crate::{mcp::HelperKind, output_schema::helper_result_schema};
     match route.operation.as_str() {
+        "services.list" => json!({"anyOf":[
+            {"type":"array","items":helper_result_schema(HelperKind::ServicesDescribe)},
+            helper_result_schema(HelperKind::ServicesList)
+        ]}),
+        "services.describe" => helper_result_schema(HelperKind::ServicesDescribe),
+        "capabilities" => json!({"type":"object","properties":{
+            "identity":{"type":"object"},
+            "services":{"type":"array","items":helper_result_schema(HelperKind::ServicesDescribe)}
+        },"required":["identity","services"]}),
+        "me" => json!({
+            "type":"object",
+            "description":"Resolved identity, account details and service limits, with optional access status for the admitted viewer.",
+            "required":["principal","authenticated","serviceLimits"],
+            "properties":{
+                "principal":{"type":"string"},
+                "authenticated":{"type":"boolean"},
+                "serviceLimits":{"type":"array","items":caller_service_limit_schema()},
+                "access":crate::output_schema::access_summary_schema(false)
+            }
+        }),
         "resource_types.list" => json!({
             "type":"object","additionalProperties":false,"required":["resourceTypes"],
             "description":"Every resource type this broker registers, in registration order.",
@@ -1630,14 +1671,15 @@ fn application_access_schema() -> Value {
 fn application_grant_schema() -> Value {
     json!({
         "title":"ApplicationGrant", "type":"object", "additionalProperties":false,
-        "required":["grantId","createdAt","lastUsedAt","lapsed","liveTokenCount"],
+        "required":["grantId","createdAt","lastUsedAt","refreshIdleDeadline","lapsed","liveTokenCount"],
         "properties":{
             "grantId":{"type":"string","format":"uuid"},
             "clientId":{"type":"string","description":"The exact client ID of an unlisted grant, or the registered client address when the grant has one."},
             "resource":{"type":"string","format":"uri","description":"The MCP address named by the grant's sign-in, without its query."},
             "createdAt":{"type":"string","format":"date-time"},
             "lastUsedAt":{"type":"string","format":"date-time"},
-            "lapsed":{"type":"boolean","description":"The installed grant has crossed its refresh idle deadline and still has a live Broker token."},
+            "refreshIdleDeadline":{"type":["string","null"],"format":"date-time","description":"Refresh idle deadline under the current registration, or null when renewal is ineligible."},
+            "lapsed":{"type":"boolean","description":"A public sign-in lapses after its refresh idle deadline. A confidential sign-in lapses at that instant. Already issued credentials can remain live."},
             "liveTokenCount":{"type":"integer","minimum":0,"description":"Unexpired, unrevoked Broker tokens and application keys minted through this grant."}
         }
     })
@@ -2038,6 +2080,14 @@ fn user_management_route_specs() -> Vec<HttpRouteSpec> {
         "/v1/credentials",
         personal_credentials_result_schema(),
     );
+    for method in ["GET", "PUT"] {
+        set_result_schema(
+            &mut routes,
+            method,
+            "/v1/credentials/connections/{connection}",
+            credential_row_schema(),
+        );
+    }
     set_result_schema(
         &mut routes,
         "GET",
@@ -3648,10 +3698,16 @@ fn service_limit_put_body_schema() -> Value {
     })
 }
 
-fn effective_service_limit_schema() -> Value {
+fn caller_service_limit_schema() -> Value {
     let mut schema = service_limit_put_body_schema();
-    schema["required"] = json!(["service", "requests", "windowSeconds", "source"]);
+    schema["required"] = json!(["service", "requests", "windowSeconds"]);
     schema["properties"]["service"] = service_name_schema();
+    schema
+}
+
+fn effective_service_limit_schema() -> Value {
+    let mut schema = caller_service_limit_schema();
+    schema["required"] = json!(["service", "requests", "windowSeconds", "source"]);
     schema["properties"]["source"] = json!({
         "type": "string",
         "enum": ["principal", "service", "default"],
@@ -3954,6 +4010,26 @@ fn right_token_credential_admin_routes() -> Vec<HttpRouteSpec> {
         "/v1/admin/principals/{principal}/credentials",
         personal_credentials_result_schema(),
     );
+    for method in ["GET", "PUT"] {
+        set_result_schema(
+            &mut routes,
+            method,
+            "/v1/admin/principals/{principal}/credentials/connections/{connection}",
+            credential_row_schema(),
+        );
+    }
+    set_result_schema(
+        &mut routes,
+        "GET",
+        "/v1/admin/credentials",
+        json!({"type": "array", "items": credential_row_schema()}),
+    );
+    set_result_schema(
+        &mut routes,
+        "GET",
+        "/v1/admin/credentials/{credential_id}",
+        credential_row_schema(),
+    );
     set_result_schema(
         &mut routes,
         "GET",
@@ -4081,7 +4157,33 @@ fn credential_put_body_schema() -> Value {
         "properties": {
             "profile": {"type": "string", "description": "The token profile to store, one of the connection's tokenProfiles for the owner. Required when the connection accepts several; when it accepts one, optional but must equal it."},
             "secret": {"type": "object", "description": "The fields of the chosen profile's input schema."},
-            "metadata": {"type": "object"}
+            "metadata": {
+                "type": "object", "additionalProperties": false,
+                "description": "Public metadata, at most 8192 bytes. Omit both expiration fields if unknown. Every replacement requires the complete secret.",
+                "not": {"required": ["expiresAt", "neverExpires"]},
+                "properties": {
+                    "displayName": {"type": ["string", "null"], "description": "At most 256 bytes."},
+                    "description": {"type": ["string", "null"], "description": "At most 2048 bytes."},
+                    "source": {},
+                    "expiresAt": {"type": ["string", "null"], "format": "date-time", "description": "Broker cutoff with an RFC 3339 offset and up to nine fractional digits. Null means unknown."},
+                    "neverExpires": {"const": true, "description": "Explicitly declare no expiration."}
+                }
+            }
+        }
+    })
+}
+
+fn credential_row_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["credentialId", "metadata", "expiration"],
+        "properties": {
+            "credentialId": {"type": "string"},
+            "metadata": {"type": "object", "description": "Public metadata as stored, including the original cutoff when supplied."},
+            "expiration": {
+                "enum": ["unknown", "never", "scheduled", "expiring_soon", "expired"],
+                "description": "Computed at read time. A malformed saved cutoff is unknown and blocks use until replacement."
+            }
         }
     })
 }
@@ -4184,6 +4286,11 @@ fn remote_revocation_schema() -> Value {
 }
 
 fn personal_credentials_result_schema() -> Value {
+    let mut active = credential_row_schema();
+    active["type"] = json!(["object", "null"]);
+    active["description"] = json!(
+        "The active token's metadata, keyed by connection, with its stored profile and that profile's label (null when no consumer declares one)."
+    );
     json!({
         "type": "object", "additionalProperties": false,
         "required": ["connections", "retained"],
@@ -4203,14 +4310,14 @@ fn personal_credentials_result_schema() -> Value {
                         "tokenProfiles": token_profiles_schema(),
                         "registration": {"type": ["string", "null"]},
                         "remoteRevocation": {"enum": [null, "not_requested", "pending", "revoked", "failed", "unconfirmed"], "description": "For the OAuth method, the registration's remote revocation state as GET /v1/oauth/connections reports it; null for other methods or when OAuth is inactive."},
-                        "credential": {"type": ["object", "null"], "description": "The active token's metadata, keyed by connection, with its stored profile and that profile's label (null when no consumer declares one)."}
+                        "credential": active
                     }
                 }
             },
             "retained": {
                 "type": "array",
                 "description": "Stored rows the current configuration does not select, read-only, each with its stored profile and that profile's label (null when no consumer of its connection declares one); delete them by credentialId.",
-                "items": {"type": "object"}
+                "items": credential_row_schema()
             }
         }
     })

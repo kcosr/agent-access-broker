@@ -1971,6 +1971,197 @@ fn issue_body(name: &str, access_key_types: &[&str], lifetime_seconds: u64) -> O
 }
 
 #[tokio::test]
+async fn owner_access_keeps_personal_keys_when_credential_self_service_is_disabled() {
+    use agent_access_core::access::timestamp;
+    use chrono::{DateTime, TimeDelta, Utc};
+    let (m, _config) = reloadable(|config| {
+        config.providers.insert(
+            serde_json::from_value::<agent_access_jira::JiraProviderConfig>(json!({
+                "tenant_host": "example.atlassian.net",
+                "allowed_upstream_hosts": ["https://example.atlassian.net/rest/api/3/**"]
+            }))
+            .unwrap(),
+        );
+        use_token_connection(config, "jira", "atlassian-api-token", &["jira"]);
+        config.policy.grants.push(PolicyGrantConfig {
+            subjects: vec!["user:alice".into()],
+            execution_contexts: None,
+            service: "jira".into(),
+            actions: vec!["issue.view".into()],
+            resources: selected_resources(&[("jira-project", &["TEST"])]),
+            credential_mode: "per_user".into(),
+            priority: None,
+        });
+    })
+    .await;
+    m.set_name("alice", "alice", "owner-name").await;
+    let key = m
+        .alice_ok(
+            Method::POST,
+            "/v1/access-keys",
+            "owner-key",
+            issue_body("Laptop key", &["inference"], 3600),
+        )
+        .await;
+    let runtime = m.fixture.state.current().runtime.clone();
+    let deadline = (Utc::now() + TimeDelta::days(2)).to_rfc3339();
+    let agent = m
+        .store
+        .issue_broker_token(
+            runtime.broker_token_hasher().unwrap(),
+            agent_access_core::BrokerTokenIssueRequest {
+                principal_id: "alice".into(),
+                name: "Owner agent".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes: json!({"readOnly": true, "allowedExecutionContexts": ["default"]}),
+                expires_at: Some(deadline.clone()),
+                created_by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+    m.store
+        .upsert_user_credential(
+            runtime.credential_key_ring().unwrap(),
+            CredentialWriteRequest {
+                owner_principal_id: "alice".into(),
+                service: "jira".into(),
+                name: "default".into(),
+                profile: "atlassian-api-token".into(),
+                credential_kind: "basic_api_token".into(),
+                secret: json!({"username":"alice@example.com","token":"synthetic-owner-token"}),
+                metadata: json!({"expiresAt":deadline}),
+                actor: "alice".into(),
+            },
+            agent_access_core::CredentialManagementPurpose::Personal,
+        )
+        .await
+        .unwrap();
+
+    let owner = async || {
+        let request = Request::builder()
+            .uri("/v1/me?include=access")
+            .extension(ConnectInfo(
+                "127.0.0.1:43130".parse::<SocketAddr>().unwrap(),
+            ))
+            .header(REQUEST_ID_HEADER, "owner-access")
+            .header("Cookie", &m.fixture.cookie)
+            .header("Host", "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let response = m.fixture.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
+        let summary = response_json(response).await["access"].clone();
+        assert_eq!(summary["scope"], "account");
+        assert_eq!(summary["status"], "complete");
+        summary
+    };
+    // The provider cutoff is already within a week, but both issued items
+    // are new. The key's midpoint is the next account transition.
+    let fresh = owner().await;
+    assert_eq!(fresh["notificationCount"], 1);
+    assert_eq!(fresh["notifications"][0]["code"], "credential_expiring");
+    let created = key["record"]["createdAt"]
+        .as_str()
+        .unwrap()
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    assert_eq!(
+        fresh["nextChangeAt"],
+        timestamp(created + TimeDelta::minutes(30))
+    );
+    let caller = m
+        .fixture
+        .token_request(&agent.token, "/v1/me?include=access")
+        .await;
+    assert_eq!(caller.status(), StatusCode::OK);
+    let access = response_json(caller).await["access"].clone();
+    let issued = agent.record.created_at.parse::<DateTime<Utc>>().unwrap();
+    let end = agent
+        .record
+        .expires_at
+        .as_ref()
+        .unwrap()
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    assert_eq!(access["nextChangeAt"], timestamp(end - (end - issued) / 2));
+    assert!(
+        !access["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "agent_token_expiring")
+    );
+
+    // Key issuance is immutable. Seed a second, older key in its warning
+    // window and keep the fresh key quiet alongside it.
+    let db = m.store.pg_client().await;
+    db.execute(
+        "WITH older AS (
+           INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,
+                                   username_incarnation,created_at,created_by,expires_at)
+           SELECT 'ak_older',repeat('0',43),principal_id,'Older key','administrator',
+                  incarnation,$1,'admin',$2 FROM account_usernames WHERE principal_id='alice'
+           RETURNING key_id)
+         INSERT INTO access_key_type_links SELECT key_id,'inference',0 FROM older",
+        &[
+            &timestamp(created - TimeDelta::hours(2)),
+            &timestamp(created + TimeDelta::hours(1)),
+        ],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE broker_tokens SET created_at=$1 WHERE token_id=$2",
+        &[
+            &timestamp(issued - TimeDelta::days(3)),
+            &agent.record.token_id,
+        ],
+    )
+    .await
+    .unwrap();
+    let before = owner().await;
+    assert_eq!(before["credentialSummary"]["total"], 1);
+    let notices = before["notifications"].as_array().unwrap();
+    assert_eq!(notices.len(), 3);
+    assert_eq!(notices[0]["code"], "access_key_expiring");
+    assert!(
+        notices[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Older key")
+    );
+    assert!(notices.iter().any(|n| n["code"] == "agent_token_expiring"));
+    assert!(notices.iter().any(|n| n["code"] == "credential_expiring"));
+
+    m.store
+        .patch_principal_access(
+            PrincipalAccessPatchRequest {
+                agent_token_issuance: None,
+                principal_id: "alice".into(),
+                role: None,
+                self_service_enabled: Some(false),
+                actor: "admin".into(),
+            },
+            &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+        )
+        .await
+        .unwrap();
+    let after = owner().await;
+    assert_eq!(after["credentialSummary"]["total"], 0);
+    assert_eq!(after["credentials"], json!([]));
+    assert_eq!(after["notificationCount"], 1);
+    assert_eq!(after["notifications"], json!([notices[0]]));
+    assert!(!after.to_string().contains("Owner agent"));
+    assert!(!after.to_string().contains("jira"));
+    let keys = m
+        .alice_ok(Method::GET, "/v1/access-keys", "owner-keys", None)
+        .await;
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_person_lists_creates_and_revokes_their_own_access_keys_from_a_browser_session() {
     let m = management().await;
     let tokens = "/v1/access-keys";

@@ -133,6 +133,57 @@ async fn resource_refresh_returns_only_the_key_fields_and_never_a_broker_credent
 }
 
 #[tokio::test]
+async fn key_mint_moves_confidential_idle_time_and_the_live_key_keeps_the_lapsed_notice() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let snapshot = apps.fixture.state.current();
+    let runtime = &snapshot.runtime;
+    let now = chrono::Utc::now();
+    let read = async || runtime.owner_grant_deadlines("alice", now).await.unwrap();
+    let yesterday = (now - chrono::Duration::days(1)).to_rfc3339();
+    apps.store()
+        .pg_client()
+        .await
+        .execute(
+            "UPDATE application_grants SET last_used_at=$1",
+            &[&yesterday],
+        )
+        .await
+        .unwrap();
+    let before = read().await[0].deadline;
+    let (status, key) = mint_key(
+        &apps,
+        connected["refresh_token"].as_str().unwrap(),
+        APPLICATION_ACCESS_KEY_RESOURCE,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(read().await[0].deadline > before);
+    assert!(
+        runtime
+            .owner_key_deadlines("alice", now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    apps.sql(
+        "UPDATE application_grants SET last_used_at='2000-01-01T00:00:00Z';
+              UPDATE broker_tokens SET expires_at='2000-01-01T00:00:00Z'
+              WHERE application_grant_id IS NOT NULL",
+    )
+    .await;
+    let lapsed = read().await;
+    assert_eq!(lapsed.len(), 1);
+    assert!(lapsed[0].lapsed);
+    assert!(lapsed[0].live_until.is_some_and(|at| at > now));
+    assert_eq!(
+        apps.revoke(key["access_token"].as_str().unwrap()).await,
+        StatusCode::OK
+    );
+    assert!(read().await.is_empty());
+}
+
+#[tokio::test]
 async fn personal_and_admin_access_counts_sum_live_broker_tokens_and_application_keys() {
     for resource in [
         APPLICATION_ACCESS_KEY_RESOURCE,

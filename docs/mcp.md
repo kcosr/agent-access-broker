@@ -40,7 +40,7 @@ cancellation. Completed `2026-07-28` tool replies carry
 `resultType: "complete"`, including tool errors reported with `isError: true`.
 It exposes individual provider actions from the broker's runtime catalog,
 including Jira, Confluence, GitLab, CloudBees CI, Gmail, and Teams operations,
-plus five broker discovery helpers. It does not expose generic `invoke`/`send`
+plus six Broker discovery helpers. It does not expose generic `invoke`/`send`
 tools, broker management operations, or gateway execution. Ordinary
 service/action discovery also omits gateways,
 including Git. Native clients use the administrator-provided gateway address
@@ -141,7 +141,7 @@ broker prefix or hash:
   action ID when the document omits an operation ID.
 
 Names preserve case and must contain 1–128 ASCII letters, digits, dots,
-underscores or hyphens. The five broker helper names are reserved. Invalid or
+underscores or hyphens. The six Broker helper names are reserved. Invalid or
 conflicting names make the entire service connection unavailable. Aggregate
 connections use the separate naming rules below. A client's own prefixes and
 model-tool limits can still affect presentation. Dotted names and names over
@@ -156,8 +156,9 @@ and local output files. Imported MCP and OpenAPI results retain their sensitive
 output markers and uncertain-write receipts. Do not replay an operation to fix
 local output failure.
 
-All five helpers remain. `services_list` returns at most the selected service;
-other helpers still require `service`, constrained to the selected ID. The
+All six helpers remain. `services_list` returns at most the selected service.
+[`broker_whoami`](#check-the-current-connection) automatically uses that service.
+The other four helpers require `service`, constrained to the selected ID. The
 `action` argument remains a canonical broker action ID, while
 `actions_describe.mcpTool.name` is the Broker wire name for this connection.
 Clients may expose that tool under another name or hide it. Preserve canonical
@@ -211,7 +212,7 @@ or trusted TLS ingress. Enable
 or a named trusted caller that permits username or fingerprint identity; see
 [configuration](configuration.md#mcp). It is disabled by default.
 
-HTTP offers the same five discovery helpers and individual JSON provider tools.
+HTTP offers the same six discovery helpers and individual JSON provider tools.
 It excludes multipart upload and raw download tools. Those actions remain
 visible in discovery, but `actions_describe` omits `mcpTool` for them. HTTP tools
 require inline `inputs`; `requestFile`, `files`, `outputPath`, and `secretSources`
@@ -442,8 +443,8 @@ permitted read selects the same grant as on a full-access path.
 - `initialize`, and `server/discover` within a session, append this sentence to
   the server instructions, on `/mcp` and `/mcp/{service}`: "This connection is
   read-only: only actions classified as reads are listed or executable."
-- `tools/list` and the five discovery helpers omit write actions; the helpers
-  remain available. A service with no remaining actions disappears, and its
+- `tools/list` and action discovery omit write actions. All six helpers remain
+  available. A service with no remaining actions disappears, and its
   `/mcp/{service}` view returns the ordinary 404 for an unavailable service view.
 - Calling a hidden write tool returns the ordinary `invalid_params` error for an
   unknown or unavailable tool, without dispatch.
@@ -623,14 +624,21 @@ executor refer to that executor's filesystem.
 
 ## Discovery and permissions
 
-Native `tools/list` and all five discovery helpers filter actions and resources by
+Native `tools/list` and discovery of actions and resources filter by
 locally usable execution and lookup credentials. `services_list` and
 `services_describe` retain authorized service summaries with `availability`:
 `available`, `partial`, `unavailable`, or `unknown`. Missing, expired, disabled or
 unreadable material hides the affected tools and schemas; unknown checks also hide
 them. A service-specific connection with no usable provider actions exposes only
-the five helpers, so setup requirements can still be inspected. Management/setup
+the six helpers, so setup requirements can still be inspected. Management/setup
 workflows remain independent.
+
+Both service helpers include `personalCredential` beside `availability` when
+an authorized path selects a personal credential. Its `kind`, `state`,
+`expiration` and `expiresAt` describe that dependency. A service can be
+`partial` when its personal credential has expired and another grant still
+works. A shared-only path omits the field. Upgrade strict clients before
+enabling a Broker that returns this field in compact summaries.
 
 Checks do not contact upstream or refresh OAuth. A locally eligible refreshable
 connection remains available. Every list request checks again, and every invocation
@@ -649,7 +657,7 @@ and must fit 128 ASCII characters. Clients must use the names returned by `tools
 Metadata includes `agent-access/service` and `agent-access/action`.
 
 If distinct visible actions produce the same aggregate name, both provider tools
-are omitted. Names that exceed the limit or match one of the five fixed helpers
+are omitted. Names that exceed the limit or match one of the six fixed helpers
 are also omitted. Helpers and unrelated tools remain available. These checks
 include visible file actions even on HTTP, where file tools cannot be called.
 `actions_describe` explains an omitted name through `mcpToolUnavailable`:
@@ -746,7 +754,7 @@ upstream state, and their successful object appears in `structuredContent` and,
 by default, as an identical JSON text copy. Local stdio helpers also accept
 optional absolute `outputPath`; when set, that object is saved as compact JSON
 with a trailing newline and the tool returns a file receipt instead.
-All five helpers publish `readOnlyHint: true`, `destructiveHint: false`,
+All six helpers publish `readOnlyHint: true`, `destructiveHint: false`,
 `idempotentHint: true` and `openWorldHint: false` on both transports.
 On stdio, any successful tool call with `outputPath` writes its result to
 that local file, whatever the hint. A client that skips approval for read-only
@@ -756,11 +764,12 @@ can rename, defer or filter helpers independently of the Broker's wire contract.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `services_list` | Optional `prefix` | `{services:[{service,displayName,surface,actions:[names]}]}` |
+| `broker_whoami` | `{}` | Authenticated caller profile, personal credential summary, access reminders and next change |
+| `services_list` | Optional `prefix` | `{services:[{service,displayName,surface,actions:[names],availability,personalCredential?}]}` |
 | `resource_access_describe` | Required `service`; optional `action`, `resourceType`, `prefix`, `limit`, `cursor` | `{service,executionContext,availability,coverageSemantics:"single_target",access:[...],registeredResources:{source:"broker_configuration",items:[...],nextCursor},liveListings?:[{service,action,resourceType}]}` |
 | `actions_list` | Required `service`; optional `resource`, `resourceType`, `prefix` | `{service,resource?,actions:[names]}` |
 | `actions_describe` | Required `service`, `action` | Full action definition; invoke actions include `mcpTool`, with its [output schema](#output-schemas) when selected |
-| `services_describe` | Required `service` | Complete service capabilities, action schemas and authenticated caller limits |
+| `services_describe` | Required `service` | Service capabilities, availability, optional personal credential, action schemas and authenticated caller limits |
 
 `services_describe` includes [live service limits](http-api.md#live-service-limits)
 on both transports, including service-scoped connections. Its process-local
@@ -770,12 +779,12 @@ request occupancy. Optional `limits.aggregate` gives the shared service cap;
 eligibility after accepted waiters, and `blockingScope` identifies a personal or
 shared constraint when immediate capacity is unavailable. These estimates reserve
 nothing and can reveal [shared usage](security-model.md#residual-risks).
-Anonymous detail omits `limits`, and `services_list`/`tools/list` stay static.
+Anonymous detail, `services_list` and `tools/list` omit live limits.
 Describe retains independent bounded
 capacity when invocation slots are full. Scoped stdio `services_describe` uses
 that detail directly, requiring an authenticated, visible invoke service with
-`scopedMcpReady: true`; it does not require a separate catalog request. Other
-scoped helpers and provider calls retain their catalog admission.
+`scopedMcpReady: true`. Scoped `broker_whoami` also checks readiness on its
+own request. Both reads avoid a separate catalog request.
 
 Start with `services_list` when the service is unknown. Use
 `resource_access_describe` to see effective local access by action and resource
@@ -837,7 +846,7 @@ broker resource IDs. A broad grant can permit an unregistered locator. This is
 a single-target policy check, not proof of upstream existence or permission for
 every target in a compound request. Invocation still reauthorizes the request.
 
-Aggregate stdio recognizes the five fixed helper names locally. Helpers
+Aggregate stdio recognizes the six fixed helper names locally. Helpers
 using ordinary service discovery keep its access rules, including anonymous
 access where permitted. `services_list` requests a compact summary, filtered
 by the optional service prefix and connection scope. Scoped helpers check
@@ -853,10 +862,46 @@ metadata, plus the exact MCP wrapper schema. Actions with an unavailable
 aggregate name omit `mcpTool` and explain why in `mcpToolUnavailable`. Ordinary
 service and action discovery omits gateways.
 
-Known helper calls with invalid arguments return tool errors. Broker failures
-preserve the structured broker envelope. Unknown tool names and invalid
+Known helper calls with invalid arguments return tool errors. Discovery
+failures preserve the structured Broker envelope except for `broker_whoami`,
+which returns a limited error message. Unknown tool names and invalid
 `tools/list` cursors remain protocol errors; a `resource_access_describe` cursor is a tool
 argument and its rejection is a tool error. The session survives these errors.
+
+### Check the current connection
+
+Call `broker_whoami` with `{}` to check the authenticated caller in one
+request. HTTP and stdio return the same `scope: "caller"` object in
+`structuredContent`. A service connection includes its bound `service` and
+limits credentials, reminders, counts and dates to this view. The tool accepts
+no identity, service or account selector. The browser owner's other tokens,
+keys and application sign-ins stay private.
+
+- `profile` gives the principal, authentication method, applicable read-only
+  restriction and the presented credential's expiry when known. A renewable
+  application's short-lived token can rotate normally. A known
+  `refreshIdleDeadline` refers to its current sign-in.
+- `credentialSummary` counts personal credentials by local availability and
+  expiration. `credentials` includes up to 20 details. `unknown` expiration
+  means the date is unspecified, `never` is an explicit declaration and
+  `managed` means the Broker handles OAuth. A saved token's `expiresAt` is
+  the time the Broker stops using it. A provider can reject it sooner.
+- `notifications` lists up to 20 current reminders in urgency order.
+  `notificationCount` and `credentialSummary.total` include omitted rows.
+  Each row names up to eight visible services and marks additional names with
+  `servicesTruncated`. Render messages as plain text. Resolve action links
+  only against the trusted Broker portal origin.
+- Check `status` before interpreting an empty list. For `partial` or
+  `unavailable`, `incompleteSources` identifies what could not be checked.
+  Retry the read to refresh it. `asOf` gives the observation time.
+  `nextChangeAt` gives the next known time boundary or null. The helper
+  performs no provider verification and creates no subscription.
+
+Stdio makes one `GET /v1/me?include=access` request, adding the bound
+`service` on a service connection. It checks the caller and exact scope before
+returning or saving just the `access` object. A missing block prompts a Broker
+upgrade. A mismatched or account-wide response fails without replacing a file.
+[`agent-access auth status --access`](cli.md#auth) provides the aggregate view.
 
 ## Tool arguments
 
@@ -1227,7 +1272,7 @@ projection against `mcp.max_catalog_bytes`, so a catalog near that budget can
 be unavailable even to connections that omit output schemas.
 
 With output schemas selected, every action tool whose action declares result
-schemas, and each of the five discovery helpers, advertises an MCP
+schemas, and each of the six discovery helpers, advertises an MCP
 `outputSchema` describing the `structuredContent` that tool returns:
 successes, denials, failures and local file receipts. Every built-in provider
 action and imported action declares them; imported actions use their adapter's

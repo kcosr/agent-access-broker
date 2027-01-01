@@ -77,6 +77,28 @@ connections intact, including GitLab. Local groups and direct grants remain
 independent.
 Microsoft-only users change their password at Microsoft.
 
+## Check your access reminders
+
+**My access** keeps the most urgent reminder visible while it applies.
+You can't dismiss it. Open the suggested action or choose **Review** to
+see the full list under **Account > Access reminders**. If part of the
+list couldn't load, use **Retry** before assuming everything is up to date.
+
+For an agent token or personal access key, the Broker warns you halfway
+through its lifetime or seven days before it expires, whichever comes later.
+A two-hour token gives you one hour of warning. A 30-day token gives you
+seven days. If a key loses a type earlier, the Broker uses the time from
+issuance to that loss. Update the programs that use the token or key before
+revoking it.
+
+For a credential you supply, the Broker warns you seven days before the
+saved cutoff. A shared credential such as Atlassian appears once for Jira
+and Confluence.
+
+If a sign-in needs attention, follow its link to reconnect or sign in again.
+Routine OAuth renewals happen in the background. The Broker cannot predict
+when a provider might revoke a token or require another sign-in.
+
 ## Store a credential or connect OAuth
 
 Your personal upstream credentials are organized as **credential
@@ -86,6 +108,18 @@ administrator decides how each connection authenticates. When it uses OAuth,
 you connect your upstream account; otherwise you store a token. You do not
 choose between them, and a stored token is never used in place of a connection
 that uses OAuth.
+
+When saving a token, leave **Unknown** selected if you don't know when the
+provider will stop accepting it. Choose **No expiration** if the provider
+issued it without an expiration. Neither choice sets a Broker cutoff.
+The provider can still expire or revoke the token.
+
+Choose **Expires on** to set the instant the Broker will stop using the token.
+Match the provider's date and time when you know them, or choose an earlier
+cutoff. Check the displayed time zone before saving. This never changes the
+provider's expiration. To change any of these choices later, select **Replace
+credential** and enter the token again. You may use the same token. Verify
+the new entry again where verification is available.
 
 **My access > Credentials** lists one row per connection, naming the services you
 are granted that use it and counting any others. Select a connection, enter the
@@ -564,7 +598,10 @@ registered client address. **Unlisted applications** groups your unlisted
 sign-ins and labels the client ID of each one **Client ID (not verified)**.
 The row stays visible while your sign-ins are retained, even when your
 operator switches unlisted applications off and their tokens stop working.
-A **Lapsed** sign-in can no longer renew. It stays listed while any of its
+When a **Renewal deadline** appears, use the application before that time
+so it can renew your access. Reading this page does not renew a sign-in.
+A **Lapsed** sign-in can no longer renew. Sign in through the application
+again to resume access. An installed sign-in stays listed while any of its
 Broker tokens are unexpired and unrevoked. Use the client ID, recorded MCP
 address or times to find the sign-in you want to stop. Choose **Remove**
 next to it and confirm. Its refresh token and Broker tokens end, and your

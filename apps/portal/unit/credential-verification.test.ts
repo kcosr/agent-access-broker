@@ -21,7 +21,7 @@ const saved: ConnectionCredential = {
   profile: "example-token",
   label: null,
   credentialKind: "bearer_token",
-  metadata: {},
+  metadata: {}, expiration: "unknown" as const,
   status: "active",
   verificationStatus: "not_verified",
   createdAt: "2026-10-01T00:00:00Z",

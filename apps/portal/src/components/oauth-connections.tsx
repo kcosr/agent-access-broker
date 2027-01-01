@@ -186,6 +186,7 @@ export function useOAuthConnectionActions(returnPath: OAuthReturnPath, importedS
         active.current = null;
         setPending(null);
         invalidate.oauthConnections();
+        invalidate.ownAccount();
       });
       active.current = { registration: target.registration, window: popup };
       setPending(target.registration);
@@ -243,7 +244,7 @@ export function OAuthConnectionButtons({ target, connections, subject }: { targe
   const otherPending = connections.pending !== null && !pending;
   return (
     <span className="wb-btn-group">
-      {ownerTarget ? (
+      {ownerTarget && target.connection?.status !== "operator_action_required" ? (
         <Button
           size="sm"
           variant={connected ? "default" : "primary"}
@@ -317,6 +318,7 @@ export function OAuthConnectionDetails({ target, pending, principal }: { target:
     <KeyValue
       items={[
         { label: "Account", value: oauthAccountLabel(target) },
+        !principal && target.connection?.status === "operator_action_required" ? { label: "Next step", value: "Contact your administrator." } : null,
         revocation ? { label: "Remote revocation", value: `${revocation.label}. ${revocation.message}` } : null,
         target.connection?.reason ? { label: "Reason", value: target.connection.reason.replaceAll("_", " ") } : null,
         permissions ? { label: "Permissions", value: permissions } : null,

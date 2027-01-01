@@ -174,7 +174,7 @@ async fn stored_credential_rows_from_baseline_resolve_without_reentry() {
 async fn imported_username_token_row_from_baseline_resolves_for_a_command() {
     let (_temp, store) = store_with_golden_stored_credentials().await;
     let ring = key_ring("k1");
-    let credential = store
+    let (credential, fence) = store
         .resolve_user_command_credential(
             &ring,
             "alice",
@@ -184,6 +184,7 @@ async fn imported_username_token_row_from_baseline_resolves_for_a_command() {
         )
         .await
         .unwrap();
+    fence.validate_current().unwrap();
     assert_eq!(
         credential.kind(),
         crate::imports::ImportedCredentialKind::UsernameToken

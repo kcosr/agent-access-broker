@@ -5,6 +5,7 @@ import { useMemo, useRef } from "react";
 import type { AccessKeyView, PrincipalRecord } from "../../types";
 import { accessKeyCounts, accessKeyFilterOf, accessKeyLive, accessKeyPills, accessKeyStatusLabel, ACCESS_KEY_FILTERS, type AccessKeyFilter } from "../../lib/access-keys";
 import { identityDisplayName, modalHasOneTimeSecret } from "../../lib/helpers";
+import { localDeadline } from "../../lib/expiration";
 import { canWriteAdmin } from "../../lib/capabilities";
 import { sortRows } from "../../lib/table-sort";
 import { urlParam } from "../../lib/url-state";
@@ -245,6 +246,11 @@ export function AccessKeyDrawer({ model }: { model: AccessKeyListModel }) {
     >
       <DrawerSection title="Gives access to">
         <AccessKeyPills keyView={open} />
+        {open.usableAccessKeyTypes.map(({ name, validUntil }) => {
+          if (!validUntil || (open.expiresAt && Date.parse(validUntil) >= Date.parse(open.expiresAt))) return null;
+          const label = open.accessKeyTypeStates.find(type => type.id === name)?.displayName ?? name;
+          return <p className="pt-prose" key={name}>{label} access ends <time dateTime={validUntil}>{localDeadline(validUntil)}</time>.</p>;
+        })}
         {status.title ? <p className="pt-prose">{status.title}</p> : null}
       </DrawerSection>
       <DrawerSection title="Details">

@@ -24,6 +24,12 @@ pub(super) async fn prepare(
     let params = serde_json::from_value::<CallToolRequestParams>(message["params"].clone())
         .map_err(|_| ErrorData::invalid_params("Invalid discovery parameters", None))?;
     let args = params.arguments.unwrap_or_default();
+    if params.name == "broker_whoami" && !request.identity.authenticated {
+        return Err(ErrorData::invalid_params(
+            "Broker authentication required",
+            None,
+        ));
+    }
     // This hint retains clauses for a single target. The registry and the
     // helper's validated scope still determine whether it can be used.
     let inspect = match HelperKind::from_name(&params.name) {
@@ -48,18 +54,20 @@ pub(super) async fn prepare(
             text,
         ))));
     }
-    Ok(match run(request, selection, &projection, *helper, args) {
-        Ok(reply) => reply,
-        Err("resource_access_too_complex") if *helper == HelperKind::ResourceAccessDescribe => {
-            PreparedDiscovery::helper(Ok(output::resource_access_too_complex(text)))
-        }
-        Err(message) => PreparedDiscovery::helper(Ok(output::message(message, text))),
-    })
+    Ok(
+        match run(request, selection, &projection, *helper, args).await {
+            Ok(reply) => reply,
+            Err("resource_access_too_complex") if *helper == HelperKind::ResourceAccessDescribe => {
+                PreparedDiscovery::helper(Ok(output::resource_access_too_complex(text)))
+            }
+            Err(message) => PreparedDiscovery::helper(Ok(output::message(message, text))),
+        },
+    )
 }
 
 const MISSING_SERVICE: &str = "Service is not visible or does not exist";
 
-fn run(
+async fn run(
     request: &Admitted,
     selection: &DiscoverySelection<'_>,
     projection: &Projection<'_>,
@@ -83,6 +91,24 @@ fn run(
             .ok_or(MISSING_SERVICE)
     };
     let value = match helper {
+        HelperKind::BrokerWhoami => {
+            // Use this request's already authorized selection, including
+            // unavailable services, without a second catalog or identity pass.
+            const UNAVAILABLE: &str = "Broker access summary is unavailable";
+            let service = request.view.service();
+            let access = crate::handlers::data::caller_access(
+                selection.runtime(),
+                &request.identity,
+                &request.context,
+                service,
+                &projection.services,
+            )
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+            mcp::validate_caller_access(&access, &request.identity.principal, service)
+                .map_err(|_| UNAVAILABLE)?;
+            serde_json::to_value(access).map_err(|_| UNAVAILABLE)?
+        }
         HelperKind::ServicesList => {
             let mut services = projection
                 .services

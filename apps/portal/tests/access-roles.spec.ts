@@ -5,6 +5,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import type { ManagedStorageStatus, PrincipalRole } from "../src/types";
 import { portalDist } from "./support/binaries";
+import { ownerAccess } from "./support/owner-access";
 
 let server: Server;
 let baseUrl: string;
@@ -52,7 +53,7 @@ async function fixture(page: Page, role: PrincipalRole, selfServiceEnabled: bool
     if (route.request().method() !== "GET" && !pathname.endsWith("/effective-access")) mutations.push(pathname);
     let result: unknown = [];
     if (pathname === "/v1/auth/session") result = session;
-    else if (pathname === "/v1/me") result = { serviceLimits: [] };
+    else if (pathname === "/v1/me") return route.fulfill({ json: { serviceLimits: [], access: new URL(route.request().url()).searchParams.has("include") ? ownerAccess(session.principal) : undefined } });
     else if (pathname === "/v1/credentials") result = { connections: [], retained: [] };
     else if (pathname === "/v1/admin/config/status") result = config;
     else if (pathname === "/v1/admin/principals") result = [principal()];

@@ -2387,8 +2387,14 @@ See [caller discovery](resources.md#caller-discovery) for oversized-response alt
 Native MCP lists are rebuilt when requested; no list-change push notification is sent,
 so clients must refresh discovery or reconnect after credential changes.
 
-CLI and the five local MCP discovery helpers share projection code over broker
-capability sources. Provider descriptions and raw schemas are broker-owned;
+The CLI and six local MCP discovery helpers share projection code.
+`broker_whoami` and `auth status --access` use one authenticated
+`GET /v1/me?include=access` read. Both validate and release only the caller
+block. A scoped stdio connection adds its service selector to that request.
+HTTP MCP uses the current request's authorized service selection. Service
+summaries and details include `personalCredential` only for selected personal
+dependencies. See [connection status](mcp.md#check-the-current-connection).
+Provider descriptions and raw schemas are broker-owned;
 local MCP wrapper schemas reuse the native tool projection. Ordinary service
 visibility and action detail exclude gateways, while explicit resource-access
 inspection uses the shared policy/availability path. Native MCP execution and

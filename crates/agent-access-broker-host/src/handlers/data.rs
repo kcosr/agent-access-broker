@@ -1,3 +1,6 @@
+mod access;
+pub(crate) use access::caller_access;
+
 use crate::handlers::common::{
     CallerAdmission, PendingIdentity, acquire_caller_guard, acquire_global_concurrency_guard,
     admit_service_invocation, check_auth_source_rate_guard, discovery_unavailable_envelope,
@@ -55,6 +58,7 @@ struct MultipartInvokeRequest {
 }
 
 struct DiscoveryContext {
+    browser_session: bool,
     snapshot: std::sync::Arc<RuntimeSnapshot>,
     identity: IdentityContext,
     execution_context: Option<ExecutionContext>,
@@ -87,6 +91,7 @@ pub(crate) async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 pub(crate) async fn me(
+    RawQuery(query): RawQuery,
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -112,6 +117,25 @@ pub(crate) async fn me(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    let view = match access::requested(query.as_deref(), context.browser_session) {
+        Ok(view) => view,
+        Err(message) => {
+            return envelope_response(input_error_envelope(
+                request_id,
+                new_broker_request_id(),
+                message,
+            ))
+            .into_response();
+        }
+    };
+    if view.is_some() && !context.identity.authenticated {
+        return envelope_response(context.snapshot.runtime.identity_error_response(
+            request_id,
+            new_broker_request_id(),
+            agent_access_core::IdentityFailure::Required,
+        ))
+        .into_response();
+    }
     let account = match me_account(&context.snapshot, &context.identity).await {
         Ok(account) => account,
         Err(error) => {
@@ -126,26 +150,62 @@ pub(crate) async fn me(
             .into_response();
         }
     };
-    match me_service_limits(&context.snapshot, &context.identity, &request_headers).await {
-        Ok(service_limits) => (
-            StatusCode::OK,
-            Json(MeResponse {
-                identity: context.identity.summary(),
-                service_limits,
-                account,
-            }),
-        )
-            .into_response(),
-        Err(error) => envelope_response(discovery_error_envelope(
-            request_id,
-            new_broker_request_id(),
-            String::new(),
-            String::new(),
-            error.reason_code(),
-            &error.message,
-        ))
-        .into_response(),
-    }
+    let execution = context
+        .snapshot
+        .resolve_execution_context(&request_headers)
+        .ok()
+        .filter(|ctx| {
+            context
+                .snapshot
+                .runtime
+                .admit_agent_invoke_execution_context(&context.identity, ctx)
+                .is_ok()
+        });
+    let selection = execution
+        .as_ref()
+        .and_then(|_| context.snapshot.runtime.discovery_selection().ok());
+    let scope = execution.as_ref().zip(selection.as_ref());
+    let selected = view.as_ref().and_then(|v| v.service.as_deref());
+    let service_limits = match me_service_limits(scope, &context.identity, selected).await {
+        Ok(limits) => limits,
+        Err(error) => {
+            return envelope_response(discovery_error_envelope(
+                request_id,
+                new_broker_request_id(),
+                String::new(),
+                String::new(),
+                error.reason_code(),
+                &error.message,
+            ))
+            .into_response();
+        }
+    };
+    let access = if let Some(view) = view {
+        match access::for_me(&context, &account, scope, view).await {
+            Ok(summary) => Some(summary),
+            Err(()) => {
+                return envelope_response(not_found_envelope(
+                    request_id,
+                    new_broker_request_id(),
+                    String::new(),
+                ))
+                .into_response();
+            }
+        }
+    } else {
+        None
+    };
+    let mut response = Json(MeResponse {
+        identity: context.identity.summary(),
+        service_limits,
+        account,
+        access,
+    })
+    .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
 }
 
 /// `GET /v1/me`: the identity summary plus the caller's service invocation
@@ -153,6 +213,8 @@ pub(crate) async fn me(
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MeResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access: Option<agent_access_core::access::AccessSummary>,
     #[serde(flatten)]
     identity: IdentitySummary,
     service_limits: Vec<SelfServiceLimit>,
@@ -184,6 +246,25 @@ struct MeMicrosoftMembership {
     renewal: Option<agent_access_core::OidcMembershipRenewalStatus>,
 }
 
+impl MeMicrosoftMembership {
+    fn from_record(
+        record: agent_access_core::MicrosoftMembershipRecord,
+        directory: bool,
+        renewal_enabled: bool,
+    ) -> Self {
+        Self {
+            directory,
+            renewal_enabled,
+            groups_received: record.groups_received,
+            valid_until: record.valid_until,
+            renewal: record
+                .renewal
+                .as_ref()
+                .map(agent_access_core::OidcMembershipRenewalRecord::status),
+        }
+    }
+}
+
 /// Account information visible only to the authenticated caller.
 async fn me_account(
     snapshot: &RuntimeSnapshot,
@@ -205,20 +286,13 @@ async fn me_account(
         .microsoft_oidc()
         .is_some_and(|config| config.membership_renewal());
     crate::state::spawn_with_permit(async move {
-        let microsoft_membership =
-            store
-                .microsoft_membership(&principal)
-                .await?
-                .map(|membership| MeMicrosoftMembership {
-                    directory: store.microsoft_directory_enabled(),
-                    renewal_enabled,
-                    groups_received: membership.groups_received,
-                    valid_until: membership.valid_until,
-                    renewal: membership
-                        .renewal
-                        .as_ref()
-                        .map(agent_access_core::OidcMembershipRenewalRecord::status),
-                });
+        let microsoft_membership = store.microsoft_membership(&principal).await?.map(|record| {
+            MeMicrosoftMembership::from_record(
+                record,
+                store.microsoft_directory_enabled(),
+                renewal_enabled,
+            )
+        });
         Ok(MeAccount {
             system_attention: Some(
                 management_enabled && store.active_admin_principal_count().await? == 0,
@@ -247,26 +321,21 @@ struct SelfServiceLimit {
 /// request's identity, agent-token caveats, grants, and execution context.
 /// `/v1/me` never requires an execution context, so a missing,
 /// invalid, or token-denied context yields an empty list instead of an error.
+type MeSelection<'a> = (
+    &'a ExecutionContext,
+    &'a agent_access_core::DiscoverySelection<'a>,
+);
+
 async fn me_service_limits(
-    snapshot: &RuntimeSnapshot,
+    scope: Option<MeSelection<'_>>,
     identity: &IdentityContext,
-    headers: &HeaderMap,
+    selected: Option<&str>,
 ) -> Result<Vec<SelfServiceLimit>, ProviderError> {
-    let Ok(execution_context) = snapshot.resolve_execution_context(headers) else {
-        return Ok(Vec::new());
-    };
-    if snapshot
-        .runtime
-        .admit_agent_invoke_execution_context(identity, &execution_context)
-        .is_err()
-    {
-        return Ok(Vec::new());
-    }
-    let Ok(selection) = snapshot.runtime.discovery_selection() else {
+    let Some((execution_context, selection)) = scope else {
         // Account access is independent of policy freshness.
         return Ok(Vec::new());
     };
-    let visible = selection.policy_service_names(identity, &execution_context);
+    let visible = selection.policy_service_names(identity, execution_context);
     if visible.is_empty() {
         return Ok(Vec::new());
     }
@@ -275,7 +344,9 @@ async fn me_service_limits(
         .effective_invocation_limits(&identity.principal)
         .await?
         .into_iter()
-        .filter(|limit| visible.contains(limit.service.as_str()))
+        .filter(|limit| {
+            selected.is_none_or(|s| s == limit.service) && visible.contains(limit.service.as_str())
+        })
         .map(|limit| SelfServiceLimit {
             service: limit.service,
             requests: limit.requests,
@@ -1314,7 +1385,7 @@ async fn discovery_context_with_capacity(
         _global: global_permit,
         _principal: principal_permit,
     });
-    let identity = match pending.admit(state, &snapshot, &headers).await {
+    let (identity, browser_session) = match pending.admit(state, &snapshot, &headers).await {
         Ok(resolved) if resolved.password_change_required => {
             return Err(retain_discovery_context_error(
                 password_change_required(request_id, service, action),
@@ -1322,7 +1393,7 @@ async fn discovery_context_with_capacity(
                 service_detail,
             ));
         }
-        Ok(resolved) => resolved.identity,
+        Ok(resolved) => (resolved.identity, resolved.browser_session.is_some()),
         Err(failure) => {
             let response = discovery_identity_failure(
                 state,
@@ -1376,6 +1447,7 @@ async fn discovery_context_with_capacity(
         ));
     }
     Ok(DiscoveryContext {
+        browser_session,
         snapshot,
         identity,
         execution_context,

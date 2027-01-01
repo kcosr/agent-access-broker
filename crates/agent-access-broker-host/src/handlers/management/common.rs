@@ -102,12 +102,45 @@ pub(crate) struct ManagementEnvelope {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CredentialPutBody {
     pub(super) profile: Option<String>,
     pub(super) secret: Value,
-    #[serde(default = "empty_json_object_value")]
+    #[serde(
+        default = "empty_json_object_value",
+        deserialize_with = "credential_metadata"
+    )]
     pub(super) metadata: Value,
+}
+
+// Reject ambiguous cutoffs before serde_json::Value can keep only the last
+// declaration. The source field remains ordinary nested JSON.
+fn credential_metadata<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Value, D::Error> {
+    struct Metadata;
+
+    impl<'de> serde::de::Visitor<'de> for Metadata {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a credential metadata object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+            let mut metadata = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if metadata.contains_key(&key) {
+                    return Err(serde::de::Error::custom(
+                        "duplicate credential metadata field",
+                    ));
+                }
+                metadata.insert(key, map.next_value()?);
+            }
+            Ok(Value::Object(metadata))
+        }
+    }
+    deserializer.deserialize_map(Metadata)
 }
 
 #[derive(Debug, Deserialize)]

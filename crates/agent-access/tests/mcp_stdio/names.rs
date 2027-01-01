@@ -60,7 +60,7 @@ async fn aggregate_names_omit_conflicts_preserve_helpers_and_refresh_without_rec
     process.initialize().await;
     let listed = process.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6, "{listed}");
+    assert_eq!(tools.len(), 7, "{listed}");
     assert!(tools.iter().any(|tool| tool["name"] == "fake_echo"));
     assert_eq!(
         tools

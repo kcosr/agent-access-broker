@@ -965,7 +965,7 @@ async fn exercise_import(openapi: bool) {
             } else {
                 assert_eq!(result["error"]["code"], -32602, "{result}");
                 let listed = personal.request("tools/list", json!({})).await;
-                assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
+                assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
             }
             personal.finish().await;
         }

@@ -102,7 +102,7 @@ async fn aggregate_omissions_describe_safely_and_refresh_after_a_conflict_is_rem
     let session = fixture.initialize().await;
     let listed = fixture.rpc(&session, 2, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6, "{listed}");
+    assert_eq!(tools.len(), 7, "{listed}");
     assert!(tools.iter().any(|tool| tool["name"] == "fake_echo"));
     for name in [
         "fake_item_read".to_owned(),

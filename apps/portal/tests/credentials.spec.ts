@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
+import { ownerAccess } from "./support/owner-access";
+import type { AccountAccess, AccessReminder, CredentialExpiration } from "../src/types";
 import { portalDist } from "./support/binaries";
 import type { AdminOAuthConnectionTarget, ConnectionCredential, CredentialConnection, CredentialTarget, OAuthConnectionTarget } from "../src/types";
 
@@ -28,8 +30,8 @@ const gitlabProfile = {
   inputSchema: { connection: "gitlab", profile: "gitlab-access-token", credentialKind: "bearer_token", fields }
 };
 const target = { connection: "gitlab", displayName: "GitLab", consumers: [rest, git], otherConsumers: 1, tokenProfiles: [gitlabProfile] };
-const token = { credentialId: "credential-gitlab", ownerPrincipal: "viewer", ownerKind: "user", connection: "gitlab", profile: "gitlab-access-token", label: null, credentialKind: "bearer_token", metadata: {}, status: "active", verificationStatus: "upstream_verified", lastVerifiedAt: stamp.updatedAt, ...stamp };
-const retained = { credentialId: "credential-old-git", ownerPrincipal: "viewer", ownerKind: "user", service: "gitlab_git", name: "default", profile: "git-basic-api-token", label: null, credentialKind: "basic_api_token", metadata: {}, status: "active", ...stamp };
+const token = { credentialId: "credential-gitlab", ownerPrincipal: "viewer", ownerKind: "user", connection: "gitlab", profile: "gitlab-access-token", label: null, credentialKind: "bearer_token", metadata: {}, expiration: "unknown", status: "active", verificationStatus: "upstream_verified", lastVerifiedAt: stamp.updatedAt, ...stamp };
+const retained = { credentialId: "credential-old-git", ownerPrincipal: "viewer", ownerKind: "user", service: "gitlab_git", name: "default", profile: "git-basic-api-token", label: null, credentialKind: "basic_api_token", metadata: {}, expiration: "unknown", status: "active", ...stamp };
 const credentials = {
   connections: [
     { connection: "gitlab", displayName: "GitLab", method: "token", consumers: [rest, git], otherConsumers: 1, tokenProfiles: [gitlabProfile], registration: null, remoteRevocation: null, credential: token },
@@ -85,7 +87,8 @@ type Lists = {
   oauthUnavailable?: boolean;
   disconnectFailure?: boolean;
   principalDisabled?: boolean;
-  onPut?: (pathname: string, body: { profile: string; secret: Record<string, string> }) => void;
+  onPut?: (pathname: string, body: { profile: string; secret: Record<string, string>; metadata: CredentialExpiration }) => void;
+  access?: () => AccountAccess;
   onVerify?: () => ConnectionCredential;
 };
 
@@ -110,7 +113,10 @@ async function fixture(page: Page, role: "user" | "admin" | "auditor" = "user", 
     let result: unknown = [];
     if (pathname === "/v1/auth/session") result = session;
     else if (pathname === "/v1/resource-types") result = { resourceTypes: RESOURCE_TYPES };
-    else if (pathname === "/v1/me") result = { serviceLimits: [] };
+    else if (pathname === "/v1/me") {
+      const include = new URL(request.url()).searchParams.get("include");
+      return route.fulfill({ json: { serviceLimits: [], access: include === "access" ? lists.access?.() ?? ownerAccess(session.principal) : undefined } });
+    }
     else if (pathname === "/v1/tokens/options") result = { policyGeneration: 1, agentTokenIssuancePolicy: { source: "user", contexts: [{ executionContext: "default", mode: "write_capable", groupIds: [] }] }, executionContexts: ["default"], services: [], resources: [], resourceGroups: [] };
     else if (pathname === "/v1/credentials/targets") result = lists.targets;
     else if (pathname === "/v1/credentials") result = lists.credentials;
@@ -152,7 +158,7 @@ async function fixture(page: Page, role: "user" | "admin" | "auditor" = "user", 
 
 // A service account that lost every grant on the jira connection still owns its active token.
 const bot = { principalId: "bot", kind: "service_account", role: "user", selfServiceEnabled: false, displayName: "Build bot", groups: [], status: "active", ...stamp, signInMethods: { localPassword: "absent", microsoft: "absent" }, agentTokenIssuance: { mode: "inherit", allowedExecutionContexts: [] }, agentTokenIssuancePolicy: { source: "default", contexts: [] }, groupMemberships: [], policyReferenceSections: [], activePolicyGroupSubjects: [] };
-const botToken = { credentialId: "credential-bot-jira", ownerPrincipal: "bot", ownerKind: "user", connection: "jira", profile: "atlassian-api-token", label: null, credentialKind: "basic_api_token", metadata: {}, status: "active", verificationStatus: "not_verified", ...stamp };
+const botToken = { credentialId: "credential-bot-jira", ownerPrincipal: "bot", ownerKind: "user", connection: "jira", profile: "atlassian-api-token", label: null, credentialKind: "basic_api_token", metadata: {}, expiration: "unknown", status: "active", verificationStatus: "not_verified", ...stamp };
 const botCredentials = {
   connections: [{ connection: "jira", displayName: "Jira", method: "token", consumers: [], otherConsumers: 1, tokenProfiles: [{ profile: "atlassian-api-token", label: null, credentialKind: "basic_api_token", inputSchema: { connection: "jira", profile: "atlassian-api-token", credentialKind: "basic_api_token", fields: [] } }], registration: null, credential: botToken }],
   retained: []
@@ -234,6 +240,7 @@ function cloudbeesCredentialFixture(controllers: string[], ownerPrincipal = "vie
     label: null,
     credentialKind: "basic_api_token",
     metadata: {},
+    expiration: "unknown",
     status: "active",
     verificationStatus: "not_verified"
   };
@@ -410,7 +417,7 @@ test("OAuth connections are one row per registration and disconnect names every 
   await expect(gmail).toContainText("morgan@example.test");
   // What connecting allows is in the drawer; the list has no Permissions column.
   // Columns hidden by width still count.
-  await expect(list(page).getByRole("columnheader", { includeHidden: true })).toHaveText(["Status", "Connection", "Used by", "Method", "Verified", "Row actions"]);
+  await expect(list(page).getByRole("columnheader", { includeHidden: true })).toHaveText(["Status", "Connection", "Used by", "Method", "Verified", "Expiration", "Row actions"]);
   await expect(gmail).not.toContainText("Read and manage your mailbox");
   await gmail.getByRole("link", { name: "Gmail", exact: true }).click();
   await expect(page.getByRole("complementary", { name: "Gmail credential", exact: true })).toContainText("Read and manage your mailbox");
@@ -593,7 +600,7 @@ const apiToken = tokenType("conformance", "Conformance", "api_token", "API token
 const routedToken = tokenType("conformance", "Conformance", "routed_token", "Routed token", "bearer_token");
 const conformance = { service: "conformance", displayName: "Conformance", credentialVerificationSupported: true, credentialVerificationInputs: [] };
 const storedToken = (connection: string, type: TokenType, ownerPrincipal = "viewer") =>
-  ({ credentialId: `credential-${ownerPrincipal}-${connection}`, ownerPrincipal, ownerKind: "user", connection, profile: type.profile, label: type.label, credentialKind: type.credentialKind, metadata: {}, status: "active", verificationStatus: "not_verified", ...stamp });
+  ({ credentialId: `credential-${ownerPrincipal}-${connection}`, ownerPrincipal, ownerKind: "user", connection, profile: type.profile, label: type.label, credentialKind: type.credentialKind, metadata: {}, expiration: "unknown", status: "active", verificationStatus: "not_verified", ...stamp });
 const tokenRow = (connection: string, displayName: string, consumers: (typeof rest)[], tokenProfiles: TokenType[], credential: ReturnType<typeof storedToken> | null) =>
   ({ connection, displayName, method: "token", consumers, otherConsumers: 0, tokenProfiles, registration: null, remoteRevocation: null, credential });
 const targetOf = (row: ReturnType<typeof tokenRow>) =>
@@ -652,7 +659,9 @@ test("a connection accepting several token types asks for one, and its fields an
   await expect(drawer.getByLabel("Git bearer token", { exact: true })).toBeVisible();
   await expect(drawer.getByLabel("Git username", { exact: true })).toHaveCount(0);
   await drawer.getByLabel("Git bearer token", { exact: true }).fill("synthetic-git-token");
+  await drawer.getByRole("radio", { name: /^No expiration/ }).check();
   await type.selectOption("git-basic-api-token");
+  await expect(drawer.getByRole("radio", { name: /^Unknown/ })).toBeChecked();
   await expect(drawer.getByLabel("Git username", { exact: true })).toHaveValue("");
   // The token both types share keeps its value.
   await expect(drawer.getByLabel("Git API token", { exact: true })).toHaveValue("synthetic-git-token");
@@ -692,7 +701,7 @@ test("stored tokens show their type's label, and a token of a type no longer acc
     tokenRow("conformance", "Conformance", [conformance], [apiToken, routedToken], storedToken("conformance", routedToken)),
     tokenRow("alerts", "Alerts", [alerts], [routedToken], null)
   ];
-  const kept = { credentialId: "credential-old-alerts", ownerPrincipal: "viewer", ownerKind: "user", service: "alerts", name: "default", profile: "api_token", label: "API token", credentialKind: "bearer_token", metadata: {}, status: "active", ...stamp };
+  const kept = { credentialId: "credential-old-alerts", ownerPrincipal: "viewer", ownerKind: "user", service: "alerts", name: "default", profile: "api_token", label: "API token", credentialKind: "bearer_token", metadata: {}, expiration: "unknown", status: "active", ...stamp };
   const { writes, errors } = await fixture(page, "user", "/ui/credentials", tokenTypeLists("viewer", rows, [kept]));
   await expect(row(page, "Conformance")).toContainText("Routed token");
   await expect(row(page, "Conformance")).not.toContainText("routed_token");
@@ -746,5 +755,158 @@ test("an administrator chooses a service account's token type", async ({ page })
   });
   await expect(connection).toContainText("API token");
   await expect(type).toHaveValue("api_token");
+  expect(errors).toEqual([]);
+});
+
+const warning: AccessReminder = {
+  id: "notice-1", severity: "warning", code: "credential_expiring",
+  message: "GitLab expires soon.", deadline: "2027-01-07T12:00:00Z",
+  services: ["gitlab", "gitlab_git"], servicesTruncated: false,
+  action: { label: "Review credential", href: "/ui/credentials?credential=gitlab" }
+};
+const keyWarning: AccessReminder = {
+  ...warning, id: "notice-2", severity: "warning", code: "access_key_expiring",
+  message: "Laptop loses Inference access on Jan 8. Git access continues.",
+  deadline: "2027-01-08T12:00:00Z", services: [], action: { label: "Review keys", href: "/ui/keys" }
+};
+const accessLists = (access: () => AccountAccess): Lists => ({ credentials, targets: [target], botCredentials, botTargets: [], ownOAuth: [], access });
+const returnToPortal = (page: Page) => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+
+test.describe("full replacement and local cutoff", () => {
+  test.use({ timezoneId: "America/New_York" });
+
+  test("a replacement requires token entry and an unambiguous future instant, and clears the old reminder", async ({ page }) => {
+    const stored = { ...token, expiration: "expired", metadata: { expiresAt: "2026-12-01T12:00:00Z" } };
+    let replaced = false;
+    const { writes, errors } = await fixture(page, "user", "/ui/credentials", {
+      ...accessLists(() => ownerAccess("viewer", {
+        asOf: "2027-01-01T12:00:00Z", notifications: replaced ? [] : [{ ...warning, code: "credential_expired", severity: "error", message: "GitLab expired." }]
+      })),
+      credentials: { connections: [{ ...credentials.connections[0], credential: stored }], retained: [] },
+      onPut: (_path, body) => {
+        replaced = true;
+        stored.expiration = "scheduled";
+        stored.metadata = { expiresAt: body.metadata.expiresAt! };
+        stored.verificationStatus = "not_verified";
+      }
+    });
+    const banner = page.locator(".pt-reminder-banner");
+    await expect(banner).toContainText("GitLab expired.");
+    await expect(banner.getByRole("button")).toHaveCount(0);
+    await expect(statusCell(page, "GitLab")).toContainText("Expired");
+    await banner.getByRole("link", { name: "Review credential" }).click();
+    const drawer = page.getByRole("complementary", { name: "GitLab credential" });
+    const replace = drawer.getByRole("button", { name: "Replace credential", exact: true });
+    const secret = drawer.getByLabel("GitLab bearer token", { exact: true });
+    await expect(secret).toHaveValue("");
+    await expect(drawer).toContainText("Saving resets its verification status.");
+    await expect(drawer).toContainText("removes the current Broker cutoff");
+    await expect(drawer.getByRole("radio", { name: /^Unknown/ })).toBeChecked();
+    await drawer.getByRole("radio", { name: /^No expiration/ }).check();
+    await expect(replace).toBeDisabled();
+    await drawer.getByRole("radio", { name: "Expires on" }).check();
+    await secret.fill("synthetic-replacement");
+    const date = drawer.getByLabel("Expiration date", { exact: true });
+    const time = drawer.getByLabel("Expiration time", { exact: true });
+    await date.fill("2028-03-12");
+    await expect(replace).toBeDisabled();
+    await time.fill("02:30");
+    await expect(drawer).toContainText("This local time does not exist");
+    await expect(replace).toBeDisabled();
+    await date.fill("2028-11-05");
+    await time.fill("01:30");
+    await expect(drawer).toContainText("This time occurs twice");
+    await expect(replace).toBeDisabled();
+    const offset = drawer.getByLabel("Time offset");
+    await offset.selectOption("2028-11-05T06:30:00.000Z");
+    await expect(drawer).toContainText("America/New_York · 2028-11-05 06:30 UTC");
+    expect(writes).toEqual([]);
+    await replace.click();
+    await expect(banner).toHaveCount(0);
+    await expect(secret).toHaveValue("");
+    await expect(drawer.getByRole("radio", { name: /^Unknown/ })).toBeChecked();
+    await expect(statusCell(page, "GitLab")).toContainText("Not verified");
+    expect(writes).toEqual([{
+      request: "PUT /v1/credentials/connections/gitlab",
+      body: { profile: "gitlab-access-token", secret: { token: "synthetic-replacement" }, metadata: { expiresAt: "2028-11-05T06:30:00.000Z" } }
+    }]);
+    expect(errors).toEqual([]);
+  });
+});
+
+test("warnings stay visible across navigation and reload, and escalation preserves the draft", async ({ page }) => {
+  let access = ownerAccess("viewer", { notifications: [warning, keyWarning] });
+  const { errors } = await fixture(page, "user", "/ui/credentials", accessLists(() => access));
+  const banner = page.locator(".pt-reminder-banner");
+  await expect(banner).toContainText("2 access reminders");
+  await expect(banner).toContainText(warning.message);
+  await expect(banner.getByRole("button")).toHaveCount(0);
+  await expect(banner.getByRole("link")).toHaveCount(1);
+  await page.reload();
+  await expect(banner).toContainText(warning.message);
+  await banner.getByRole("link", { name: "Review", exact: true }).click();
+  const review = page.getByRole("region", { name: "Access reminders", exact: true });
+  await expect(review.getByRole("listitem")).toHaveCount(2);
+  await expect(review).toContainText("gitlab, gitlab_git");
+  await expect(review).not.toContainText("and more");
+  await expect(review).toContainText("Laptop loses Inference access");
+  await expect(review.getByRole("link", { name: "Review keys" })).toHaveAttribute("href", "/ui/keys");
+  await expect(banner).toHaveCount(0);
+  await review.getByRole("link", { name: "Review credential" }).click();
+  await expect(banner).toContainText("2 access reminders");
+  await expect(banner).toContainText(warning.message);
+  const tokenInput = page.getByLabel("GitLab bearer token", { exact: true });
+  await tokenInput.fill("synthetic-draft");
+  access = ownerAccess("viewer", { notifications: [{ ...warning, severity: "error", message: "Reconnect your account." }] });
+  await returnToPortal(page);
+  await expect(banner).toContainText("Reconnect your account.");
+  await expect(banner.getByRole("button")).toHaveCount(0);
+  await expect(tokenInput).toHaveValue("synthetic-draft");
+  await expect(tokenInput).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("a foreground boundary refreshes credential status and a failed read removes stale private reminders", async ({ page }) => {
+  const stored = { ...token, expiration: "expiring_soon", metadata: { expiresAt: "2035-01-01T12:00:02Z" } };
+  let access = ownerAccess("viewer", { notifications: [warning], asOf: "2035-01-01T12:00:00Z", nextChangeAt: stored.metadata.expiresAt });
+  await page.clock.install();
+  const { errors } = await fixture(page, "user", "/ui/credentials", {
+    ...accessLists(() => access),
+    credentials: { connections: [{ ...credentials.connections[0], credential: stored }], retained: [] }
+  });
+  const banner = page.locator(".pt-reminder-banner");
+  await expect(banner).toContainText(warning.message);
+  await expect(banner.getByRole("link", { name: "Review credential" })).toBeVisible();
+  await expect(banner.getByRole("button")).toHaveCount(0);
+  await expect(row(page, "GitLab")).toContainText("Expires soon");
+  stored.expiration = "expired";
+  access = ownerAccess("viewer", { notifications: [{ ...warning, id: "expired", severity: "error", message: "GitLab stopped working." }] });
+  await page.clock.fastForward(3_000);
+  await expect(banner).toContainText("GitLab stopped working.");
+  await expect(statusCell(page, "GitLab")).toContainText("Expired");
+  await page.clock.fastForward(1_100);
+  await page.route("**/v1/me?include=access", route => route.fulfill({ status: 503, json: { ok: false } }), { times: 1 });
+  await returnToPortal(page);
+  await expect(banner).toContainText("Some access information is unavailable");
+  await expect(page.getByText("GitLab stopped working.")).toHaveCount(0);
+  await expect(banner.getByRole("link")).toHaveCount(0);
+  access = ownerAccess("viewer", { status: "partial", notifications: [keyWarning] });
+  await banner.getByRole("button", { name: "Retry" }).click();
+  await expect(banner).toContainText(keyWarning.message);
+  await expect(banner).toContainText("Some access information is unavailable");
+  expect(errors).toEqual([]);
+});
+
+test("Account shows the most urgent 100 in server order, limits services and ignores foreign action URLs", async ({ page }) => {
+  const notices = Array.from({ length: 100 }, (_, index) => ({ ...warning, id: String(index), message: `Check connection ${index + 1}` }));
+  notices[0] = { ...warning, id: "error", severity: "error", servicesTruncated: true, message: "<b>Unavailable</b>", action: { label: "Unsafe", href: "https://outside.example.test/" } };
+  const { errors } = await fixture(page, "user", "/ui/account", accessLists(() => ownerAccess("viewer", { notifications: notices, notificationCount: 103 })));
+  const review = page.getByRole("region", { name: "Access reminders" });
+  await expect(review).toContainText("Showing the 100 most urgent of 103 reminders");
+  await expect(review.getByRole("listitem")).toHaveCount(100);
+  const first = review.getByRole("listitem").first();
+  await expect(first).toContainText("<b>Unavailable</b>");
+  await expect(first).toContainText("gitlab, gitlab_git and more");
+  await expect(first.getByRole("link")).toHaveCount(0);
   expect(errors).toEqual([]);
 });

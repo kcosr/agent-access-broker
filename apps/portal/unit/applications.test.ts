@@ -36,7 +36,7 @@ const session: Session = { authenticated: true, principal: "alex", displayName: 
 const request: ApplicationAuthorization = { principal: "alex", applicationId: "example-runner", applicationName: "Example Runner", connect: "read_write", readOnly: false, accessKeyTypes: [], canConnect: true, denialReason: null, expiresAt: "2026-01-01T00:10:00Z" };
 const access: ApplicationAccess = {
   accessId: "11111111-2222-4333-8444-555555555555", principalId: "alex", applicationId: "example-runner", applicationName: "Example Runner", applicationAvailable: true,
-  clientType: "confidential", grants: [{ grantId: "11111111-2222-4333-8444-000000000001", createdAt: "2026-01-01T00:00:00Z", lastUsedAt: "2026-01-01T00:00:00Z", lapsed: false, liveTokenCount: 2 }],
+  clientType: "confidential", grants: [{ grantId: "11111111-2222-4333-8444-000000000001", createdAt: "2026-01-01T00:00:00Z", lastUsedAt: "2026-01-01T00:00:00Z", lapsed: false, refreshIdleDeadline: null, liveTokenCount: 2 }],
   connect: "read_write", enabled: true, readOnly: false, effectiveReadOnly: false, version: 3, connected: true,
   createdAt: "2026-01-01T00:00:00Z", connectedAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-02T00:00:00Z", updatedBy: "admin", lastUsedAt: null, liveTokenCount: 2
 };
@@ -53,7 +53,7 @@ const installed: ApplicationAccess = {
       clientId: "https://editor.example.test/oauth/client.json",
       createdAt: "2026-01-01T00:00:10.123456789Z",
       lastUsedAt: "2026-01-01T12:00:00Z",
-      lapsed: false,
+      lapsed: false, refreshIdleDeadline: null,
       liveTokenCount: 2
     },
     {
@@ -62,7 +62,7 @@ const installed: ApplicationAccess = {
       clientId: "https://editor.example.test/oauth/client.json",
       createdAt: "2026-01-01T08:00:00Z",
       lastUsedAt: "2026-01-01T10:00:00Z",
-      lapsed: true,
+      lapsed: true, refreshIdleDeadline: null,
       liveTokenCount: 1
     }
   ]
@@ -362,6 +362,14 @@ describe("application access", () => {
     expect(third).toContain("Application unavailable");
     expect(third).toContain('<td class="whitespace-nowrap"><span class="wb-muted">Not available</span></td>');
     expect(third).not.toContain("Read and write");
+  });
+
+  test("a confidential sign-in has a read-only renewal date on the application row", () => {
+    const grant = { ...access.grants[0]!, refreshIdleDeadline: "2031-06-07T12:00:00Z" };
+    const markup = renderToStaticMarkup(createElement(ApplicationAccessTable, { access: [{ ...access, grants: [grant] }], busy: false, onRemove: noop, onRemoveGrant: noop }));
+    expect(markup).toContain("Renewal deadline");
+    expect(markup).toContain('dateTime="2031-06-07T12:00:00Z"');
+    expect(markup).not.toContain("Remove sign-in");
   });
 
   test("the personal list shows both installed sign-ins and marks a lapsed sign-in that still has a token", () => {

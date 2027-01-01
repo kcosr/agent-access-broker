@@ -2,7 +2,7 @@
 // principal. Every mutation rejects on failure; callers show the error.
 import { useMemo } from "react";
 import { brokerApi } from "../api";
-import type { ConnectionConsumer, CredentialMetadata, CredentialTokenProfile, CredentialVerificationInput } from "../types";
+import type { ConnectionConsumer, CredentialExpiration, CredentialMetadata, CredentialTokenProfile, CredentialVerificationInput } from "../types";
 import { useToast } from "../workbench";
 import { useSession } from "../app/session";
 import type { AccountSubject } from "../app/active-route";
@@ -24,16 +24,17 @@ export function useCredentialActions(subject: AccountSubject) {
   return useMemo(() => {
     function refresh() {
       invalidate.console();
+      if (!administered) invalidate.ownAccount();
       if (administered) invalidate.admin();
     }
 
     /** Stores a token of the chosen `type` for `connection`, replacing any stored one, its type included. */
-    async function save(connection: string, type: CredentialTokenProfile, values: Record<string, string>) {
+    async function save(connection: string, type: CredentialTokenProfile, values: Record<string, string>, expiration: CredentialExpiration) {
       const secret = tokenTypeValues(type, values);
       await attempt((current) =>
         administered
-          ? brokerApi.adminPrincipalSaveCredential(current, principalId, connection, type.profile, secret)
-          : brokerApi.saveCredential(current, connection, type.profile, secret)
+          ? brokerApi.adminPrincipalSaveCredential(current, principalId, connection, type.profile, secret, expiration)
+          : brokerApi.saveCredential(current, connection, type.profile, secret, expiration)
       );
       toast("Credential saved", { tone: "success" });
       refresh();

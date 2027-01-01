@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::process::Command;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{method, path, query_param},
 };
 
 fn json_line(bytes: &[u8]) -> Value {
@@ -39,6 +39,56 @@ fn catalog() -> Value {
             }]
         }]
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_access_rejects_a_bare_or_account_reply_without_printing_the_profile() {
+    let server = MockServer::start().await;
+    let bare = json!({"principal":"private-user","authenticated":true,"groups":["private-group"]});
+    let mut account = bare.clone();
+    account["access"] = json!({
+        "scope":"account","profile":{"authentication":"browser_session","principal":"private-user",
+            "readOnly":null,"expiresAt":null},
+        "asOf":"2027-01-01T00:00:00Z","nextChangeAt":null,"status":"complete",
+        "incompleteSources":[],"credentialSummary":agent_access_core::access::CredentialSummary::default(),
+        "credentials":[],"notificationCount":0,"notifications":[]
+    });
+    let mut scoped = account.clone();
+    scoped["access"]["profile"]["authentication"] = json!("other");
+    scoped["access"]["scope"] = json!("caller");
+    scoped["access"]["service"] = json!("fake");
+    for (response, expected) in [
+        (bare, "Upgrade the Broker"),
+        (account, "invalid Broker caller access response"),
+        (scoped, "invalid Broker caller access response"),
+    ] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .and(query_param("include", "access"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-access"))
+            .args([
+                "--url",
+                &server.uri(),
+                "--no-token",
+                "auth",
+                "status",
+                "--access",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(5), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("private-"));
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

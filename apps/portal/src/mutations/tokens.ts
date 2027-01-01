@@ -28,6 +28,7 @@ export function useAgentTokenActions(subject: AccountSubject, agentTokenOptions:
   return useMemo(() => {
     function refresh() {
       invalidate.console();
+      if (!administered) invalidate.ownAccount();
       if (administered) invalidate.admin();
     }
 

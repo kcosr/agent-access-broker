@@ -182,6 +182,10 @@ const PATHS = {
       <path d="M2 8l6 3 6-3M2 11l6 3 6-3" />
     </>
   ),
+  // Lucide Folder, normalized to the kit's 16px grid. See LICENSE-Lucide.txt.
+  folder: (
+    <path d="M13.333333 13.333333a1.333333 1.333333 0 0 0 1.333333-1.333333V5.333333a1.333333 1.333333 0 0 0-1.333333-1.333333h-5.266667a1.333333 1.333333 0 0 1-1.126667-.6L6.4 2.6A1.333333 1.333333 0 0 0 5.286667 2H2.666667a1.333333 1.333333 0 0 0-1.333333 1.333333v8.666667a1.333333 1.333333 0 0 0 1.333333 1.333333z" />
+  ),
   bookmark: <path d="M4 2.5h8v11l-4-2.75-4 2.75z" />,
   pulse: <path d="M1.5 8h3l2-5 3 10 2-5h3" />,
   book: (
@@ -308,6 +312,13 @@ const PATHS = {
   ),
   pause: <path d="M5.5 3.5v9M10.5 3.5v9" />,
   play: <path d="M5 3.25v9.5l7.5-4.75z" />,
+  // Lucide CirclePlay, normalized to the kit's 16px grid. See LICENSE-Lucide.txt.
+  "circle-play": (
+    <>
+      <circle cx="8" cy="8" r="6.666667" />
+      <path d="M6 6.002a.666667.666667 0 0 1 1.011333-.572667l3.331333 1.998a.666667.666667 0 0 1 0 1.145333l-3.331333 1.998A.666667.666667 0 0 1 6 9.997333z" />
+    </>
+  ),
   filter: <path d="M2 3h12l-4.75 5.5v4.75L6.75 14.5V8.5z" />,
   monitor: (
     <>

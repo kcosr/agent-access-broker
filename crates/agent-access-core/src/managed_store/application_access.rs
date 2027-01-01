@@ -11,6 +11,7 @@ use sha2::Digest;
 
 #[path = "application_refresh.rs"]
 mod application_refresh;
+mod deadlines;
 #[path = "application_snapshot.rs"]
 mod snapshot;
 #[path = "application_token_status.rs"]
@@ -71,6 +72,8 @@ pub struct ApplicationGrantRecord {
     pub resource: Option<String>,
     pub created_at: String,
     pub last_used_at: String,
+    /// Current renewal deadline when the sign-in is eligible for renewal.
+    pub refresh_idle_deadline: Option<String>,
     pub lapsed: bool,
     pub live_token_count: u64,
     /// The grant's original client type, for management of removed registrations.
@@ -864,6 +867,7 @@ async fn project_access_grants(
                 resource: row.get(3).map_err(sql_unavailable)?,
                 created_at,
                 last_used_at,
+                refresh_idle_deadline: None,
                 lapsed,
                 live_token_count: live_broker_tokens + live_keys,
             },
@@ -1460,10 +1464,28 @@ impl ManagedStore {
         &self,
         principal: &str,
     ) -> Result<Vec<ApplicationAccessRecord>, ManagedStoreError> {
+        self.application_access_rows(principal, None).await
+    }
+
+    /// Include current grant renewal eligibility for management displays.
+    pub async fn list_registered_application_access(
+        &self,
+        principal: &str,
+        applications: &crate::RegisteredApplications,
+    ) -> Result<Vec<ApplicationAccessRecord>, ManagedStoreError> {
+        self.application_access_rows(principal, Some(applications))
+            .await
+    }
+
+    async fn application_access_rows(
+        &self,
+        principal: &str,
+        applications: Option<&crate::RegisteredApplications>,
+    ) -> Result<Vec<ApplicationAccessRecord>, ManagedStoreError> {
         validate_principal_id(principal)?;
         let tx = self.begin(Class::Snapshot).await?;
         let result = async {
-            principal_by_id_without_groups(&tx, principal).await?;
+            let owner = principal_by_id_without_groups(&tx, principal).await?;
             let now = Utc::now();
             let mut records = {
                 let statement = &format!(
@@ -1483,6 +1505,12 @@ impl ManagedStore {
             };
             for access in &mut records {
                 project_access_grants(&tx, access, now, &self.application_idle_ttls).await?;
+                if let Some(applications) = applications
+                    && owner.status == "active"
+                    && owner.kind == "user"
+                {
+                    self.project_renewal_deadlines(access, applications, now)?;
+                }
             }
             Ok(records)
         }

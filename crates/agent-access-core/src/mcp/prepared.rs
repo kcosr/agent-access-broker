@@ -148,7 +148,7 @@ impl PreparedAction {
 
 const VIEW_ERROR: ProjectionError = ProjectionError(super::STDIO_VIEW_ERROR);
 
-/// Helper metadata specific to one view. The five constant output contracts
+/// Helper metadata specific to one view. The constant output contracts
 /// are independent of service names and do not retain any runtime state.
 #[derive(Clone, Debug)]
 pub struct PreparedHelpers(Arc<HelperSet>);
@@ -161,7 +161,9 @@ struct HelperSet {
     stdio: Vec<SelectedTool>,
 }
 
-fn helper_outputs(mode: ProjectionMode) -> [Arc<Payload>; 5] {
+type HelperOutputs = [Arc<Payload>; NAMES.len()];
+
+fn helper_outputs(mode: ProjectionMode) -> HelperOutputs {
     NAMES.map(|name| {
         let kind = HelperKind::from_name(name).expect("static helper name");
         Arc::new(Payload::new(&crate::output_schema::helper_output_schema(
@@ -173,11 +175,11 @@ fn helper_outputs(mode: ProjectionMode) -> [Arc<Payload>; 5] {
 impl PreparedHelpers {
     /// Share each transport's helper outputs across all service views.
     pub fn new(view: &McpView, http_enabled: bool) -> Self {
-        static HTTP: LazyLock<[Arc<Payload>; 5]> =
+        static HTTP: LazyLock<HelperOutputs> =
             LazyLock::new(|| helper_outputs(ProjectionMode::Http));
-        static STDIO: LazyLock<[Arc<Payload>; 5]> =
+        static STDIO: LazyLock<HelperOutputs> =
             LazyLock::new(|| helper_outputs(ProjectionMode::Stdio));
-        let prepare = |mode, outputs: &[Arc<Payload>; 5]| {
+        let prepare = |mode, outputs: &HelperOutputs| {
             helper_definitions_for_view(mode, view, OutputSchemas::Off)
                 .into_iter()
                 .map(|definition| {
@@ -192,7 +194,7 @@ impl PreparedHelpers {
             Some(tools) => tools.iter().map(SelectedTool::raw_bytes).collect(),
             None => {
                 // Count the HTTP helpers but retain no HTTP payloads.
-                static OUTPUT_LENGTHS: LazyLock<[usize; 5]> = LazyLock::new(|| {
+                static OUTPUT_LENGTHS: LazyLock<[usize; NAMES.len()]> = LazyLock::new(|| {
                     NAMES.map(|name| {
                         let kind = HelperKind::from_name(name).expect("static helper");
                         wire::encoded_size(&crate::output_schema::helper_output_schema(

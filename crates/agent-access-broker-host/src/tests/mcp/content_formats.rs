@@ -314,6 +314,8 @@ async fn http_mcp_text_copy_is_per_request_and_composes_with_content_preferences
         }
         let path = format!("{base}?includeTextCopy=false");
         for (index, name, arguments, error) in [
+            (18, "broker_whoami", json!({}), false),
+            (19, "broker_whoami", json!({"principal":"other"}), true),
             (20, "services_list", json!({}), false),
             (21, "services_describe", json!({"service":"fake"}), false),
             (

@@ -1197,8 +1197,8 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   covering action discovery, edited request files, resource denials, token
   rotation, stale tools, error recovery, named unsupported-argument errors, and
   EOF shutdown. MCP unit tests also cover bounded framing, pagination, uploads,
-  verified downloads, and secret sources. Discovery coverage includes the five
-  fixed helpers, resource-access
+  verified downloads, and secret sources. Discovery coverage includes all six
+  fixed helpers, caller-only access summaries, resource-access
   summaries and registered-reference pages, targeted action names, exact native
   schemas, malformed helper arguments,
   broker denials, and recovery. Shared client tests cover inconsistent/failing
@@ -3105,6 +3105,25 @@ stub server. Coverage includes both provisioning paths, private file delivery,
 metadata filtering, issuance caps, ownership denials, pagination, and uncertain
 mutation results. It creates no live GitLab accounts or credentials.
 
+## Credential expiration and access reminders
+
+The workspace tests exercise the opt-in identity read, both MCP transports
+and personal credential discovery. The host's `atlassian_connections`
+fixture compares a browser owner with a Jira-only caller sharing the same
+credential. `service_limits` covers anonymous, static and management callers,
+missing context and unchanged invocation charges. `access_key_management`
+checks key visibility when credential self-service is disabled.
+
+The host report tests use fixed UTC instants for reminder boundaries, stable
+IDs, hidden services, truncation and sign-in renewal. Core tests cover live
+and warm PostgreSQL selection, replacement during transfer or command
+launch, invalid saved metadata and the stopped SQLite import.
+
+Portal unit tests cover calendar transitions, long timers and retry behavior.
+Playwright covers the banner, Account list, key and token issuance, mobile
+layout and the credential form. The live token-type and application fixtures
+exercise the Broker. The reminder timing scenarios use controlled API responses.
+
 ## Prepared stdio discovery
 
 - `cargo test --locked -p agent-access --bin agent-access mcp::` checks bounded
@@ -3123,7 +3142,9 @@ mutation results. It creates no live GitLab accounts or credentials.
 After building, run an isolated `codex exec` client against `agent-access mcp
 serve` and a temporary local development broker with fake-provider grants. Use
 per-process MCP configuration overrides, preserving permanent client settings.
-Exercise all five helpers, resource pagination, an unregistered broadly allowed
+Exercise all six helpers. Check that `broker_whoami` reports the current
+caller and honors the connection's service scope. Test resource pagination,
+an unregistered broadly allowed
 locator, an excluded locator, exact action schema discovery, and native fake
 invocation. Check recovery after a helper argument error and a broker denial.
 Inspect the recorded tool-call results rather than relying only on the model's

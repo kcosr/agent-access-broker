@@ -61,10 +61,12 @@ pub(super) async fn call_tool(
     if !agent_access_core::mcp::valid_scoped_name(name) {
         return Err(UnknownToolError.into());
     }
-    // Aggregate helpers use their own access rules. Both detail endpoints
+    // Aggregate helpers use their own access rules. The direct endpoints
     // validate the scoped view themselves before returning any data.
-    if matches!(name, "services_describe" | "actions_describe")
-        || (matches!(view, McpView::Aggregate) && agent_access_core::mcp::is_helper(name))
+    if matches!(
+        name,
+        "services_describe" | "actions_describe" | "broker_whoami"
+    ) || (matches!(view, McpView::Aggregate) && agent_access_core::mcp::is_helper(name))
     {
         return super::discovery::call(
             settings,
@@ -759,6 +761,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn whoami_uses_one_direct_read_and_releases_only_the_matching_caller_block() {
+        let server = MockServer::start().await;
+        let settings = settings(&server);
+        let access = json!({
+            "asOf":"2027-01-02T20:30:00Z","nextChangeAt":null,
+            "scope":"caller","service":"jira","status":"complete","incompleteSources":[],
+            "profile":{"principal":"alice","authentication":"agent_token","readOnly":true,"expiresAt":null},
+            "credentialSummary":{
+                "total":1,
+                "availability":{"available":0,"unavailable":1,"unknown":0,"setup_required":0},
+                "expiration":{"unknown":1,"never":0,"scheduled":0,"expiring_soon":0,"expired":0,"managed":0,"not_applicable":0}
+            },
+            "credentials":[{"kind":"token","services":["jira"],"servicesTruncated":false,
+                "state":"unavailable","expiration":"unknown","expiresAt":null}],
+            "notificationCount":1,
+            "notifications":[{"id":"n_sample12345678","message":"Replace the credential.","code":"credential_invalid",
+                "severity":"error","services":["jira"],"servicesTruncated":false,"deadline":null,
+                "action":{"label":"Review","href":"/ui/credentials"}}]
+        });
+        let response = json!({"principal":"alice","authenticated":true,"access":access,
+            "groups":["private-group"],"serviceLimits":[{"service":"hidden"}]});
+        let view = McpView::Service("jira".into());
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("access.json");
+        let save = json!({"outputPath":output}).as_object().unwrap().clone();
+        for include_text_copy in [true, false] {
+            server.reset().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/me"))
+                .and(header("X-Agent-Access-Identity-Token", "broker-secret"))
+                .and(query_param("include", "access"))
+                .and(query_param("service", "jira"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&response))
+                .expect(2)
+                .mount(&server)
+                .await;
+            for args in [Map::new(), save.clone()] {
+                let to_file = args.contains_key("outputPath");
+                let reply = call_tool(
+                    &settings,
+                    &view,
+                    OutputSchemas::On,
+                    "broker_whoami",
+                    args,
+                    include_text_copy,
+                )
+                .await
+                .unwrap();
+                let result = serde_json::to_value(reply).unwrap();
+                assert_eq!(result["isError"], false);
+                if to_file {
+                    assert_eq!(result["structuredContent"]["operationStatus"], "succeeded");
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&std::fs::read(&output).unwrap()).unwrap(),
+                        access
+                    );
+                } else {
+                    assert_eq!(result["structuredContent"], access);
+                }
+                if include_text_copy {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(
+                            result["content"][0]["text"].as_str().unwrap()
+                        )
+                        .unwrap(),
+                        result["structuredContent"]
+                    );
+                } else {
+                    assert_eq!(result["content"], json!([]));
+                }
+                assert!(!result.to_string().contains("private-group"));
+            }
+            server.verify().await;
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+
+        std::fs::write(&output, "preserve").unwrap();
+        for (pointer, value) in [
+            ("/authenticated", json!(false)),
+            ("/principal", json!("another")),
+            ("/access/scope", json!("account")),
+            ("/access/service", json!("hidden")),
+            ("/access/service", Value::Null),
+            ("/access/profile/authentication", json!("browser_session")),
+            ("/access/credentials/0/services", json!(["jira", "hidden"])),
+            ("/access/notifications/0/services", json!(["hidden"])),
+            ("/access/notifications/0/servicesTruncated", json!(true)),
+            ("/access/notifications/0/id", json!("hidden")),
+            ("/access/notifications/0/message", json!("Y".repeat(385))),
+            ("/access/notificationCount", json!(2)),
+            ("/access/credentialSummary/total", json!(2)),
+            (
+                "/access/notifications/0/action/href",
+                json!("/ui/credentials?credential=hidden"),
+            ),
+            ("/access/notifications/0/code", json!("access_key_expiring")),
+            (
+                "/access/notifications",
+                json!(vec![access["notifications"][0].clone(); 21]),
+            ),
+            ("/access", Value::Null),
+            ("", json!({"principal":"alice","groups":["private-group"]})),
+        ] {
+            server.reset().await;
+            let mut invalid = response.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            Mock::given(method("GET"))
+                .and(path("/v1/me"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(invalid))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = call_tool(
+                &settings,
+                &view,
+                OutputSchemas::Off,
+                "broker_whoami",
+                save.clone(),
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(!error.to_string().contains("private-group"));
+            assert!(!error.to_string().contains("hidden"));
+            assert_eq!(std::fs::read_to_string(&output).unwrap(), "preserve");
+            server.verify().await;
+        }
+        server.reset().await;
+        for input in [
+            json!({"principal":"alice"}),
+            json!({"service":"jira"}),
+            json!({"scope":"account"}),
+        ] {
+            assert!(
+                call_tool(
+                    &settings,
+                    &view,
+                    OutputSchemas::On,
+                    "broker_whoami",
+                    input.as_object().unwrap().clone(),
+                    false
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "agentRequestId":"a","brokerRequestId":"b","decision":"deny",
+                "access":{"scope":"account","profile":{"principal":"private-user"}}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let denied = call_tool(
+            &settings,
+            &view,
+            OutputSchemas::Off,
+            "broker_whoami",
+            save,
+            true,
+        )
+        .await
+        .unwrap();
+        let denied = serde_json::to_value(denied).unwrap();
+        assert_eq!(denied["isError"], true);
+        assert!(!denied.to_string().contains("private-user"));
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "preserve");
+    }
+
+    #[tokio::test]
     async fn service_describe_preserves_limits_in_stdio_structured_and_text_output() {
         let server = MockServer::start().await;
         let detail = json!({
@@ -1048,7 +1223,7 @@ mod tests {
         hidden.surface = "gateway".into();
         catalog.services.push(hidden);
         let tools = project_catalog(&catalog, &McpView::Aggregate, OutputSchemas::On).unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         let tool = serde_json::to_value(
             tools
                 .iter()
@@ -2329,7 +2504,7 @@ mod tests {
             .unwrap()
             .tools
             .len(),
-            6
+            7
         );
     }
 

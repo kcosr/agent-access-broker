@@ -16,6 +16,7 @@
 //! not yet registered, asks every live supervisor to kill its process group,
 //! and waits until each has released its permit.
 use crate::ManagedStore;
+use crate::managed_store::CredentialMaterialFence;
 use crate::postgresql::ownership::{Permit, Transfer};
 use agent_access_provider::host::{HostPort, port_failure};
 use agent_access_provider::{ProviderError, ReasonCode};
@@ -376,6 +377,7 @@ pub struct CommandPermit {
     unit: Arc<CommandBudgetUnit>,
     owner: Option<Permit>,
     launch: Option<Transfer>,
+    personal_material: Option<CredentialMaterialFence>,
 }
 
 struct CommandBudgetUnit {
@@ -400,6 +402,7 @@ impl CommandPermit {
         Self {
             owner,
             launch: None,
+            personal_material: None,
             unit: Arc::new(CommandBudgetUnit {
                 registry,
                 command: command.to_owned(),
@@ -458,6 +461,20 @@ impl CommandPermit {
             })?;
             self.launch = Some(launch);
         }
+        Ok(self)
+    }
+
+    /// A personal command credential is selected after the budget wait.
+    /// Check the exact selection after the final import and owner reads and
+    /// retain the proof until the supervisor hands off to the process.
+    pub(crate) fn bind_personal_material(
+        mut self,
+        material: Option<CredentialMaterialFence>,
+    ) -> Result<Self, crate::ManagedStoreError> {
+        if let Some(proof) = &material {
+            proof.validate_current()?;
+        }
+        self.personal_material = material;
         Ok(self)
     }
 
@@ -530,8 +547,17 @@ impl LiveCommandProcess {
         self.permit
             .as_ref()
             .is_some_and(|permit| match (&permit.owner, &permit.launch) {
-                (Some(owner), Some(launch)) => launch.belongs_to(owner) && launch.can_dispatch(),
-                (None, None) => permit.unit.registry.store.is_none(),
+                (Some(owner), Some(launch)) => {
+                    launch.belongs_to(owner)
+                        && launch.can_dispatch()
+                        && permit
+                            .personal_material
+                            .as_ref()
+                            .is_none_or(|proof| proof.validate_current().is_ok())
+                }
+                (None, None) => {
+                    permit.unit.registry.store.is_none() && permit.personal_material.is_none()
+                }
                 _ => false,
             })
     }
@@ -582,6 +608,17 @@ mod tests {
     use futures_util::FutureExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::Instant;
+
+    impl LiveCommandProcess {
+        pub(crate) fn test_selected_material(&mut self) -> &mut CredentialMaterialFence {
+            self.permit
+                .as_mut()
+                .unwrap()
+                .personal_material
+                .as_mut()
+                .unwrap()
+        }
+    }
 
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(30)

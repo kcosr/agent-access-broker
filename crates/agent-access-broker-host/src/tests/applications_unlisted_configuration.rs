@@ -308,8 +308,8 @@ async fn unlisted_off_keeps_grants_and_last_use_through_purge_until_a_new_ttl_ap
             assert_eq!(access["clientType"], "public");
             assert_eq!(access["connect"], "none");
             assert_eq!(access["applicationAvailable"], true);
-            assert_listed_grant(access, &preserved, false, 0);
-            assert_listed_grant(access, &expired_on_restore, false, 0);
+            assert_listed_grant(&apps, access, &preserved, false, 0);
+            assert_listed_grant(&apps, access, &expired_on_restore, false, 0);
         }
         assert_eq!(issued_grant(&apps, &restored).await, preserved);
         assert_eq!(issued_grant(&apps, &lapses).await, expired_on_restore);

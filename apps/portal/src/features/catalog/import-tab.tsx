@@ -7,6 +7,7 @@ import { AdminButton } from "../../components/admin-access";
 import { useState, type ReactNode } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { brokerApi } from "../../api";
+import type { CredentialExpiration } from "../../types";
 import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
 import type { ImportCredentialInput, ImportBinding, ImportListResult, ImportPreviewResult, ImportPurpose } from "../../import-types";
 import { errorMessage } from "../../lib/helpers";
@@ -519,7 +520,7 @@ export function ImportDialogs({ dialog, imports, onDialog }: { dialog: ImportDia
     );
   }
   const { purpose, data } = dialog;
-  if (purpose === "personal") return <PersonalDiscoveryCredential data={data} rotate={dialog.rotate} onClose={close} onSave={(token) => actions.writePersonalToken(data, token)} />;
+  if (purpose === "personal") return <PersonalDiscoveryCredential data={data} onClose={close} onSave={(token, expiration) => actions.writePersonalToken(data, token, expiration)} />;
   const descriptor: ImportCredentialInput = data.service.credentialInputs[purpose] ?? { state: "unavailable", reason: "This service does not declare this credential slot." };
   return <ImportTokenModal
     key={`token-${purpose}`}
@@ -533,13 +534,21 @@ export function ImportDialogs({ dialog, imports, onDialog }: { dialog: ImportDia
 }
 
 /** Per-user discovery gets the same connection schema as administered credential forms. */
-function PersonalDiscoveryCredential({ data, rotate, onClose, onSave }: { data: ImportPreviewResult; rotate: boolean; onClose: () => void; onSave: (token: string) => Promise<unknown> }) {
+function PersonalDiscoveryCredential({ data, onClose, onSave }: { data: ImportPreviewResult; onClose: () => void; onSave: (token: string, expiration: CredentialExpiration) => Promise<unknown> }) {
   const { session, runQuery } = useSession();
   const service = data.service.definition.service;
   const schema = useQuery({
     queryKey: [...portalQueryKeys.adminRoot(viewerKey(session)), "import-personal-credential-schema", session.principal, service, data.service.version, data.catalogRevision],
-    queryFn: () => runQuery((current) => brokerApi.adminPrincipalCredentialInputSchema(current, session.principal!, service, "token"))
+    gcTime: 0,
+    queryFn: () => runQuery(async (current) => {
+      const [input, credentials] = await Promise.all([
+        brokerApi.adminPrincipalCredentialInputSchema(current, session.principal!, service, "token"),
+        brokerApi.adminPrincipalCredentials(current, session.principal!)
+      ]);
+      return { input, stored: credentials.connections.find(entry => entry.connection === service)?.credential ?? null };
+    })
   });
-  const descriptor: ImportCredentialInput = schema.data?.inputPolicy ? { state: "ready", ...schema.data, inputPolicy: schema.data.inputPolicy } : { state: "unavailable", reason: schema.isPending ? "Loading credential fields…" : schema.isError ? "Credential fields could not be loaded. Close and try again." : "Personal discovery credentials are unavailable." };
-  return <ImportTokenModal purpose="personal" rotate={rotate} descriptor={descriptor} noun="token" onClose={onClose} onSave={onSave} />;
+  const input = schema.data?.input;
+  const descriptor: ImportCredentialInput = input?.inputPolicy ? { state: "ready", ...input, inputPolicy: input.inputPolicy } : { state: "unavailable", reason: schema.isPending ? "Loading credential fields…" : schema.isError ? "Credential fields could not be loaded. Close and try again." : "Personal discovery credentials are unavailable." };
+  return <ImportTokenModal purpose="personal" rotate={Boolean(schema.data?.stored)} stored={schema.data?.stored} descriptor={descriptor} noun="token" onClose={onClose} onSave={(token, _username, expiration) => onSave(token, expiration)} />;
 }

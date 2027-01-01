@@ -2,6 +2,7 @@
 //! refresh coordination, fences, and budgets. Each registration's wire
 //! protocol comes from its registered dialect.
 //! Provider material never crosses the Broker credential boundary.
+mod discovery;
 mod lease;
 mod login_binding;
 pub(crate) mod returns;
@@ -1691,11 +1692,23 @@ impl OAuthManager {
         binding: &OAuthBinding,
     ) -> Result<(), OAuthError> {
         self.active()?;
-        let (registration, profile) = self.profile(binding)?;
+        self.profile(binding)?;
         let (slot, observed_at) = self
             .read_metadata_for_access(owner, binding, AccessRead::Inspect)
             .await?;
         let at = now().max(observed_at.timestamp());
+        self.check_discovery_slot(binding, &slot, at, &tokio::sync::OnceCell::new())
+            .await
+    }
+
+    async fn check_discovery_slot(
+        &self,
+        binding: &OAuthBinding,
+        slot: &SlotMetadata,
+        at: i64,
+        clock: &tokio::sync::OnceCell<Result<i64, OAuthError>>,
+    ) -> Result<(), OAuthError> {
+        let (registration, profile) = self.profile(binding)?;
         if slot.has_pending_flow(at) {
             return Err(OAuthError::ConsentPending);
         }
@@ -1711,7 +1724,17 @@ impl OAuthManager {
             if refresh_in_progress && connection.has_refresh_token {
                 return eligible(profile, &connection.consent_scopes, &connection.targets);
             }
-            if *attempt_expires_at <= self.inner.store.oauth_clock().await? {
+            let db_time = clock
+                .get_or_init(|| async {
+                    self.inner
+                        .store
+                        .oauth_clock()
+                        .await
+                        .map_err(OAuthError::from)
+                })
+                .await
+                .clone()?;
+            if *attempt_expires_at <= db_time {
                 // Match execution's interrupted-attempt classification without
                 // retiring the attempt or writing a cooldown during discovery.
                 return Err(refresh_error(
@@ -3390,6 +3413,19 @@ pub(crate) mod tests {
             manager.check_credential("user", &binding()).await,
             Err(OAuthError::ReconnectRequired)
         );
+        let mut wrong = binding();
+        wrong.permission_profile = "unconfigured".into();
+        let bindings = BTreeMap::from([
+            ("first".to_owned(), binding()),
+            ("second".to_owned(), binding()),
+            ("misconfigured".to_owned(), wrong.clone()),
+        ]);
+        let missing = manager
+            .inspect_credentials("user", &bindings, false, |_| false, Utc::now())
+            .await;
+        assert!(missing["first"].setup_required);
+        assert!(!missing["first"].reconnect);
+        assert!(missing["first"].generation.is_empty());
         connected(&manager, &server).await;
         let original = manager.read("user", "stub").await.unwrap();
         let request_count = server.received_requests().await.unwrap().len();
@@ -3437,6 +3473,33 @@ pub(crate) mod tests {
                 ),
                 "{scenario}: {result:?}"
             );
+            let facts = manager
+                .inspect_credentials("user", &bindings, false, |_| false, Utc::now())
+                .await;
+            let first = &facts["first"];
+            assert_eq!(first.availability.is_ok(), result.is_ok(), "{scenario}");
+            assert!(!first.setup_required);
+            assert_eq!(
+                first.reconnect,
+                scenario == "expired_access_only",
+                "{scenario}"
+            );
+            assert!(!first.generation.is_empty());
+            assert_eq!(facts["second"].generation, first.generation);
+            // Cooldown durations are sampled per consumer and can tick over.
+            assert_eq!(
+                facts["second"]
+                    .availability
+                    .as_ref()
+                    .err()
+                    .map(OAuthError::code),
+                first.availability.as_ref().err().map(OAuthError::code)
+            );
+            assert_eq!(
+                facts["misconfigured"].availability,
+                Err(OAuthError::Configuration)
+            );
+            assert!(!facts["misconfigured"].reconnect);
             assert_eq!(
                 before,
                 serde_json::to_value(manager.read("user", "stub").await.unwrap()).unwrap()
@@ -3446,8 +3509,6 @@ pub(crate) mod tests {
                 server.received_requests().await.unwrap().len()
             );
         }
-        let mut wrong = binding();
-        wrong.permission_profile = "unconfigured".into();
         assert_eq!(
             manager.check_credential("user", &wrong).await,
             Err(OAuthError::Configuration)
@@ -3493,6 +3554,14 @@ pub(crate) mod tests {
                     } else {
                         OAuthError::RefreshUncertain
                     })
+                );
+                let bindings = BTreeMap::from([("stub".to_string(), binding())]);
+                let facts = manager
+                    .inspect_credentials("user", &bindings, false, |_| false, Utc::now())
+                    .await;
+                assert_eq!(
+                    facts["stub"].reconnect,
+                    expired && rotation != OAuthRotation::PreserveOld
                 );
                 assert_eq!(
                     before,
@@ -3542,6 +3611,17 @@ pub(crate) mod tests {
             service.availability.requirements[0].resolution,
             "administrator"
         );
+        let personal = service.personal_credential.unwrap();
+        assert_eq!(personal.state, crate::access::CredentialState::Unavailable);
+        assert_eq!(personal.expiration, crate::access::Expiration::Managed);
+        assert!(personal.expires_at.is_none());
+        let selection = broker.discovery_selection().unwrap();
+        let facts = selection
+            .personal_dependencies(&identity, &context, None, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        assert!(!facts[0].reconnect);
         broker.deactivate_oauth();
         let service = broker
             .service_capabilities(&identity, &context, "oauth_stub")

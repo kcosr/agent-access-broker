@@ -1,4 +1,4 @@
-// Real Broker + SQLite acceptance of access keys in the portal: no API
+// Real Broker + PostgreSQL acceptance of access keys in the portal: no API
 // routing. A person issues, lists and revokes their own key; an administrator
 // changes the person's access key type setting, which changes what the person
 // may issue, and issues keys for the person and for a service account. The
@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AccessKeyView } from "../src/types";
+import type { AccessKeyView, AccountAccess } from "../src/types";
 import { brokerBinary, portalDist, repoRoot } from "./support/binaries";
 import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
@@ -229,13 +229,35 @@ test("a person issues an access key from Keys, sees it once, finds it listed and
   await expect(editor(page).getByRole("checkbox", { name: "Model inference" })).not.toBeChecked();
   await expect(editor(page).getByRole("complementary", { name: "Access key summary" })).toContainText("alice");
   await expect(issueButton(page)).toBeDisabled();
-  const secret = await issueFromForm(page, "laptop-models", ["Model inference"]);
+  const nextSummary = async () => {
+    const response = await page.waitForResponse(`${baseUrl}/v1/me?include=access`);
+    expect(response.ok()).toBe(true);
+    const { access } = await response.json() as { access: AccountAccess };
+    expect(access.status).toBe("complete");
+    expect(access.notifications).toEqual([]);
+    return access.nextChangeAt;
+  };
+  const [warningStart, secret] = await Promise.all([
+    nextSummary(),
+    issueFromForm(page, "laptop-models", ["Model inference"])
+  ]);
+  const { keys: [key] } = await manage<{ keys: AccessKeyView[] }>(page, "/v1/access-keys");
+  const lifetime = Date.parse(key.expiresAt!) - Date.parse(key.createdAt);
+  expect(lifetime).toBe(7 * 24 * 60 * 60 * 1000);
+  expect(Date.parse(warningStart!)).toBe(Date.parse(key.createdAt) + lifetime / 2);
+  const reminder = page.locator(".pt-reminder-banner");
+  await expect(reminder).toHaveCount(0);
   await expect(page.getByText(secret)).toHaveCount(0);
   await expect(keyRow(page, "laptop-models")).toContainText("Model inference");
   await expect(keyRow(page, "laptop-models").getByText("Active", { exact: true })).toBeAttached();
   await keyRow(page, "laptop-models").getByRole("button", { name: "Revoke laptop-models" }).click();
-  await page.getByRole("button", { name: "Revoke access key", exact: true }).click();
+  const [afterRevocation] = await Promise.all([
+    nextSummary(),
+    page.getByRole("button", { name: "Revoke access key", exact: true }).click()
+  ]);
   await expect(keyRow(page, "laptop-models")).toContainText("Revoked");
+  expect(afterRevocation).toBeNull();
+  await expect(reminder).toHaveCount(0);
   const keys = await manage<{ keys: AccessKeyView[] }>(page, "/v1/access-keys?includeRevoked=true");
   expect(keys.keys.map((key) => [key.name, key.status, key.origin])).toEqual([["laptop-models", "revoked", "portal"]]);
   await page.close();

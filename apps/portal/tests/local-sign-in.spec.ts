@@ -1,3 +1,4 @@
+import { ownerAccess } from "./support/owner-access";
 import { test, expect, type Page } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { readFile } from "node:fs/promises";
@@ -43,7 +44,7 @@ async function mockSession(page: Page, localPassword: string, loginMethod = "oid
   const session = { role: isAdmin ? "admin" : "user", selfServiceEnabled: true, authenticated: true, principal: "viewer",   groups: [], loginMethod,
     signInMethods: methods(localPassword), csrfHeader: "x-csrf-token", csrfToken: "test-csrf", loginOptions: { localPassword: { enabled: true }, microsoft: { enabled: true, available: true } } };
   await page.route("**/v1/auth/session", (route) => route.fulfill({ json: envelope(session) }));
-  await page.route("**/v1/me", (route) => route.fulfill({ json: envelope({ serviceLimits: [] }) }));
+  await page.route((url) => url.pathname === "/v1/me", (route) => route.fulfill({ json: { serviceLimits: [], access: ownerAccess("viewer") } }));
   return session;
 }
 
@@ -53,7 +54,7 @@ test("Account shows the full Broker renewal reminder and distinguishes a group l
   const microsoftMembership: MicrosoftMembership = {
     directory: false, renewalEnabled: true, validUntil: "2099-10-21T16:00:00Z", groupsReceived: true, renewal: null
   };
-  await page.route("**/v1/me", route => route.fulfill({ json: { authenticated: true, serviceLimits: [], microsoftMembership } }));
+  await page.route((url) => url.pathname === "/v1/me", route => route.fulfill({ json: { authenticated: true, serviceLimits: [], access: ownerAccess("viewer"), microsoftMembership } }));
   await page.goto(baseUrl + "/ui/account");
   const reminder = page.getByText("Sign in to the Broker with Microsoft for automatic renewal.", { exact: false });
   await expect(reminder).toBeVisible();
@@ -72,9 +73,9 @@ test("system attention appears for an ordinary user, clears on refresh and stays
   const message = "This system needs attention. Please report it to an operator with audit access.";
   let attention = true;
   let reads = 0;
-  await page.route("**/v1/me", route => {
+  await page.route((url) => url.pathname === "/v1/me", route => {
     reads++;
-    return route.fulfill({ json: { authenticated: true, systemAttention: attention, serviceLimits: [] } });
+    return route.fulfill({ json: { authenticated: true, systemAttention: attention, access: ownerAccess("viewer"), serviceLimits: [] } });
   });
   await page.clock.install();
   await page.goto(`${baseUrl}/ui/account`);

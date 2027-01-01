@@ -4990,6 +4990,132 @@ async fn normal_refusals_return_both_access_key_connections_to_the_pool() {
 }
 
 #[tokio::test]
+async fn owner_key_deadlines_follow_usable_types_and_ignore_unrelated_history() {
+    let store = fixture().await;
+    let unlimited = AccessKeyTypes::for_test([
+        lifetime_type("packages", &["1h", "never"]),
+        lifetime_type("inference", &["1h", "never"]),
+    ]);
+    let mut request = admin_request("usr-alice", &["packages", "inference"], HOUR);
+    request.lifetime = "never".into();
+    let key = store
+        .mint_administrator_access_key(&hasher(), &unlimited, &request)
+        .await
+        .unwrap()
+        .unwrap();
+    let created = time(&key.record.created_at);
+    mint_admin(&store, "usr-bob", &["inference"], HOUR)
+        .await
+        .unwrap();
+    let revoked = mint_admin(&store, "usr-alice", &["inference"], HOUR)
+        .await
+        .unwrap();
+    store
+        .revoke_access_key(&revoked.record.key_id, Some("usr-alice"), "usr-alice")
+        .await
+        .unwrap()
+        .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    assert!(
+        store
+            .key_deadlines("usr-alice", &unlimited, created)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let config = access_key_types();
+    let facts = store
+        .key_deadlines("usr-alice", &config, created)
+        .await
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].affected_types, ["packages"]);
+    assert_eq!(facts[0].created_at, created);
+    assert_eq!(facts[0].expires_at, created + Duration::days(1));
+    assert!(!facts[0].whole_key && !facts[0].all_uses_end);
+    let next = store
+        .key_deadlines("usr-alice", &config, facts[0].expires_at)
+        .await
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].affected_types, ["inference"]);
+    assert_eq!(next[0].created_at, created);
+    assert_eq!(next[0].expires_at, created + Duration::days(7));
+    assert!(next[0].all_uses_end && !next[0].whole_key);
+    let tied = AccessKeyTypes::for_test([
+        access_key_type("packages", DAY),
+        access_key_type("inference", DAY),
+    ]);
+    let facts = store
+        .key_deadlines("usr-alice", &tied, created)
+        .await
+        .unwrap();
+    assert_eq!(facts[0].affected_types, ["packages", "inference"]);
+    assert!(facts[0].all_uses_end);
+    assert_eq!(
+        store
+            .access_key(&key.record.key_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        None
+    );
+    let version = store.identity_access("usr-alice").await.unwrap().version;
+    store
+        .set_identity_access_paused("usr-alice", true, version, "admin")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .key_deadlines("usr-alice", &config, created)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn owner_key_deadlines_advance_past_a_full_batch_of_expired_candidates() {
+    let store = fixture().await;
+    store.pg_client().await.batch_execute(
+        "WITH inserted AS (
+            INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,
+                                    created_at,created_by,expires_at)
+            SELECT 'ak_'||i::text,lpad(i::text,43,'0'),principal_id,'imported','administrator',
+                   incarnation,'2027-01-01T03:00:00Z','admin',
+                   CASE WHEN i=999 THEN '2027-01-01T07:00:00.000000001-05:00'
+                        ELSE '2027-01-01T19:00:00+07:00' END
+            FROM account_usernames CROSS JOIN generate_series(700,999) i WHERE principal_id='usr-alice'
+            RETURNING key_id)
+         INSERT INTO access_key_type_links SELECT key_id,'inference',0 FROM inserted",
+    ).await.unwrap();
+    let now = time("2027-01-01T12:00:00Z");
+    let facts = query::BUSINESS_READS
+        .scope(std::cell::RefCell::default(), async {
+            let facts = store
+                .key_deadlines("usr-alice", &access_key_types(), now)
+                .await
+                .unwrap();
+            query::BUSINESS_READS.with(|reads| {
+                let reads = reads.borrow();
+                assert_eq!(reads.len(), 4);
+                assert!(
+                    reads
+                        .iter()
+                        .all(|sql| !sql.contains("key_hash") && !sql.contains("UPDATE "))
+                );
+            });
+            facts
+        })
+        .await;
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].key_id, "ak_999");
+    assert_eq!(facts[0].expires_at, now + Duration::nanoseconds(1));
+    assert!(facts[0].whole_key && facts[0].all_uses_end);
+}
+
+#[tokio::test]
 async fn mint_cap_and_username_counts_compare_imported_instants_across_pages() {
     let store = fixture().await;
     let client = store.pg_client().await;

@@ -26,6 +26,7 @@ pub enum HelperKind {
     ActionsList,
     ActionsDescribe,
     ServicesDescribe,
+    BrokerWhoami,
 }
 
 impl HelperKind {
@@ -36,6 +37,7 @@ impl HelperKind {
             Self::ActionsList => "actions_list",
             Self::ActionsDescribe => "actions_describe",
             Self::ServicesDescribe => "services_describe",
+            Self::BrokerWhoami => "broker_whoami",
         }
     }
     pub fn from_name(name: &str) -> Option<Self> {
@@ -45,6 +47,7 @@ impl HelperKind {
             "actions_list" => Some(Self::ActionsList),
             "actions_describe" => Some(Self::ActionsDescribe),
             "services_describe" => Some(Self::ServicesDescribe),
+            "broker_whoami" => Some(Self::BrokerWhoami),
             _ => None,
         }
     }
@@ -637,10 +640,15 @@ mod tests {
             ("example", "file-read"),
             ("example_file", "read"),
             ("services", "list"),
+            ("broker", "whoami"),
             ("example", "unique"),
         ];
         let issues = aggregate_name_issues(identities).unwrap();
-        assert_eq!(issues.len(), 5);
+        assert_eq!(issues.len(), 6);
+        assert_eq!(
+            issues[&("broker".into(), "whoami".into())].code,
+            AggregateMcpIssueCode::ReservedName
+        );
         for (service, action) in &identities[..4] {
             let issue = &issues[&(service.to_string(), action.to_string())];
             assert_eq!(issue.code, AggregateMcpIssueCode::NameConflict);
@@ -674,7 +682,7 @@ mod tests {
                 STDIO_MAX_CATALOG_BYTES,
             )
             .unwrap();
-            assert_eq!(registry.definitions().len(), 6);
+            assert_eq!(registry.definitions().len(), NAMES.len() + 1);
             assert!(registry.resolve("example_file_read").is_none());
             assert!(registry.action_detail("example", "file.read").is_none());
             assert_eq!(
@@ -731,7 +739,7 @@ mod tests {
             STDIO_MAX_CATALOG_BYTES,
         )
         .unwrap();
-        assert_eq!(registry.definitions().len(), 6);
+        assert_eq!(registry.definitions().len(), NAMES.len() + 1);
         assert!(registry.resolve("example_file_read").is_none());
         assert!(
             registry
@@ -771,7 +779,7 @@ mod tests {
             STDIO_MAX_CATALOG_BYTES,
         )
         .unwrap();
-        assert_eq!(registry.definitions().len(), 5);
+        assert_eq!(registry.definitions().len(), NAMES.len());
         assert_eq!(
             registry.resolve("services_list"),
             Some(&ToolTarget::Helper(HelperKind::ServicesList))
@@ -893,7 +901,7 @@ mod tests {
                 .is_none()
         );
         let definitions = registry.definitions();
-        assert_eq!(definitions.len(), 6);
+        assert_eq!(definitions.len(), NAMES.len() + 1);
         let definition = definitions.last().unwrap();
         assert_eq!(
             registry.action_detail("example", "accepted.read").unwrap(),
@@ -901,7 +909,11 @@ mod tests {
         );
         assert!(registry.action_detail("another", "accepted.read").is_none());
         assert_eq!(definition["_meta"]["agent-access/action"], "accepted.read");
-        for helper in definitions.iter().take(5).skip(1) {
+        for helper in definitions
+            .iter()
+            .take(NAMES.len())
+            .filter(|tool| tool["name"] != "services_list" && tool["name"] != "broker_whoami")
+        {
             assert_eq!(
                 helper["inputSchema"]["properties"]["service"]["const"],
                 "example"
@@ -952,6 +964,7 @@ mod tests {
         for (name, code) in [
             (None, ScopedMcpIssueCode::MissingName),
             (Some("invalid/name"), ScopedMcpIssueCode::InvalidName),
+            (Some("broker_whoami"), ScopedMcpIssueCode::ReservedName),
             (
                 Some("resource_access_describe"),
                 ScopedMcpIssueCode::ReservedName,
@@ -1027,9 +1040,12 @@ mod tests {
                     ToolRegistry::build(&catalog, &view, mode, OutputSchemas::On, max_bytes)
                 };
                 let mut definitions = build(STDIO_MAX_CATALOG_BYTES).unwrap().definitions();
-                assert_eq!(definitions.len(), IMPORT_MAX_TOOLS + 5);
+                assert_eq!(definitions.len(), IMPORT_MAX_TOOLS + NAMES.len());
                 let exact = serde_json::to_vec(&definitions).unwrap().len();
-                for (tool, action) in definitions[5..].iter_mut().zip(&descriptor.actions) {
+                for (tool, action) in definitions[NAMES.len()..]
+                    .iter_mut()
+                    .zip(&descriptor.actions)
+                {
                     assert_eq!(
                         tool["annotations"],
                         json!({"readOnlyHint": action.read_only}),

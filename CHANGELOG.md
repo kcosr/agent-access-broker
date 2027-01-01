@@ -6,11 +6,35 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- Upgrade every CLI and stdio MCP installation first, then the Broker and
+  portal. Older clients reject the new personal credential fields in service
+  discovery. [Check stored expiration dates](docs/postgresql-commands.md#check-credential-dates-before-upgrading)
+  before upgrading or importing SQLite. Credentials with invalid dates now
+  require replacement.
+  ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
+
 ### Added
+
+- My access keeps the most urgent expiration or sign-in reminder visible
+  while it applies. Agent tokens and personal keys warn for the final half
+  of their lifetime, up to seven days. Set a cutoff when saving a credential.
+  Agents can check their own access with `agent-access auth status --access`,
+  `broker_whoami` or the
+  [account API](docs/http-api.md#access-summary).
+  ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
 
 ### Changed
 
 ### Fixed
+
+- Native, Git and command operations recheck the selected personal credential
+  immediately before handoff. A queued operation stops if its credential
+  expired, changed or was removed.
+  ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
+- The portal command palette keeps the highlighted result selected when
+  earlier groups finish loading. Show all selects the first newly visible
+  result.
+  ([#217](https://github.com/kcosr/agent-access-broker/pull/217))
 
 ### Removed
 

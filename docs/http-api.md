@@ -205,7 +205,7 @@ after initialization; a conflicting supplied version is rejected. A session-boun
 request may omit the version header because the selected profile is known.
 
 Only JSON provider actions are executable tools on this transport, alongside the
-five discovery helpers. Discovery may describe other Broker capabilities, but
+six discovery helpers. Discovery may describe other Broker capabilities, but
 multipart/raw actions have no HTTP `mcpTool`. Resource grants are checked again
 on invocation. Each action tool call counts once against the caller's
 [service invocation limit](#rate-limits); protocol messages and discovery
@@ -419,6 +419,9 @@ is not counted as an invocation. If the [policy confirmation limit](availability
 has expired, `/v1/me` returns an empty `serviceLimits` list. New requests
 that need managed policy for discovery or invocation can return HTTP 503
 `managed_store_unavailable` until confirmation succeeds.
+
+Authenticated callers can also request an [access summary](#access-summary).
+Bare `/v1/me` skips the credential and reminder collection.
 
 Every authenticated `/v1/me` response includes the boolean `systemAttention`.
 A true value means the system needs an operator’s attention. Anonymous responses omit it. A person who must change their
@@ -1063,6 +1066,7 @@ consuming services outside the caller's grants.
         "label": null,
         "credentialKind": "bearer_token",
         "metadata": {},
+        "expiration": "unknown",
         "status": "active",
         "verificationStatus": "upstream_verified",
         "…": "…"
@@ -1199,6 +1203,25 @@ principal row, whose `kind` selects each connection's method for it, as for any
 managed principal; a classless identity without a managed row is denied. A
 connection that selects OAuth for the caller, or no method, refuses the token
 routes with HTTP 400 `input_invalid`, whatever rights the caller holds.
+
+For personal and administrative credential writes, omit both expiration
+fields from `metadata` for an unknown date. A lone `expiresAt: null` also
+means unknown. Use `"neverExpires": true` for an explicit declaration of
+no expiration. Neither choice sets a cutoff. Alternatively supply
+`"expiresAt": "2027-05-12T16:30:00Z"` with an RFC 3339 time and offset.
+The Broker stops using the token at that instant. It cannot set the
+provider's expiration. Sending both fields, a false declaration, a duplicate
+field or a malformed date fails validation.
+
+Saved credential rows include a computed `expiration` of `unknown`, `never`,
+`scheduled`, `expiring_soon` (up to seven days left) or `expired`. An
+unreadable legacy date also reports `unknown` and prevents use. See the
+[pre-upgrade checks](postgresql-commands.md#check-credential-dates-before-upgrading).
+Changing any declaration requires a full replacement, including the secret.
+Re-entering the same token resets verification. Pending calls must still
+prove the original credential is current and unexpired at handoff. A
+verification probe already in progress can finish, but cannot update its
+replacement.
 
 Credential metadata responses include `verificationStatus`,
 `lastVerificationAttemptAt`, `lastVerifiedAt`, and
@@ -3058,6 +3081,56 @@ remain available to management, credential/OAuth setup, grants, token scopes
 and audit. Gateway addresses and authentication are supplied through native-client
 setup. A caller may explicitly inspect resource access for a known gateway ID.
 
+### Access summary
+
+`GET /v1/me?include=access` adds an `access` object to the normal authenticated
+response. A browser session receives `scope: "account"` for the signed-in
+person under existing self-service, key and application permissions.
+Other identities get `scope: "caller"` for their own authentication and
+selected personal dependencies. A management bearer alone never gets an
+account inventory. A caller can add `&service=jira` to select a visible
+service. This narrows service limits, dependencies, counts, notices and
+transition times. Hidden and missing services both return the discovery
+denial, HTTP 403 `service_action_denied`. A service selector on
+an account read or an invalid, repeated or unsupported option returns 400.
+Anonymous callers cannot opt in. Responses use `Cache-Control: private, no-store`.
+
+Clients can read the same caller data through `agent-access auth status --access`
+or the `broker_whoami` MCP helper. Reminders are read on demand. Clients
+decide when and where to show them.
+
+| Field in `access` | Meaning |
+| --- | --- |
+| `asOf`, `nextChangeAt` | Server time and the earliest known future transition in this view, or null if none is scheduled. Recheck after a change to access, even before this time. |
+| `profile` | Principal, authentication kind, known read-only restriction and presented token expiry. An application token can also report its own grant's `refreshIdleDeadline`. |
+| `status`, `incompleteSources` | A `complete` read can include unusable credentials. For `partial` or `unavailable`, counts cover only evaluated records. Retry before treating an empty list as good news. |
+| `credentialSummary` | Total distinct personal dependencies and counts by availability and expiration. A shared credential counts once. |
+| `credentials` | Up to 20 details ordered by urgency. Each adds `services` and `servicesTruncated` to the personal credential fields below. |
+| `notificationCount`, `notifications` | Total before truncation and up to 20 caller or 100 account reminders. Errors precede warnings, earliest deadline first within each severity. |
+
+A notification has an opaque occurrence `id`, `code`, `severity`, plain-text
+`message`, nullable `deadline`, and optional action represented by null or
+a portal `href` and `label`. Each list of affected `services` contains at
+most eight visible names. `servicesTruncated` reports overflow within the
+authorized scope. A changed deadline, replacement or escalation creates a
+new occurrence. Clients can use IDs to avoid announcing the same reminder
+again on each refresh.
+
+For issued agent tokens and personal access keys, the warning window is
+half the time from issuance to the deadline, capped at 168 hours. The key
+deadline is the earliest loss of an active type or the key's own expiry.
+After a type ends, the next window still uses the original issue time.
+The window includes its start and ends at the deadline. Both boundaries
+contribute to `nextChangeAt`, even when the current list is empty.
+
+Warnings for a personal credential supplied to the Broker begin 168 hours
+before its saved cutoff. Expired personal credentials require replacement.
+Normal OAuth access token rotation stays quiet. The Broker reports
+actionable reconnect and Microsoft sign-in requirements. Application
+renewal warnings use the grant's idle deadline when its idle limit
+exceeds a week. Lapsed grants
+raise a reminder only while a live issued credential remains.
+
 ### Compact service summaries
 
 `GET /v1/services` returns the full array of visible service capabilities.
@@ -3214,6 +3287,19 @@ partial limits or an invocation charge. HTTP MCP retains its existing discovery
 error/deadline contract.
 
 ### Credential availability
+
+When the selected path uses a managed personal credential, compact and
+detailed service entries can include `personalCredential`. Its `kind` is
+`token` or `oauth`. Its `state` is `available`, `unavailable`, `unknown` or
+`setup_required`. The `expiration` uses the saved row classifications above,
+plus `managed` for OAuth and `not_applicable` when setup is needed. `expiresAt`
+is the cutoff timestamp or null. Local secret files have no managed date.
+The Broker skips them in the summary and marks credentials incomplete.
+For example, a personal dependency can have these fields.
+
+```json
+{"personalCredential":{"kind":"token","state":"available","expiration":"expiring_soon","expiresAt":"2027-01-08T12:00:00Z"}}
+```
 
 Caller service objects in `/v1/services`, service detail, `/v1/capabilities`
 and the ordinary JSON catalog include `availability`. Administrative `visibility=all`
@@ -4806,11 +4892,12 @@ Personal and administrative lists use the same `grants` shape.
 | `clientId` | Exact typed ID or client address for an unlisted sign-in, or the registered client address for a listed sign-in that used one. |
 | `resource` | Optional MCP address named at authorization, with its query removed. |
 | `createdAt`, `lastUsedAt` | Creation and last successful exchange or renewal times. |
-| `lapsed` | True when the installed application's sign-in can no longer renew due to the current idle limit and still has a live Broker token. |
+| `refreshIdleDeadline` | UTC renewal deadline under the current idle limit, or null when no active renewal limit applies. |
+| `lapsed` | True when the sign-in can no longer renew due to the idle limit. Installed clients lapse after the deadline and confidential clients lapse at it. |
 | `liveTokenCount` | Unexpired, unrevoked Broker tokens and application keys minted by this grant. |
 
-An exchanged confidential access lists its grant using the same shape. A
-lapsed grant with no live Broker tokens is omitted.
+An exchanged confidential access lists its grant using the same shape,
+even after lapse. A lapsed installed sign-in with no live Broker tokens is omitted.
 
 `effectiveReadOnly` is true when the application's level is `read_only` or the
 access is read-only. `connected` is true while a grant counts for the access.

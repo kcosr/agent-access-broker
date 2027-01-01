@@ -343,7 +343,7 @@ async fn stdio_discovers_authorized_actions_and_enforces_resources_with_live_tok
     let discovered = client.request("tools/list", json!({})).await;
     assert!(discovered.get("error").is_none(), "{discovered}");
     let tools = discovered["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6, "{discovered}");
+    assert_eq!(tools.len(), 7, "{discovered}");
     assert!(!tools.iter().any(|tool| tool["name"] == "resources_list"));
     let tool = tools
         .iter()
@@ -373,6 +373,7 @@ async fn stdio_discovers_authorized_actions_and_enforces_resources_with_live_tok
         "actions_list",
         "actions_describe",
         "services_describe",
+        "broker_whoami",
     ] {
         let definition = tools.iter().find(|tool| tool["name"] == helper).unwrap();
         assert_eq!(definition["inputSchema"]["additionalProperties"], false);
@@ -401,6 +402,26 @@ async fn stdio_discovers_authorized_actions_and_enforces_resources_with_live_tok
             .output()
             .unwrap()
     };
+    let plain = cli_call(&["auth", "status"]);
+    assert!(plain.status.success(), "{plain:?}");
+    let plain: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert_eq!(plain["principal"], "agent-one");
+    assert!(plain.get("access").is_none());
+    let cli_access = cli_call(&["auth", "status", "--access"]);
+    assert!(cli_access.status.success(), "{cli_access:?}");
+    let mut cli_access: Value = serde_json::from_slice(&cli_access.stdout).unwrap();
+    let whoami = client
+        .request("tools/call", json!({"name":"broker_whoami","arguments":{}}))
+        .await;
+    let mut access = whoami["result"]["structuredContent"].clone();
+    assert_eq!(access["scope"], "caller");
+    assert_eq!(access["profile"]["principal"], "agent-one");
+    assert!(access.get("groups").is_none());
+    assert!(access.get("serviceLimits").is_none());
+    for value in [&mut access, &mut cli_access] {
+        assert!(value.as_object_mut().unwrap().remove("asOf").is_some());
+    }
+    assert_eq!(cli_access, access);
     let cli_resources = cli_call(&[
         "resource-access",
         "describe",
@@ -740,7 +761,7 @@ async fn stdio_discovers_authorized_actions_and_enforces_resources_with_live_tok
             .as_array()
             .unwrap()
             .len(),
-        6
+        7
     );
 
     // Reload the CLI token file in the same MCP session. The second identity
@@ -749,7 +770,7 @@ async fn stdio_discovers_authorized_actions_and_enforces_resources_with_live_tok
     let rotated = client.request("tools/list", json!({})).await;
     assert_eq!(
         rotated["result"]["tools"].as_array().unwrap().len(),
-        5,
+        6,
         "{rotated}"
     );
     let rotated_services = client
@@ -758,6 +779,13 @@ async fn stdio_discovers_authorized_actions_and_enforces_resources_with_live_tok
     assert_eq!(
         rotated_services["result"]["structuredContent"],
         json!({"services":[]})
+    );
+    let rotated_access = client
+        .request("tools/call", json!({"name":"broker_whoami","arguments":{}}))
+        .await;
+    assert_eq!(
+        rotated_access["result"]["structuredContent"]["profile"]["principal"],
+        "agent-two"
     );
     let revoked = client.request("tools/call", json!({"name":"resource_access_describe","arguments":{"service":"fake","limit":1,"cursor":cursor}})).await;
     assert_eq!(revoked["result"]["isError"], true);
@@ -1194,7 +1222,7 @@ async fn scoped_stdio_recovers_after_token_rotation_without_broadening_or_local_
     std::fs::write(&rotating, "principal-one").unwrap();
     let listed = process.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let action = tools.iter().find(|tool| tool["name"] == "echo").unwrap();
     assert_eq!(action["_meta"]["agent-access/service"], "fake");
     for name in [
@@ -1240,6 +1268,14 @@ async fn scoped_stdio_recovers_after_token_rotation_without_broadening_or_local_
         "agent-one"
     );
     std::fs::write(&rotating, "principal-two").unwrap();
+    let denied = process
+        .request(
+            "tools/call",
+            json!({"name":"broker_whoami","arguments":{"outputPath":output}}),
+        )
+        .await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "preserve");
     assert!(
         process
             .request("tools/list", json!({}))

@@ -3928,6 +3928,7 @@ impl BrokerRuntime {
         .filter(|service| service.descriptor.is_invoke())
         .map(|service| DiscoveredService {
             capabilities: service.descriptor.owned_capabilities(),
+            personal_credential: service.descriptor.personal_credential(),
             availability: service.availability.clone(),
         })
         .collect()
@@ -4418,6 +4419,7 @@ impl BrokerRuntime {
         .find(|service| service.descriptor.is_invoke())
         .map(|service| DiscoveredService {
             capabilities: service.descriptor.owned_capabilities(),
+            personal_credential: service.descriptor.personal_credential(),
             availability: service.availability,
         })
     }

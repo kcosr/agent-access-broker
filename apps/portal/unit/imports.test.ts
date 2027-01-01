@@ -254,6 +254,8 @@ describe("catalog service index", () => {
     expect(set).toContain('type="password"');
     expect(set).toContain('value=""');
     expect(render("execution", true)).toContain("Rotate execution token");
+    expect(set).not.toContain("Expires on");
     expect(render("personal", false)).toContain("Set personal token");
+    expect(render("personal", false)).toContain("Expires on");
   });
 });

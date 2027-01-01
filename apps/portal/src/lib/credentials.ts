@@ -56,10 +56,11 @@ export function directVerificationConsumers(consumers: ConnectionConsumer[]): Co
   return consumers.filter((consumer) => consumer.credentialVerificationSupported && consumer.credentialVerificationInputs.length === 0);
 }
 
-/** Flag failed checks and unchecked tokens that can be verified in the portal. */
+/** Count a connection with multiple issues only once. */
 export function credentialNeedsAttention({ credential, consumers }: Pick<CredentialConnection, "credential" | "consumers">): boolean {
   const status = credentialStatus(credential);
-  return status === "Verification failed" ||
+  return status === "Expired" || status === "Invalid expiration" || (credential?.status === "active" && credential.expiration === "expiring_soon") ||
+    status === "Verification failed" ||
     (status === "Not verified" && (
       directVerificationConsumers(consumers).length > 0 ||
       repositoryConsumers(consumers).length > 0 ||
@@ -72,6 +73,7 @@ export function credentialNeedsAttention({ credential, consumers }: Pick<Credent
 export function credentialTone(connection: Pick<CredentialConnection, "credential" | "consumers">): BadgeTone {
   const { credential } = connection;
   if (credential?.status !== "active") return "neutral";
+  if (credential.expiration === "expired" || credentialStatus(credential) === "Invalid expiration") return "danger";
   if (credential.verificationStatus === "verification_failed") return "danger";
   if (credential.verificationStatus === "upstream_verified" || credential.verificationStatus === "local_verified") return "success";
   return credentialNeedsAttention(connection) ? "warning" : "neutral";

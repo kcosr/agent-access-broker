@@ -47,6 +47,7 @@ import type { AccountSubject } from "../../app/active-route";
 import { useActionRunner } from "../../app/actions";
 import { useTableUrlState } from "../../app/list-state";
 import { useSession } from "../../app/session";
+import { useOwnerAccess } from "../../app/owner-access";
 import { useAgentTokenOptions, useConsoleData } from "../../data/queries";
 import { useAgentTokenActions } from "../../mutations/tokens";
 import { EffectiveAccessDisclosure } from "../../components/effective-access";
@@ -80,6 +81,7 @@ const SELF_EXCLUSIVE: readonly string[] = [];
 
 /** Rows, filters, drawer, and actions for one principal's agent tokens. */
 export function useTokenList(subject: AccountSubject) {
+  const now = useOwnerAccess()?.clock;
   const { session } = useSession();
   const data = useConsoleData(subject);
   const options = useAgentTokenOptions(subject);
@@ -89,18 +91,18 @@ export function useTokenList(subject: AccountSubject) {
   const counts = useMemo(() => {
     const counts: Record<StatusFilter, number> = { current: 0, expired: 0, revoked: 0, all: tokens.length };
     for (const token of tokens) {
-      const status = tokenStatus(token);
+      const status = tokenStatus(token, now);
       if (status === "Active" || status === "Paused") counts.current += 1;
       else if (status === "Expired") counts.expired += 1;
       else counts.revoked += 1;
     }
     return counts;
-  }, [tokens]);
+  }, [tokens, now]);
   const list = useTableUrlState(TOKEN_LIST_STATE, "token", subject.administered ? ADMIN_EXCLUSIVE : SELF_EXCLUSIVE);
   const shown = useMemo(() => {
     const query = list.state.q.trim().toLowerCase();
     const matching = tokens
-      .filter((token) => matchesStatus(list.state.status, tokenStatus(token)))
+      .filter((token) => matchesStatus(list.state.status, tokenStatus(token, now)))
       .filter((token) => {
         const services = tokenAllowedServiceItems(token) ?? [];
         return !query || [token.name, token.tokenId, tokenAllowedServicesSummary(token), ...services.map((service) => names.get(service) ?? "")].join(" ").toLowerCase().includes(query);
@@ -110,13 +112,13 @@ export function useTokenList(subject: AccountSubject) {
       matching,
       list.state.sort,
       (token, key) => (key === "name" ? token.name : key === "expires" ? token.expiresAt : token.lastUsedAt),
-      (a, b) => STATUS_RANK[tokenStatus(a)] - STATUS_RANK[tokenStatus(b)] || b.createdAt.localeCompare(a.createdAt)
+      (a, b) => STATUS_RANK[tokenStatus(a, now)] - STATUS_RANK[tokenStatus(b, now)] || b.createdAt.localeCompare(a.createdAt)
     );
-  }, [tokens, names, list.state.status, list.state.q, list.state.sort]);
+  }, [tokens, names, now, list.state.status, list.state.q, list.state.sort]);
   const open = list.openId ? tokens.find((token) => token.tokenId === list.openId) ?? null : null;
   const auditScope = subject.administered ? (canViewAudit(session) ? "admin" : null) : canViewActivity(session) ? "self" : null;
   const activityHref = (record: BrokerTokenRecord) => (auditScope ? auditTokenPath(auditScope, record) : undefined);
-  return { subject, data, options, names, actions, counts, shown, open, list, activityHref };
+  return { subject, data, options, names, actions, counts, shown, open, list, activityHref, now };
 }
 
 export type TokenListModel = ReturnType<typeof useTokenList>;
@@ -154,7 +156,7 @@ export function TokenToolbar({ model }: { model: TokenListModel }) {
 }
 
 export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel; label?: string }) {
-  const { data, shown, list, actions, options, names, counts, activityHref } = model;
+  const { data, shown, list, actions, options, names, counts, activityHref, now } = model;
   const runner = useActionRunner();
   const executionContexts = options.options?.executionContexts;
   // On phones the effect badge shows its icon and the name gives way sooner, so the row actions fit at 360px.
@@ -184,7 +186,7 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
         key: "status",
         header: "Status",
         cell: (token) => {
-          const status = tokenStatus(token);
+          const status = tokenStatus(token, now);
           return <StateCell label={status} tone={STATUS_TONE[status]} quiet={status === "Active"} />;
         }
       },
@@ -242,7 +244,7 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
         header: <span className="wb-sr-only">Row actions</span>,
         className: "wb-cell-actions",
         cell: (token) => {
-          const status = tokenStatus(token);
+          const status = tokenStatus(token, now);
           if (!actions.writable || (status !== "Active" && status !== "Paused")) return null;
           return (
             <div className="wb-row-actions">
@@ -259,7 +261,7 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
         }
       }
     ],
-    [executionContexts, names, activityHref, runner, actions, narrow]
+    [executionContexts, names, activityHref, runner, actions, narrow, now]
   );
   const filtered = Boolean(list.state.q || list.state.status !== "current");
   const empty =
@@ -307,7 +309,7 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
       onRowFollow={(token) => list.open(token.tokenId, "replace")}
       cursorResetKey={`${list.state.status}|${list.state.q}|${list.state.sort?.key ?? ""}:${list.state.sort?.dir ?? ""}`}
       rowDim={(token) => {
-        const status = tokenStatus(token);
+        const status = tokenStatus(token, now);
         return status === "Expired" || status === "Revoked";
       }}
       loading={data.loading || (data.query.isError && data.query.isFetching)}
@@ -354,7 +356,7 @@ function AgentTokenDrawer({
   onPause: (paused: boolean) => void;
   onRevoke: () => void;
 }) {
-  const status = tokenStatus(record);
+  const status = tokenStatus(record, useOwnerAccess()?.clock);
   const live = writable && (status === "Active" || status === "Paused");
   return (
     <Drawer

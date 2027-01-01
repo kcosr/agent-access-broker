@@ -7,6 +7,17 @@ use super::*;
 use crate::oauth::revocation::RemoteRevocation;
 use agent_access_provider::{RevocationOutcome, TokenRevocation};
 use std::time::Duration;
+use tokio::sync::oneshot;
+
+// Wiremock serializes its synchronous responders. Blocking the token
+// responder also blocks the new owner's revocation on the same server.
+// Hold the result at the dialect boundary instead, once per fixture URL.
+struct RefreshPause {
+    ready: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+static REFRESH_PAUSES: Mutex<BTreeMap<String, RefreshPause>> = Mutex::new(BTreeMap::new());
 
 /// The `stub` dialect's wire with GitLab-style revocation: `POST
 /// /oauth/revoke` with the token and its type hint; 2xx revokes, an
@@ -68,9 +79,21 @@ impl OAuthDialect for RevokingDialect {
         refresh_token: &str,
         granted_scopes: &BTreeSet<String>,
     ) -> Result<TokenGrant, OAuthDialectError> {
-        stub()
+        let result = stub()
             .refresh(http, client, profile, refresh_token, granted_scopes)
-            .await
+            .await;
+        let pause = REFRESH_PAUSES
+            .lock()
+            .unwrap()
+            .remove(&client.config.base_url);
+        if let Some(pause) = pause {
+            pause.ready.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(15), pause.resume)
+                .await
+                .expect("test did not release the refresh result")
+                .unwrap();
+        }
+        result
     }
     async fn identity(
         &self,
@@ -1232,35 +1255,31 @@ async fn paused_refresh(
     manager: &OAuthManager,
     server: &MockServer,
 ) -> (
-    std::sync::mpsc::Sender<()>,
+    oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<OAuthLease, OAuthError>>,
 ) {
     connected(manager, server).await;
     expire(manager).await;
     server.reset().await;
-    let called = Arc::new(tokio::sync::Notify::new());
-    let signal = called.clone();
-    let (release, released) = std::sync::mpsc::channel();
-    let released = Mutex::new(released);
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
-        .respond_with(move |_: &wiremock::Request| {
-            signal.notify_one();
-            released
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(15))
-                .unwrap();
-            ResponseTemplate::new(200).set_body_json(token(1))
-        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(token(1)))
         .expect(1)
         .mount(server)
         .await;
     revoke_responds(server, ResponseTemplate::new(200)).await;
+    let (ready, called) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let prior = REFRESH_PAUSES
+        .lock()
+        .unwrap()
+        .insert(server.uri(), RefreshPause { ready, resume });
+    assert!(prior.is_none());
     let old = manager.clone();
     let refreshing = tokio::spawn(async move { old.acquire("user", &binding()).await });
-    tokio::time::timeout(Duration::from_secs(5), called.notified())
+    tokio::time::timeout(Duration::from_secs(5), called)
         .await
+        .unwrap()
         .unwrap();
     (release, refreshing)
 }
@@ -1403,7 +1422,7 @@ async fn displaced_owner_can_deposit_only_for_cleanup_before_or_after_disable() 
 }
 
 /// A lost sender cannot strand an active grant or pin a key indefinitely.
-/// Advance the fixture's persisted clocks, leaving the HTTP call suspended
+/// Advance the fixture's persisted clocks, leaving the refresh result suspended
 /// until after the new owner has retired the permit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replacement_expires_a_silent_attempt_then_closes_the_return_window() {

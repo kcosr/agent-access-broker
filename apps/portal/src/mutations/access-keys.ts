@@ -39,6 +39,7 @@ export function useAccessKeyActions(subject: AccountSubject) {
         }
         return administered ? brokerApi.adminIssueAccessKey(current, principalId, body) : brokerApi.issueAccessKey(current, body);
       });
+      if (getSession().principal === principalId) invalidate.ownAccount();
       refresh();
       return { issued, viewer };
     }

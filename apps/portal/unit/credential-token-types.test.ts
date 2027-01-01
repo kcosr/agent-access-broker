@@ -15,21 +15,21 @@ const mocks = vi.hoisted(() => ({
   session: { authenticated: true, principal: "viewer", role: "user" as string, selfServiceEnabled: true },
   credentials: { connections: [], retained: [] } as CredentialList,
   targets: [] as CredentialTarget[],
-  saved: [] as Array<{ administered: boolean; principal?: string; connection: string; profile: string; secret: unknown }>
+  saved: [] as Array<{ administered: boolean; principal?: string; connection: string; profile: string; secret: unknown; metadata: unknown }>
 }));
 vi.mock("../src/app/session", () => ({
   useSession: () => ({ session: mocks.session, reportError: vi.fn(), attempt: (call: (session: unknown) => Promise<unknown>) => call(mocks.session) })
 }));
 vi.mock("../src/app/modal", () => ({ useModal: () => ({ setModal: vi.fn(), confirm: vi.fn() }) }));
-vi.mock("../src/data/invalidation", () => ({ usePortalInvalidation: () => ({ console: vi.fn(), admin: vi.fn(), oauthConnections: vi.fn(), portal: vi.fn() }) }));
+vi.mock("../src/data/invalidation", () => ({ usePortalInvalidation: () => ({ console: vi.fn(), ownAccount: vi.fn(), admin: vi.fn(), oauthConnections: vi.fn(), portal: vi.fn() }) }));
 vi.mock("../src/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/api")>()),
   brokerApi: {
-    saveCredential: async (_session: unknown, connection: string, profile: string, secret: unknown) => {
-      mocks.saved.push({ administered: false, connection, profile, secret });
+    saveCredential: async (_session: unknown, connection: string, profile: string, secret: unknown, metadata: unknown) => {
+      mocks.saved.push({ administered: false, connection, profile, secret, metadata });
     },
-    adminPrincipalSaveCredential: async (_session: unknown, principal: string, connection: string, profile: string, secret: unknown) => {
-      mocks.saved.push({ administered: true, principal, connection, profile, secret });
+    adminPrincipalSaveCredential: async (_session: unknown, principal: string, connection: string, profile: string, secret: unknown, metadata: unknown) => {
+      mocks.saved.push({ administered: true, principal, connection, profile, secret, metadata });
     }
   }
 }));
@@ -69,10 +69,10 @@ const apiToken = tokenType("conformance", "Conformance", "api_token", "API token
 const routedToken = tokenType("conformance", "Conformance", "routed_token", "Routed token", "bearer_token");
 
 function stored(connection: string, type: CredentialTokenProfile, owner = "viewer"): ConnectionCredential {
-  return { credentialId: `credential-${connection}`, ownerPrincipal: owner, ownerKind: "user", connection, profile: type.profile, label: type.label, credentialKind: type.credentialKind, metadata: {}, status: "active", verificationStatus: "not_verified", ...stamp };
+  return { credentialId: `credential-${connection}`, ownerPrincipal: owner, ownerKind: "user", connection, profile: type.profile, label: type.label, credentialKind: type.credentialKind, metadata: {}, expiration: "unknown" as const, status: "active", verificationStatus: "not_verified", ...stamp };
 }
 function retained(service: string, type: CredentialTokenProfile): RetainedCredential {
-  return { credentialId: `credential-old-${service}`, ownerPrincipal: "viewer", ownerKind: "user", service, name: "default", profile: type.profile, label: type.label, credentialKind: type.credentialKind, metadata: {}, status: "active", ...stamp };
+  return { credentialId: `credential-old-${service}`, ownerPrincipal: "viewer", ownerKind: "user", service, name: "default", profile: type.profile, label: type.label, credentialKind: type.credentialKind, metadata: {}, expiration: "unknown" as const, status: "active", ...stamp };
 }
 function connection(id: string, displayName: string, tokenProfiles: CredentialTokenProfile[], credential: ConnectionCredential | null = null): CredentialConnection {
   return { connection: id, displayName, method: "token", consumers: [consumer], otherConsumers: 0, tokenProfiles, registration: null, remoteRevocation: null, credential };
@@ -219,12 +219,12 @@ describe("the token form", () => {
     mocks.saved.length = 0;
     renderToStaticMarkup(createElement(Probe, { subject: { administered: false, principalId: "viewer" } }));
     // The stored basic token is replaced by a bearer token; the username typed for basic is not sent.
-    await actions!.save("git", gitBearer, { username: "casey@example.test", token: "synthetic-bearer" });
+    await actions!.save("git", gitBearer, { username: "casey@example.test", token: "synthetic-bearer" }, { neverExpires: true });
     renderToStaticMarkup(createElement(Probe, { subject: adminSubject("build-bot") }));
-    await actions!.save("git", gitBasic, { username: "build-bot@example.test", token: "synthetic-basic" });
+    await actions!.save("git", gitBasic, { username: "build-bot@example.test", token: "synthetic-basic" }, { expiresAt: "2030-10-01T00:00:00Z" });
     expect(mocks.saved).toEqual([
-      { administered: false, connection: "git", profile: "git-bearer-token", secret: { token: "synthetic-bearer" } },
-      { administered: true, principal: "build-bot", connection: "git", profile: "git-basic-api-token", secret: { username: "build-bot@example.test", token: "synthetic-basic" } }
+      { administered: false, connection: "git", profile: "git-bearer-token", secret: { token: "synthetic-bearer" }, metadata: { neverExpires: true } },
+      { administered: true, principal: "build-bot", connection: "git", profile: "git-basic-api-token", secret: { username: "build-bot@example.test", token: "synthetic-basic" }, metadata: { expiresAt: "2030-10-01T00:00:00Z" } }
     ]);
   });
 
@@ -235,9 +235,9 @@ describe("the token form", () => {
     const secret = { username: " opérateur ", token: " päss word: " };
     mocks.saved.length = 0;
     renderToStaticMarkup(createElement(Probe, { subject: { administered: false, principalId: "viewer" } }));
-    await actions!.save("git", basic, secret);
+    await actions!.save("git", basic, secret, {});
     renderToStaticMarkup(createElement(Probe, { subject: adminSubject("build-bot") }));
-    await actions!.save("git", basic, secret);
+    await actions!.save("git", basic, secret, {});
     expect(mocks.saved.map((request) => request.secret)).toEqual([secret, secret]);
   });
 

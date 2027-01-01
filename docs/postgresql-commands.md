@@ -156,6 +156,68 @@ Switch to the intended service credentials and
 [verify the deployment](#verify-a-deployment). An empty database remains
 unusable until explicit initialization or a complete import.
 
+## Check credential dates before upgrading
+
+Run the applicable read-only query before cutover and repeat it on the
+final stopped data. Older Brokers could save a number, boolean, array or
+object in `metadata.expiresAt`. These rows remain readable after upgrade
+but the Broker refuses to use the token and returns `credential_invalid`.
+Missing and null dates alone remain valid. The check needs access only to
+`credentials.metadata_json`. Keep the counts private. Both queries include
+disabled and retained rows and print no token values or identifiers.
+
+For an existing PostgreSQL deployment, use a read-only session in the
+managed database.
+
+```sql
+WITH dates AS (
+  SELECT metadata_json::json -> 'expiresAt' AS cutoff
+  FROM main.credentials
+)
+SELECT count(*) FILTER (WHERE json_typeof(cutoff) NOT IN ('null', 'string')) AS bad_type,
+       count(*) FILTER (WHERE json_typeof(cutoff) = 'string'
+                         AND cutoff::text ~ '[.][0-9]{10}') AS excess_precision,
+       count(*) FILTER (WHERE left(cutoff::text, 5) IN ('"0000', '"9999')) AS boundary_year
+FROM dates;
+```
+
+For a standalone v0.4.0 SQLite backup through
+`046_microsoft_membership_lifetime`, use a private read-only copy and a
+SQLite client with JSON support. The source writer could never declare
+`neverExpires`. Any such top-level field, including a null value, blocks
+import. Investigate the source and make a new backup if
+`unsupported_declaration` is nonzero.
+
+```sql
+WITH dates AS (
+  SELECT json_type(metadata_json, '$.expiresAt') AS kind,
+         json_extract(metadata_json, '$.expiresAt') AS cutoff,
+         json_type(metadata_json, '$.neverExpires') AS declaration
+  FROM credentials
+)
+SELECT count(*) FILTER (WHERE kind NOT IN ('null', 'text')) AS bad_type,
+       count(*) FILTER (WHERE kind = 'text' AND substr(cutoff, 20, 1) = '.'
+                         AND length(cutoff) >= 30
+                         AND substr(cutoff, 21, 10) NOT GLOB '*[^0-9]*') AS excess_precision,
+       count(*) FILTER (WHERE kind = 'text' AND substr(cutoff, 1, 4) IN ('0000', '9999')) AS boundary_year,
+       count(declaration) AS unsupported_declaration
+FROM dates;
+```
+
+`bad_type` counts non-null values of the wrong type. For date strings
+written by the Broker, `excess_precision` counts more than nine fractional
+digits. Both conditions require replacement. Review `boundary_year` values
+for offsets that move the UTC date outside years 0000 through 9999. Counts
+can overlap. These checks assume valid JSON in the writer's format. They
+do not validate arbitrary date strings or duplicate keys. A query error
+leaves the result unknown.
+
+Arrange a full credential replacement through the authorized owner or
+administrator for affected tokens. Use the provider's cutoff or an earlier
+time when known. Preserve the backup and avoid direct metadata updates.
+The upgrade uses the existing `002_import_execution_version` schema.
+Stage the matching CLI everywhere before activating the Broker and portal.
+
 ## Import a stopped SQLite copy
 
 This is a one-way transfer of managed data. Leave local audit history in
@@ -196,7 +258,8 @@ a fresh backup and a separate empty target at cutover.
    effective user with mode `0600` or `0400` on Unix. Symlinks and any
    `-wal`, `-shm` or `-journal` sidecar prevent import. Never discard
    sidecars to satisfy this check. Make a new consistent standalone backup.
-3. Run the source check with the new Broker configuration and the original
+3. [Check credential dates](#check-credential-dates-before-upgrading).
+   Run the source check with the new Broker configuration and the original
    credential keys. It loads the typed configuration and keys and does not
    connect to the target. The optional report contains sensitive row counts
    and per-table fingerprints. Use a new filename in a protected directory.
@@ -305,6 +368,8 @@ before restoring access.
 
 Back up the [database and required keys](database.md#backup-and-recovery).
 Stop all processes and disable restarts for the change.
+[Check credential dates](#check-credential-dates-before-upgrading)
+before activating stricter expiration enforcement.
 
 ```sh
 agent-access-broker store migrate

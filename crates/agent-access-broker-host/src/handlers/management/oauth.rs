@@ -142,17 +142,24 @@ fn selected_registrations(
     registrations
 }
 
+pub(super) fn service_usable_for_setup(runtime: &BrokerRuntime, service: &str) -> bool {
+    runtime
+        .imported_catalog()
+        .service(service)
+        .is_none_or(|record| {
+            record.status != agent_access_core::ImportedServiceStatus::Retired
+                && runtime
+                    .require_import_destination(&record.definition)
+                    .is_ok()
+        })
+}
+
 async fn setup_unavailable_reason(
     runtime: &BrokerRuntime,
     identity: &IdentityContext,
     service: &str,
 ) -> Result<Option<&'static str>, OAuthError> {
-    if let Some(record) = runtime.imported_catalog().service(service)
-        && (record.status == agent_access_core::ImportedServiceStatus::Retired
-            || runtime
-                .require_import_destination(&record.definition)
-                .is_err())
-    {
+    if !service_usable_for_setup(runtime, service) {
         return Ok(Some("service_unavailable"));
     }
     let store = runtime.managed_store().ok_or(OAuthError::Storage)?;

@@ -346,6 +346,22 @@ impl BrokerRuntime {
         }
     }
 
+    /// A live metadata read supplies the grant relation, which is absent
+    /// from the request snapshot. If this request retained its admission
+    /// proof, that read must agree with both facts already established.
+    pub(crate) fn matches_admitted_deadline(
+        &self,
+        identity: &IdentityContext,
+        expires_at: Option<chrono::DateTime<Utc>>,
+        application_id: Option<&str>,
+    ) -> bool {
+        let Some(agent) = self.request_agent(identity) else {
+            return true;
+        };
+        matches!(&agent.authority, RequestAuthority::Token(token)
+            if token.expires == expires_at && token.application_id.as_deref() == application_id)
+    }
+
     /// A matching current snapshot already established active registration
     /// when it resolved this exact agent or attested caller and its groups.
     pub(super) fn snapshot_registration(&self, service: &str, identity: &IdentityContext) -> bool {
@@ -498,7 +514,9 @@ impl BrokerRuntime {
                     .cloned()
                     .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             })
-        } else if agent.is_some() {
+        } else if agent.is_some() || material.is_some() {
+            // Live authentication has no snapshot agent, but a selected
+            // personal token still has a version and an enforced deadline.
             None
         } else {
             return None;
@@ -771,7 +789,7 @@ impl RequestDispatch {
                     .map_err(import_dispatch_error)?;
                 checked_owner = true;
             }
-        } else if self.agent.is_none() {
+        } else if self.agent.is_none() && self.material.is_none() {
             return Err(unavailable());
         }
         let access = if let Some(access) = &self.delegated {
@@ -797,9 +815,10 @@ impl RequestDispatch {
             None
         };
         if let Some(material) = &self.material
-            && !store
-                .snapshot_fence_current(material)
-                .map_err(dispatch_error)?
+            && (self.agent.is_none()
+                || !store
+                    .snapshot_fence_current(material)
+                    .map_err(dispatch_error)?)
         {
             // Only a guarded confirmation of the SAME material can proceed.
             store

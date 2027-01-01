@@ -31,7 +31,9 @@ import { FormError } from "../../components/form";
 import { PortalPage } from "../../app/top-bar";
 import { useSession } from "../../app/session";
 import { usePortalTheme } from "../../app/theme";
-import { useOwnAccountDetails, useOwnServiceLimits } from "../../data/queries";
+import { useOwnAccessKeysNav } from "../../data/queries";
+import { useOwnerAccess } from "../../app/owner-access";
+import { AccessReminders, useAccountAnchor } from "./access-reminders";
 import { useAuthActions } from "../../mutations/auth";
 import { ApplicationsSection } from "./applications-section";
 
@@ -44,8 +46,11 @@ export function AccountPage() {
   const locked = Boolean(session.authenticated && session.passwordChangeRequired);
   const passwordLogin = session.signInMethods?.localPassword === "active";
   const localSignInDisabled = session.loginOptions?.localPassword?.enabled === false;
-  const { membership } = useOwnAccountDetails(!locked && session.signInMethods?.microsoft === "active");
-  const microsoftGroups = membership ? ownMicrosoftMembershipStatus(membership) : null;
+  const owner = useOwnerAccess();
+  const membership = session.signInMethods?.microsoft === "active" ? owner?.account.membership : null;
+  const keys = useOwnAccessKeysNav(!locked);
+  useAccountAnchor("profile", !locked);
+  const microsoftGroups = membership ? ownMicrosoftMembershipStatus(membership, owner?.clock) : null;
   return (
     <PortalPage>
       <Main
@@ -65,7 +70,8 @@ export function AccountPage() {
               Your password was set by an administrator. Choose a new one before using the portal.
             </Banner>
           ) : null}
-          <SettingsSection title="Profile" description="Who you are signed in as.">
+          {!locked ? <AccessReminders keys={keys} /> : null}
+          <SettingsSection id="profile" title="Profile" description="Who you are signed in as.">
             <KeyValue
               items={[
                 { label: "Name", value: session.displayName || <span className="wb-muted">Not provided</span> },
@@ -157,7 +163,10 @@ function PasswordForm({ disabled }: { disabled: boolean }) {
 }
 
 function OwnServiceLimits() {
-  const { query, limits } = useOwnServiceLimits(true);
+  const owner = useOwnerAccess();
+  if (!owner) return null;
+  const { query } = owner.account;
+  const limits = query.data?.serviceLimits;
   return (
     <SettingsSection title="Service limits" description="How many invocations you may make to each service within a rolling window.">
       {query.isPending ? (

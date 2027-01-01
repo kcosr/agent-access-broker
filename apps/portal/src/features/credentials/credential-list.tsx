@@ -6,9 +6,13 @@
 // administrator can also disconnect a principal's OAuth account.
 import { canWriteSubject } from "../../lib/capabilities";
 import { useSession } from "../../app/session";
+import { useOwnerAccess } from "../../app/owner-access";
 import { useEffect, useMemo, useState } from "react";
 import type { ConnectionCredential, CredentialConnection, CredentialList, CredentialMetadata, CredentialTarget, CredentialTokenProfile, CredentialVerificationInput, AdminOAuthConnectionTarget, OAuthConnectionTarget, RetainedCredential } from "../../types";
 import { credentialStatus, errorMessage } from "../../lib/helpers";
+import type { CredentialExpiration } from "../../types";
+import { expirationEntry, UNKNOWN_EXPIRATION } from "../../lib/expiration";
+import { ExpirationFields, SavedExpiration } from "./expiration";
 import {
   chosenTokenType,
   connectionTokenType,
@@ -93,6 +97,12 @@ export type CredentialRow =
   | { kind: "unavailable"; key: string; connection: CredentialConnection }
   | { kind: "oauth"; key: string; oauth: OAuthConnectionTarget | AdminOAuthConnectionTarget }
   | { kind: "retained"; key: string; credential: RetainedCredential };
+
+function RowExpiration({ row }: { row: CredentialRow }) {
+  if (row.kind === "oauth" && row.oauth.connection?.connectionId) return <span className="wb-muted">Automatic</span>;
+  const credential = row.kind === "token" ? row.connection.credential : row.kind === "retained" ? row.credential : undefined;
+  return credential ? <SavedExpiration credential={credential} /> : null;
+}
 
 function rowName(row: CredentialRow) {
   switch (row.kind) {
@@ -315,7 +325,9 @@ export function CredentialRows({ model }: { model: CredentialListModel }) {
         sortable: true,
         truncate: true,
         minWidth: "14ch",
-        cell: (row) => <span className={row.kind === "retained" ? "wb-mono" : undefined}>{rowName(row)}</span>
+        className: "pt-credential-name",
+        cell: (row) => <span className={row.kind === "retained" ? "wb-mono" : undefined}>{rowName(row)}</span>,
+        extra: (row) => <span className="wb-small"><RowExpiration row={row} /></span>
       },
       {
         key: "consumers",
@@ -359,7 +371,7 @@ export function CredentialRows({ model }: { model: CredentialListModel }) {
         hideWhenEmpty: true,
         cell: (row) => {
           const credential = row.kind === "token" ? row.connection.credential : null;
-          return credential && credentialStatus(credential) === "Verification failed" ? credential.lastVerificationErrorCode ?? "" : "";
+          return credential?.verificationStatus === "verification_failed" ? credential.lastVerificationErrorCode ?? "" : "";
         }
       },
       {
@@ -373,6 +385,16 @@ export function CredentialRows({ model }: { model: CredentialListModel }) {
           const credential = row.connection.credential;
           return credential?.lastVerifiedAt ? <Time value={credential.lastVerifiedAt} /> : <span className="wb-muted">{credential ? "Never" : ""}</span>;
         }
+      },
+      {
+        key: "expiration",
+        header: "Expiration",
+        priority: 3,
+        wrap: true,
+        maxWidth: "24ch",
+        minWidth: "14ch",
+        className: "pt-expiration-cell",
+        cell: (row) => <RowExpiration row={row} />
       },
       {
         key: "row-actions",
@@ -602,6 +624,7 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
           <KeyValue
             items={[
               { label: "Stored service", value: <span className="wb-mono">{credential.service}</span> },
+              { label: "Expiration", value: <SavedExpiration credential={credential} /> },
               { label: "Name", value: <span className="wb-mono">{credential.name}</span> },
               { label: "Token type", value: <TokenTypeName entry={credential} /> },
               { label: "Kind", value: <span className="wb-mono">{credential.credentialKind}</span> },
@@ -635,6 +658,7 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
             items={[
               { label: "Last checked", value: <Time value={credential.lastVerificationAttemptAt} format="datetime" fallback="Never" /> },
               { label: "Last verified", value: <Time value={credential.lastVerifiedAt} format="datetime" fallback="Never" /> },
+              { label: "Expiration", value: <SavedExpiration credential={credential} /> },
               credential.lastVerificationErrorCode ? { label: "Last error", value: <span className="wb-mono">{credential.lastVerificationErrorCode}</span> } : null,
               { label: "Updated", value: <><Time value={credential.updatedAt} format="datetime" /> <span className="wb-muted">by {credential.updatedBy}</span></> },
               { label: "Token type", value: <TokenTypeName entry={credential} /> },
@@ -659,9 +683,14 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
         </>
       ) : null}
       {writable && row.target ? (
-        <DrawerSection title={credential ? "Replace secret" : "Save a credential"}>
+        <DrawerSection title={credential ? "Replace credential" : "Save a credential"}>
+          {credential ? (
+            <p className="wb-small wb-fg-2">
+              To change this setting, enter the token again. You can use the same token if you still have it. Saving resets its verification status.
+            </p>
+          ) : null}
           {/* A stored token of another type restarts the form on that type. */}
-          <CredentialForm key={`${row.key}:${credential?.profile ?? ""}`} target={row.target} stored={credential} onSave={(type, values) => actions.save(connection.connection, type, values)} />
+          <CredentialForm key={`${row.key}:${credential?.profile ?? ""}`} target={row.target} stored={credential} onSave={(type, values, expiration) => actions.save(connection.connection, type, values, expiration)} />
         </DrawerSection>
       ) : null}
     </>
@@ -781,7 +810,7 @@ function CredentialForm({
 }: {
   target: CredentialTarget;
   stored: ConnectionCredential | null;
-  onSave: (type: CredentialTokenProfile, values: Record<string, string>) => Promise<void>;
+  onSave: (type: CredentialTokenProfile, values: Record<string, string>, expiration: CredentialExpiration) => Promise<void>;
 }) {
   const accepted = target.tokenProfiles;
   const choosing = accepted.length > 1;
@@ -791,7 +820,11 @@ function CredentialForm({
   const [typeTouched, setTypeTouched] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const ready = tokenFormReady(type, values);
+  const [expiration, setExpiration] = useState(UNKNOWN_EXPIRATION);
+  const owner = useOwnerAccess();
+  const skew = owner?.clock !== undefined ? owner.clock - owner.account.query.dataUpdatedAt : 0;
+  const now = Date.now() + skew;
+  const ready = tokenFormReady(type, values) && Boolean(expirationEntry(expiration, now).metadata);
   const typeError = choosing && !type && typeTouched ? "Choose a token type." : undefined;
   const typeHint =
     stored && type && type.profile !== stored.profile
@@ -804,12 +837,15 @@ function CredentialForm({
       onSubmit={async (event) => {
         event.preventDefault();
         if (!type) setTypeTouched(true);
-        if (!tokenFormReady(type, values)) return;
+        const entry = expirationEntry(expiration, Date.now() + skew);
+        if (!entry.metadata) return setError(entry.error ?? "Check the expiration.");
+        if (pending || !tokenFormReady(type, values)) return;
         setPending(true);
         setError(null);
         try {
-          await onSave(type, values);
+          await onSave(type, values, entry.metadata);
           setValues(tokenTypeValues(type, {}));
+          setExpiration(UNKNOWN_EXPIRATION);
         } catch (failure) {
           setError(errorMessage(failure));
         } finally {
@@ -822,9 +858,12 @@ function CredentialForm({
           <Select
             value={type?.profile ?? ""}
             required
+            disabled={pending}
             onChange={(event) => {
               const next = chosenTokenType(accepted, event.target.value);
               setChosen(event.target.value);
+              setExpiration(UNKNOWN_EXPIRATION);
+              setError(null);
               // The fields both types share, such as the token, keep their values.
               if (next) setValues(tokenTypeValues(next, values));
             }}
@@ -844,6 +883,7 @@ function CredentialForm({
         </Field>
       ) : null}
       {type ? <CredentialFields descriptor={type.inputSchema} values={values} onChange={setValues} disabled={pending} /> : null}
+      {type ? <ExpirationFields input={expiration} onChange={(value) => { setExpiration(value); setError(null); }} stored={stored} disabled={pending} now={now} /> : null}
       <FormError error={error} />
       <div className="flex justify-end">
         <Button type="submit" variant="primary" disabled={!ready} pending={pending}>

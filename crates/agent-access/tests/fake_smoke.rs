@@ -436,6 +436,7 @@ fn cli_credentials_put_help_uses_generic_token_field_sources() {
         );
         let help = String::from_utf8_lossy(&output.stdout);
         let credential_field_options = help_section(&help, "Credential Field Options");
+        assert!(help.contains("--never") && help.contains("--expires-at"));
         let broker_identity_options = help_section(&help, "Broker Identity Options");
         assert!(
             credential_field_options.contains("--field-env"),
@@ -640,6 +641,10 @@ fn cli_credentials_put_verify_reuses_resolved_config_for_all_requests() {
         assert_identity_headers(&request, &mut request_ids);
         let put_body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(put_body["secret"]["token"], "jira-token");
+        assert_eq!(
+            put_body["metadata"],
+            serde_json::json!({"expiresAt": "2027-01-08T12:00:00.123456789+05:30"})
+        );
         write_json_response(
             &mut stream,
             200,
@@ -693,6 +698,8 @@ fn cli_credentials_put_verify_reuses_resolved_config_for_all_requests() {
             "alice@example.com",
             "--field-file",
             &format!("token={}", credential_token_path.display()),
+            "--expires-at",
+            "2027-01-08T12:00:00.123456789+05:30",
             "--verify",
             "--verify-repository",
             "sip/service",
@@ -772,6 +779,10 @@ fn cli_admin_credentials_put_verify_reuses_resolved_config_for_all_requests() {
         assert_identity_headers(&request, &mut request_ids);
         let put_body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(put_body["secret"]["token"], "jira-token");
+        assert_eq!(
+            put_body["metadata"],
+            serde_json::json!({"neverExpires": true})
+        );
         write_json_response(
             &mut stream,
             200,
@@ -828,6 +839,7 @@ fn cli_admin_credentials_put_verify_reuses_resolved_config_for_all_requests() {
             "alice@example.com",
             "--field-file",
             &format!("token={}", credential_token_path.display()),
+            "--never",
             "--verify",
         ])
         .output()

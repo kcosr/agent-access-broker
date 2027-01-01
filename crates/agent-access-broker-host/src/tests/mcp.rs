@@ -537,6 +537,7 @@ async fn mcp_discovery_and_native_calls_use_real_policy_and_shared_definitions()
         "actions_list",
         "actions_describe",
         "services_describe",
+        "broker_whoami",
     ] {
         assert!(
             tools.iter().any(|tool| tool["name"] == name),
@@ -1478,7 +1479,7 @@ async fn mcp_tools_pagination_is_complete_and_cursor_is_credential_bound_and_aut
     assert!(!first.to_string().contains("PAGINATED_DOC_SENTINEL"));
     assert!(serde_json::to_vec(&first).unwrap().len() < 64 * 1024);
     let first_tools = first["result"]["tools"].as_array().unwrap();
-    assert!(!first_tools.is_empty() && first_tools.len() < 6);
+    assert!(!first_tools.is_empty() && first_tools.len() < 7);
     let cursor = first["result"]["nextCursor"].as_str().unwrap();
     let mut names: BTreeSet<String> = first_tools
         .iter()
@@ -1503,7 +1504,8 @@ async fn mcp_tools_pagination_is_complete_and_cursor_is_credential_bound_and_aut
         next_cursor = page["result"]["nextCursor"].as_str().map(str::to_owned);
     }
     assert!(next_cursor.is_none());
-    assert_eq!(names.len(), 6);
+    assert_eq!(names.len(), 7);
+    assert!(names.contains("broker_whoami"));
 
     let other_session = fixture.initialize_version(TOKEN_B, VERSION).await;
     let other_response = fixture
@@ -1743,7 +1745,7 @@ async fn mcp_file_actions_remain_describable_but_are_not_native_http_tools() {
     let session = fixture.initialize().await;
     let listing = fixture.rpc(&session, 70, "tools/list", json!({})).await;
     let tools = listing["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     assert!(
         !serde_json::to_string(tools)
             .unwrap()
@@ -1845,7 +1847,7 @@ async fn mcp_policy_reload_preserves_session_and_refreshes_discovery() {
     let session = fixture.initialize().await;
     publish_reload(&fixture, |config| config.policy.grants.clear()).await;
     let listing = fixture.rpc(&session, 82, "tools/list", json!({})).await;
-    assert_eq!(listing["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(listing["result"]["tools"].as_array().unwrap().len(), 6);
     let resources = fixture.call(&session, 83, "services_list", json!({})).await;
     assert_eq!(structured(&resources)["services"], json!([]));
 }

@@ -2,6 +2,7 @@
 //! response together. Only small fields and selected JSON leaves outlive it.
 use super::*;
 use crate::ActionJson;
+use crate::access::{PersonalCredential, UpstreamFact};
 
 pub struct DiscoverySelection<'a> {
     original: &'a BrokerRuntime,
@@ -139,6 +140,7 @@ pub struct SelectedService<'a> {
     pub actions: Vec<&'a ActionDescriptor>,
     pub resource_scopes: BTreeMap<&'a String, &'a ResourceScopeCapabilities>,
     pub availability: Option<ServiceAvailability>,
+    pub(super) personal: Option<UpstreamFact>,
 }
 
 impl<'a> SelectedService<'a> {
@@ -153,7 +155,21 @@ impl<'a> SelectedService<'a> {
             actions,
             resource_scopes: descriptor.resource_scopes.iter().collect(),
             availability: None,
+            personal: None,
         }
+    }
+
+    /// Reuse the original observation for a caller's access summary. Its
+    /// private grouping key and generation never enter service projections.
+    pub fn personal_dependency(&self) -> Option<UpstreamFact> {
+        self.personal.clone()
+    }
+
+    pub(in crate::runtime) fn personal_credential(&self) -> Option<PersonalCredential> {
+        self.personal
+            .as_ref()
+            .filter(|fact| !fact.key.starts_with("local:"))
+            .map(|fact| fact.credential.clone())
     }
 
     pub(in crate::runtime) fn name(&self) -> &str {
@@ -228,13 +244,17 @@ impl<'a> SelectedService<'a> {
             .map(|a| a.action.as_str())
             .collect::<Vec<_>>();
         names.sort_unstable();
-        json!({
+        let mut value = json!({
             "service": self.descriptor.service,
             "displayName": self.descriptor.display_name,
             "surface": "invoke",
             "actions": names,
             "availability": self.availability,
-        })
+        });
+        if let Some(credential) = self.personal_credential() {
+            value["personalCredential"] = json!(credential);
+        }
+        value
     }
 
     fn fields(&self) -> ServiceFields {
@@ -291,6 +311,7 @@ impl<'a> SelectedService<'a> {
                 })
                 .collect::<Option<Vec<_>>>()?,
             availability: self.availability.clone()?,
+            personal_credential: self.personal_credential(),
             scoped_mcp_ready: self.runtime.scoped_mcp_ready(service),
         })
     }
@@ -324,6 +345,8 @@ pub struct PreparedDiscoveredService {
     fields: ServiceFields,
     pub actions: Vec<Arc<ActionJson>>,
     pub availability: ServiceAvailability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal_credential: Option<PersonalCredential>,
     #[serde(skip)]
     pub scoped_mcp_ready: bool,
 }
@@ -346,6 +369,10 @@ impl PreparedDiscoveredService {
         }
         document.literal("],\"availability\":");
         document.json(&self.availability);
+        if let Some(credential) = self.personal_credential {
+            document.literal(",\"personalCredential\":");
+            document.json(&credential);
+        }
         Some(())
     }
 }

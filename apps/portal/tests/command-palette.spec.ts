@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import type { PrincipalRole } from "../src/types";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
 import { portalDist } from "./support/binaries";
+import { ownerAccess } from "./support/owner-access";
 
 // Deterministic browser contracts for search, navigation, asynchronous states,
 // and capability gates. The real-store regression lives in portal.spec.ts.
@@ -26,7 +27,7 @@ const grant = { grantRef: "engineering-read", grantId: "engineering-read", writa
 const consumers = [{ service: "jira", displayName: "Jira", credentialVerificationSupported: true, credentialVerificationInputs: [] }];
 const personal = { profile: "personal", label: null, credentialKind: "bearer", inputSchema: { connection: "work-account", profile: "personal", credentialKind: "bearer", fields: [] } };
 const target = { connection: "work-account", displayName: "Jira", consumers, otherConsumers: 0, tokenProfiles: [personal] };
-const credential = { credentialId: "credential-123", ownerPrincipal: "viewer", ownerKind: "user", connection: target.connection, profile: "personal", label: null, credentialKind: "bearer", metadata: {}, status: "active", ...stamp };
+const credential = { credentialId: "credential-123", ownerPrincipal: "viewer", ownerKind: "user", connection: target.connection, profile: "personal", label: null, credentialKind: "bearer", metadata: {}, expiration: "unknown", status: "active", ...stamp };
 const credentialList = { connections: [{ connection: target.connection, displayName: "Jira", method: "token", consumers, otherConsumers: 0, tokenProfiles: [personal], registration: null, credential }], retained: [] };
 const draftImport = { definition: { service: "metrics-draft", displayName: "Metrics draft", adapterKind: "mcp_http", endpoint: "https://metrics.example.test/mcp", executionBindings: [], connectionSettings: {}, discovery: { kind: "anonymous" }, transportAuth: false }, status: "draft", version: 1, actions: [], slotVersions: {}, credentialInputs: {}, ...stamp };
 
@@ -59,7 +60,7 @@ async function fixture(page: Page, role: PrincipalRole = "admin", selfServiceEna
     let result: unknown = [];
     if (pathname === "/v1/auth/session") result = session;
     else if (pathname === "/v1/resource-types") result = { resourceTypes: RESOURCE_TYPES };
-    else if (pathname === "/v1/me") result = { serviceLimits: [] };
+    else if (pathname === "/v1/me") return route.fulfill({ json: { serviceLimits: [], access: new URL(route.request().url()).searchParams.has("include") ? ownerAccess(session.principal) : undefined } });
     else if (pathname === "/v1/admin/config/status") result = config;
     else if (pathname === "/v1/admin/principals") result = [principal];
     else if (pathname === "/v1/admin/groups") result = [userGroup];
@@ -160,6 +161,7 @@ test("overflow results expand with the keyboard and reset for a new query", asyn
   await expect(section.getByRole("option", { name: /Portfolio 8/ })).toHaveCount(0);
   await keyboardSelect(page, palette, more);
   await expect(palette).toBeVisible();
+  await expect(section.getByRole("option", { name: /Portfolio 7/ })).toHaveAttribute("aria-selected", "true");
   await expect(section.getByRole("option", { name: /Portfolio 8/ })).toBeVisible();
   await search(page, "portfolio-1");
   await search(page, "portfolio");
@@ -216,6 +218,34 @@ for (const method of ["keyboard", "pointer"] as const) {
     expect(model.errors).toEqual([]);
   });
 }
+
+test("Enter opens the highlighted credential when earlier catalog results arrive", async ({ page }) => {
+  const model = await fixture(page);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/v1/admin/policy/catalog", async (route) => {
+    await held;
+    await route.fallback();
+  });
+  try {
+    const palette = await search(page, "jira");
+    const chosen = palette.getByRole("group", { name: "Your credentials" }).getByRole("option", { name: /Jira/ });
+    await expect(chosen).toBeVisible();
+    await expect(palette.getByRole("option", { name: /engineering-read/ })).toHaveAttribute("aria-selected", "true");
+    await page.keyboard.press("ArrowDown");
+    await expect(chosen).toHaveAttribute("aria-selected", "true");
+
+    release();
+    await expect(palette.getByRole("group", { name: "Services", exact: true }).getByRole("option", { name: /Jira/ })).toBeVisible();
+    await expect(chosen).toHaveAttribute("aria-selected", "true");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("complementary", { name: /Jira/ })).toBeVisible();
+    expect(new URL(page.url()).searchParams.get("credential")).toBe("work-account");
+    expect(model.errors).toEqual([]);
+  } finally {
+    release();
+  }
+});
 
 test("actions, draft imports, own credentials and audit search have usable destinations", async ({ page }) => {
   const model = await fixture(page);
@@ -309,6 +339,8 @@ test("empty search announces no results through the persistent live region", asy
   const liveStatus = palette.getByRole("status");
   await expect(liveStatus).toHaveText(/\d+ results\./);
   const statusNode = await liveStatus.elementHandle();
+  await palette.getByRole("combobox").fill("credential-123");
+  await expect(liveStatus).toHaveText("1 result.");
   await palette.getByRole("combobox").fill("no-matching-fixture-entity");
   await expect(liveStatus).toHaveCount(1);
   await expect(liveStatus).toHaveText("No results");

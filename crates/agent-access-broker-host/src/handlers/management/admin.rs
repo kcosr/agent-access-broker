@@ -4416,7 +4416,7 @@ pub(crate) async fn admin_principal_credential_put(
     Path((principal, connection)): Path<(String, String)>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(ObjectOnly(body)): Json<ObjectOnly<CredentialPutBody>>,
+    body: Result<Json<ObjectOnly<CredentialPutBody>>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     let operation = crate::handlers::management::audit_actions::ADMIN_CREDENTIALS_PUT;
     let context = match management_context(

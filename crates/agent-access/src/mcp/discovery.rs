@@ -24,6 +24,7 @@ pub(super) async fn call(
         super::tools::require_absolute(path)?;
     }
     let result = match name {
+        "broker_whoami" => crate::discovery::caller_access(settings, view.service()).await,
         "services_list" => {
             crate::discovery::services_summary(settings, view.service(), text("prefix")).await
         }
@@ -81,12 +82,22 @@ pub(super) async fn call(
     {
         validate_scoped_service_detail(&value, selected)?;
     }
+    if !is_error
+        && name == "broker_whoami"
+        && !result_fits(
+            &value,
+            agent_access_core::mcp::STDIO_MAX_RESPONSE_BYTES,
+            include_text_copy && output.is_none(),
+        )
+    {
+        anyhow::bail!("Broker access summary exceeds the MCP response limit");
+    }
     if !is_error && let Some(output) = output {
         value = super::tools::save_json_response(output, &value)?;
     }
     if name == "resource_access_describe"
         && !is_error
-        && !resource_access_result_fits(
+        && !result_fits(
             &value,
             agent_access_core::RESOURCE_ACCESS_MAX_RESPONSE_BYTES,
             include_text_copy,
@@ -112,7 +123,7 @@ pub(super) async fn call(
 
 /// Count the selected MCP representation before allocating its optional JSON
 /// text copy. A compact JSON stream contains no literal controls.
-fn resource_access_result_fits(value: &Value, maximum: usize, include_text_copy: bool) -> bool {
+fn result_fits(value: &Value, maximum: usize, include_text_copy: bool) -> bool {
     struct SizeCounter {
         bytes: usize,
         maximum: usize,
@@ -134,7 +145,7 @@ fn resource_access_result_fits(value: &Value, maximum: usize, include_text_copy:
                 .and_then(|amount| amount.checked_add(extra))
                 .and_then(|amount| self.bytes.checked_add(amount))
                 .filter(|size| *size <= self.maximum)
-                .ok_or_else(|| std::io::Error::other("resource access result exceeds limit"))?;
+                .ok_or_else(|| std::io::Error::other("discovery result exceeds limit"))?;
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -204,21 +215,9 @@ mod tests {
                     include_text_copy,
                 );
                 let bytes = serde_json::to_vec(&result).unwrap().len();
-                assert!(resource_access_result_fits(
-                    &value,
-                    bytes,
-                    include_text_copy
-                ));
-                assert!(resource_access_result_fits(
-                    &value,
-                    bytes + 1,
-                    include_text_copy
-                ));
-                assert!(!resource_access_result_fits(
-                    &value,
-                    bytes - 1,
-                    include_text_copy
-                ));
+                assert!(result_fits(&value, bytes, include_text_copy));
+                assert!(result_fits(&value, bytes + 1, include_text_copy));
+                assert!(!result_fits(&value, bytes - 1, include_text_copy));
             }
         }
     }
@@ -227,11 +226,7 @@ mod tests {
     fn resource_access_wrapper_preflight_bounds_large_nested_results() {
         let value = serde_json::json!({"access": [ {"coverage": "x".repeat(1024 * 1024)} ]});
         for include_text_copy in [true, false] {
-            assert!(!resource_access_result_fits(
-                &value,
-                1024,
-                include_text_copy
-            ));
+            assert!(!result_fits(&value, 1024, include_text_copy));
         }
     }
 }

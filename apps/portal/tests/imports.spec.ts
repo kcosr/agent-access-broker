@@ -164,6 +164,7 @@ test("administrator imports, classifies, refreshes and retires an HTTP MCP servi
   await expect(page.getByRole("complementary", { name: "Catalog" }).getByRole("link", { name: /^Metrics/ })).toHaveAttribute("aria-current", "page");
   await page.getByRole("button", { name: "Set execution token" }).click();
   dialog = page.getByRole("dialog", { name: "Set execution token" });
+  await expect(dialog.getByRole("radio", { name: "Expires on" })).toHaveCount(0);
   await dialog.getByLabel("Token", { exact: true }).fill("synthetic-execution-token");
   await dialog.getByRole("button", { name: "Save token" }).click();
   await expect(dialog).not.toBeVisible();
@@ -171,6 +172,9 @@ test("administrator imports, classifies, refreshes and retires an HTTP MCP servi
   // A base admin can provision their own discovery credential before the draft has actions or grants.
   await page.getByRole("button", { name: "Set personal token", exact: true }).click();
   dialog = page.getByRole("dialog", { name: "Set personal token" });
+  await expect(dialog.getByRole("radio", { name: /^Unknown/ })).toBeChecked();
+  await dialog.getByRole("radio", { name: /^No expiration/ }).check();
+  await expect(dialog.getByRole("button", { name: "Save token" })).toBeDisabled();
   await dialog.getByLabel("Token", { exact: true }).fill("synthetic-personal-token");
   await dialog.getByRole("button", { name: "Save token" }).click();
   await expect(dialog).not.toBeVisible();

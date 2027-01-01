@@ -117,6 +117,7 @@ async fn verified_import_preserves_exact_rows_across_pages_and_surviving_high_wa
     copy.change(JIRA);
     imported_service(&copy);
     copy.change(r#"
+        UPDATE credentials SET metadata_json='{ "displayName":"Golden jira", "expiresAt":"2027-01-08T12:00:00.123456789+05:30" }';
         UPDATE principal_identity_access SET incarnation='existing-incarnation',paused=1,version=31;
         UPDATE principal_identity_tokens SET revision=19,enabled=0;
         UPDATE access_key_snapshot_sequence SET stream_id='00112233445566778899aabbccddeeff',generation=X'ffffffffffffffff';
@@ -350,6 +351,40 @@ fn source_refuses_missing_gates_invalid_contexts_or_broken_links() {
         copy.change(ALICE);
         copy.change(sql);
         assert!(matches!(Source::prepare(&copy.path,None),Err(ImportError::Integrity)),"{sql}");
+    }
+}
+
+#[test]
+fn frozen_credential_import_preserves_old_dates_and_rejects_a_never_declaration() {
+    let copy = Backup::new();
+    copy.change(ALICE);
+    copy.change(JIRA);
+    let keys = ring(7);
+    for metadata in [
+        "{}",
+        r#"{"expiresAt":null}"#,
+        r#"{"expiresAt":"2027-01-08T12:00:00.123456789+05:30"}"#,
+        r#"{"expiresAt":false}"#,
+        r#"{"expiresAt":42}"#,
+        r#"{"source":{"neverExpires":true}}"#,
+    ] {
+        copy.change(&format!(
+            "UPDATE credentials SET metadata_json='{metadata}'"
+        ));
+        Source::prepare(&copy.path, Some(&keys)).unwrap();
+    }
+    for (status, value) in [
+        ("active", "true"),
+        ("active", "null"),
+        ("disabled", "false"),
+    ] {
+        copy.change(&format!(
+            r#"UPDATE credentials SET status='{status}',metadata_json='{{"neverExpires":{value}}}'"#
+        ));
+        assert!(matches!(
+            Source::prepare(&copy.path, Some(&keys)),
+            Err(ImportError::Integrity)
+        ));
     }
 }
 

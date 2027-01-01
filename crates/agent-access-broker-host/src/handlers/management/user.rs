@@ -717,7 +717,7 @@ pub(crate) async fn user_credentials_put(
     Path(connection): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(ObjectOnly(body)): Json<ObjectOnly<CredentialPutBody>>,
+    body: Result<Json<ObjectOnly<CredentialPutBody>>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     let operation = "credentials.put";
     let context = match personal_context(&state, remote_addr, &headers, operation).await {

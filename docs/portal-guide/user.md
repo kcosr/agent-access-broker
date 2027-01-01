@@ -62,6 +62,11 @@ independent of your administrative role and invocation grants.
 
 ## 2. Inspect your permissions before issuing a token
 
+The most urgent reminder stays visible in **My access** while it applies.
+Open the suggested action or choose **Review** to see the full list under
+**Account > Access reminders**. Reviewing the list leaves active reminders
+in place. See [when reminders appear](../end-user-guide.md#check-your-access-reminders).
+
 1. Open **My access > Access**.
 2. Find the service your agent needs. Review the available actions, resources,
    execution contexts, and credential requirements.
@@ -104,12 +109,16 @@ the upstream credential; give your agent only its Broker invocation token.
    and **Save credential** stays unavailable until you choose. The fields follow
    the type: a username-and-token type asks for both, a bearer type for the token
    only. With one accepted type there is nothing to choose.
-4. Enter your upstream values and choose **Save credential** for an empty connection.
-   If a credential already exists, the drawer shows **Replace secret** and the
-   button is **Replace credential**, with the stored token's type chosen.
-   Supply the required replacement fields. Choosing another type replaces the
-   stored token with one of that type.
-5. After saving, check the status and verify it as described below.
+4. Enter your upstream values. Leave **Unknown** selected if the expiration
+   is unknown, choose **No expiration** for an undated token, or use **Expires on**
+   to set a Broker cutoff. Match the provider's deadline or stop earlier.
+   Confirm the local date, time and zone. A dated credential gets a reminder
+   seven days before the cutoff.
+5. Choose **Save credential** or **Replace credential**. To change an existing
+   date or declaration you must enter the token again. Changing the token type
+   also replaces the saved token.
+6. Check the status and verify the new entry as described below. A past
+   verification cannot keep a credential usable after the cutoff.
 
 ![Credentials list with the shared Atlassian and GitLab connections](../images/portal/guide-annotated/user-credentials-light.png)
 
@@ -154,7 +163,10 @@ connection of the same account. **Unconfirmed** means a token renewal's answer
 was lost, so GitLab may hold a token the Broker never received. A row stays
 listed while its revocation is pending, failed or unconfirmed, even after you
 lost the grant and disconnected, and **Needs attention** includes every row
-whose revocation failed or is unconfirmed. Rows marked **Not used** are stored credentials no service
+whose revocation failed or is unconfirmed. The **Credentials** badge and
+**Needs attention** filter also include upcoming cutoffs, expired credentials
+and issues with setup or verification. A connection counts once even if it
+has multiple issues. Rows marked **Not used** are stored credentials no service
 reads any more, such as a token of a type its connection no longer accepts; delete them when you no longer
 need them. A token kept for its type is used again, without re-entry, if its connection accepts the type again.
 See the [end-user guide](../end-user-guide.md#store-a-credential-or-connect-oauth)
@@ -417,7 +429,7 @@ An operator can list the application or allow unlisted applications.
    application.
 4. To review or end access later, open **Account settings > Applications**.
    An installed application's sign-ins show their creation and last-use times,
-   live token counts, addresses when recorded and a **Lapsed** badge when
+   live token counts, addresses and renewal deadlines when known, and a **Lapsed** badge when
    renewal is no longer possible. **Unlisted applications** groups unlisted
    sign-ins and shows the exact **Client ID (not verified)** for each one.
    Choose **Remove** beside one sign-in and confirm **Remove sign-in** to
