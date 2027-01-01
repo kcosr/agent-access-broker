@@ -77,6 +77,24 @@ connections intact, including GitLab. Local groups and direct grants remain
 independent.
 Microsoft-only users change their password at Microsoft.
 
+## Check your access reminders
+
+**My access** shows the most urgent reminder as you move between pages.
+Choose **Review** to see the list under **Account > Access reminders**.
+You can collapse warnings for this visit. A new reminder or an expired
+credential brings the banner back. If part of the list couldn't load, use
+**Retry** before assuming everything is up to date.
+
+The Broker warns seven days before a saved cutoff, an agent token expires,
+or a personal access key loses a type or expires. Shorter lifetimes give
+you a warning as soon as the token or key is issued. A shared credential
+such as Atlassian appears once for Jira and Confluence. For a Broker token
+or key, update the programs that use it before revoking the old one.
+
+If a sign-in needs attention, follow its link to reconnect or sign in again.
+Routine OAuth renewals happen in the background. The Broker cannot predict
+when a provider might revoke a token or require another sign-in.
+
 ## Store a credential or connect OAuth
 
 Your personal upstream credentials are organized as **credential
@@ -86,6 +104,18 @@ administrator decides how each connection authenticates. When it uses OAuth,
 you connect your upstream account; otherwise you store a token. You do not
 choose between them, and a stored token is never used in place of a connection
 that uses OAuth.
+
+When saving a token, leave **Unknown** selected if you don't know when the
+provider will stop accepting it. Choose **No expiration** if the provider
+issued it without an expiration. Neither choice sets a Broker cutoff.
+The provider can still expire or revoke the token.
+
+Choose **Expires on** to set the instant the Broker will stop using the token.
+Match the provider's date and time when you know them, or choose an earlier
+cutoff. Check the displayed time zone before saving. This never changes the
+provider's expiration. To change any of these choices later, select **Replace
+credential** and enter the token again. You may use the same token. Verify
+the new entry again where verification is available.
 
 **My access > Credentials** lists one row per connection, naming the services you
 are granted that use it and counting any others. Select a connection, enter the

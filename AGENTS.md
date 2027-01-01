@@ -105,6 +105,14 @@ actions and exposes typed wrappers for supported services.
   backing service. Stdio tools can write a local file through `outputPath`.
   Keep the hint advisory and use the existing catalog and policy for
   authorization. Keep `mcpTool` details limited to the name and schemas.
+- Reserve all six discovery helpers in both aggregate and service-scoped
+  registries. `broker_whoami` returns the authenticated caller block only.
+  Use the admitted view for all counts, service IDs, notices and dates. Reuse
+  the HTTP selection. Stdio makes one enriched identity read and verifies
+  caller and service scope before structured output, text or `outputPath`.
+  Keep optional `personalCredential` on compact and detailed service results
+  aligned with the strict CLI validators. Never embed caller data in tool
+  definitions or expose browser account inventories through MCP.
 - Keep the five access skills focused on their interfaces. Put service recipes,
   typed-command mappings, paging rules and companion permissions in action
   documentation. Native providers bundle `src/action-documentation.json` and

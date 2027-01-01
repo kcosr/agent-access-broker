@@ -471,6 +471,136 @@ fn connection_row<'a>(list: &'a Value, connection: &str) -> &'a Value {
 }
 
 #[tokio::test]
+async fn expiration_choices_replace_the_complete_credential_for_owners_and_admins() {
+    let fixture = fixture("jira").await;
+    let personal = fixture.connection();
+    let admin = fixture.admin_connection("alice");
+    let mut previous_id = None;
+    for (token, path, metadata, expected) in [
+        (
+            &fixture.admin,
+            &admin,
+            json!({"expiresAt":"2000-01-01T00:00:00Z"}),
+            "expired",
+        ),
+        (
+            &fixture.alice,
+            &personal,
+            json!({"neverExpires": true}),
+            "never",
+        ),
+        (
+            &fixture.admin,
+            &admin,
+            json!({"expiresAt": null}),
+            "unknown",
+        ),
+        (
+            &fixture.alice,
+            &personal,
+            json!({"expiresAt":"2099-01-08T12:00:00.123456789+05:30"}),
+            "scheduled",
+        ),
+        (&fixture.admin, &admin, json!({}), "unknown"),
+    ] {
+        let mut body = jira_secret("same-test-token");
+        body["metadata"] = metadata.clone();
+        let saved = fixture.ok(token, Method::PUT, path, Some(body)).await;
+        if let Some(id) = previous_id {
+            assert_eq!(saved["credentialId"], id);
+        }
+        previous_id = Some(saved["credentialId"].clone());
+        assert_eq!(saved["expiration"], expected);
+        if expected == "unknown" {
+            assert_eq!(saved["metadata"], json!({}));
+        } else {
+            assert_eq!(saved["metadata"], metadata);
+        }
+        assert!(saved.get("materialVersion").is_none());
+        assert!(!saved.to_string().contains("same-test-token"));
+        for (viewer, path, list) in [
+            (&fixture.alice, &personal, "/v1/credentials"),
+            (
+                &fixture.admin,
+                &admin,
+                "/v1/admin/principals/alice/credentials",
+            ),
+        ] {
+            let read = fixture.ok(viewer, Method::GET, path, None).await;
+            assert_eq!(read["expiration"], expected);
+            let rows = fixture.ok(viewer, Method::GET, list, None).await;
+            assert_eq!(
+                connection_row(&rows, "jira")["credential"]["expiration"],
+                expected
+            );
+        }
+        let rows = fixture
+            .ok(
+                &fixture.admin,
+                Method::GET,
+                "/v1/admin/credentials?principal=alice",
+                None,
+            )
+            .await;
+        assert_eq!(rows[0]["expiration"], expected);
+    }
+}
+
+#[tokio::test]
+async fn invalid_ambiguous_or_secretless_expiration_writes_leave_the_saved_version_alone() {
+    let fixture = fixture("jira").await;
+    fixture
+        .ok(
+            &fixture.alice,
+            Method::PUT,
+            &fixture.connection(),
+            Some(jira_secret("original-token")),
+        )
+        .await;
+    let saved = fixture
+        .store
+        .credential_by_tuple("alice", "jira", "default")
+        .await
+        .unwrap();
+    for (token, path) in [
+        (&fixture.alice, fixture.connection()),
+        (&fixture.admin, fixture.admin_connection("alice")),
+    ] {
+        for raw in [
+            r#"{"metadata":{"neverExpires":true}}"#,
+            r#"{"secret":{"token":"private-value"},"metadata":{"neverExpires":true}}"#,
+            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"expiresAt":null,"expires\u0041t":"2099-01-01T00:00:00Z"}}"#,
+            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":false,"neverExpires":true}}"#,
+            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":true},"metadata":{}}"#,
+            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":true,"expiresAt":null}}"#,
+            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"expiresAt":false}}"#,
+            r#"{"secret":{"username":"alice@example.com","token":"private-value"},"metadata":{"neverExpires":false}}"#,
+        ] {
+            let response = authed_json_request(
+                fixture.app.clone(),
+                Method::PUT,
+                &path,
+                "invalid-credential-save",
+                "Authorization",
+                format!("Bearer {token}"),
+                Some(raw),
+            )
+            .await;
+            assert!(response.status().is_client_error());
+            let error = response_json(response).await;
+            assert!(!error.to_string().contains("private-value"));
+            assert_eq!(error["reasonCode"], "input_invalid");
+        }
+        let row = fixture
+            .store
+            .credential_by_id(&saved.credential_id)
+            .await
+            .unwrap();
+        assert_eq!(row, saved);
+    }
+}
+
+#[tokio::test]
 async fn reserved_looking_connection_ids_round_trip_without_shadowing_collection_routes() {
     for id in ["targets", "retained", "connections"] {
         let fixture = fixture(id).await;

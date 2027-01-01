@@ -25,6 +25,7 @@ impl CredentialMaterialProofs {
 }
 
 type Selected = (ExecutionCredential, CredentialMaterialFence);
+type SnapshotRow = (Arc<EncryptedCredentialRow>, Arc<AtomicU8>, DateTime<Utc>);
 
 impl View {
     fn material_proof(&self, row: &EncryptedCredentialRow) -> Option<&Arc<AtomicU8>> {
@@ -48,15 +49,13 @@ fn selectable(
 }
 
 impl ManagedStore {
-    pub(in crate::managed_store) fn snapshot_credential(
+    fn snapshot_credential_row(
         &self,
-        ring: &CredentialKeyRing,
-        accepted_profiles: &[String],
         principal: &str,
         service: &str,
         name: &str,
         lookup: CredentialLookup<'_>,
-    ) -> Result<Option<Selected>, ManagedStoreError> {
+    ) -> Result<Option<SnapshotRow>, ManagedStoreError> {
         if !self.snapshot_credential_selection(principal) {
             return Ok(None);
         }
@@ -99,21 +98,70 @@ impl ManagedStore {
                     metrics.credential_hit();
                     return Some(Err(imported_contract_mismatch()));
                 }
-                Some(Ok(((row.clone(), proof.clone()), view.now())))
+                Some(Ok((row.clone(), proof.clone(), view.now())))
             })
             .flatten()
         else {
             return Ok(None);
         };
-        let ((row, current), now) = selection?;
+        selection.map(Some)
+    }
+
+    /// An expired row is still a known credential. Keep its deadline for
+    /// discovery even when local execution correctly refuses the material.
+    pub(crate) fn snapshot_discovery_token(
+        &self,
+        ring: &CredentialKeyRing,
+        principal: &str,
+        service: &str,
+        check: &credential_discovery::TokenCheck<'_>,
+        as_of: DateTime<Utc>,
+    ) -> Option<credential_discovery::TokenResult> {
+        let (row, current, observed) = match self.snapshot_credential_row(
+            principal,
+            service,
+            crate::CONNECTION_CREDENTIAL_NAME,
+            CredentialLookup::Discovery(check.requirement.as_ref()),
+        ) {
+            Ok(selected) => selected?,
+            Err(error) => return Some(Err(error)),
+        };
+        let result = check.inspect(ring, &row, as_of.max(observed));
+        let metrics = &self.binding.requests.metrics;
+        if current.load(Ordering::Acquire) != MATERIAL_CURRENT {
+            metrics.fallback_dirty_material();
+            return None;
+        }
+        metrics.credential_hit();
+        Some(result)
+    }
+
+    pub(in crate::managed_store) fn snapshot_credential(
+        &self,
+        ring: &CredentialKeyRing,
+        accepted_profiles: &[String],
+        principal: &str,
+        service: &str,
+        name: &str,
+        lookup: CredentialLookup<'_>,
+    ) -> Result<Option<Selected>, ManagedStoreError> {
+        let requirement = match lookup {
+            CredentialLookup::Discovery(r) | CredentialLookup::Execution(r) => r,
+        };
+        let Some((row, current, now)) =
+            self.snapshot_credential_row(principal, service, name, lookup)?
+        else {
+            return Ok(None);
+        };
+        let metrics = &self.binding.requests.metrics;
         let fence = CredentialMaterialFence {
             current,
-            expires_at: credential_metadata_expires_at(&row.metadata),
+            expires_at: credential_expiration(&row.metadata)?.deadline(),
             credential_id: row.credential_id.clone(),
             material_version: row.material_version.clone(),
-            owner_principal_id: key.0,
-            service: key.1,
-            name: key.2,
+            owner_principal_id: row.owner_principal_id.clone(),
+            service: row.service.clone(),
+            name: row.name.clone(),
         };
         // Only a new selection can retry a race against rotation. The
         // returned fence pins the operation to exactly this version.
@@ -152,13 +200,23 @@ impl ManagedStore {
             fence.name.clone(),
         );
         self.with_request_view(|view| {
-            let matches = view.credentials.get(&key).is_some_and(|row| {
+            let matched = view.credentials.get(&key).filter(|row| {
                 row.material_version == fence.material_version
                     && row.credential_id == fence.credential_id
                     && view
                         .material_proof(row)
                         .is_some_and(|proof| Arc::ptr_eq(proof, &fence.current))
             });
+            // A valid full save rotates the material version. Refuse any
+            // unexplained change to the cutoff on an otherwise matching row.
+            if let Some(row) = matched
+                && credential_expiration(&row.metadata)?.deadline() != fence.expires_at
+            {
+                return Err(ManagedStoreError::CredentialInvalid(
+                    "selected credential expiration no longer matches".into(),
+                ));
+            }
+            let matches = matched.is_some();
             if matches {
                 fence.validate_current_at(view.now())?;
                 metrics.credential_hit();

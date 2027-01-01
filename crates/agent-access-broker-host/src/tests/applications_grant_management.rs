@@ -39,6 +39,7 @@ fn access_for<'a>(entries: &'a Value, application_id: &str) -> &'a Value {
 }
 
 pub(super) fn assert_listed_grant(
+    apps: &Apps,
     access: &Value,
     stored: &StoredGrant,
     lapsed: bool,
@@ -50,10 +51,27 @@ pub(super) fn assert_listed_grant(
         .iter()
         .find(|grant| grant["grantId"] == stored.id)
         .unwrap_or_else(|| panic!("missing listed grant {}", stored.id));
+    let deadline = apps
+        .fixture
+        .state
+        .current()
+        .runtime
+        .applications()
+        .get(access["applicationId"].as_str().unwrap())
+        .and_then(|app| app.terms())
+        .filter(|_| access["enabled"] == true)
+        .map(|terms| {
+            let last = chrono::DateTime::parse_from_rfc3339(&stored.last_used_at)
+                .unwrap()
+                .to_utc();
+            (last + chrono::Duration::seconds(terms.refresh_idle_ttl_seconds as i64))
+                .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+        });
     let mut expected = json!({
         "grantId": stored.id,
         "createdAt": stored.created_at,
         "lastUsedAt": stored.last_used_at,
+        "refreshIdleDeadline": deadline,
         "lapsed": lapsed,
         "liveTokenCount": live_token_count,
     });
@@ -218,7 +236,7 @@ async fn personal_grant_removal_disconnects_only_the_last_sign_in_and_keeps_rest
         let access = access_for(&listing, EDITOR);
         assert_eq!(access["connected"], true);
         assert_eq!(access["grants"].as_array().unwrap().len(), 1);
-        assert_listed_grant(access, &second_grant, false, 1);
+        assert_listed_grant(&apps, access, &second_grant, false, 1);
         assert_eq!(apps.invoke(credential(&second)).await, StatusCode::OK);
         let second_renewed = renew(&apps, EDITOR, refresh_token(&second)).await;
         assert_eq!(second_renewed["read_only"], restricted);
@@ -272,6 +290,168 @@ async fn personal_grant_removal_disconnects_only_the_last_sign_in_and_keeps_rest
 }
 
 #[tokio::test]
+async fn grant_deadlines_match_the_presented_sign_in_and_both_idle_boundaries() {
+    let apps = installed_apps_with(|config| {
+        for id in [EDITOR, APP] {
+            config.applications.get_mut(id).unwrap().refresh_idle_ttl = "1h".into();
+        }
+    })
+    .await;
+    let public = sign_in(&apps, EDITOR, None).await;
+    let sibling = sign_in(&apps, EDITOR, Some(MCP_RESOURCE)).await;
+    let private = apps.connect().await;
+    let first = issued_grant(&apps, &public).await;
+    let other = issued_grant(&apps, &sibling).await;
+    let confidential = issued_grant(&apps, &private).await;
+    let snapshot = apps.fixture.state.current();
+    let runtime = &snapshot.runtime;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", credential(&public)).parse().unwrap(),
+    );
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
+    let at = chrono::Utc::now();
+    let tick = chrono::Duration::nanoseconds(1);
+    let used = (at - chrono::Duration::hours(1))
+        .with_timezone(&chrono::FixedOffset::west_opt(5 * 3600).unwrap())
+        .to_rfc3339();
+    let db = store_connection(&apps).await;
+    assert_eq!(
+        db.execute(
+            "UPDATE application_grants SET last_used_at = $1 WHERE grant_id IN ($2, $3)",
+            &[&used, &first.id, &confidential.id],
+        )
+        .await
+        .unwrap(),
+        2
+    );
+    for (as_of, public_lapsed, private_lapsed) in [
+        (at - tick, false, false),
+        (at, false, true),
+        (at + tick, true, true),
+    ] {
+        let facts = runtime.owner_grant_deadlines("alice", as_of).await.unwrap();
+        assert_eq!(facts.len(), 3);
+        for (id, lapsed) in [
+            (&first.id, public_lapsed),
+            (&confidential.id, private_lapsed),
+        ] {
+            let grant = facts.iter().find(|f| f.grant_id == *id).unwrap();
+            assert_eq!(grant.deadline, at);
+            assert_eq!(grant.lapsed, lapsed);
+            assert!(grant.short_idle);
+            assert_eq!(grant.live_until.is_some(), lapsed);
+        }
+        assert!(
+            !facts
+                .iter()
+                .find(|f| f.grant_id == other.id)
+                .unwrap()
+                .lapsed
+        );
+        let presented = runtime
+            .caller_token_deadline(&identity, as_of)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(presented.application);
+        assert!(presented.expires_at.unwrap() > at);
+        let own = presented.grant.unwrap();
+        assert_eq!(own.grant_id, first.id);
+        assert_eq!(own.deadline, at);
+        assert_eq!(own.lapsed, public_lapsed);
+        assert!(own.live_until.is_none());
+    }
+    assert_eq!(issued_grant(&apps, &public).await.last_used_at, used);
+    assert!(
+        runtime
+            .owner_agent_deadlines("alice", at)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .owner_grant_deadlines("admin", at)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut wrong_owner = identity.clone();
+    wrong_owner.principal = "admin".into();
+    assert!(
+        runtime
+            .caller_token_deadline(&wrong_owner, at)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE application_grants SET access_id = $1 WHERE grant_id = $2",
+            &[&confidential.access_id, &first.id],
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(runtime.caller_token_deadline(&identity, at).await.is_err());
+}
+
+#[tokio::test]
+async fn confidential_lapse_stays_on_the_list_after_its_notice_ends() {
+    let apps = installed_apps_with(|config| {
+        config.applications.get_mut(APP).unwrap().refresh_idle_ttl = "1h".into();
+    })
+    .await;
+    let private = apps.connect().await;
+    let grant = issued_grant(&apps, &private).await;
+    age_grant(&apps, &grant.id).await;
+    let grant = issued_grant(&apps, &private).await;
+    let snapshot = apps.fixture.state.current();
+    let runtime = &snapshot.runtime;
+    for live in [1_u64, 0] {
+        let listed = personal_access(&apps).await;
+        assert_listed_grant(&apps, access_for(&listed, APP), &grant, true, live);
+        let facts = runtime
+            .owner_grant_deadlines("alice", chrono::Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(facts.len(), live as usize);
+        if live != 0 {
+            assert!(facts[0].lapsed);
+            expire_broker_token(&apps, &private, 1).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn installed_grant_reminders_advance_only_after_successful_renewal() {
+    let apps = installed_apps().await;
+    let token = sign_in(&apps, EDITOR, None).await;
+    let grant = issued_grant(&apps, &token).await;
+    let snapshot = apps.fixture.state.current();
+    let runtime = &snapshot.runtime;
+    let now = chrono::Utc::now();
+    let read = async || {
+        let facts = runtime.owner_grant_deadlines("alice", now).await.unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].grant_id, grant.id);
+        assert!(!facts[0].short_idle);
+        facts[0].deadline
+    };
+    age_grant(&apps, &grant.id).await;
+    let before = read().await;
+    assert_eq!(
+        refresh(&apps, EDITOR, "wrong-token", &[]).await,
+        invalid_grant()
+    );
+    assert_eq!(read().await, before);
+    renew(&apps, EDITOR, refresh_token(&token)).await;
+    assert!(read().await > before);
+}
+
+#[tokio::test]
 async fn personal_and_admin_lists_show_lapsed_live_and_confidential_grants_with_their_counts() {
     let apps = installed_apps_with(|config| {
         config
@@ -297,13 +477,13 @@ async fn personal_and_admin_lists_show_lapsed_live_and_confidential_grants_with_
             assert_eq!(installed["clientType"], "public");
             assert_eq!(installed["liveTokenCount"], lapsed_count + 1);
             assert_eq!(installed["grants"].as_array().unwrap().len(), 2);
-            assert_listed_grant(installed, &older_grant, true, lapsed_count);
-            assert_listed_grant(installed, &newer_grant, false, 1);
+            assert_listed_grant(&apps, installed, &older_grant, true, lapsed_count);
+            assert_listed_grant(&apps, installed, &newer_grant, false, 1);
 
             let confidential = access_for(&listing, APP);
             assert_eq!(confidential["clientType"], "confidential");
             assert_eq!(confidential["grants"].as_array().unwrap().len(), 1);
-            assert_listed_grant(confidential, &confidential_grant, false, 1);
+            assert_listed_grant(&apps, confidential, &confidential_grant, false, 1);
         }
         expire_broker_token(&apps, expires, 1).await;
     }
@@ -312,7 +492,7 @@ async fn personal_and_admin_lists_show_lapsed_live_and_confidential_grants_with_
         assert_eq!(installed["connected"], true);
         assert_eq!(installed["liveTokenCount"], 1);
         assert_eq!(installed["grants"].as_array().unwrap().len(), 1);
-        assert_listed_grant(installed, &newer_grant, false, 1);
+        assert_listed_grant(&apps, installed, &newer_grant, false, 1);
     }
     assert!(
         application_grant_ids(&apps, ASSISTANT)
@@ -432,7 +612,7 @@ async fn removing_a_grant_requires_the_right_owner_access_and_browser_session() 
         .await;
     assert_eq!(status, StatusCode::OK, "{another_person}");
     let foreign_entry = access_for(&another_person["result"]["access"], EDITOR);
-    assert_listed_grant(foreign_entry, &foreign, false, 1);
+    assert_listed_grant(&apps, foreign_entry, &foreign, false, 1);
     assert_eq!(apps.invoke(credential(&alice)).await, StatusCode::OK);
     assert_eq!(
         apps.invoke(credential(&another_application)).await,
@@ -491,8 +671,8 @@ async fn auditors_can_list_sign_ins_but_only_administrators_can_remove_them() {
     let (status, listed) = apps.bearer(Method::GET, &auditor, &list, None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     let access = access_for(&listed["result"]["access"], EDITOR);
-    assert_listed_grant(access, &removed, false, 1);
-    assert_listed_grant(access, &surviving, false, 1);
+    assert_listed_grant(&apps, access, &removed, false, 1);
+    assert_listed_grant(&apps, access, &surviving, false, 1);
 
     let (status, body) = apps.bearer(Method::DELETE, &auditor, &route, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -516,7 +696,7 @@ async fn auditors_can_list_sign_ins_but_only_administrators_can_remove_them() {
     assert_eq!(status, StatusCode::OK, "{listed}");
     let access = access_for(&listed["result"]["access"], EDITOR);
     assert_eq!(access["grants"].as_array().unwrap().len(), 1);
-    assert_listed_grant(access, &surviving, false, 1);
+    assert_listed_grant(&apps, access, &surviving, false, 1);
 
     let records: Vec<_> = grant_removal_audit(&apps, ADMIN_REMOVE)
         .into_iter()
@@ -686,7 +866,7 @@ async fn whole_access_removal_deletes_hidden_lapsed_grant_rows() {
         let list = personal_access(&apps).await;
         let access = access_for(&list, EDITOR);
         assert_eq!(access["grants"].as_array().unwrap().len(), 1);
-        assert_listed_grant(access, &issued_grant(&apps, &live).await, false, 1);
+        assert_listed_grant(&apps, access, &issued_grant(&apps, &live).await, false, 1);
 
         let access_id = &hidden.access_id;
         let (status, body) = if admin_remove {

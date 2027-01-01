@@ -742,7 +742,12 @@ enum SpecCommand {
 
 #[derive(Debug, Subcommand)]
 enum AuthCommand {
-    Status,
+    /// Show the identity used for Broker requests.
+    Status {
+        /// Show only the caller's access summary, credential dates and reminders.
+        #[arg(long)]
+        access: bool,
+    },
     Token {
         #[command(subcommand)]
         command: AuthTokenCommand,
@@ -883,8 +888,17 @@ struct CredentialPutArgs {
     field_stdin: Option<String>,
     #[arg(long)]
     display_name: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Stop using the token at this RFC 3339 instant, including its offset"
+    )]
     expires_at: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "expires_at",
+        help = "Declare no expiration. Omit both expiration options if unknown"
+    )]
+    never: bool,
     #[arg(long, help = "Verify the stored token after saving it")]
     verify: bool,
     #[arg(
@@ -5495,7 +5509,10 @@ async fn run_cli_command(ctx: &CliContext<'_>, command: &Command) -> Result<()> 
         Command::IdentityToken { .. } => unreachable!("handled before resolved CLI dispatch"),
         Command::Mcp { .. } => unreachable!("handled before resolved CLI dispatch"),
         Command::Auth {
-            command: AuthCommand::Status,
+            command: AuthCommand::Status { access: true },
+        } => render_discovery(ctx, discovery::caller_access(ctx.settings, None).await),
+        Command::Auth {
+            command: AuthCommand::Status { access: false },
         } => run_broker_get(ctx, "/v1/me", ResponseShape::Object).await,
         Command::Broker {
             command: BrokerCommand::Status,
@@ -12255,6 +12272,7 @@ async fn put_connection_credential(
         field_stdin: &input.field_stdin,
         display_name: &input.display_name,
         expires_at: &input.expires_at,
+        never: input.never,
     }));
     let (status, value) =
         send_broker_json_method(ctx, reqwest::Method::PUT, credential_path, Some(body)).await?;
@@ -14531,6 +14549,7 @@ struct CredentialPutInput<'a> {
     field_stdin: &'a Option<String>,
     display_name: &'a Option<String>,
     expires_at: &'a Option<String>,
+    never: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14601,6 +14620,8 @@ fn credential_put_body(input: CredentialPutInput<'_>) -> Result<serde_json::Valu
     }
     if let Some(expires_at) = input.expires_at {
         metadata.insert("expiresAt".to_string(), serde_json::json!(expires_at));
+    } else if input.never {
+        metadata.insert("neverExpires".to_string(), serde_json::json!(true));
     }
     let mut body = serde_json::Map::new();
     body.insert(
@@ -24447,6 +24468,27 @@ upload_spool_dir = "upload-spool"
     }
 
     #[test]
+    fn credential_put_expiration_options_are_exclusive_for_owner_and_admin() {
+        for args in [
+            &["agent-access", "credentials", "put", "jira"][..],
+            &[
+                "agent-access",
+                "admin",
+                "credentials",
+                "put",
+                "alice",
+                "jira",
+            ],
+        ] {
+            let date = ["--expires-at", "2027-01-08T12:00:00.123456789+05:30"];
+            let args = args.iter().copied();
+            assert!(Cli::try_parse_from(args.clone().chain(["--never"])).is_ok());
+            assert!(Cli::try_parse_from(args.clone().chain(date)).is_ok());
+            assert!(Cli::try_parse_from(args.chain(date).chain(["--never"])).is_err());
+        }
+    }
+
+    #[test]
     fn credential_put_body_collects_fields_from_schema_sources() {
         let schema = cli_input_schema(
             agent_access_core::credential_input_schema(
@@ -24480,6 +24522,7 @@ upload_spool_dir = "upload-spool"
             field_stdin: &field_stdin,
             display_name: &Some("Alice Jira".to_string()),
             expires_at: &none_string,
+            never: false,
         })
         .unwrap();
 
@@ -24487,6 +24530,10 @@ upload_spool_dir = "upload-spool"
         assert_eq!(body["secret"]["username"], "alice@example.com");
         assert_eq!(body["secret"]["token"], "secret-token");
         assert_eq!(body["metadata"]["displayName"], "Alice Jira");
+        assert_eq!(
+            body["metadata"],
+            serde_json::json!({"displayName": "Alice Jira"})
+        );
         fs::remove_file(token_path).unwrap();
     }
 
@@ -24527,10 +24574,12 @@ upload_spool_dir = "upload-spool"
             field_stdin: &field_stdin,
             display_name: &none_string,
             expires_at: &none_string,
+            never: true,
         })
         .unwrap();
 
         assert_eq!(body["secret"]["token"], "secret-token");
+        assert_eq!(body["metadata"], serde_json::json!({"neverExpires": true}));
         // SAFETY: this removes only the UUID-derived variable set above.
         unsafe {
             env::remove_var(env_name);
@@ -24565,6 +24614,7 @@ upload_spool_dir = "upload-spool"
             field_stdin: &field_stdin,
             display_name: &none_string,
             expires_at: &none_string,
+            never: false,
         })
         .unwrap();
 
@@ -24604,6 +24654,7 @@ upload_spool_dir = "upload-spool"
             field_stdin: &field_stdin,
             display_name: &none_string,
             expires_at: &none_string,
+            never: false,
         })
         .unwrap_err();
 
@@ -24646,6 +24697,7 @@ upload_spool_dir = "upload-spool"
             field_stdin: &field_stdin,
             display_name: &none_string,
             expires_at: &none_string,
+            never: false,
         })
         .unwrap_err();
 
@@ -24689,6 +24741,7 @@ upload_spool_dir = "upload-spool"
             field_stdin: &field_stdin,
             display_name: &none_string,
             expires_at: &none_string,
+            never: false,
         })
         .unwrap();
 
@@ -24729,6 +24782,7 @@ upload_spool_dir = "upload-spool"
             field_stdin: &field_stdin,
             display_name: &none_string,
             expires_at: &none_string,
+            never: false,
         })
         .unwrap_err();
 

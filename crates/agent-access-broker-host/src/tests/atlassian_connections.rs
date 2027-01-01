@@ -78,7 +78,7 @@ impl Provider for RecordingProduct {
 }
 
 struct Fixture {
-    _broker: TestBroker,
+    broker: TestBroker,
     app: Router,
     jira: Arc<RecordingProduct>,
     confluence: Arc<RecordingProduct>,
@@ -119,6 +119,17 @@ async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixtur
     let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
     database.configure(&mut config, false);
     config.management.enabled = true;
+    config.browser_auth = agent_access_core::BrowserAuthConfig {
+        enabled: true,
+        public_origin: Some("http://localhost".into()),
+        csrf_key_ref: Some(format!("file:{}", hash_key_path.display())),
+        local_password: agent_access_core::LocalPasswordConfig {
+            enabled: true,
+            pepper_ref: Some(format!("file:{}", hash_key_path.display())),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
         default_user_manage_ttl: Some("8h".to_string()),
@@ -268,7 +279,7 @@ async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixtur
     let store = broker.runtime().managed_store().unwrap().clone();
     Fixture {
         app: broker.app(),
-        _broker: broker,
+        broker,
         jira,
         confluence,
         store,
@@ -281,6 +292,68 @@ async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixtur
 }
 
 impl Fixture {
+    async fn alice_cookie(&self) -> String {
+        let runtime = self.broker.runtime();
+        let local = self
+            .store
+            .enable_local_password(
+                runtime.local_password_hasher().unwrap(),
+                agent_access_core::LocalPasswordWriteRequest {
+                    principal_id: "alice".into(),
+                    password: "synthetic-password".into(),
+                    min_password_length: 8,
+                    password_change_required: false,
+                    actor: "alice".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let session = self
+            .store
+            .issue_browser_session(
+                runtime.broker_token_hasher().unwrap(),
+                agent_access_core::BrowserSessionIssueRequest {
+                    principal_id: "alice".into(),
+                    login_method: "local_password".into(),
+                    login_method_id: Some(local.method.login_method_id),
+                    ttl_seconds: 3600,
+                    password_change_required: false,
+                    created_by: "alice".into(),
+                },
+            )
+            .await
+            .unwrap();
+        format!(
+            "{}={}",
+            runtime.config().browser_auth.session_cookie_name,
+            session.token
+        )
+    }
+
+    async fn me(&self, cookie: &str, bearer: Option<&str>, uri: &str) -> Value {
+        let mut request = Request::builder()
+            .uri(uri)
+            .extension(ConnectInfo(
+                "127.0.0.1:43100".parse::<SocketAddr>().unwrap(),
+            ))
+            .header(REQUEST_ID_HEADER, "atlassian-access")
+            .header("Host", "localhost")
+            .header("Cookie", cookie);
+        if let Some(bearer) = bearer {
+            request = request.header(AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    }
+
     async fn request(
         &self,
         token: &str,
@@ -359,6 +432,150 @@ fn retained_ids(list: &Value) -> BTreeSet<String> {
         .iter()
         .map(|row| row["credentialId"].as_str().unwrap().to_string())
         .collect()
+}
+
+#[tokio::test]
+async fn owner_and_jira_caller_observe_only_their_selected_credential() {
+    let fixture = fixture(
+        false,
+        &[("atlassian", "atlassian-api-token", &["jira", "confluence"])],
+    )
+    .await;
+    let cookie = fixture.alice_cookie().await;
+    let uri = "/v1/me?include=access";
+    let owner = async || fixture.me(&cookie, None, uri).await["access"].clone();
+    let save = async |metadata: Value| {
+        fixture
+            .ok(
+                &fixture.alice_manage,
+                Method::PUT,
+                "/v1/credentials/connections/atlassian",
+                Some(json!({
+                    "secret": {"username": "alice@example.com", "token": "shared-token"},
+                    "metadata": metadata,
+                })),
+            )
+            .await
+    };
+    assert!(
+        fixture
+            .me(&cookie, None, "/v1/me")
+            .await
+            .get("access")
+            .is_none()
+    );
+    // A retained row from an earlier profile must not count as a second credential.
+    fixture
+        .store_product_row("jira", "jira-cloud-api-token", "old-jira-token")
+        .await;
+    let missing = owner().await;
+    assert_eq!(missing["scope"], "account", "{missing}");
+    assert_eq!(missing["credentialSummary"]["total"], 1);
+    assert_eq!(missing["credentials"][0]["state"], "setup_required");
+    assert_eq!(missing["notificationCount"], 0);
+
+    for (metadata, expected) in [
+        (json!({}), "unknown"),
+        (json!({"neverExpires":true}), "never"),
+    ] {
+        let saved = save(metadata).await;
+        assert_eq!(saved["expiration"], expected, "{saved}");
+        let access = owner().await;
+        assert_eq!(access["credentials"][0]["expiration"], expected);
+        assert_eq!(access["notificationCount"], 0);
+    }
+
+    let deadline =
+        agent_access_core::access::timestamp(chrono::Utc::now() + chrono::TimeDelta::days(3));
+    let date = json!({"expiresAt":deadline});
+    save(date.clone()).await;
+    let first = owner().await;
+    let notice = &first["notifications"][0];
+    assert_eq!(first["notificationCount"], 1, "{first}");
+    assert_eq!(first["credentialSummary"]["expiration"]["expiring_soon"], 1);
+    assert_eq!(notice["code"], "credential_expiring");
+    assert_eq!(notice["services"], json!(["confluence", "jira"]));
+    assert_eq!(
+        notice["action"]["href"],
+        "/ui/credentials?credential=atlassian"
+    );
+    assert_eq!(notice["deadline"], deadline);
+    assert_eq!(owner().await["notifications"][0]["id"], notice["id"]);
+    assert!(!first.to_string().contains("shared-token"));
+
+    // Explicit authentication takes precedence over a browser cookie even for
+    // a bearer belonging to the same user.
+    let caller = fixture
+        .me(
+            &cookie,
+            Some(&fixture.alice_invoke),
+            "/v1/me?include=access&service=jira",
+        )
+        .await;
+    let caller = &caller["access"];
+    assert_eq!(caller["scope"], "caller", "{caller}");
+    assert_eq!(caller["service"], "jira");
+    assert_eq!(caller["credentialSummary"]["total"], 1);
+    assert_eq!(caller["notificationCount"], 1);
+    assert_eq!(caller["notifications"][0]["services"], json!(["jira"]));
+    assert_ne!(caller["notifications"][0]["id"], notice["id"]);
+    let text = caller.to_string().to_lowercase();
+    for hidden in [
+        "confluence",
+        "atlassian",
+        "shared-token",
+        "alice@example.com",
+    ] {
+        assert!(!text.contains(hidden), "{caller}");
+    }
+    // The same boundary applies without a service parameter when the
+    // invocation token itself grants access to Jira alone.
+    let jira_only = fixture
+        .store
+        .issue_broker_token(
+            fixture.broker.runtime().broker_token_hasher().unwrap(),
+            agent_access_core::BrokerTokenIssueRequest {
+                principal_id: "alice".into(),
+                name: "jira only".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes: json!({
+                    "readOnly": false,
+                    "allowedExecutionContexts": ["default"],
+                    "allowedServices": ["jira"],
+                }),
+                expires_at: None,
+                created_by: "test".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .token;
+    let restricted = fixture.me(&cookie, Some(&jira_only), uri).await;
+    let restricted = &restricted["access"];
+    assert_eq!(restricted["credentialSummary"], caller["credentialSummary"]);
+    assert_eq!(restricted["notificationCount"], 1);
+    assert_eq!(restricted["notifications"][0]["services"], json!(["jira"]));
+    assert_eq!(
+        restricted["notifications"][0]["action"]["href"],
+        "/ui/credentials"
+    );
+    assert!(!restricted.to_string().to_lowercase().contains("confluence"));
+
+    let managed = fixture.me(&cookie, Some(&fixture.alice_manage), uri).await;
+    assert_eq!(managed["access"]["scope"], "caller");
+    assert_eq!(managed["access"]["credentialSummary"]["total"], 0);
+
+    // Identical resubmission creates a new reminder and still has no upstream effects.
+    save(date).await;
+    let next = owner().await;
+    assert_eq!(next["notificationCount"], 1);
+    assert_ne!(next["notifications"][0]["id"], notice["id"]);
+    save(json!({"expiresAt":"2020-01-01T00:00:00Z"})).await;
+    let expired = owner().await;
+    assert_eq!(expired["credentials"][0]["state"], "unavailable");
+    assert_eq!(expired["notifications"][0]["code"], "credential_expired");
+    assert!(fixture.jira.invoked().is_empty());
+    assert!(fixture.confluence.invoked().is_empty());
 }
 
 #[tokio::test]

@@ -199,6 +199,137 @@ fn availability_schema() -> Value {
     }, "required": ["state", "requirements", "message"]})
 }
 
+const CREDENTIAL_STATES: [&str; 4] = ["available", "unavailable", "unknown", "setup_required"];
+const EXPIRATIONS: [&str; 7] = [
+    "unknown",
+    "never",
+    "scheduled",
+    "expiring_soon",
+    "expired",
+    "managed",
+    "not_applicable",
+];
+
+fn nullable_date() -> Value {
+    json!({"type":["string","null"], "format":"date-time"})
+}
+
+fn personal_credential_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "kind":{"type":"string","enum":["token","oauth"]},
+        "state":{"type":"string","enum":CREDENTIAL_STATES},
+        "expiration":{"type":"string","enum":EXPIRATIONS},
+        "expiresAt":nullable_date()
+    }, "required":["kind","state","expiration","expiresAt"]})
+}
+
+/// Shared by the identity endpoint and the caller-only MCP projection.
+pub(crate) fn access_summary_schema(caller_only: bool) -> Value {
+    use crate::access::{MAX_ITEMS, MAX_OWNER_NOTICES, MAX_SERVICES};
+    let count = json!({"type":"integer","minimum":0});
+    let counts = |keys: &[&str]| {
+        let properties: serde_json::Map<_, _> = keys
+            .iter()
+            .map(|&key| (key.to_owned(), count.clone()))
+            .collect();
+        json!({"type":"object","additionalProperties":false,"properties":properties,"required":keys})
+    };
+    let service = json!({"type":"string","minLength":1,"maxLength":128});
+    let services =
+        json!({"type":"array","items":service,"maxItems":MAX_SERVICES,"uniqueItems":true});
+    let mut credential = personal_credential_schema();
+    credential["properties"]["services"] = services.clone();
+    credential["properties"]["services"]["minItems"] = json!(1);
+    credential["properties"]["servicesTruncated"] = json!({"type":"boolean"});
+    credential["required"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!("services"), json!("servicesTruncated")]);
+    let mut authentication = vec!["agent_token", "application_token", "attested", "other"];
+    let mut codes = vec![
+        "credential_expiring",
+        "credential_expired",
+        "credential_invalid",
+        "agent_token_expiring",
+        "application_renewal_due",
+        "application_renewal_lapsed",
+        "reconnect_required",
+        "sign_in_required",
+    ];
+    let caller_authentication = authentication.clone();
+    let caller_codes = codes.clone();
+    let caller_href =
+        json!({"type":"string","enum":["/ui/credentials","/ui/account","/ui/tokens"]});
+    let (scope, limit, href) = if caller_only {
+        (
+            json!({"type":"string","const":"caller"}),
+            MAX_ITEMS,
+            caller_href.clone(),
+        )
+    } else {
+        authentication.push("browser_session");
+        codes.extend(["access_key_expiring", "key_type_expiring"]);
+        (
+            json!({"type":"string","enum":["account","caller"]}),
+            MAX_OWNER_NOTICES,
+            json!({"type":"string","pattern":"^/ui/(credentials|account|keys|tokens)([?#][a-zA-Z0-9_%=.+~-]+)?$","maxLength":512}),
+        )
+    };
+    let notice = json!({"type":"object","additionalProperties":false,"properties":{
+        "id":{"type":"string","pattern":"^n_[A-Za-z0-9_-]{12,96}$"},
+        "code":{"type":"string","enum":codes},
+        "severity":{"type":"string","enum":["warning","error"]},
+        "message":{"type":"string","minLength":1,"maxLength":384},
+        "deadline":nullable_date(),
+        "services":services,
+        "servicesTruncated":{"type":"boolean"},
+        "action":{"type":["object","null"],"additionalProperties":false,"properties":{
+            "label":{"type":"string","minLength":1,"maxLength":60},"href":href},
+            "required":["label","href"]}
+    },"required":["id","code","severity","message","deadline","services","servicesTruncated","action"]});
+    let mut schema = json!({"type":"object","additionalProperties":false,"properties":{
+        "asOf":{"type":"string","format":"date-time"},
+        "nextChangeAt":nullable_date(),
+        "status":{"type":"string","enum":["complete","partial","unavailable"]},
+        "incompleteSources":{"type":"array","maxItems":7,"uniqueItems":true,"items":{"type":"string","enum":[
+            "context","authentication","credentials","agent_tokens","access_keys","applications","membership"
+        ]}},
+        "scope":scope,
+        "service":service,
+        "profile":{"type":"object","additionalProperties":false,"properties":{
+            "principal":{"type":"string","minLength":1,"maxLength":256},
+            "authentication":{"type":"string","enum":authentication},
+            "readOnly":{"type":["boolean","null"]},
+            "expiresAt":nullable_date(),
+            "refreshIdleDeadline":{"type":"string","format":"date-time"}
+        },"required":["principal","authentication","readOnly","expiresAt"]},
+        "credentialSummary":{"type":"object","additionalProperties":false,"properties":{
+            "total":count,
+            "availability":counts(&CREDENTIAL_STATES),
+            "expiration":counts(&EXPIRATIONS)
+        },"required":["total","availability","expiration"]},
+        "credentials":{"type":"array","items":credential,"maxItems":MAX_ITEMS},
+        "notificationCount":count,
+        "notifications":{"type":"array","items":notice,"maxItems":limit}
+    },"required":["asOf","nextChangeAt","status","incompleteSources","scope","profile",
+        "credentialSummary","credentials","notificationCount","notifications"]});
+    if !caller_only {
+        schema["if"] = json!({"properties":{"scope":{"const":"caller"}}});
+        schema["then"] = json!({"properties":{
+            "profile":{"properties":{"authentication":{"enum":caller_authentication}}},
+            "notifications":{"maxItems":MAX_ITEMS,"items":{"properties":{
+                "code":{"enum":caller_codes},
+                "action":{"properties":{"href":caller_href}}
+            }}}
+        }});
+        schema["else"] = json!({"properties":{
+            "service":false,
+            "profile":{"properties":{"authentication":{"const":"browser_session"}}}
+        }});
+    }
+    schema
+}
+
 fn action_capabilities_properties() -> Value {
     json!({
         "action": string(),
@@ -219,13 +350,15 @@ fn action_capabilities_properties() -> Value {
 /// The success object of one discovery helper.
 pub fn helper_result_schema(helper: HelperKind) -> Value {
     match helper {
+        HelperKind::BrokerWhoami => access_summary_schema(true),
         HelperKind::ServicesList => json!({"type": "object", "properties": {
             "services": {"type": "array", "items": {"type": "object", "properties": {
                 "service": string(),
                 "displayName": string(),
                 "surface": string(),
                 "actions": strings(),
-                "availability": availability_schema()
+                "availability": availability_schema(),
+                "personalCredential": personal_credential_schema()
             }, "required": ["service", "displayName", "surface", "actions", "availability"]}}
         }, "required": ["services"]}),
         HelperKind::ResourceAccessDescribe => json!({"type": "object", "properties": {
@@ -343,6 +476,7 @@ pub fn helper_result_schema(helper: HelperKind) -> Value {
                 "required": ["action", "readOnly", "description", "requiredScopeTypes", "credentialModes", "inputSchema"]
             }},
             "availability": availability_schema(),
+            "personalCredential": personal_credential_schema(),
             "scopedMcpReady": {"type": "boolean"},
             "limits": {"type": "object", "description": "The caller's live invocation limits; absent for anonymous callers."}
         }, "required": ["service", "displayName", "surface", "credentialVerificationSupported", "scopeTypes", "actions", "availability"]}),

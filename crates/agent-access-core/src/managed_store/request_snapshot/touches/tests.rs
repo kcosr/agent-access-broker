@@ -495,6 +495,62 @@ async fn flush_is_bounded_and_writes_only_matching_rows_in_a_mixed_batch() {
     assert_eq!(f.revision().await, before);
 }
 
+fn warm_discovery(f: &Fixture) -> crate::managed_store::credential_discovery::TokenInspection {
+    let profiles = ["jira-cloud-api-token".to_owned()];
+    let check = crate::managed_store::credential_discovery::TokenCheck {
+        profiles: &profiles,
+        requirement: None,
+    };
+    f.store
+        .snapshot_discovery_token(&f.ring, "alice", "jira", &check, Utc::now())
+        .expect("the matching clean request snapshot serves discovery")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn warm_credential_selection_refuses_a_malformed_legacy_date() {
+    let f = Fixture::new().await;
+    f.db.execute(
+        "UPDATE credentials SET metadata_json=$1",
+        &[&json!({"expiresAt":false}).to_string()],
+    )
+    .await
+    .unwrap();
+    f.store.refresh_request_snapshot().await.unwrap();
+    let permit = f.store.term().admit().unwrap();
+    permit
+        .scope(async {
+            let (identity, admission) = f
+                .store
+                .resolve_broker_token_for_request(&f.hasher, &f.token.token)
+                .await
+                .unwrap();
+            f.store
+                .test_snapshot_credential_selection(&identity, admission.unwrap(), async {
+                    let fact = warm_discovery(&f);
+                    assert_eq!(fact.generation.as_ref(), Some(&f.version));
+                    assert!(fact.expiration.is_none());
+                    assert!(matches!(
+                        fact.availability,
+                        Err(ManagedStoreError::CredentialInvalid(_))
+                    ));
+                    assert!(matches!(
+                        f.store.snapshot_credential(
+                            &f.ring,
+                            &["jira-cloud-api-token".to_owned()],
+                            "alice",
+                            "jira",
+                            "default",
+                            crate::managed_store::CredentialLookup::Execution(None),
+                        ),
+                        Err(ManagedStoreError::CredentialInvalid(_))
+                    ));
+                })
+                .await;
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn selected_material_checks_snapshot_time_when_wall_time_still_allows_it() {
     let f = Fixture::new().await;
@@ -534,6 +590,12 @@ async fn selected_material_checks_snapshot_time_when_wall_time_still_allows_it()
                         let records = &mut state.view.as_mut().unwrap().records;
                         Arc::get_mut(records).unwrap().origin = deadline;
                     }
+                    let fact = warm_discovery(&f);
+                    assert_eq!(fact.expiration.unwrap().deadline(), Some(deadline));
+                    assert!(matches!(
+                        fact.availability,
+                        Err(ManagedStoreError::CredentialExpired)
+                    ));
                     assert!(fence.validate_current().is_ok());
                     assert!(matches!(
                         f.store.snapshot_fence_current(&fence),

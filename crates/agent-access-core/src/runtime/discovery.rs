@@ -354,7 +354,7 @@ impl DiscoverySelection<'_> {
         let runtime = self.runtime();
         let mut requested = None;
         let services = runtime
-            .available_service_descriptors(identity, context, snapshot, selected)
+            .available_services_with_gateway(identity, context, snapshot, selected, Some(inspect))
             .await
             .into_iter()
             .filter_map(|service| {
@@ -437,7 +437,13 @@ impl BrokerRuntime {
         snapshot: Arc<PolicySnapshot>,
     ) -> Option<ServiceDiscovery<'a>> {
         let service = self
-            .available_service_descriptors(identity, context, &snapshot, Some(service))
+            .available_services_with_gateway(
+                identity,
+                context,
+                &snapshot,
+                Some(service),
+                Some(service),
+            )
             .await
             .into_iter()
             .next()?;

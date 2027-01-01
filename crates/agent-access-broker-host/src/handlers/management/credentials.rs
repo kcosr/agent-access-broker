@@ -471,13 +471,31 @@ pub(super) async fn put_connection_credential(
     context: ManagementContext,
     operation: &str,
     request: ConnectionCredentialRequest,
-    body: CredentialPutBody,
+    body: Result<
+        axum::Json<ObjectOnly<CredentialPutBody>>,
+        axum::extract::rejection::JsonRejection,
+    >,
 ) -> axum::response::Response {
     let purpose = context.credential_purpose;
     let target = request.audit_target();
     let admitted = match admit(&context, operation, &request, Operation::Put).await {
         Ok(admitted) => admitted,
         Err(response) => return *response,
+    };
+    let body = match body {
+        Ok(axum::Json(ObjectOnly(body))) => body,
+        Err(error) => {
+            // Parser diagnostics can include submitted field names or values.
+            return management_context_error_response(
+                &context,
+                error.status(),
+                operation,
+                ReasonCode::InputInvalid,
+                "provide a complete credential with a secret and no duplicate metadata fields",
+                target,
+            )
+            .await;
+        }
     };
     let (profile, credential_kind) = match admitted.choose(body.profile.as_deref()) {
         Ok(profile) => (profile.profile.clone(), profile.credential_kind.to_string()),
@@ -1042,7 +1060,7 @@ pub(crate) mod tests {
             context,
             operation,
             ConnectionCredentialRequest::new(principal.into(), connection.into(), access),
-            serde_json::from_value(body).unwrap(),
+            Ok(axum::Json(serde_json::from_value(body).unwrap())),
         )
         .await
     }

@@ -12,6 +12,8 @@ use crate::{
 };
 use std::collections::HashMap;
 
+mod deadlines;
+
 /// Every access key starts with this; 43 unpadded base64url characters of
 /// 32 random bytes follow.
 pub const ACCESS_KEY_PREFIX: &str = "aab_ak_";
@@ -1114,7 +1116,7 @@ fn validate_mint_request(
 // A UTC offset can move the displayed calendar date by a day. The date
 // prefix keeps index scans conservative even for a fraction in the first
 // second. Only a parsed timestamp can decide exact eligibility.
-fn expiration_floor(now: DateTime<Utc>) -> String {
+pub(super) fn expiration_floor(now: DateTime<Utc>) -> String {
     now.date_naive()
         .pred_opt()
         .map(|d| d.to_string())

@@ -17,7 +17,7 @@ import type {
 import { importVersions, selectedImportActions, type ImportReviewRow } from "../../lib/imports";
 import { chosenResourceTypeIds, resourceTypeEffectsText, type ResourceTypeIdChoices } from "../../lib/import-command";
 import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
-import type { Session } from "../../types";
+import type { CredentialExpiration, Session } from "../../types";
 import { useToast } from "../../workbench";
 import { useModal } from "../../app/modal";
 import { useSession } from "../../app/session";
@@ -174,14 +174,16 @@ export function useImportActions() {
     }
 
     /** The signed-in administrator's own static token for per-user discovery. */
-    function writePersonalToken(data: Versioned, token: string) {
+    async function writePersonalToken(data: Versioned, token: string, expiration: CredentialExpiration) {
       const principal = session.principal;
       if (!principal) return Promise.reject(new Error("Sign in again to save a personal token."));
-      return run(
+      const result = await run(
         // The import's personal credential connection has its service ID.
-        (current) => brokerApi.adminPrincipalSaveCredential(current, principal, data.service.definition.service, "token", { token }),
+        (current) => brokerApi.adminPrincipalSaveCredential(draftSession(current), principal, data.service.definition.service, "token", { token }, expiration),
         "Personal token saved"
       );
+      await queryClient.invalidateQueries({ queryKey: portalQueryKeys.me(viewer) });
+      return result;
     }
 
     function confirmDeleteToken(data: Versioned, purpose: ImportPurpose) {

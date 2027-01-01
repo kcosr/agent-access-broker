@@ -222,7 +222,7 @@ async fn selection_applies_per_request_to_both_views_helpers_and_concurrent_sess
             list(&fixture, path, Some(OutputSchemas::Off), &off, 2),
             list(&fixture, path, None, &omitted, 2),
         );
-        assert_eq!(with.len(), 6);
+        assert_eq!(with.len(), 7);
         assert!(with.iter().all(|tool| tool.get("outputSchema").is_some()));
         assert!(
             without
@@ -249,6 +249,7 @@ async fn selection_applies_per_request_to_both_views_helpers_and_concurrent_sess
         // Helpers and invocations return the same results either way,
         // except action details, which follow the selection.
         let calls = [
+            ("broker_whoami", json!({})),
             ("services_list", json!({})),
             ("actions_list", json!({"service":"fake","resource":"TEST"})),
             ("resource_access_describe", json!({"service":"fake"})),
@@ -281,17 +282,29 @@ async fn selection_applies_per_request_to_both_views_helpers_and_concurrent_sess
                     .call_at(path, selection, session, id, name, arguments.clone())
                     .await;
                 assert!(response.get("error").is_none(), "{response}");
-                if name == "services_describe" {
-                    // Live limits are observations, not part of the contract.
+                if matches!(name, "services_describe" | "broker_whoami") {
+                    // Ignore only per-request observations when comparing modes.
+                    let observed = if name == "broker_whoami" {
+                        let access = structured(&response);
+                        assert_eq!(access["scope"], "caller");
+                        assert_eq!(access["service"].as_str(), path.strip_prefix("/mcp/"));
+                        assert_eq!(access["profile"]["principal"], "mcp-user");
+                        assert_eq!(access["profile"]["authentication"], "other");
+                        assert_eq!(access["credentials"], json!([]));
+                        assert!(access.get("serviceLimits").is_none());
+                        "asOf"
+                    } else {
+                        "limits"
+                    };
                     let mut result = comparable(&response);
                     result["structuredContent"]
                         .as_object_mut()
                         .unwrap()
-                        .remove("limits");
+                        .remove(observed);
                     result["content"][0]["text"]
                         .as_object_mut()
                         .unwrap()
-                        .remove("limits");
+                        .remove(observed);
                     results.push(result);
                 } else {
                     results.push(comparable(&response));
@@ -545,9 +558,9 @@ async fn pagination_completes_in_each_selection_and_cursors_never_cross_modes() 
                 if cursor.is_none() {
                     break;
                 }
-                assert!(id < base + 9, "unbounded pagination");
+                assert!(id < base + 10, "unbounded pagination");
             }
-            assert_eq!(tools.len(), 9, "{path} {selection:?}");
+            assert_eq!(tools.len(), 10, "{path} {selection:?}");
             pages.insert(selection, by_name(&tools));
         }
         let with = &pages[&Some(OutputSchemas::On)];

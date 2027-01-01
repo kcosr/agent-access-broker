@@ -163,6 +163,7 @@ mod tests {
             field_stdin: &None,
             display_name: &None,
             expires_at: &None,
+            never: false,
         })
         .unwrap();
         assert_eq!(
@@ -215,6 +216,7 @@ mod tests {
             field_stdin: &None,
             display_name: &None,
             expires_at: &None,
+            never: false,
         })
         .unwrap_err()
         .to_string();

@@ -1,3 +1,4 @@
+import { ownerAccess } from "./owner-access";
 // Explicit management API fixtures for the access key, username and access key
 // type screens: a synthetic person, an administrator, a service account and a
 // group. Every response is the contract the broker documents; no Broker runs.
@@ -383,7 +384,7 @@ export async function routeAccessKeyApi(page: Page, session: Session, configure:
     else if (pathname === "/v1/admin/config/status") result = { identityAuthority: "managed", policyAuthority: "managed", generation: 12, loadedAt: stamp.createdAt, configHash: "fixture" };
     else if (pathname === "/v1/admin/policy/grants" || pathname === "/v1/admin/imports" || pathname === "/v1/admin/policy/service-managers") result = pathname === "/v1/admin/imports" ? { services: [], availableKinds: [], importAuthentication: [], commandImports: [], gatewayBindings: [], operatorEnabled: false } : [];
     else if (pathname === "/v1/admin/policy/resources" || pathname === "/v1/admin/policy/resource-groups") result = [];
-    else if (pathname === "/v1/me") result = { serviceLimits: [] };
+    else if (pathname === "/v1/me") return route.fulfill({ json: { serviceLimits: [], access: ownerAccess(model.session.principal!) } });
     else if (pathname === "/v1/credentials") result = { connections: [], retained: [] };
     else if (pathname === "/v1/tokens/options") result = { policyGeneration: 1, agentTokenIssuancePolicy: { source: "default", contexts: [] }, executionContexts: [], resources: [], resourceGroups: [], services: [], mcp: null };
     else if (pathname === "/v1/tokens") result = [];

@@ -1,3 +1,4 @@
+pub(crate) mod access;
 pub(crate) mod access_keys;
 pub(crate) mod account_usernames;
 pub(crate) mod admin;

@@ -26,6 +26,17 @@ fn invalid<E>(_: E) -> ImportError {
 }
 
 pub(super) fn check(db: &Connection) -> Result<()> {
+    // The frozen writer could save malformed dates, but could never declare
+    // no expiration. Check retained and disabled rows as well as active ones.
+    let mut statement = db.prepare("SELECT metadata_json FROM credentials")?;
+    let mut credentials = statement.query([])?;
+    while let Some(row) = credentials.next()? {
+        let raw = row.get_ref(0)?.as_str().map_err(invalid)?;
+        let metadata: Value = serde_json::from_str(raw).map_err(invalid)?;
+        if metadata.get("neverExpires").is_some() {
+            return Err(ImportError::Integrity);
+        }
+    }
     let mut statement = db.prepare("SELECT namespace,username FROM principal_username_bindings")?;
     let mut bindings = statement.query([])?;
     while let Some(row) = bindings.next()? {

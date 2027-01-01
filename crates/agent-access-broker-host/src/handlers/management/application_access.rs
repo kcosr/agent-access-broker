@@ -394,9 +394,12 @@ async fn list(
     principal: String,
     connected_only: bool,
 ) -> Response {
-    let applications = context.snapshot.runtime.applications().clone();
+    let applications = context.snapshot.runtime.applications();
+    let registrations = applications.clone();
     match management_store_call(context, move |store| async move {
-        store.list_application_access(&principal).await
+        store
+            .list_registered_application_access(&principal, &registrations)
+            .await
     })
     .await
     {
@@ -404,7 +407,7 @@ async fn list(
             let access = records
                 .into_iter()
                 .filter(|access| access.connected || !connected_only)
-                .map(|access| response(access, &applications))
+                .map(|access| response(access, applications))
                 .collect::<Vec<_>>();
             management_success_response(context, operation, target, json!({"access": access})).await
         }

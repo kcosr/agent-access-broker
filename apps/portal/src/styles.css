@@ -673,6 +673,85 @@
 }
 
 /* ---------- attention banners between a toolbar and its list */
+.pt-reminder-banner {
+  flex: none;
+  flex-wrap: wrap;
+  border-radius: 0;
+}
+.pt-reminder-banner .wb-banner-body {
+  flex-basis: 13rem;
+  overflow-wrap: anywhere;
+}
+.pt-reminder-banner .wb-banner-actions {
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.pt-reminder-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.pt-reminder-compact {
+  padding: 4px var(--wb-pane-x);
+  border-bottom: 1px solid var(--wb-border);
+}
+.pt-reminders {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pt-reminders > li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.pt-reminders > li + li {
+  border-top: 1px solid var(--wb-border);
+}
+.pt-reminders p {
+  margin: 4px 0;
+}
+@container wb-main (max-width: 520px) {
+  .pt-reminders > li {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+.pt-credential-expiration {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.pt-credential-expiration legend {
+  padding: 0 0 6px;
+  font-weight: var(--wb-fw-semibold);
+}
+.pt-credential-expiration p {
+  margin: 0;
+}
+.pt-credential-name .wb-cell-extra {
+  display: none;
+}
+.pt-expiration-cell {
+  white-space: normal;
+  max-width: 18ch;
+}
+@container wb-main (max-width: 700px) {
+  .pt-credential-name .wb-cell-line {
+    display: block;
+  }
+  .pt-credential-name .wb-cell-extra {
+    display: block;
+    white-space: normal;
+  }
+}
 .pt-header-banners {
   display: flex;
   flex-direction: column;

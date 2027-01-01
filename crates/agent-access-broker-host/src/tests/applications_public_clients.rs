@@ -1187,7 +1187,7 @@ async fn installed_grants_for_the_aggregate_and_two_service_addresses_coexist() 
         assert_eq!(entry["clientType"], "public");
         assert_eq!(entry["grants"].as_array().unwrap().len(), 3);
         for grant in &grants {
-            grant_management::assert_listed_grant(entry, grant, false, 1);
+            grant_management::assert_listed_grant(&apps, entry, grant, false, 1);
         }
     }
     for token in &minted {

@@ -389,8 +389,8 @@ async fn another_unlisted_client_cannot_exchange_refresh_or_revoke_the_owners_cr
         assert_eq!(access["applicationId"], UNLISTED_APPLICATION_ID);
         assert_eq!(access["applicationName"], UNLISTED_NAME);
         assert_eq!(access["clientType"], "public");
-        assert_listed_grant(access, &owner_grant, false, 1);
-        assert_listed_grant(access, &other_grant, false, 1);
+        assert_listed_grant(&apps, access, &owner_grant, false, 1);
+        assert_listed_grant(&apps, access, &other_grant, false, 1);
     }
     let renewed = renew(&apps, TYPED, refresh_token(&owner)).await;
     assert_rotated(refresh_token(&owner), refresh_token(&renewed));

@@ -64,6 +64,46 @@ async fn get(
     Ok(value)
 }
 
+/// One bounded read for both auth status --access and stdio. Never forward
+/// the surrounding account, groups or unscoped service limits to the client.
+pub(crate) async fn caller_access(
+    settings: &crate::ResolvedCliSettings,
+    service: Option<&str>,
+) -> Result<Value> {
+    let mut query = vec![("include", "access".to_owned())];
+    if let Some(service) = service {
+        input(crate::validate_service_argument(service))?;
+        query.push(("service", service.to_owned()));
+    }
+    let response = get(settings, "/v1/me", &query, crate::ResponseShape::Object)
+        .await
+        .map_err(|mut error| {
+            // Preserve the HTTP status, but do not let an error envelope
+            // smuggle the surrounding profile into either output path.
+            if let Some(failure) = error.downcast_mut::<BrokerFailure>() {
+                failure.body = serde_json::json!({"error":{"message":failure.to_string()}});
+            }
+            error
+        })?;
+    let Some(value) = response.get("access") else {
+        bail!("Upgrade the Broker to read the caller's access summary.");
+    };
+    let invalid = || anyhow::anyhow!("invalid Broker caller access response");
+    let principal = response["principal"].as_str().ok_or_else(invalid)?;
+    if response["authenticated"] != true
+        || value.get("service").is_some() != service.is_some()
+        || value["profile"]
+            .get("refreshIdleDeadline")
+            .is_some_and(Value::is_null)
+    {
+        return Err(invalid());
+    }
+    let access =
+        agent_access_core::access::AccessSummary::deserialize(value).map_err(|_| invalid())?;
+    agent_access_core::mcp::validate_caller_access(&access, principal, service)?;
+    serde_json::to_value(access).map_err(|_| invalid())
+}
+
 pub(crate) async fn services_list(
     settings: &crate::ResolvedCliSettings,
     prefix: Option<&str>,
@@ -126,6 +166,12 @@ fn validate_summary(value: &Value, service: Option<&str>, prefix: Option<&str>) 
         actions: Vec<&'a str>,
         #[serde(rename = "availability")]
         _availability: agent_access_core::ServiceAvailability,
+        #[serde(
+            default,
+            rename = "personalCredential",
+            deserialize_with = "agent_access_core::mcp::deserialize_personal_credential"
+        )]
+        _personal_credential: Option<agent_access_core::access::PersonalCredential>,
     }
     let summary = Summary::deserialize(value)
         .map_err(|_| anyhow::anyhow!("invalid broker service summary"))?;
@@ -408,6 +454,47 @@ mod tests {
             error.downcast_ref::<BrokerFailure>().unwrap().body,
             denial()
         );
+    }
+
+    #[test]
+    fn compact_and_detailed_services_share_the_personal_credential_contract() {
+        for credential in [
+            json!({"kind":"token","state":"available","expiration":"never","expiresAt":null}),
+            json!({"kind":"token","state":"available","expiration":"unknown","expiresAt":null}),
+            json!({"kind":"token","state":"unavailable","expiration":"expired","expiresAt":"2027-01-06T01:30:00Z"}),
+            json!({"kind":"oauth","state":"setup_required","expiration":"not_applicable","expiresAt":null}),
+            json!({"kind":"oauth","state":"unavailable","expiration":"managed","expiresAt":null}),
+        ] {
+            let mut full = service("invoke");
+            full["availability"]["state"] = json!("partial");
+            full["personalCredential"] = credential.clone();
+            let rows =
+                agent_access_core::mcp::project_service_list(json!([full]), None, false).unwrap();
+            validate_summary(&rows, None, None).unwrap();
+            assert_eq!(rows["services"][0]["personalCredential"], credential);
+            assert_eq!(rows["services"][0]["availability"]["state"], "partial");
+            assert_eq!(
+                crate::parse_discovery_service(full.clone()).unwrap().raw,
+                full
+            );
+        }
+        for malformed in [
+            Value::Null,
+            json!({"kind":"token","state":"available","expiration":"never"}),
+            json!({"kind":"token","state":"available","expiration":"never","expiresAt":"2027-01-01T00:00:00Z"}),
+            json!({"kind":"token","state":"available","expiration":"expired","expiresAt":"2027-01-01T00:00:00Z"}),
+            json!({"kind":"token","state":"available","expiration":"scheduled","expiresAt":"invalid"}),
+            json!({"kind":"token","state":"available","expiration":"managed","expiresAt":null}),
+            json!({"kind":"oauth","state":"available","expiration":"never","expiresAt":null}),
+            json!({"kind":"token","state":"available","expiration":"unknown","expiresAt":null,"services":["other"]}),
+        ] {
+            let mut compact = summary();
+            compact["services"][0]["personalCredential"] = malformed.clone();
+            let mut full = service("invoke");
+            full["personalCredential"] = malformed;
+            assert!(validate_summary(&compact, None, None).is_err());
+            assert!(crate::parse_discovery_service(full).is_err());
+        }
     }
 
     #[test]

@@ -231,11 +231,14 @@ test("people and administrators choose among a connection's token types, and an 
   await type.selectOption("git-basic-api-token");
   await drawer.getByLabel("GitLab Git username", { exact: true }).fill("casey@example.test");
   await drawer.getByLabel("GitLab Git API token", { exact: true }).fill("synthetic-basic-token");
+  await drawer.getByRole("radio", { name: /^No expiration/ }).check();
   await drawer.getByRole("button", { name: "Save credential", exact: true }).click();
   await expect(gitRow).toContainText("git-basic-api-token");
   await expect(gitRow).toContainText("Not verified");
   const basic = gitToken(await manage<CredentialList>(page, "/v1/credentials"));
-  expect(basic).toMatchObject({ profile: "git-basic-api-token", label: null, credentialKind: "basic_api_token" });
+  expect(basic).toMatchObject({ profile: "git-basic-api-token", label: null, credentialKind: "basic_api_token", expiration: "never", metadata: { neverExpires: true } });
+  await expect(gitRow).toContainText("No expiration");
+  await expect(drawer.getByRole("radio", { name: /^Unknown/ })).toBeChecked();
 
   // Replacing preselects the stored type; the bearer type replaces the token in place.
   await expect(type).toHaveValue("git-basic-api-token");
@@ -245,7 +248,7 @@ test("people and administrators choose among a connection's token types, and an 
   await drawer.getByRole("button", { name: "Replace credential", exact: true }).click();
   await expect(gitRow).toContainText("git-bearer-token");
   const bearer = gitToken(await manage<CredentialList>(page, "/v1/credentials"));
-  expect(bearer).toMatchObject({ credentialId: basic!.credentialId, profile: "git-bearer-token", credentialKind: "bearer_token" });
+  expect(bearer).toMatchObject({ credentialId: basic!.credentialId, profile: "git-bearer-token", credentialKind: "bearer_token", expiration: "unknown" });
 
   // People stop being accepted with bearer tokens: the stored token is kept as a Not used row.
   await acceptFromPeople(admin, ["git-basic-api-token"]);
@@ -284,9 +287,21 @@ test("people and administrators choose among a connection's token types, and an 
   const botType = botDrawer.getByRole("combobox", { name: "Token type", exact: true });
   await expect(botType).toHaveValue("");
   await botType.selectOption("git-bearer-token");
+  await botDrawer.getByRole("radio", { name: "Expires on" }).check();
+  await botDrawer.getByLabel("Expiration date").fill("2099-10-01");
+  await botDrawer.getByLabel("Expiration time").fill("15:30");
+  await expect(botDrawer.getByRole("button", { name: "Save credential", exact: true })).toBeDisabled();
   await botDrawer.getByLabel("GitLab Git bearer token", { exact: true }).fill("synthetic-service-token");
   await botDrawer.getByRole("button", { name: "Save credential", exact: true }).click();
   await expect(botRow).toContainText("git-bearer-token");
-  expect(gitToken(await manage<CredentialList>(admin, `/v1/admin/principals/${BOT}/credentials`))).toMatchObject({ profile: "git-bearer-token", credentialKind: "bearer_token" });
+  expect(gitToken(await manage<CredentialList>(admin, `/v1/admin/principals/${BOT}/credentials`))).toMatchObject({ profile: "git-bearer-token", credentialKind: "bearer_token", expiration: "scheduled", metadata: { expiresAt: expect.any(String) } });
+  const replacement = botDrawer.getByRole("button", { name: "Replace credential", exact: true });
+  await botDrawer.getByRole("radio", { name: /^No expiration/ }).check();
+  await expect(replacement).toBeDisabled();
+  await expect(botDrawer).toContainText("removes the current Broker cutoff");
+  await botDrawer.getByLabel("GitLab Git bearer token", { exact: true }).fill("synthetic-service-token");
+  await replacement.click();
+  await expect(botRow).toContainText("No expiration");
+  await expect(admin.locator(".pt-reminder-banner")).toHaveCount(0);
   await admin.context().close();
 });

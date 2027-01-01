@@ -1,3 +1,4 @@
+import { ownerAccess } from "./support/owner-access";
 // Access keys, usernames and access key types in the portal, against explicit
 // API fixtures (tests/support/access-key-api.ts): every screen and state of
 // the person's Keys page and issue form, an administrator's Keys tab and
@@ -168,7 +169,8 @@ test.describe("a person's access keys", () => {
 
   test("revoking asks first and sends the key's DELETE", async ({ page }) => {
     const model = await routeAccessKeyApi(page, PERSON());
-    await page.route("**/v1/me", route => route.fulfill({ json: {
+    await page.route("**/v1/me?include=access", route => route.fulfill({ json: {
+      access: ownerAccess(model.session.principal!),
       serviceLimits: [],
       accountUsernameNotice: model.revoked.length ? null : { previousName: "old", currentName: "alice", endedKeys: 1 }
     } }));
@@ -209,13 +211,30 @@ test.describe("a person's access keys", () => {
   });
 
   test("a person without self-service who holds keys sees Keys alone, and no issue button without a self-service type", async ({ page }) => {
-    await routeAccessKeyApi(page, PERSON(false), (model) => {
+    const deadline = "2031-02-01T16:00:00Z";
+    const model = await routeAccessKeyApi(page, PERSON(false), (model) => {
       model.options = { ...model.options, accessKeyTypes: [PACKAGES], hasSelfServiceType: false, hasKeys: true };
+      const laptop = model.keys.find(item => item.name === "laptop-models")!;
+      laptop.expiresAt = null;
+      laptop.usableAccessKeyTypes[0].validUntil = deadline;
     });
+    await page.route("**/v1/me?include=access", route => route.fulfill({ json: {
+      serviceLimits: [],
+      access: ownerAccess(model.session.principal!, { notifications: [{
+        id: "key-limit", severity: "warning", code: "key_type_expiring", services: [], servicesTruncated: false,
+        message: "laptop-models loses Model inference on February 1.", deadline, action: { label: "Review keys", href: "/ui/keys" }
+      }] })
+    } }));
     await page.goto(`${baseUrl}/ui/keys`);
     await expect(nav(page).getByRole("link")).toHaveText(["Keys"]);
     await expect(row(page, "laptop-models")).toBeVisible();
     await expect(main(page, "Access keys").getByRole("link", { name: "Issue access key" })).toHaveCount(0);
+    await expect(page.locator(".pt-reminder-banner")).toContainText("laptop-models loses Model inference");
+    await row(page, "laptop-models").getByRole("link", { name: "laptop-models" }).click();
+    const details = page.getByRole("complementary", { name: "Access key laptop-models" });
+    await expect(details).toContainText("Model inference access ends");
+    await expect(details.locator(`time[datetime="${deadline}"]`)).toBeVisible();
+    expect(model.requests.some(request => /GET \/v1\/(?:tokens|oauth|credentials)/.test(request))).toBe(false);
   });
 
   // As the broker reports them: `refusal` carries every code, and `problem` too for the four it reports

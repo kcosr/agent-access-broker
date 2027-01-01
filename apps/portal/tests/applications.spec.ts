@@ -1,3 +1,4 @@
+import { ownerAccess } from "./support/owner-access";
 // Registered applications in the portal: the approval page, the personal
 // Applications list and the administrator's Access paths rows.
 // Mocked UI contracts: every API call is answered by an explicit fixture and
@@ -29,7 +30,7 @@ function access(changes: Partial<ApplicationAccess> = {}): ApplicationAccess {
   };
   const grants = changes.grants ?? (item.connected ? [{
     grantId: `grant-${item.accessId}`, createdAt: item.connectedAt, lastUsedAt: item.lastUsedAt ?? item.connectedAt,
-    lapsed: false, liveTokenCount: item.liveTokenCount
+    lapsed: false, refreshIdleDeadline: null, liveTokenCount: item.liveTokenCount
   }] : []);
   return { ...item, grants };
 }
@@ -38,8 +39,8 @@ const editorClient = "https://editor.example.test/client.json";
 const aggregateResource = "https://broker.example.test/mcp";
 const serviceResource = "https://broker.example.test/mcp/example-service";
 const editorGrants: ApplicationGrant[] = [
-  { grantId: "grant-aggregate", clientId: editorClient, resource: aggregateResource, createdAt: stamp, lastUsedAt: stamp, lapsed: false, liveTokenCount: 1 },
-  { grantId: "grant-service", clientId: editorClient, resource: serviceResource, createdAt: stamp, lastUsedAt: stamp, lapsed: true, liveTokenCount: 1 }
+  { grantId: "grant-aggregate", clientId: editorClient, resource: aggregateResource, createdAt: stamp, lastUsedAt: stamp, lapsed: false, refreshIdleDeadline: "2031-01-02T11:00:00Z", liveTokenCount: 1 },
+  { grantId: "grant-service", clientId: editorClient, resource: serviceResource, createdAt: stamp, lastUsedAt: stamp, lapsed: true, refreshIdleDeadline: "2026-12-01T10:00:00Z", liveTokenCount: 1 }
 ];
 
 function editorAccess(changes: Partial<ApplicationAccess> = {}) {
@@ -133,7 +134,7 @@ async function fixture(page: Page, configure: (model: Model) => void = () => und
     if (!model.signedIn) return route.fulfill(refusal(401, "identity_required", "identity is required"));
     if (path === "/v1/spec/catalog") return route.fulfill({ json: { version: "fixture", routes: model.registered ? [{ operation: "applications.access.list" }] : [] } });
     if (path === "/v1/resource-types") return route.fulfill({ json: { resourceTypes: [] } });
-    if (path === "/v1/me") return route.fulfill(ok({ serviceLimits: [] }));
+    if (path === "/v1/me") return route.fulfill({ json: { serviceLimits: [], access: ownerAccess(model.account) } });
     if (path === `/v1/applications/authorizations/${REQUEST_ID}`) {
       model.authorizationReads += 1;
       model.beforeRead?.();
@@ -585,6 +586,8 @@ test.describe("personal Applications list", () => {
 
     const lapsed = list.getByRole("listitem").filter({ has: page.getByText(serviceResource, { exact: true }) });
     await expect(lapsed.getByText("Lapsed", { exact: true })).toBeVisible();
+    await expect(lapsed.locator('time[datetime="2026-12-01T10:00:00Z"]')).toBeVisible();
+    await expect(list.locator('time[datetime="2031-01-02T11:00:00Z"]')).toBeVisible();
     await expect(lapsed.getByText(editorClient, { exact: true })).toBeVisible();
     const remove = lapsed.getByRole("button", { name: `Remove sign-in for ${serviceResource}`, exact: true });
     const confirmation = page.getByRole("alertdialog", { name: "Remove sign-in?", exact: true });

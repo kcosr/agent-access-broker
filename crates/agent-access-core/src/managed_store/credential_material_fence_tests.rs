@@ -47,6 +47,129 @@ async fn material_fence_fixture() -> (
 }
 
 #[tokio::test]
+async fn a_full_save_with_same_token_and_new_expiration_retires_the_old_selection() {
+    use crate::access::Expiration;
+    let (_temp, store, ring, old, fence) = material_fence_fixture().await;
+    assert_eq!(old.expiration, Expiration::Unknown);
+    let purpose = CredentialManagementPurpose::Administrative;
+    store
+        .mark_user_credential_verified_if_current(
+            &CredentialVerificationTarget {
+                credential_id: old.credential_id.clone(),
+                material_version: old.material_version.clone(),
+            },
+            "local_verified",
+            purpose,
+        )
+        .await
+        .unwrap();
+    let mut request = material_fence_request("first");
+    request.metadata = json!({"neverExpires":true,"expiresAt":null});
+    assert!(matches!(
+        store
+            .upsert_user_credential(&ring, request.clone(), purpose)
+            .await,
+        Err(ManagedStoreError::InputInvalid(_))
+    ));
+    store
+        .validate_credential_material_fence(&fence)
+        .await
+        .unwrap();
+    request.metadata = json!({"neverExpires":true});
+    let replacement = store
+        .upsert_user_credential(&ring, request, purpose)
+        .await
+        .unwrap();
+    assert_eq!(replacement.expiration, Expiration::Never);
+    assert_eq!(replacement.credential_id, old.credential_id);
+    assert_ne!(replacement.material_version, old.material_version);
+    assert_eq!(
+        replacement.verification_status.as_deref(),
+        Some("not_verified")
+    );
+    assert!(replacement.last_verified_at.is_none());
+    assert!(matches!(
+        fence.validate_current(),
+        Err(ManagedStoreError::CredentialInvalid(_))
+    ));
+    let (_, fresh) = store
+        .resolve_user_credential_with_material_fence(
+            &ring,
+            "alice",
+            "inventory",
+            "default",
+            &["token".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.expires_at, None);
+    store
+        .validate_credential_material_fence(&fresh)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn malformed_legacy_dates_are_readable_but_block_selection_verification_and_dispatch() {
+    use crate::access::Expiration;
+    let (_temp, store, ring, old, fence) = material_fence_fixture().await;
+    let profiles = ["token".to_owned()];
+    for metadata in [
+        json!({"expiresAt":true}),
+        json!({"expiresAt":1}),
+        json!({"expiresAt":"invalid"}),
+    ] {
+        store
+            .pg_client()
+            .await
+            .execute(
+                "UPDATE credentials SET metadata_json=$1 WHERE credential_id=$2",
+                &[&metadata.to_string(), &old.credential_id],
+            )
+            .await
+            .unwrap();
+        store.check_ready(Some(&ring)).await.unwrap();
+        let row = store.credential_by_id(&old.credential_id).await.unwrap();
+        assert_eq!(row.metadata, metadata);
+        assert_eq!(row.expiration, Expiration::Unknown);
+        assert!(matches!(
+            store.resolve_user_credential(&ring, "alice", "inventory", "default", &profiles).await,
+            Err(ManagedStoreError::CredentialInvalid(message)) if message.contains("Replace")
+        ));
+        assert!(matches!(
+            store
+                .verify_user_credential(
+                    &ring,
+                    "alice",
+                    "inventory",
+                    "default",
+                    &profiles,
+                    CredentialManagementPurpose::Administrative
+                )
+                .await,
+            Err(ManagedStoreError::CredentialInvalid(_))
+        ));
+        assert!(matches!(
+            store.validate_credential_material_fence(&fence).await,
+            Err(ManagedStoreError::CredentialInvalid(_))
+        ));
+    }
+    store
+        .upsert_user_credential(
+            &ring,
+            material_fence_request("first"),
+            CredentialManagementPurpose::Administrative,
+        )
+        .await
+        .unwrap();
+    store
+        .resolve_user_credential(&ring, "alice", "inventory", "default", &profiles)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn material_fence_survives_rewrap_and_verification_but_same_term_rotation_retires_it() {
     let (_temp, store, ring, metadata, fence) = material_fence_fixture().await;
     let other = store.for_reload();
@@ -173,11 +296,13 @@ async fn material_fence_failed_commit_restores_current_proof_and_original_materi
         $$ BEGIN RAISE EXCEPTION 'fixture rollback' USING ERRCODE='23503'; END $$;
         CREATE CONSTRAINT TRIGGER fail_material_commit AFTER UPDATE OF material_version ON credentials
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION main.fail_commit();").await.unwrap();
+    let mut replacement = material_fence_request("replacement");
+    replacement.metadata = json!({"expiresAt":"2000-01-01T00:00:00Z"});
     assert!(matches!(
         store
             .upsert_user_credential(
                 &ring,
-                material_fence_request("replacement"),
+                replacement,
                 CredentialManagementPurpose::Administrative
             )
             .await,
@@ -188,14 +313,13 @@ async fn material_fence_failed_commit_restores_current_proof_and_original_materi
         .validate_credential_material_fence(&fence)
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .credential_by_id(&metadata.credential_id)
-            .await
-            .unwrap()
-            .material_version,
-        metadata.material_version
-    );
+    let persisted = store
+        .credential_by_id(&metadata.credential_id)
+        .await
+        .unwrap();
+    assert_eq!(persisted.material_version, metadata.material_version);
+    assert_eq!(persisted.metadata, metadata.metadata);
+    assert_eq!(persisted.expiration, metadata.expiration);
     store
         .pg_client()
         .await

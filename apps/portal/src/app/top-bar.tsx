@@ -30,9 +30,11 @@ import {
   type SidebarItemProps
 } from "../workbench";
 import { BrokerBrand } from "../components/broker-brand";
-import { credentialNeedsAttention } from "../lib/credentials";
+import { credentialCounts, credentialRows } from "../features/credentials/credential-list";
+import { AccessBanner } from "../features/account/access-reminders";
+import { useOwnerAccess } from "./owner-access";
 import { identityDisplayName } from "../lib/helpers";
-import { useConfigStatus, useConsoleData, useOwnAccessKeysNav, useOwnAccountDetails, usePolicyStatus } from "../data/queries";
+import { useConfigStatus, useConsoleData, useOAuthConnections, useOwnAccessKeysNav, useOwnAccountDetails, usePolicyStatus } from "../data/queries";
 import { useAuthActions } from "../mutations/auth";
 import { useActiveRoute, useSelfSubject } from "./active-route";
 import { usePalette } from "./palette";
@@ -55,7 +57,9 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
   const { session } = useSession();
   const admin = !nav.locked && canWriteAdmin(session);
   const directory = useConfigStatus(admin).data?.microsoftDirectory;
-  const { notice, systemAttention } = useOwnAccountDetails(!nav.locked);
+  const owner = useOwnerAccess();
+  const basic = useOwnAccountDetails(!nav.locked && !owner);
+  const { notice, systemAttention } = owner?.account ?? basic;
   return (
     <AppShell
       topBar={<PortalTopBar nav={nav} />}
@@ -87,6 +91,7 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
           This notice clears when all affected keys have been revoked or have expired.
         </Banner>
       ) : null}
+      {owner && nav.tab !== "account" ? <AccessBanner /> : null}
       {children}
     </AppShell>
   );
@@ -260,10 +265,11 @@ export function SidebarAction({ onClick, ...item }: SidebarItemProps & { onClick
   );
 }
 
-/** The active verification warnings for saved credentials. */
+/** Count the exact rows offered by the Needs attention filter. */
 function useCredentialAttention(enabled: boolean) {
   const data = useConsoleData(useSelfSubject(), enabled);
-  return enabled ? data.credentials.connections.filter(credentialNeedsAttention).length : 0;
+  const oauth = useOAuthConnections(enabled);
+  return enabled ? credentialCounts(credentialRows(data.targets, data.credentials, oauth.isError ? undefined : oauth.data)).attention : 0;
 }
 
 function RuntimeStatus() {

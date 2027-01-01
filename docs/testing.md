@@ -1197,8 +1197,8 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   covering action discovery, edited request files, resource denials, token
   rotation, stale tools, error recovery, named unsupported-argument errors, and
   EOF shutdown. MCP unit tests also cover bounded framing, pagination, uploads,
-  verified downloads, and secret sources. Discovery coverage includes the five
-  fixed helpers, resource-access
+  verified downloads, and secret sources. Discovery coverage includes all six
+  fixed helpers, caller-only access summaries, resource-access
   summaries and registered-reference pages, targeted action names, exact native
   schemas, malformed helper arguments,
   broker denials, and recovery. Shared client tests cover inconsistent/failing
@@ -3123,7 +3123,9 @@ mutation results. It creates no live GitLab accounts or credentials.
 After building, run an isolated `codex exec` client against `agent-access mcp
 serve` and a temporary local development broker with fake-provider grants. Use
 per-process MCP configuration overrides, preserving permanent client settings.
-Exercise all five helpers, resource pagination, an unregistered broadly allowed
+Exercise all six helpers. Check that `broker_whoami` reports the current
+caller and honors the connection's service scope. Test resource pagination,
+an unregistered broadly allowed
 locator, an excluded locator, exact action schema discovery, and native fake
 invocation. Check recovery after a helper argument error and a broker denial.
 Inspect the recorded tool-call results rather than relying only on the model's

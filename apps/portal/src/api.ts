@@ -3,6 +3,7 @@ import type { AccessKeyIssueBody, AccessKeyOptions, AccessKeyType, AccessKeysPag
 import type { ImportAcceptResult, ImportActionStatus, ImportChangeBlocked, ImportClassificationChange, ImportDefinition, ImportListResult, ImportPreviewResult, ImportPurpose, ImportRecordResult, ImportResourceTypeIds, ImportSelection, ImportServiceStatus, ImportVersions } from "./import-types";
 import type { ResourceLocationService, ResourceLocationRequest, NormalizedResourceLocation, CatalogMutation, ResourceRecord, ResourceGroupRecord, ResourceWriteBody, ResourceGroupWriteBody, ResourceUsedBy, EffectiveAccessResult, GrantEffectiveAccessBody, TokenEffectiveAccessBody } from "./types";
 import type {
+  CredentialExpiration,
   ApplicationAccess,
   ApplicationAuthorization,
   ApplicationDecision,
@@ -274,8 +275,8 @@ function adminConnectionPath(principalId: string, connection: string) {
 }
 
 /** The token-storing body: the schema's fields under `secret`, with the connection's profile. */
-function credentialPutInit(profile: string, secret: JsonBody): RequestInit {
-  return { method: "PUT", body: JSON.stringify({ profile, secret, metadata: {} }) };
+function credentialPutInit(profile: string, secret: JsonBody, metadata: CredentialExpiration): RequestInit {
+  return { method: "PUT", body: JSON.stringify({ profile, secret, metadata }) };
 }
 
 export const brokerApi = {
@@ -340,15 +341,15 @@ export const brokerApi = {
       session
     ),
   logout: (session: Session) => authRequest<Session>("/v1/auth/logout", { method: "POST" }, session),
-  me: () => discoveryRequest<MeResult>("/v1/me"),
+  me: (includeAccess = false) => discoveryRequest<MeResult>(includeAccess ? "/v1/me?include=access" : "/v1/me"),
   // The runtime spec catalog describes every registered resource type to any
   // signed-in caller; the admin policy catalog carries the same list.
   resourceTypes: () =>
     discoveryRequest<{ resourceTypes: ResourceTypeMetadata[] }>("/v1/resource-types").then((result) => result.resourceTypes),
   credentialTargets: (session: Session) => managementRequest<CredentialTarget[]>("/v1/credentials/targets", {}, session),
   credentials: (session: Session) => managementRequest<CredentialList>("/v1/credentials", {}, session),
-  saveCredential: (session: Session, connection: string, profile: string, secret: JsonBody) =>
-    managementRequest<ConnectionCredential>(connectionPath(connection), credentialPutInit(profile, secret), session),
+  saveCredential: (session: Session, connection: string, profile: string, secret: JsonBody, metadata: CredentialExpiration) =>
+    managementRequest<ConnectionCredential>(connectionPath(connection), credentialPutInit(profile, secret, metadata), session),
   verifyCredential: (session: Session, connection: string, input?: CredentialVerificationInput) =>
     managementRequest<ConnectionCredential>(`${connectionPath(connection)}/verify`, verifyInit(input), session),
   deleteCredential: (session: Session, connection: string) =>
@@ -645,8 +646,8 @@ export const brokerApi = {
       {},
       session
     ),
-  adminPrincipalSaveCredential: (session: Session, principalId: string, connection: string, profile: string, secret: JsonBody) =>
-    managementRequest<ConnectionCredential>(adminConnectionPath(principalId, connection), credentialPutInit(profile, secret), session),
+  adminPrincipalSaveCredential: (session: Session, principalId: string, connection: string, profile: string, secret: JsonBody, metadata: CredentialExpiration) =>
+    managementRequest<ConnectionCredential>(adminConnectionPath(principalId, connection), credentialPutInit(profile, secret, metadata), session),
   adminPrincipalVerifyCredential: (session: Session, principalId: string, connection: string, input?: CredentialVerificationInput) =>
     managementRequest<ConnectionCredential>(`${adminConnectionPath(principalId, connection)}/verify`, verifyInit(input), session),
   adminPrincipalDeleteCredential: (session: Session, principalId: string, connection: string) =>

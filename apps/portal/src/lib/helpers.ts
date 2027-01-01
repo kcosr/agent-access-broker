@@ -1,6 +1,7 @@
 // Pure helpers and constants extracted from App.tsx (no JSX).
 import { canViewPolicies, canUseSelfService, hasPolicyScope } from "./capabilities";
 import { ApiError } from "../api";
+import { savedExpiration } from "./expiration";
 import type {
   AgentTokenOptions,
   AgentTokenServiceRestriction,
@@ -77,9 +78,9 @@ export function formatDurationMs(value?: number | null) {
 
 export type TokenStatus = "Active" | "Paused" | "Expired" | "Revoked";
 
-export function tokenStatus(record: BrokerTokenRecord): TokenStatus {
+export function tokenStatus(record: BrokerTokenRecord, now = Date.now()): TokenStatus {
   if (record.revokedAt) return "Revoked";
-  if (record.expiresAt && new Date(record.expiresAt).getTime() <= Date.now()) return "Expired";
+  if (record.expiresAt && new Date(record.expiresAt).getTime() <= now) return "Expired";
   if (record.pausedAt) return "Paused";
   return "Active";
 }
@@ -173,6 +174,8 @@ export function credentialStatus(credential?: CredentialState | null) {
   if (!credential) return "Not saved";
   if (credential.status === "disabled") return "Disabled";
   if (credential.status !== "active") return credential.status;
+  if (credential.expiration === "expired") return "Expired";
+  if (savedExpiration(credential) === "invalid") return "Invalid expiration";
   if (credential.verificationStatus === "verification_failed") return "Verification failed";
   if (credential.verificationStatus === "upstream_verified") return "Upstream verified";
   if (credential.verificationStatus === "local_verified") return "Local verified";

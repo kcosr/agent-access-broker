@@ -345,7 +345,7 @@ impl BrokerRuntime {
         let resources = self
             .command_resources(admitted, request.execution_context())
             .await?;
-        let credentials = self
+        let (credentials, material) = self
             .command_credentials(service, &admitted.authorization, &context.identity)
             .await?;
         let caller = self.command_caller(&context.identity).await?;
@@ -375,7 +375,9 @@ impl BrokerRuntime {
         // this last wait, immediately before the command hook.
         let permit = permit
             .authorize_selection(deadline, Some((record, Some(action))))
-            .await?;
+            .await?
+            .bind_personal_material(material)
+            .map_err(provider_error_from_managed_store)?;
         let invocation =
             CommandInvocation::new(action.to_owned(), read_only, encoded, deadline, permit)
                 .with_facts(admitted.facts.clone())
@@ -456,24 +458,28 @@ impl BrokerRuntime {
         service: &str,
         authorization: &CommandAuthorization,
         identity: &IdentityContext,
-    ) -> Result<Option<RequestCredentials>, ProviderError> {
+    ) -> Result<dispatch::Selection<Option<RequestCredentials>>, ProviderError> {
         let record = self
             .imported_catalog
             .service(service)
             .ok_or_else(imported_service_changed)?;
         if imports::credential_free(&record.definition) {
-            return Ok(None);
+            return Ok((None, None));
         }
         let mut credentials = RequestCredentials::default();
+        // The set of modes contains at most one personal selection. Keep
+        // its proof outside the wire request until the actual process spawn.
+        let mut material = None;
         for mode in authorization.credential_modes() {
             let wire = wire_mode(mode).ok_or_else(admission_mismatch)?;
-            let credential = self.command_credential(service, mode, identity).await?;
+            let (credential, selected) = self.command_credential(service, mode, identity).await?;
+            material = material.or(selected);
             credentials.insert(wire, credential);
         }
         if credentials.is_empty() {
             return Err(admission_mismatch());
         }
-        Ok(Some(credentials))
+        Ok((Some(credentials), material))
     }
 
     /// The credential of `mode` for a command import: the execution slot at
@@ -487,7 +493,7 @@ impl BrokerRuntime {
         service: &str,
         mode: &str,
         identity: &IdentityContext,
-    ) -> Result<CommandCredential, ProviderError> {
+    ) -> Result<dispatch::Selection<CommandCredential>, ProviderError> {
         let record = self
             .imported_catalog
             .service(service)
@@ -505,13 +511,13 @@ impl BrokerRuntime {
                 "credential encryption key ring is not configured",
             )
         })?;
-        let credential = match mode {
+        let (credential, material) = match mode {
             "service" => {
                 let version = record
                     .slot_versions
                     .get(&ImportedCredentialPurpose::Execution)
                     .ok_or_else(credential_unavailable)?;
-                store
+                let credential = store
                     .resolve_imported_command_credential(
                         service,
                         ImportedCredentialPurpose::Execution,
@@ -522,14 +528,15 @@ impl BrokerRuntime {
                     .map_err(|error| match error {
                         ManagedStoreError::VersionConflict => imported_service_changed(),
                         other => provider_error_from_managed_store(other),
-                    })?
+                    })?;
+                (credential, None)
             }
             "per_user" => {
                 let row = self.personal_command_credential(service, identity)?;
                 if !identity.authenticated {
                     return Err(credential_unavailable());
                 }
-                store
+                let (credential, material) = store
                     .resolve_user_command_credential(
                         ring,
                         &identity.principal,
@@ -541,7 +548,8 @@ impl BrokerRuntime {
                     .map_err(|error| match error {
                         ManagedStoreError::CredentialNotFound => credential_unavailable(),
                         other => provider_error_from_managed_store(other),
-                    })?
+                    })?;
+                (credential, Some(material))
             }
             _ => return Err(admission_mismatch()),
         };
@@ -553,7 +561,7 @@ impl BrokerRuntime {
                 "stored credential kind does not match the command's credential",
             ));
         }
-        Ok(credential)
+        Ok((credential, material))
     }
 
     /// The stored row of the personal credential a command import reads in

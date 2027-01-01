@@ -22,6 +22,7 @@ use url::Url;
 /// This ceiling does not restrict policy publication or ordinary invocation.
 pub const RESOURCE_ACCESS_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+pub mod access;
 mod access_key_config;
 mod api;
 mod applications_config;

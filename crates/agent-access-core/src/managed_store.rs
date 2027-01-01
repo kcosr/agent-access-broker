@@ -4,9 +4,14 @@ pub(crate) mod sqlite_material;
 pub use agent_token_issuance::*;
 mod application_access;
 pub use application_access::*;
+mod issued_access;
+pub use issued_access::{AgentDeadline, CallerTokenDeadline, GrantDeadline, KeyDeadline};
+use issued_access::{DEADLINE_BATCH, token_expiry};
 mod access_key_types;
 mod connection_credentials;
+mod credential_expiration;
 pub use access_key_types::*;
+pub(crate) use credential_expiration::{CredentialExpiration, credential_expiration};
 mod access_keys;
 pub use access_keys::*;
 mod identity_access;
@@ -100,6 +105,7 @@ use rand::rngs::OsRng;
 pub use resources::*;
 #[cfg(test)]
 pub(crate) mod commit_fault;
+pub(crate) mod credential_discovery;
 mod credential_rewrap;
 mod policy_confirmation;
 pub use policy_confirmation::CatalogEvidence;
@@ -4923,12 +4929,17 @@ impl ManagedStore {
     async fn upsert_user_credential_with_contract(
         &self,
         key_ring: &CredentialKeyRing,
-        request: CredentialWriteRequest,
+        mut request: CredentialWriteRequest,
         purpose: CredentialManagementPurpose,
         contract: Option<&crate::PreparedImportedCredentialContract>,
     ) -> Result<CredentialMetadata, ManagedStoreError> {
         validate_credential_write_request(&request)?;
         validate_credential_metadata(&request.metadata)?;
+        if let Some(fields) = request.metadata.as_object_mut()
+            && fields.get("expiresAt") == Some(&Value::Null)
+        {
+            fields.remove("expiresAt");
+        }
         validate_credential_secret(&request.credential_kind, &request.secret)?;
         let now = now_string();
         let tx = self.begin(Class::Exclusive).await?;
@@ -5146,6 +5157,7 @@ impl ManagedStore {
         }
         let conn = self.begin(Class::Snapshot).await?;
         let result = async {
+            let now = Utc::now();
             if let Some(owner_principal_id) = owner_principal_id {
                 let statement =
                     "SELECT credential_id, owner_principal_id, owner_kind, service, name,
@@ -5157,11 +5169,9 @@ impl ManagedStore {
                      WHERE owner_kind = 'user' AND owner_principal_id = $1
                      ORDER BY service, name";
                 let rows = conn
-                    .fetch(
-                        statement,
-                        bind![owner_principal_id],
-                        credential_metadata_from_row,
-                    )
+                    .fetch(statement, bind![owner_principal_id], |row| {
+                        credential_metadata_from_row(row, now)
+                    })
                     .await
                     .map_err(sql_unavailable)?;
                 return collect_rows(rows);
@@ -5174,7 +5184,9 @@ impl ManagedStore {
                  FROM credentials
                  ORDER BY owner_principal_id, service, name";
             let rows = conn
-                .fetch(statement, bind![], credential_metadata_from_row)
+                .fetch(statement, bind![], |row| {
+                    credential_metadata_from_row(row, now)
+                })
                 .await
                 .map_err(sql_unavailable)?;
             collect_rows(rows)
@@ -5408,7 +5420,7 @@ impl ManagedStore {
                         .lock()
                         .unwrap()
                         .capture(&row.credential_id, &row.material_version),
-                    expires_at: credential_metadata_expires_at(&row.metadata),
+                    expires_at: credential_expiration(&row.metadata)?.deadline(),
                     credential_id: row.credential_id,
                     material_version: row.material_version,
                     owner_principal_id: owner_principal_id.to_owned(),
@@ -5460,7 +5472,8 @@ impl ManagedStore {
                     "selected credential material is no longer available".into(),
                 )
             })?;
-            if credential_metadata_expires_at(&metadata)
+            if credential_expiration(&metadata)?
+                .deadline()
                 .is_some_and(|expires| expires <= Utc::now())
             {
                 return Err(ManagedStoreError::CredentialExpired);
@@ -5528,7 +5541,7 @@ impl ManagedStore {
         service: &str,
         name: &str,
         accepted_profiles: &[String],
-    ) -> Result<crate::imports::CommandCredential, ManagedStoreError> {
+    ) -> Result<(crate::imports::CommandCredential, CredentialMaterialFence), ManagedStoreError> {
         self.use_personal_credential(
             owner_principal_id,
             service,
@@ -5537,7 +5550,6 @@ impl ManagedStore {
             |row, _| command_credential_from_encrypted_row(key_ring, row, accepted_profiles),
         )
         .await
-        .map(|(credential, _)| credential)
     }
 
     /// The personal credential a verification resolved as `target`, as a
@@ -7261,6 +7273,7 @@ pub struct CredentialMetadata {
     pub profile: String,
     pub credential_kind: String,
     pub metadata: Value,
+    pub expiration: crate::access::Expiration,
     pub status: String,
     pub created_at: String,
     pub updated_at: String,
@@ -8159,24 +8172,14 @@ fn validate_credential_metadata(metadata: &Value) -> Result<(), ManagedStoreErro
         }
         if !matches!(
             key.as_str(),
-            "displayName" | "description" | "expiresAt" | "source"
+            "displayName" | "description" | "expiresAt" | "neverExpires" | "source"
         ) {
-            return Err(input_invalid(format!(
-                "metadata field {key} is not supported in V1"
-            )));
+            return Err(input_invalid("metadata contains an unsupported field"));
         }
     }
     validate_optional_metadata_string(object, "displayName", 256)?;
     validate_optional_metadata_string(object, "description", 2048)?;
-    if let Some(expires_at) = object.get("expiresAt")
-        && !expires_at.is_null()
-        && normalize_optional_timestamp(expires_at.as_str(), "metadata.expiresAt").is_err()
-    {
-        return Err(input_invalid(
-            "metadata.expiresAt must be an RFC3339 timestamp or null",
-        ));
-    }
-    Ok(())
+    credential_expiration::validate_expiration(metadata)
 }
 
 fn reject_secret_like_metadata_keys(value: &Value) -> Result<(), ManagedStoreError> {
@@ -8220,14 +8223,6 @@ fn secret_like_metadata_key(key: &str) -> bool {
         key.to_ascii_lowercase().as_str(),
         "token" | "password" | "secret" | "authorization" | "cookie" | "key"
     )
-}
-
-fn credential_metadata_expires_at(metadata: &Value) -> Option<DateTime<Utc>> {
-    metadata
-        .get("expiresAt")
-        .and_then(Value::as_str)
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc))
 }
 
 fn execution_credential_from_secret(
@@ -10294,7 +10289,7 @@ async fn credential_metadata_by_tuple(
            AND service = $2
            AND name = $3",
         bind![owner_principal_id, service, name],
-        credential_metadata_from_row,
+        |row| credential_metadata_from_row(row, Utc::now()),
     )
     .await
     .map_err(sql_unavailable)?
@@ -10314,16 +10309,19 @@ async fn credential_metadata_by_id(
          FROM credentials
          WHERE credential_id = $1",
         bind![credential_id],
-        credential_metadata_from_row,
+        |row| credential_metadata_from_row(row, Utc::now()),
     )
     .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::CredentialNotFound)
 }
 
-fn credential_metadata_from_row(row: &Record) -> Decoded<CredentialMetadata> {
+fn credential_metadata_from_row(row: &Record, now: DateTime<Utc>) -> Decoded<CredentialMetadata> {
     let metadata_raw: String = row.get(7)?;
     let metadata = serde_json::from_str(&metadata_raw).map_err(|_| DriverError::failed())?;
+    let expiration = credential_expiration(&metadata)
+        .unwrap_or(CredentialExpiration::Unknown)
+        .classification(now);
     Ok(CredentialMetadata {
         credential_id: row.get(0)?,
         owner_principal: row.get(1)?,
@@ -10333,6 +10331,7 @@ fn credential_metadata_from_row(row: &Record) -> Decoded<CredentialMetadata> {
         profile: row.get(5)?,
         credential_kind: row.get(6)?,
         metadata,
+        expiration,
         secret_backend: row.get(8)?,
         secret_ref: row.get(9)?,
         material_version: row.get(10)?,
@@ -10460,7 +10459,8 @@ fn check_usable_encrypted_row(
     }
     validate_sqlite_secret_ref(&row.secret_ref)?;
     validate_uuid_id(&row.material_version, "materialVersion")?;
-    if credential_metadata_expires_at(&row.metadata)
+    if credential_expiration(&row.metadata)?
+        .deadline()
         .is_some_and(|expires_at| expires_at <= Utc::now())
     {
         return Err(ManagedStoreError::CredentialExpired);

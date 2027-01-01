@@ -985,7 +985,7 @@ fn native_documentation_preserves_every_spec_and_tool_projection() {
                 );
                 assert_eq!(
                     definitions.len(),
-                    5 + service
+                    6 + service
                         .actions
                         .iter()
                         .filter(|action| crate::mcp::action_eligible(action, mode))

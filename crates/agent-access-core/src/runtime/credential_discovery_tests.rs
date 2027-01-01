@@ -157,6 +157,32 @@ async fn discovery_rechecks_shared_files_and_keeps_only_a_service_shell_when_mis
 }
 
 #[tokio::test]
+async fn discovery_excludes_personal_grants_shadowed_by_service_grants() {
+    let mut config = jira_config();
+    configure_lookup_trace_per_user(&mut config, "personal-token");
+    config.policy.grants[0].subjects = vec!["user:agent-one".into()];
+    config
+        .policy
+        .grants
+        .push(lookup_trace_grant("per_user", None, &["project-ENG"]));
+    let runtime = BrokerRuntime::new(config).await.unwrap();
+    let selection = runtime.discovery_selection().unwrap();
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    assert!(selection.has_any_per_user_policy_for_service(&identity, "jira"));
+    assert!(
+        selection
+            .personal_dependencies(&identity, &context, None, Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let services = selection.services(&identity, &context, Some("jira")).await;
+    assert!(services[0].personal_dependency().is_none());
+    assert!(services[0].summary().get("personalCredential").is_none());
+}
+
+#[tokio::test]
 async fn discovery_retains_usable_resource_regions_without_falling_back_from_personal_grants() {
     let mut config = jira_config();
     configure_lookup_trace_missing_per_user(&mut config, "other-users-token");
@@ -170,6 +196,43 @@ async fn discovery_retains_usable_resource_regions_without_falling_back_from_per
     assert_eq!(service.availability.requirements[0].resolution, "user");
     let identity = agent_one_identity();
     let context = default_execution_context();
+    let selection = runtime.discovery_selection().unwrap();
+    let facts = selection
+        .personal_dependencies(&identity, &context, None, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].key, "local:jira");
+    assert!(facts[0].generation.is_empty());
+    assert!(service.personal_credential.is_none());
+    // The same caller selects only the shared grant when the token
+    // caveat removes the sole personal resource region.
+    for (resource, expected) in [("project-OPS", 0), ("project-ENG", 1)] {
+        let restricted = shell_token_identity(json!({
+            "allowedServices": ["jira"],
+            "readOnly": false,
+            "allowedExecutionContexts": ["default"],
+            "serviceRestrictions": {"jira": {
+                "actions": ["issue.view"],
+                "resources": {"resourceIds": [resource]}
+            }}
+        }));
+        let selected = selection
+            .personal_dependencies(&restricted, &context, None, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(selected.len(), expected, "{resource}");
+        let services = selection.services(&restricted, &context, None).await;
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].personal_dependency().is_some(), expected == 1);
+    }
+    assert!(
+        selection
+            .personal_dependencies(&identity, &context, Some("other"), Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let view = runtime
         .service_discovery(&identity, &context, "jira")
         .await
@@ -421,6 +484,7 @@ async fn discovery_does_not_require_dummy_credentials_for_services_without_execu
 
 #[tokio::test]
 async fn discovery_checks_managed_material_without_recording_use_and_fails_closed_on_store_error() {
+    use crate::access::{CredentialState, Expiration};
     let mut config = jira_config();
     crate::postgresql::test_support::ManagedFixture::new()
         .await
@@ -462,14 +526,42 @@ async fn discovery_checks_managed_material_without_recording_use_and_fails_close
             .unwrap();
         let selection = runtime.discovery_selection().unwrap();
         let visible = selection.services(&identity, &context, Some("jira")).await;
+        let fact = visible[0].personal_dependency().unwrap();
+        assert_eq!(
+            expected.personal_credential.as_ref(),
+            Some(&fact.credential)
+        );
+        assert_eq!(
+            visible[0].summary()["personalCredential"],
+            json!(fact.credential)
+        );
+        let facts = selection
+            .personal_dependencies(&identity, &context, Some("jira"), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].credential, fact.credential);
+        assert_eq!(facts[0].invalid, fact.invalid);
         let prepared = visible[0].prepared().unwrap();
+        let wire = serde_json::to_string(&prepared).unwrap();
+        assert!(!wire.contains(&fact.key));
+        assert!(fact.generation.is_empty() || !wire.contains(&fact.generation));
+        assert!(!wire.contains("synthetic-personal-token"));
+        let mut body = crate::JsonDocument::new();
+        body.literal("{");
+        prepared.clone().append_fields(&mut body).unwrap();
+        body.literal("}");
+        assert_eq!(
+            body.into_chunks().flatten().collect::<Vec<_>>(),
+            wire.as_bytes()
+        );
         // The prepared view must match the owned projection even when the
         // credential is missing, disabled, expired or unreadable.
         assert_eq!(
             serde_json::to_vec(&prepared).unwrap(),
             serde_json::to_vec(&expected).unwrap()
         );
-        expected
+        (expected, fact.invalid)
     };
     let store = runtime.managed_store().unwrap();
     store
@@ -489,7 +581,12 @@ async fn discovery_checks_managed_material_without_recording_use_and_fails_close
         )
         .await
         .unwrap();
-    assert!(summary(&runtime).await.actions.is_empty());
+    let (missing, invalid) = summary(&runtime).await;
+    assert!(!invalid);
+    assert!(missing.actions.is_empty());
+    let missing = missing.personal_credential.as_ref().unwrap();
+    assert_eq!(missing.state, CredentialState::SetupRequired);
+    assert_eq!(missing.expiration, Expiration::NotApplicable);
     let request = crate::CredentialWriteRequest {
         owner_principal_id: "agent-one".into(),
         service: "jira".into(),
@@ -508,10 +605,12 @@ async fn discovery_checks_managed_material_without_recording_use_and_fails_close
         )
         .await
         .unwrap();
-    assert_eq!(
-        summary(&runtime).await.availability.state,
-        AvailabilityState::Available
-    );
+    let (good, invalid) = summary(&runtime).await;
+    assert!(!invalid);
+    assert_eq!(good.availability.state, AvailabilityState::Available);
+    let good = good.personal_credential.as_ref().unwrap();
+    assert_eq!(good.state, CredentialState::Available);
+    assert_eq!(good.expiration, Expiration::Unknown);
     let conn =
         crate::postgresql::test_support::test_client(runtime.config.postgresql.as_ref().unwrap())
             .await;
@@ -525,7 +624,11 @@ async fn discovery_checks_managed_material_without_recording_use_and_fails_close
     conn.execute("UPDATE main.credentials SET status = 'disabled'", &[])
         .await
         .unwrap();
-    let disabled = summary(&runtime).await;
+    let (disabled, _) = summary(&runtime).await;
+    assert_eq!(
+        disabled.personal_credential.as_ref().unwrap().state,
+        CredentialState::SetupRequired
+    );
     assert_eq!(disabled.availability.state, AvailabilityState::Unavailable);
     assert!(disabled.actions.is_empty());
     store
@@ -533,17 +636,71 @@ async fn discovery_checks_managed_material_without_recording_use_and_fails_close
             runtime.credential_key_ring().unwrap(),
             crate::CredentialWriteRequest {
                 metadata: json!({"expiresAt": "2000-01-01T00:00:00Z"}),
+                ..request.clone()
+            },
+            crate::CredentialManagementPurpose::Administrative,
+        )
+        .await
+        .unwrap();
+    let (expired, invalid) = summary(&runtime).await;
+    assert!(!invalid);
+    assert!(expired.actions.is_empty());
+    let expired = expired.personal_credential.as_ref().unwrap();
+    assert_eq!(expired.state, CredentialState::Unavailable);
+    assert_eq!(expired.expiration, Expiration::Expired);
+    assert_eq!(expired.expires_at.as_deref(), Some("2000-01-01T00:00:00Z"));
+    conn.execute(
+        r#"UPDATE main.credentials SET metadata_json = '{"expiresAt":false}'"#,
+        &[],
+    )
+    .await
+    .unwrap();
+    let (malformed, invalid) = summary(&runtime).await;
+    assert!(invalid);
+    assert!(malformed.actions.is_empty());
+    let malformed = malformed.personal_credential.as_ref().unwrap();
+    assert_eq!(malformed.state, CredentialState::Unavailable);
+    assert_eq!(malformed.expiration, Expiration::Unknown);
+    assert!(malformed.expires_at.is_none());
+    store
+        .upsert_user_credential(
+            runtime.credential_key_ring().unwrap(),
+            crate::CredentialWriteRequest {
+                metadata: json!({"neverExpires": true}),
                 ..request
             },
             crate::CredentialManagementPurpose::Administrative,
         )
         .await
         .unwrap();
-    assert!(summary(&runtime).await.actions.is_empty());
+    let (replacement, invalid) = summary(&runtime).await;
+    assert!(!invalid);
+    let replacement = replacement.personal_credential.as_ref().unwrap();
+    assert_eq!(replacement.state, CredentialState::Available);
+    assert_eq!(replacement.expiration, Expiration::Never);
+
+    // A previously selected profile can be retained for cleanup. Its
+    // metadata is private to the management view.
+    conn.execute(
+        "UPDATE main.credentials SET profile = 'retained-profile'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let (retained, invalid) = summary(&runtime).await;
+    assert!(!invalid);
+    let retained = retained.personal_credential.as_ref().unwrap();
+    assert_eq!(retained.state, CredentialState::SetupRequired);
+    assert_eq!(retained.expiration, Expiration::NotApplicable);
     conn.batch_execute("ALTER TABLE main.credentials RENAME TO missing_credentials")
         .await
         .unwrap();
-    let service = summary(&runtime).await;
+    let (service, invalid) = summary(&runtime).await;
+    assert!(!invalid);
+    assert_eq!(
+        service.personal_credential.as_ref().unwrap().state,
+        CredentialState::Unknown
+    );
     assert_eq!(service.availability.state, AvailabilityState::Unknown);
     assert_eq!(
         service.availability.requirements[0].resolution,

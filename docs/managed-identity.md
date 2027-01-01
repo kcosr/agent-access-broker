@@ -99,11 +99,12 @@ classification, not a stored list of actions:
   path for requests admitted after the change is published; see
   [classification review](imported-services.md#classification-and-read-only-identity-access).
 - **Discovery shows only reads.** HTTP MCP `tools/list` (aggregate and
-  `/mcp/{service}`), the five discovery helpers, `/v1/spec/catalog`, OpenAPI, the
+  `/mcp/{service}`), the six discovery helpers, `/v1/spec/catalog`, OpenAPI, the
   send schema, `/v1/services*`, `/v1/capabilities`, `/v1/me` service limits and
   resource discovery omit write actions. A service with no remaining actions
-  disappears, and its `/mcp/{service}` view returns 404. The five fixed MCP
-  discovery helpers remain and report only the filtered catalog. Aggregate
+  disappears, and its `/mcp/{service}` view returns 404. The six fixed MCP
+  helpers remain. The same restrictions apply to credentials, counts and
+  reminders returned by `broker_whoami`. Aggregate
   tool-name conflicts are checked among the caller's visible actions, so a read
   tool omitted for a conflict with a write can appear on a read-only path.
 - **Writes are refused before any upstream work.** REST invoke, JSON send,

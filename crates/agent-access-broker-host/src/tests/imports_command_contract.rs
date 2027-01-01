@@ -2417,12 +2417,15 @@ async fn username_token_credentials_execute_in_both_modes_across_rewrap() {
     broker.stop().await;
 }
 
-/// Item: a call whose import changed after its request was built, while it
-/// resolved resources, credentials and its caller, is fenced immediately
-/// before the command starts: `service_action_denied` with `not_applied`,
-/// and no process receives its credentials.
 #[tokio::test]
 async fn calls_are_fenced_again_immediately_before_the_command_starts() {
+    check_command_replacement("service").await;
+    check_command_replacement("per_user").await;
+}
+
+/// Rotate the selected credential after the request is built. Neither
+/// a retired import nor replaced personal material may reach the process.
+async fn check_command_replacement(mode: &str) {
     let contract = Contract::new(&tickets_manifest(false)).await;
     let config = contract.fixture.config.clone();
     let broker = import_broker(&config).await;
@@ -2446,7 +2449,7 @@ async fn calls_are_fenced_again_immediately_before_the_command_starts() {
             "user:bob",
             "fenced",
             "issue.create",
-            "service",
+            mode,
             0,
             select(&["fenced-all"], &[]),
         ))
@@ -2457,6 +2460,18 @@ async fn calls_are_fenced_again_immediately_before_the_command_starts() {
         BrokerTokenClass::AgentInvoke,
         json!({"allowedServices": ["fenced"], "readOnly": false, "allowedExecutionContexts": ["default"]}),
     ).await;
+    let save_personal = |metadata: Value| {
+        admin(
+            &app,
+            &token,
+            Method::PUT,
+            "/v1/admin/principals/bob/credentials/connections/fenced",
+            json!({"secret": {"username":"bob", "token": PERSONAL_TOKEN}, "metadata": metadata}),
+        )
+    };
+    if mode == "per_user" {
+        save_personal(json!({})).await;
+    }
     contract.respond("invoke", Some(CREATED));
 
     let pause = agent_access_core::test_support::CommandDispatchPause::new("fenced");
@@ -2474,20 +2489,29 @@ async fn calls_are_fenced_again_immediately_before_the_command_starts() {
             .await
         })
     };
-    pause.reached().await;
-    // The request is built; rotating the slot retires the admitted import.
-    let record = current(&app, &token, "fenced").await;
-    rotate_service_slot(&app, &token, "fenced", &record, "svc-rotated-5c1e").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.reached())
+        .await
+        .expect("command reached the final dispatch check");
+    let reason = if mode == "per_user" {
+        // Re-entering identical bytes from Unknown to No expiration is
+        // still a replacement, even though the import did not change.
+        save_personal(json!({"neverExpires": true})).await;
+        "credential_invalid"
+    } else {
+        let record = current(&app, &token, "fenced").await;
+        rotate_service_slot(&app, &token, "fenced", &record, "svc-rotated-5c1e").await;
+        "service_action_denied"
+    };
     pause.release();
     let (status, body) = call.await.unwrap();
-    assert_not_applied(status, &body, "service_action_denied");
+    assert_not_applied(status, &body, reason);
     assert!(contract.started("invoke").is_empty());
     let records = contract.audited("fenced-call");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["providerAudit"]["command"]["spawned"], false);
     drop(pause);
 
-    // The next call runs with the rotated secret.
+    // Only a new call can use the replacement.
     let (status, body) = invoke_as(
         &app,
         &bob,
@@ -2498,9 +2522,14 @@ async fn calls_are_fenced_again_immediately_before_the_command_starts() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let (wire, expected) = if mode == "per_user" {
+        ("user", PERSONAL_TOKEN)
+    } else {
+        ("service", "svc-rotated-5c1e")
+    };
     assert_eq!(
-        contract.last("invoke").document["credentials"]["service"]["token"],
-        "svc-rotated-5c1e"
+        contract.last("invoke").document["credentials"][wire]["token"],
+        expected
     );
     drop(app);
     broker.stop().await;

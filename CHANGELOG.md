@@ -6,11 +6,26 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- Upgrade every CLI and stdio MCP installation first, then the Broker and
+  portal. Older clients reject the new personal credential fields in service
+  discovery. [Check stored expiration dates](docs/postgresql-commands.md#check-credential-dates-before-upgrading)
+  before upgrading or importing SQLite. Credentials with invalid dates now
+  require replacement.
+
 ### Added
+
+- Review upcoming expirations and sign-ins that need attention in My access.
+  Set a cutoff when saving a credential. Agents can check their own access
+  with `agent-access auth status --access`, `broker_whoami` or the
+  [account API](docs/http-api.md#access-summary).
 
 ### Changed
 
 ### Fixed
+
+- Native, Git and command operations recheck the selected personal credential
+  immediately before handoff. A queued operation stops if its credential
+  expired, changed or was removed.
 
 ### Removed
 

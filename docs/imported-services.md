@@ -879,7 +879,8 @@ and its hash. Editing canonical names can affect warnings for unnamed OpenAPI
 operations. Acceptance recomputes readiness from the final selection.
 
 A scoped name must contain 1–128 ASCII letters, digits, underscores, hyphens, or
-dots. The five broker discovery helper names are reserved. An invalid, reserved,
+dots. The six [Broker discovery helper names](mcp.md#discovery-helpers),
+including `broker_whoami`, are reserved. An invalid, reserved,
 or duplicate name, an unavailable service, or an oversized scoped projection
 makes the whole service-specific view unavailable. Aggregate import acceptance
 and execution retain their existing rules and budgets. Diagnostics are bounded

@@ -348,7 +348,7 @@ impl Client {
             available
         );
         if !available {
-            assert_eq!(tools.len(), 5, "only discovery helpers remain");
+            assert_eq!(tools.len(), 6, "only discovery helpers remain");
         }
         let summary = self
             .request("tools/call", json!({"name":"services_list","arguments":{}}))
@@ -367,6 +367,35 @@ impl Client {
             service["actions"].as_array().unwrap().is_empty(),
             !available
         );
+        let personal = &service["personalCredential"];
+        assert_eq!(personal["kind"], "oauth", "{summary}");
+        assert_eq!(personal["expiresAt"], Value::Null);
+        if available {
+            assert_eq!(personal["state"], "available");
+            assert_eq!(personal["expiration"], "managed");
+        }
+        let detail = self
+            .request(
+                "tools/call",
+                json!({"name":"services_describe","arguments":{"service":"metrics"}}),
+            )
+            .await;
+        assert_eq!(
+            detail["result"]["structuredContent"]["personalCredential"], *personal,
+            "{detail}"
+        );
+        let caller = self
+            .request("tools/call", json!({"name":"broker_whoami","arguments":{}}))
+            .await;
+        let access = &caller["result"]["structuredContent"];
+        assert_eq!(access["scope"], "caller", "{caller}");
+        assert_eq!(access["service"], "metrics");
+        assert_eq!(access["credentialSummary"]["total"], 1);
+        let credential = &access["credentials"][0];
+        assert_eq!(credential["services"], json!(["metrics"]));
+        for field in ["kind", "state", "expiration", "expiresAt"] {
+            assert_eq!(credential[field], personal[field], "{caller}");
+        }
         if !available {
             let detail = self.request("tools/call", json!({"name":"actions_describe","arguments":{"service":"metrics","action":"item.read"}})).await;
             assert_eq!(detail["result"]["isError"], true, "{detail}");
@@ -910,6 +939,7 @@ async fn exercise_oauth_fixture(options: FixtureOptions) {
             "actions_list",
             "actions_describe",
             "resource_access_describe",
+            "broker_whoami",
         ] {
             assert!(
                 !message.contains(helper),

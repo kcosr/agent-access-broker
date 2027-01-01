@@ -19,9 +19,10 @@ const CALLER: &str = "x-agent-access-caller-authorization";
 const FINGERPRINT: &str = "x-aw-identity-token-sha256";
 const NOTICE: &str =
     "This connection is read-only: only actions classified as reads are listed or executable.";
-const HELPERS: [&str; 5] = [
+const HELPERS: [&str; 6] = [
     "actions_describe",
     "actions_list",
+    "broker_whoami",
     "resource_access_describe",
     "services_describe",
     "services_list",
@@ -847,7 +848,14 @@ async fn http_mcp_read_only_paths_announce_list_and_call_only_reads() {
                 assert_eq!(jira.status(), StatusCode::OK, "{case}");
             }
 
-            // The five helpers report only the filtered catalog.
+            // Attested identities have a path ceiling and no issued token.
+            let status = f.helper(via, &session, "broker_whoami", json!({})).await;
+            assert_eq!(status["scope"], "caller", "{case}");
+            assert_eq!(status["profile"]["authentication"], "attested", "{case}");
+            assert_eq!(status["profile"]["readOnly"], read_only, "{case}");
+            assert!(status["profile"]["expiresAt"].is_null());
+            assert!(status.get("brokerToken").is_none());
+            // Discovery only reports the filtered catalog.
             let services = f.helper(via, &session, "services_list", json!({})).await;
             assert_eq!(
                 service_actions(&services["services"], "fake"),

@@ -307,6 +307,11 @@ export type CredentialTarget = {
 };
 
 /** Lifecycle and verification fields every stored credential has. */
+export type CredentialExpiration =
+  | { expiresAt?: never; neverExpires?: never }
+  | { expiresAt: string; neverExpires?: never }
+  | { neverExpires: true; expiresAt?: never };
+
 export type CredentialState = {
   credentialId: string;
   ownerPrincipal: string;
@@ -314,6 +319,7 @@ export type CredentialState = {
   profile: string;
   credentialKind: string;
   metadata: Record<string, unknown>;
+  expiration: "unknown" | "never" | "scheduled" | "expiring_soon" | "expired";
   status: string;
   createdAt: string;
   updatedAt: string;
@@ -630,8 +636,32 @@ export type SelfServiceLimit = {
   windowSeconds: number;
 };
 
-/** `GET /v1/me`: the caller's identity summary plus their per-service invocation limits. */
+/** One occurrence in the current viewer's access read. */
+export type AccessReminder = {
+  id: string;
+  code: string;
+  severity: "error" | "warning";
+  message: string;
+  deadline: string | null;
+  services: string[];
+  servicesTruncated: boolean;
+  action: { label: string; href: string } | null;
+};
+
+/** The portal uses only the owner's reminders and server clock from the access summary. */
+export type AccountAccess = {
+  scope: "account" | "caller";
+  profile: { principal: string; authentication: string };
+  asOf: string;
+  nextChangeAt: string | null;
+  status: "complete" | "partial" | "unavailable";
+  notificationCount: number;
+  notifications: AccessReminder[];
+};
+
+/** `GET /v1/me` supplies the caller's identity, service limits and optional access report. */
 export type MeResult = IdentitySummary & {
+  access?: AccountAccess;
   /** Present only for an authenticated caller. */
   systemAttention?: boolean;
   serviceLimits: SelfServiceLimit[];
@@ -1034,6 +1064,7 @@ export type ApplicationGrant = {
   createdAt: string;
   lastUsedAt: string;
   lapsed: boolean;
+  refreshIdleDeadline: string | null;
   liveTokenCount: number;
 };
 

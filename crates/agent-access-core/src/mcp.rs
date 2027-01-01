@@ -5,9 +5,11 @@ use agent_access_provider::ActionIo;
 use agent_access_provider::presentation::{OutputContentFormat, validate_body_fields};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+mod access;
 mod prepared;
 mod registry;
 pub mod stdio;
+pub use access::{deserialize_personal_credential, validate_caller_access};
 pub use prepared::*;
 pub use registry::*;
 pub use stdio::*;
@@ -547,12 +549,13 @@ fn omit_required_path(schema: &mut Value, parts: &[String]) {
     }
 }
 
-const NAMES: [&str; 5] = [
+const NAMES: [&str; 6] = [
     "services_list",
     "resource_access_describe",
     "actions_list",
     "actions_describe",
     "services_describe",
+    "broker_whoami",
 ];
 
 pub fn is_helper(name: &str) -> bool {
@@ -563,7 +566,7 @@ fn json_output_path_schema() -> Value {
     json!({"type":"string","minLength":1,"description":"Absolute local path for the complete successful JSON response. Atomically replaces the file and returns a compact receipt. Read limits and pagination still apply."})
 }
 
-/// The five discovery helpers on the `mode` transport, with their output
+/// The discovery helpers on the `mode` transport, with their output
 /// schemas only when `output_schemas` advertises them.
 pub fn helper_definitions(mode: ProjectionMode, output_schemas: OutputSchemas) -> Vec<Value> {
     let mut definitions = helper_contracts(mode);
@@ -613,6 +616,12 @@ fn helper_contracts(mode: ProjectionMode) -> Vec<Value> {
             "Describe one visible service's capabilities, surface, resource types, action definitions and current limits when available. For smaller replies, request details for one action. Gateway services execute through their own interfaces.",
             json!({"service":service}),
             json!(["service"]),
+        ),
+        (
+            "broker_whoami",
+            "Show the current Broker identity, local personal credential availability, expiration dates and access reminders for this connection. Check status and incompleteSources before relying on counts. No upstream verification.",
+            json!({}),
+            json!([]),
         ),
     ];
     definitions.into_iter().map(|(name, description, mut properties, required)| {
@@ -775,13 +784,17 @@ pub fn project_service_list(
             .map(|service| {
                 let mut names: Vec<_> = service.capabilities.actions.into_iter().map(|action| action.action).collect();
                 names.sort();
-                json!({
+                let mut summary = json!({
                     "service": service.capabilities.service,
                     "displayName": service.capabilities.display_name,
                     "surface": service.capabilities.surface,
                     "actions": names,
                     "availability": service.raw["availability"],
-                })
+                });
+                if let Some(credential) = service.raw.get("personalCredential") {
+                    summary["personalCredential"] = credential.clone();
+                }
+                summary
             })
             .collect::<Vec<_>>()
     }))
@@ -833,6 +846,10 @@ fn validate_discovery_service(
     }
     serde_json::from_value::<crate::ServiceAvailability>(raw["availability"].clone())
         .map_err(|_| ProjectionError("service response availability is invalid"))?;
+    if let Some(value) = raw.get("personalCredential") {
+        deserialize_personal_credential(value)
+            .map_err(|_| ProjectionError("service response personal credential is invalid"))?;
+    }
     Ok(DiscoveryServiceValue { capabilities, raw })
 }
 
@@ -1041,8 +1058,8 @@ mod tests {
         catalog.services.push(gateway);
         let http = project_catalog(&catalog, ProjectionMode::Http, OutputSchemas::On).unwrap();
         let local = project_catalog(&catalog, ProjectionMode::Stdio, OutputSchemas::On).unwrap();
-        assert_eq!(http.len(), 6);
-        assert_eq!(local.len(), 8);
+        assert_eq!(http.len(), NAMES.len() + 1);
+        assert_eq!(local.len(), NAMES.len() + 3);
         let http_registry = ToolRegistry::build(
             &catalog,
             &McpView::Aggregate,
@@ -1125,6 +1142,7 @@ mod tests {
                 json!({"service":string}),
                 json!(["service"]),
             ),
+            ("broker_whoami", json!({}), json!([])),
         ];
         for mode in [ProjectionMode::Http, ProjectionMode::Stdio] {
             let definitions = helper_definitions(mode, OutputSchemas::On);

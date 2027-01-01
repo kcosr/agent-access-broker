@@ -23,13 +23,23 @@ can see or remove individual sign-ins in **Account > Applications**. A
 renewal that changes the Broker token requires a new MCP session. See the
 [MCP sign-in guide](../../docs/mcp.md#sign-in-from-an-mcp-client).
 
-The server's connection instructions identify a read-only ceiling. When an
-identity summary is available through configured discovery, `brokerToken.readOnly`
-describes an issued token and `readOnlyAccess` describes a trusted identity path;
-either true value limits the connection. Do not invent an identity-summary MCP
-tool. A change in the owner's personal issuance mode or permitted issuance
+For questions about the current identity or expiring access, call the client's
+exposed `broker_whoami` helper with `{}`. The connection sets its scope.
+Use `profile.principal` and `profile.authentication` to identify the caller.
+`profile.readOnly: true` identifies a read-only ceiling on the token or trusted
+identity path. False grants no additional permission.
+A change in the owner's personal issuance mode or permitted issuance
 contexts does not change an existing token or require reconnecting its MCP
 session. Invocation still follows current grants and configured contexts.
+
+Read `status` and `incompleteSources` before reporting that nothing needs
+attention. Summarize actionable `notifications` and known deadlines.
+`notificationCount` and `credentialSummary.total` can exceed the returned
+rows. A service connection only reports its scoped view. Treat an unspecified
+expiration as unknown. An explicit `never` declaration has no Broker cutoff.
+Routine OAuth rotation does not require user action. Use the reported
+reconnect or sign-in notice. Keep credential values out of chat and tool
+arguments. See [connection status](../../docs/mcp.md#check-the-current-connection).
 
 Read-only connections expose and execute only actions classified as reads;
 unreviewed imported actions count as writes. Missing write tools can be expected.
@@ -65,6 +75,7 @@ directly callable under their bare names in every client:
 
 | Capability | Broker helper | Flat arguments |
 | --- | --- | --- |
+| Check caller and access reminders | `broker_whoami` | `{}` |
 | Find services | `services_list` | Optional `prefix` |
 | Find actions | `actions_list` | `service`; optional `prefix`, `resource`, `resourceType` |
 | Read one action | `actions_describe` | `service`, `action` |
@@ -89,7 +100,9 @@ Never invent a generic `invoke` or `send` MCP tool or derive a callable name.
 Refresh discovery after a stale name/schema or access change. Missing `mcpTool`
 means that action is not executable on the current MCP surface. Service
 `availability` can explain missing credentials or required user/operator action;
-`available` checks local readiness, not upstream access. Resolve requirements
+`available` describes local readiness. The optional `personalCredential`
+describes the selected personal dependency. A service can still be partially
+available through another grant. Resolve requirements
 through the appropriate owner, then refresh. Do not substitute credentials.
 
 ## Construct the call

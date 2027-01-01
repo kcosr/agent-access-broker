@@ -1501,6 +1501,31 @@ async fn owned_connections_outlive_their_last_selecting_consumer() {
 #[tokio::test]
 async fn owned_connections_without_cached_access_stay_listed_after_their_last_consumer() {
     let fixture = oauth_fixture().await;
+    let owner = async || {
+        let requests = fixture.server.received_requests().await.unwrap().len();
+        let response = fixture
+            .browser(
+                Method::GET,
+                "/v1/me?include=access",
+                "oauth-owner-access",
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let access = response_json(response).await["access"].clone();
+        assert_eq!(access["scope"], "account");
+        assert_eq!(
+            fixture.server.received_requests().await.unwrap().len(),
+            requests
+        );
+        access
+    };
+    let missing = owner().await;
+    assert_eq!(
+        missing["credentials"][0]["state"], "setup_required",
+        "{missing}"
+    );
+    assert_eq!(missing["notificationCount"], 0);
     fixture.connect_expiring("", 1).await;
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
@@ -1511,6 +1536,11 @@ async fn owned_connections_without_cached_access_stay_listed_after_their_last_co
         .await;
     // The access is now due for refresh, which the server rejects.
     tokio::time::sleep(Duration::from_millis(1100)).await;
+    // An expired, renewable access token should not initiate a refresh or
+    // present a reconnect prompt before the provider requires intervention.
+    let renewable = owner().await;
+    assert_eq!(renewable["credentials"][0]["expiration"], "managed");
+    assert_eq!(renewable["notificationCount"], 0);
     let (status, body) = fixture
         .invoke("account.view", "invoke-refresh-rejected", json!({}))
         .await;
@@ -1524,6 +1554,14 @@ async fn owned_connections_without_cached_access_stay_listed_after_their_last_co
         "{rows}"
     );
     assert!(rows[0]["connection"]["connectionId"].is_string(), "{rows}");
+    let reconnect = owner().await;
+    assert_eq!(reconnect["credentials"][0]["state"], "unavailable");
+    assert_eq!(reconnect["notificationCount"], 1);
+    assert_eq!(reconnect["notifications"][0]["code"], "reconnect_required");
+    assert_eq!(
+        reconnect["notifications"][0]["action"]["href"],
+        "/ui/credentials?credential=oauth%3Astub"
+    );
 
     let mut changed = fixture.config.clone();
     changed.credentials.service.remove("fake");
@@ -1536,6 +1574,11 @@ async fn owned_connections_without_cached_access_stay_listed_after_their_last_co
         })
         .await
         .unwrap();
+    // Owning the credential alone is enough for disconnect but no longer
+    // qualifies for reminders once the last personal grant is gone.
+    let withdrawn = owner().await;
+    assert_eq!(withdrawn["credentialSummary"]["total"], 0);
+    assert_eq!(withdrawn["notificationCount"], 0);
     changed.credentials.per_user.remove("oauth_stub");
     changed.credentials.connections.remove("oauth_stub");
     fixture.broker.reload_config(&changed).await;

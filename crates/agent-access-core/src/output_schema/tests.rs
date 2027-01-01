@@ -331,6 +331,8 @@ fn stdio_output_schemas_accept_envelopes_receipts_and_local_failures() {
 fn helper_output_schemas_describe_results_receipts_and_failures() {
     let availability =
         json!({"state": "available", "requirements": [], "message": "Locally available"});
+    let personal =
+        json!({"kind":"token", "state":"available", "expiration":"never", "expiresAt":null});
     let action = json!({"action": "issue.view", "readOnly": true, "description": "View",
         "requiredScopeTypes": ["project"], "credentialModes": ["service"], "lookupRequired": false,
         "inputSchema": {"type": "object"}, "documentation": {"examples": []}});
@@ -348,7 +350,28 @@ fn helper_output_schemas_describe_results_receipts_and_failures() {
         (
             HelperKind::ServicesList,
             json!({"services": [{"service": "jira", "displayName": "Jira",
-            "surface": "invoke", "actions": ["issue.view"], "availability": availability}]}),
+            "surface": "invoke", "actions": ["issue.view"], "availability": availability,
+            "personalCredential":personal}]}),
+        ),
+        (
+            HelperKind::BrokerWhoami,
+            json!({
+                "scope":"caller","service":"jira","status":"partial","incompleteSources":["applications"],
+                "asOf":"2027-01-04T12:00:00Z","nextChangeAt":"2027-01-05T12:00:00Z",
+                "profile":{"principal":"alice","authentication":"application_token","readOnly":true,
+                    "expiresAt":"2027-01-05T12:00:00Z","refreshIdleDeadline":"2027-03-01T12:00:00Z"},
+                "credentialSummary":{
+                    "total":1,
+                    "availability":{"available":0,"unavailable":1,"unknown":0,"setup_required":0},
+                    "expiration":{"unknown":1,"never":0,"scheduled":0,"expiring_soon":0,"expired":0,"managed":0,"not_applicable":0}
+                },
+                "credentials":[{"kind":"token","services":["jira"],"servicesTruncated":false,
+                    "state":"unavailable","expiration":"unknown","expiresAt":null}],
+                "notificationCount":1,
+                "notifications":[{"id":"n_sample12345678","message":"Replace the credential.","code":"credential_invalid",
+                    "severity":"error","services":["jira"],"servicesTruncated":false,"deadline":null,
+                    "action":{"label":"Review","href":"/ui/credentials"}}]
+            }),
         ),
         (
             HelperKind::ResourceAccessDescribe,
@@ -372,13 +395,31 @@ fn helper_output_schemas_describe_results_receipts_and_failures() {
             json!({"service": "jira", "displayName": "Jira", "surface": "invoke",
             "credentialVerificationSupported": true, "scopeTypes": ["project"],
             "resourceScopes": {"project": {"matching":"scalar", "resourceType": "jira_project", "selectors": ["exact"]}},
-            "actions": [action], "availability": availability, "scopedMcpReady": true,
+            "actions": [action], "availability": availability, "personalCredential":personal, "scopedMcpReady": true,
             "limits": {"scope": "principal_service"}}),
         ),
     ];
     for (helper, value) in results {
         check_strict_conformance(&helper_result_schema(helper), &value)
             .unwrap_or_else(|problem| panic!("{helper:?}: {problem}"));
+        if helper == HelperKind::BrokerWhoami {
+            let api = access_summary_schema(false);
+            assert!(valid(&api, &value));
+            let mut owner = value.clone();
+            owner["notificationCount"] = json!(21);
+            owner["notifications"] = json!(vec![value["notifications"][0].clone(); 21]);
+            assert!(!valid(&api, &owner));
+            owner.as_object_mut().unwrap().remove("service");
+            owner["scope"] = json!("account");
+            owner["profile"]["authentication"] = json!("browser_session");
+            owner["profile"]
+                .as_object_mut()
+                .unwrap()
+                .remove("refreshIdleDeadline");
+            owner["notifications"][0]["action"]["href"] = json!("/ui/credentials?credential=jira");
+            assert!(valid(&api, &owner));
+            assert!(!valid(&helper_result_schema(helper), &owner));
+        }
         for mode in [ProjectionMode::Http, ProjectionMode::Stdio] {
             let schema = helper_output_schema(helper, mode);
             assert_no_refs(&schema);
@@ -435,6 +476,7 @@ fn helper_schemas_cover_containment_and_current_body_declarations_strictly() {
     detail["bodyFields"][0]["ownerEquals"] = json!({"type":"adf"});
     check_strict_conformance(&helper_result_schema(HelperKind::ActionsDescribe), &detail).unwrap();
     for helper in [
+        HelperKind::BrokerWhoami,
         HelperKind::ServicesList,
         HelperKind::ServicesDescribe,
         HelperKind::ActionsList,
@@ -463,6 +505,7 @@ fn composed_schemas_are_compact_and_reported() {
     }
     for mode in [ProjectionMode::Http, ProjectionMode::Stdio] {
         for helper in [
+            HelperKind::BrokerWhoami,
             HelperKind::ServicesList,
             HelperKind::ResourceAccessDescribe,
             HelperKind::ActionsList,
@@ -615,7 +658,14 @@ fn catalog_tools_details_and_openapi_share_one_composition() {
         STDIO_MAX_CATALOG_BYTES,
     )
     .unwrap();
-    assert!(registry.definitions()[5].get("outputSchema").is_none());
+    assert!(
+        registry
+            .definitions()
+            .last()
+            .unwrap()
+            .get("outputSchema")
+            .is_none()
+    );
     assert!(
         registry
             .action_detail("fake", "echo")

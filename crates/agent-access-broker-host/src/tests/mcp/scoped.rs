@@ -108,14 +108,13 @@ async fn scoped_http_names_helpers_calls_and_aggregate_limits_share_one_boundary
     let aggregate = initialize(&fixture, "/mcp", TOKEN_A).await;
     let listing = rpc(&fixture, SCOPED, &scoped, 2, "tools/list", json!({})).await;
     let tools = listing["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let echo = tools.iter().find(|tool| tool["name"] == "echo").unwrap();
     assert_eq!(echo["_meta"]["agent-access/service"], "fake");
     assert_eq!(echo["_meta"]["agent-access/action"], "echo");
-    for helper in tools
-        .iter()
-        .filter(|tool| tool["name"] != "echo" && tool["name"] != "services_list")
-    {
+    for helper in tools.iter().filter(|tool| {
+        tool["name"] != "echo" && tool["name"] != "services_list" && tool["name"] != "broker_whoami"
+    }) {
         assert_eq!(
             helper["inputSchema"]["properties"]["service"]["const"],
             "fake"
@@ -153,6 +152,7 @@ async fn scoped_http_names_helpers_calls_and_aggregate_limits_share_one_boundary
     );
     assert!(structured(&detail).get("scopedMcpName").is_none());
     for (index, helper) in [
+        "broker_whoami",
         "resource_access_describe",
         "actions_list",
         "actions_describe",
@@ -519,7 +519,7 @@ async fn scoped_http_file_only_view_is_describable_and_unready_view_keeps_cleanu
             .as_array()
             .unwrap()
             .len(),
-        5
+        6
     );
     let detail = call(
         &fixture,
@@ -556,6 +556,10 @@ async fn scoped_http_file_only_view_is_describable_and_unready_view_keeps_cleanu
         "Service MCP view is unavailable"
     );
     assert_eq!(
+        call(&fixture, SCOPED, &session, 45, "broker_whoami", json!({})).await["error"]["message"],
+        "Service MCP view is unavailable"
+    );
+    assert_eq!(
         call(
             &fixture,
             SCOPED,
@@ -588,7 +592,7 @@ async fn scoped_http_file_only_view_is_describable_and_unready_view_keeps_cleanu
             .as_array()
             .unwrap()
             .len(),
-        6
+        7
     );
 }
 

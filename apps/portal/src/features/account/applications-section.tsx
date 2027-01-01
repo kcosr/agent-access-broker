@@ -12,7 +12,8 @@ import { APPLICATION_ACCESS_RESTRICTION_NOTICE, applicationAccessLevel, applicat
 import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
 import type { ApplicationAccess, ApplicationGrant } from "../../types";
 import { Badge, Button, EmptyState, ErrorState, SettingsSection, SkeletonBlock, Time, useToast } from "../../workbench";
-import { ApplicationSignInRow } from "../applications/application-sign-ins";
+import { ApplicationSignInRow, GrantRenewal } from "../applications/application-sign-ins";
+import { useAccountAnchor } from "./access-reminders";
 
 export function ApplicationsSection() {
   const { session, attempt } = useSession();
@@ -22,6 +23,7 @@ export function ApplicationsSection() {
   const registered = useApplicationsRegistered();
   const query = useOwnApplicationAccess();
   const access = query.data;
+  useAccountAnchor("applications", Boolean(access?.length) || registered.data === true);
   // Nothing to show on a broker without applications, including while that is still unknown.
   if (!access?.length && registered.data !== true) return null;
 
@@ -38,7 +40,7 @@ export function ApplicationsSection() {
           // Already disconnected elsewhere: the list no longer holds it.
           if (!(failure instanceof ApiError && failure.reasonCode === "application_access_not_found")) throw failure;
         } finally {
-          await query.refetch();
+          await Promise.all([query.refetch(), queryClient.invalidateQueries({ queryKey: portalQueryKeys.me(viewerKey(session)) })]);
         }
         toast(`${name} removed`, { tone: "success" });
       }
@@ -59,6 +61,7 @@ export function ApplicationsSection() {
         } finally {
           await Promise.all([
             query.refetch(),
+            queryClient.invalidateQueries({ queryKey: portalQueryKeys.me(viewerKey(session)) }),
             queryClient.invalidateQueries({ queryKey: portalQueryKeys.adminApplicationAccess(viewerKey(session), item.principalId) })
           ]);
         }
@@ -68,7 +71,7 @@ export function ApplicationsSection() {
   }
 
   return (
-    <SettingsSection title="Applications" description="Applications you approved to act as you through the broker. Each obtains its own short-lived tokens, which are not listed with your tokens.">
+    <SettingsSection id="applications" title="Applications" description="Applications you approved to act as you through the broker. Each obtains its own short-lived tokens, which are not listed with your tokens.">
       {query.isError ? (
         <ErrorState compact title="Couldn’t load your applications" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} />
       ) : !access ? (
@@ -122,6 +125,7 @@ export function ApplicationAccessTable({ access, busy, onRemove, onRemoveGrant }
                   <td className="whitespace-nowrap">{level ?? <span className="wb-muted">Not available</span>}</td>
                   <td>
                     <Badge tone={state.tone}>{state.label}</Badge>
+                    {item.clientType === "confidential" ? item.grants.map(grant => <GrantRenewal key={grant.grantId} grant={grant} />) : null}
                   </td>
                   <td className="whitespace-nowrap">
                     <Time value={item.lastUsedAt} fallback="Never" />

@@ -437,3 +437,54 @@ async fn login_binding_needs_a_dialect_that_reports_linked_identities() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn discovery_only_offers_setup_or_reconnect_with_the_required_login() {
+    use crate::access::{CredentialState, Expiration};
+    let (_dir, store, _ring, manager, server) = linked_fixture(Some(login())).await;
+    let broker = (runtime(&manager).await)();
+    let identity = crate::IdentityContext {
+        principal: "user".into(),
+        principal_kind: Some(crate::PrincipalKind::User),
+        authenticated: true,
+        ..crate::IdentityContext::anonymous()
+    };
+    let services = ["oauth_stub".to_owned()];
+    let read = async || {
+        broker
+            .owner_personal_dependencies(&identity, &services, Utc::now())
+            .await
+    };
+    assert!(read().await.is_empty());
+    link(&store, &entra(TENANT, OBJECT_ID), "active").await;
+    let missing = read().await;
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].credential.state, CredentialState::SetupRequired);
+    assert!(!missing[0].reconnect);
+
+    mount_account(&server, matching()).await;
+    Mock::given(method("GET"))
+        .and(path("/targets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(targets()))
+        .mount(&server)
+        .await;
+    let state = start(&manager, OAuthConnectIntent::Connect).await;
+    complete(&manager, &state).await.unwrap();
+    manager
+        .update("user", "stub", |_, current| {
+            let mut slot = current.unwrap();
+            slot.connection.as_mut().unwrap().status = OAuthConnectionStatus::ReconnectRequired;
+            Ok((slot, ()))
+        })
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap().len();
+    assert!(read().await[0].reconnect);
+    link(&store, &entra(TENANT, OBJECT_ID), "disabled").await;
+    let blocked = read().await;
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].credential.state, CredentialState::Unavailable);
+    assert_eq!(blocked[0].credential.expiration, Expiration::Managed);
+    assert!(!blocked[0].reconnect);
+    assert_eq!(server.received_requests().await.unwrap().len(), requests);
+}

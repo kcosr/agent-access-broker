@@ -2,6 +2,18 @@ import { useId } from "react";
 import { UNLISTED_CLIENT_ID_LABEL, applicationAccessName, isUnlistedApplication, liveTokenSummary } from "../../lib/applications";
 import type { ApplicationAccess, ApplicationGrant } from "../../types";
 import { Badge, Button, Time } from "../../workbench";
+import { localDeadline } from "../../lib/expiration";
+
+export function GrantRenewal({ grant }: { grant: ApplicationGrant }) {
+  const deadline = grant.refreshIdleDeadline;
+  if (!deadline && !grant.lapsed) return null;
+  return (
+    <span className="block wb-small wb-fg-2">
+      {grant.lapsed ? <Badge tone="warning" title="This sign-in can no longer renew">Lapsed</Badge> : "Renewal deadline"}
+      {deadline ? <> · <time dateTime={deadline}>{localDeadline(deadline)}</time></> : null}
+    </span>
+  );
+}
 
 type SignInActions = {
   busy: boolean;
@@ -34,7 +46,7 @@ function ApplicationSignIn({ grant, unlisted, busy, onRemove }: SignInActions & 
           <span>Created <Time value={grant.createdAt} format="datetime" /></span>
           <span>Last used <Time value={grant.lastUsedAt} format="datetime" /></span>
           <span>{liveTokenSummary(grant.liveTokenCount)}</span>
-          {grant.lapsed ? <Badge tone="warning" title="This sign-in can no longer renew">Lapsed</Badge> : null}
+          <GrantRenewal grant={grant} />
         </div>
       </div>
       {onRemove ? (

@@ -34,7 +34,7 @@ import { CredentialDrawer, CredentialRows, CredentialToolbar, useCredentialList 
 const stamp = { createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z", createdBy: "viewer", updatedBy: "viewer" };
 const rest = { service: "gitlab", displayName: "GitLab REST", credentialVerificationSupported: true, credentialVerificationInputs: [] };
 const metrics = { service: "metrics", displayName: "Metrics", credentialVerificationSupported: true, credentialVerificationInputs: [] };
-const token = { credentialId: "credential-ci", ownerPrincipal: "viewer", ownerKind: "user", connection: "ci", profile: "ci-token", label: null, credentialKind: "bearer_token", metadata: {}, status: "active", verificationStatus: "upstream_verified", lastVerifiedAt: stamp.updatedAt, ...stamp };
+const token = { credentialId: "credential-ci", ownerPrincipal: "viewer", ownerKind: "user", connection: "ci", profile: "ci-token", label: null, credentialKind: "bearer_token", metadata: {}, expiration: "unknown" as const, status: "active", verificationStatus: "upstream_verified", lastVerifiedAt: stamp.updatedAt, ...stamp };
 const credentials: CredentialList = {
   connections: [{ connection: "ci", displayName: "CI", method: "token", consumers: [], otherConsumers: 0, tokenProfiles: [{ profile: "ci-token", label: null, credentialKind: "bearer_token", inputSchema: { connection: "ci", profile: "ci-token", credentialKind: "bearer_token", fields: [] } }], registration: null, remoteRevocation: null, credential: token }],
   retained: []
@@ -91,7 +91,7 @@ const DANGER_BADGE = '<span class="wb-badge wb-tone-danger" title="';
 describe("the Credentials list", () => {
   test("has no Permissions column; permissions and connect availability stay in the drawer and the Connect tooltip", () => {
     const html = render([gitlab("not_requested", connection("ready")), imported], "oauth:metrics");
-    expect(columnHeaders(html)).toEqual(["Status", "Connection", "Used by", "Method", "Verified", "Row actions"]);
+    expect(columnHeaders(html)).toEqual(["Status", "Connection", "Used by", "Method", "Verified", "Expiration", "Row actions"]);
     const metricsRow = tableRow(html, "oauth:metrics");
     const gitlabRow = tableRow(html, "oauth:gitlab");
     for (const absent of ["Server-default permissions", "Known scopes", "Reconnect requires an active grant", "Connect your account to authorize"]) {

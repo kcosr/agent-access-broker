@@ -2,6 +2,7 @@
 //! Results live for one discovery request; execution always resolves again.
 use super::*;
 
+mod personal;
 mod selection;
 pub use selection::{DiscoverySelection, PreparedDiscoveredService, SelectedService};
 
@@ -39,6 +40,8 @@ pub struct DiscoveredService {
     #[serde(flatten)]
     pub capabilities: ServiceCapabilities,
     pub availability: ServiceAvailability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal_credential: Option<crate::access::PersonalCredential>,
 }
 
 impl std::ops::Deref for DiscoveredService {
@@ -163,13 +166,38 @@ impl BrokerRuntime {
         snapshot: &PolicySnapshot,
         selected: Option<&str>,
     ) -> Vec<AvailableService<'_>> {
+        self.available_services_with_gateway(identity, context, snapshot, selected, None)
+            .await
+    }
+
+    pub(super) async fn available_services_with_gateway(
+        &self,
+        identity: &IdentityContext,
+        context: &ExecutionContext,
+        snapshot: &PolicySnapshot,
+        selected: Option<&str>,
+        inspect: Option<&str>,
+    ) -> Vec<AvailableService<'_>> {
         let Ok(token) = parsed_agent_invoke_token_caveats(identity) else {
             return Vec::new();
         };
-        let descriptors =
+        let mut descriptors =
             self.visible_service_descriptors_for_service(identity, context, snapshot, selected);
+        descriptors
+            .retain(|descriptor| descriptor.is_invoke() || inspect == Some(descriptor.name()));
+        let services = self.selected_personal_services(
+            identity,
+            context,
+            snapshot,
+            token.as_ref(),
+            &descriptors,
+        );
+        let mut personal = self
+            .personal_checks(identity, &services, false, Utc::now())
+            .await;
         let mut available = Vec::with_capacity(descriptors.len());
         for descriptor in descriptors {
+            let check = personal.remove(descriptor.name());
             available.push(
                 self.available_service_descriptor(
                     descriptor,
@@ -177,6 +205,7 @@ impl BrokerRuntime {
                     context,
                     snapshot,
                     token.as_ref(),
+                    check,
                 )
                 .await,
             );
@@ -211,6 +240,7 @@ impl BrokerRuntime {
         context: &ExecutionContext,
         snapshot: &PolicySnapshot,
         token: Option<&ParsedAgentInvokeTokenCaveats<'_>>,
+        personal: Option<personal::PersonalCheck>,
     ) -> AvailableService<'a> {
         let service = &descriptor.descriptor.service;
         let mut checks = BTreeMap::new();
@@ -314,14 +344,26 @@ impl BrokerRuntime {
                     let result = match checks.entry((needed_mode, static_lookup)) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
-                            let result = self
-                                .check_discovery_credential(
-                                    service,
-                                    needed_mode,
-                                    identity,
-                                    static_lookup,
-                                )
-                                .await;
+                            let dependency = (needed_mode == "per_user"
+                                && (descriptor.descriptor.credentials.execution_required
+                                    || static_lookup))
+                                .then_some(personal.as_ref())
+                                .flatten();
+                            if let Some(check) = dependency {
+                                descriptor.personal = Some(check.fact.clone());
+                            }
+                            let result = match dependency.and_then(|check| check.checked.as_ref()) {
+                                Some(checked) => checked.clone(),
+                                None => {
+                                    self.check_discovery_credential(
+                                        service,
+                                        needed_mode,
+                                        identity,
+                                        static_lookup,
+                                    )
+                                    .await
+                                }
+                            };
                             entry.insert(result)
                         }
                     };

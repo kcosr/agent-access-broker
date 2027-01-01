@@ -19,7 +19,7 @@ fn comparable(response: &Value) -> Value {
         let Some(object) = value.as_object_mut() else {
             return;
         };
-        for key in ["agentRequestId", "brokerRequestId", "limits"] {
+        for key in ["agentRequestId", "brokerRequestId", "limits", "asOf"] {
             object.remove(key);
         }
         if let Some(output) = object.get_mut("output").and_then(Value::as_object_mut) {
@@ -111,7 +111,7 @@ async fn stdio_selection_is_per_process_off_by_default_and_never_changes_results
         let [with, without, default] = &listings[..] else {
             unreachable!()
         };
-        assert_eq!(with.len(), 6);
+        assert_eq!(with.len(), 7);
         assert!(with.iter().all(|tool| tool.get("outputSchema").is_some()));
         assert!(
             without
@@ -125,6 +125,7 @@ async fn stdio_selection_is_per_process_off_by_default_and_never_changes_results
         );
 
         let calls = [
+            ("broker_whoami", json!({})),
             ("services_list", json!({})),
             ("actions_list", json!({"service":"fake","resource":"TEST"})),
             ("resource_access_describe", json!({"service":"fake"})),
@@ -155,6 +156,15 @@ async fn stdio_selection_is_per_process_off_by_default_and_never_changes_results
                     )
                     .await;
                 assert!(response.get("error").is_none(), "{response}");
+                if name == "broker_whoami" {
+                    let access = &response["result"]["structuredContent"];
+                    assert_eq!(access["scope"], "caller");
+                    assert_eq!(access["service"].as_str(), view);
+                    assert_eq!(access["profile"]["principal"], "agent-one");
+                    assert_eq!(access["profile"]["authentication"], "other");
+                    assert!(access["asOf"].is_string());
+                    assert!(access.get("serviceLimits").is_none());
+                }
                 results.push(comparable(&response));
             }
             assert_eq!(results[0], results[1], "{view:?} {name} {arguments}");
@@ -279,7 +289,7 @@ async fn stdio_pagination_completes_per_selection_and_cursors_never_cross_modes(
             let mut process = McpProcess::start_selecting(&config, view, selection);
             process.initialize().await;
             let (tools, cursor) = list_all(&mut process).await;
-            assert_eq!(tools.len(), 155);
+            assert_eq!(tools.len(), 156);
             listings.push(tools);
             cursors.push(cursor.expect("paginated listing"));
             processes.push(process);
@@ -311,7 +321,7 @@ async fn stdio_pagination_completes_per_selection_and_cursors_never_cross_modes(
                 .request("tools/list", json!({"cursor": cursors[issued]}))
                 .await;
             let tail = accepted["result"]["tools"].as_array().unwrap();
-            assert_eq!(tail.len(), 58);
+            assert_eq!(tail.len(), 59);
             assert_eq!(tail.as_slice(), &listings[used][97..]);
         }
         for process in processes {

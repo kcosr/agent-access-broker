@@ -230,12 +230,16 @@ test("a person issues an access key from Keys, sees it once, finds it listed and
   await expect(editor(page).getByRole("complementary", { name: "Access key summary" })).toContainText("alice");
   await expect(issueButton(page)).toBeDisabled();
   const secret = await issueFromForm(page, "laptop-models", ["Model inference"]);
+  const reminder = page.locator(".pt-reminder-banner");
+  await expect(reminder).toContainText("laptop-models");
+  await expect(reminder.getByRole("link")).toHaveAttribute("href", "/ui/keys");
   await expect(page.getByText(secret)).toHaveCount(0);
   await expect(keyRow(page, "laptop-models")).toContainText("Model inference");
   await expect(keyRow(page, "laptop-models").getByText("Active", { exact: true })).toBeAttached();
   await keyRow(page, "laptop-models").getByRole("button", { name: "Revoke laptop-models" }).click();
   await page.getByRole("button", { name: "Revoke access key", exact: true }).click();
   await expect(keyRow(page, "laptop-models")).toContainText("Revoked");
+  await expect(reminder).toHaveCount(0);
   const keys = await manage<{ keys: AccessKeyView[] }>(page, "/v1/access-keys?includeRevoked=true");
   expect(keys.keys.map((key) => [key.name, key.status, key.origin])).toEqual([["laptop-models", "revoked", "portal"]]);
   await page.close();

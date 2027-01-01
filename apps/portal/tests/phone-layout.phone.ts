@@ -1,3 +1,4 @@
+import { ownerAccess } from "./support/owner-access";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { AgentTokenOptions, AuditRecord } from "../src/types";
 import { independentEffectiveAccess } from "../unit/access.fixture";
@@ -57,7 +58,7 @@ async function fixture(page: Page) {
       result = { authenticated: false, loginOptions: { localPassword: { enabled: true } } };
     } else if (pathname === "/v1/resource-types") return route.fulfill({ json: { resourceTypes: [] } });
     // A discovery route: its body is the result itself, without an envelope.
-    else if (pathname === "/v1/me") return route.fulfill({ json: { serviceLimits: [{ service: "jira", requests: 1000, windowSeconds: 60 }, { service: "tracker-with-a-long-service-identifier", requests: 250000, windowSeconds: 86400 }] } });
+    else if (pathname === "/v1/me") return route.fulfill({ json: { access: ownerAccess(session.principal), serviceLimits: [{ service: "jira", requests: 1000, windowSeconds: 60 }, { service: "tracker-with-a-long-service-identifier", requests: 250000, windowSeconds: 86400 }] } });
     else if (pathname === "/v1/credentials") result = { connections: [], retained: [] };
     else if (pathname === "/v1/tokens/options") result = options;
     else if (pathname === "/v1/tokens/effective-access") result = independentEffectiveAccess(options);
@@ -363,3 +364,46 @@ test("Bastion emblem and platform Back dismissal close overlays one layer at a t
   expect(await dismiss()).toBe(false);
   expect(model.errors).toEqual([]);
 });
+
+for (const colorScheme of ["light", "dark"] as const) {
+  test(`access reminders wrap and a credential’s expiration stays visible on a phone in ${colorScheme} mode`, async ({ page }) => {
+    const model = await fixture(page);
+    await page.emulateMedia({ colorScheme });
+    const deadline = "2031-04-09T15:52:00Z";
+    const longName = "Personal".repeat(32);
+    const notice = {
+      id: "phone-notice", code: "credential_expiring", severity: "warning" as const,
+      message: `${longName} expires soon.`, deadline, services: ["jira"], servicesTruncated: false,
+      action: { label: "Review credential", href: "/ui/credentials?credential=tracker" }
+    };
+    await page.route("**/v1/me?include=access", route => route.fulfill({ json: {
+      access: ownerAccess(session.principal, { notifications: [notice, { ...notice, id: "key-warning" }] }), serviceLimits: []
+    } }));
+    await page.route("**/v1/credentials", route => route.fulfill({ json: envelope({
+      connections: [{
+        connection: "tracker", method: "token", displayName: "Tracker", consumers: [], otherConsumers: 0, tokenProfiles: [],
+        credential: {
+          ...stamp, credentialId: "fixture", profile: "api", label: null, credentialKind: "bearer_token",
+          status: "active", metadata: { expiresAt: deadline }, expiration: "expiring_soon"
+        }
+      }], retained: []
+    }) }));
+    await page.goto(`${baseUrl}/ui/credentials`);
+    const banner = page.locator(".pt-reminder-banner");
+    await expectTappable(banner.getByRole("button", { name: "Collapse" }));
+    const review = banner.getByRole("link", { name: "Review", exact: true });
+    await expectTappable(review);
+    await expect(page.locator(".pt-credential-name time")).toBeVisible();
+    await expect(page.locator(".pt-expiration-cell time")).toBeHidden();
+    await review.tap();
+    const account = page.getByRole("region", { name: "Access reminders", exact: true });
+    await expect(account.getByRole("listitem")).toHaveCount(2);
+    await expect(account).toContainText(longName);
+    expect(await account.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await account.getByRole("link", { name: "Review credential" }).first().tap();
+    const drawer = page.getByRole("complementary", { name: "Tracker credential" });
+    await expect(drawer).toBeVisible();
+    await expect(drawer.locator(`time[datetime="${deadline}"]`)).toBeVisible();
+    expect(model.errors).toEqual([]);
+  });
+}

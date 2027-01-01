@@ -236,6 +236,105 @@ async fn snapshot_first_invocation_and_git_require_no_live_identity_material_or_
 }
 
 #[tokio::test]
+async fn live_native_and_git_sends_keep_their_selection_through_handoff() {
+    let server = MockServer::start().await;
+    let (runtime, token) = managed_runtime(&server, "per_user").await;
+    let store = runtime.managed_store().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
+    assert!(!store.snapshot_principal(&identity.principal));
+
+    let prepared = prepare(&runtime, identity).await;
+    let seen = server.received_requests().await.unwrap().len();
+    assert!(seen > 0, "the pre-policy lookup must have happened");
+    let attempt = prepared
+        .dispatch
+        .as_ref()
+        .unwrap()
+        .start(None)
+        .await
+        .unwrap();
+    // The same token bytes saved again are still a different version.
+    store_git_material(&runtime, "gitlab", PROFILE).await;
+    assert_eq!(
+        attempt.into_transfer().err().unwrap().reason_code(),
+        ReasonCode::CredentialInvalid
+    );
+    let response = Box::pin(runtime.finish_prepared_invoke(prepared, vec![])).await;
+    assert_eq!(
+        response.envelope.reason_code,
+        Some(ReasonCode::CredentialInvalid.into())
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), seen);
+
+    let git = prepare_git(&runtime, &token).await;
+    let attempt = runtime
+        .start_gateway_transfer(&git, None)
+        .await
+        .unwrap()
+        .unwrap();
+    store_git_material(&runtime, "git_transport", "git-bearer-token").await;
+    assert_eq!(
+        attempt.into_transfer().err().unwrap().reason_code(),
+        ReasonCode::CredentialInvalid
+    );
+    let refusal = runtime
+        .start_gateway_transfer(&git, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.reason_code(), ReasonCode::CredentialInvalid);
+    let fresh = prepare_git(&runtime, &token).await;
+    let next = runtime
+        .start_gateway_transfer(&fresh, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.into_transfer().unwrap().can_dispatch());
+}
+
+#[tokio::test]
+async fn command_registration_rechecks_selected_material_immediately_before_spawn() {
+    struct Control;
+    impl crate::imports::CommandProcessControl for Control {
+        fn request_kill(&self) {}
+    }
+
+    let server = MockServer::start().await;
+    let (runtime, _) = managed_runtime(&server, "per_user").await;
+    let store = runtime.managed_store().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let permit = runtime
+        .command_registry()
+        .acquire("selected", 1, deadline)
+        .await
+        .unwrap();
+    let (_, selected) = store
+        .resolve_user_credential_with_material_fence(
+            runtime.credential_key_ring().unwrap(),
+            "agent-one",
+            "gitlab",
+            "default",
+            &[PROFILE.into()],
+            None,
+        )
+        .await
+        .unwrap();
+    let live = permit
+        .authorize_launch(deadline)
+        .await
+        .unwrap()
+        .bind_personal_material(Some(selected))
+        .unwrap()
+        .register(Arc::new(Control))
+        .unwrap();
+    assert!(live.can_spawn());
+    store_git_material(&runtime, "gitlab", PROFILE).await;
+    assert!(!live.can_spawn());
+}
+
+#[tokio::test]
 async fn snapshot_rotation_between_lookup_and_execution_cannot_lend_a_replacement() {
     let server = MockServer::start().await;
     let (runtime, token) = snapshot_runtime(&server, "per_user").await;

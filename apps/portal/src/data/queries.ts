@@ -185,35 +185,29 @@ export function useAccountEffectiveAccess(subject: AccountSubject, options: Agen
 }
 
 /**
- * The signed-in user's own `/v1/me` (per-service limits). Sessions that must
- * change their password are rejected there, and limits can change at any
- * time, so this refetches on every visit.
+ * My access shares one read for the owner's reminders, limits, membership
+ * and account notices. Admin uses the bare identity read in its own cache.
  */
-export function useOwnServiceLimits(enabled: boolean) {
-  const { viewer, selfService, runQuery } = useQueryAccess();
-  const query = useQuery<MeResult>({
-    queryKey: portalQueryKeys.me(viewer),
-    enabled: selfService && enabled,
-    staleTime: 0,
-    queryFn: () => runQuery(() => brokerApi.me())
-  });
-  return { query, limits: query.data?.serviceLimits ?? null, loading: query.isLoading };
-}
-
-/**
- * The signed-in user's username notice and Microsoft membership from the same `/v1/me`
- * query, which any signed-in session may read. `/v1/me` first waits for the
- * renewal of expired groups, so the window it reports reflects that renewal.
- */
-export function useOwnAccountDetails(enabled: boolean) {
+export function useOwnAccountDetails(enabled: boolean, includeAccess = false) {
   const { viewer, signedIn, runQuery } = useQueryAccess();
   const query = useQuery<MeResult>({
-    queryKey: portalQueryKeys.me(viewer),
+    queryKey: includeAccess ? [...portalQueryKeys.me(viewer), "access"] : portalQueryKeys.me(viewer),
     enabled: signedIn && enabled,
-    staleTime: 60_000,
-    queryFn: () => runQuery(() => brokerApi.me())
+    staleTime: includeAccess ? 0 : 60_000,
+    ...(includeAccess ? { gcTime: 0 } : {}),
+    queryFn: () => runQuery(async (current) => {
+      const result = await brokerApi.me(includeAccess);
+      if (includeAccess && result.access) {
+        const { scope, profile } = result.access;
+        if (scope !== "account" || profile?.authentication !== "browser_session" || profile.principal !== current.principal) {
+          throw new Error("Couldn’t verify this account. Refresh your session and try again.");
+        }
+      }
+      return result;
+    })
   });
-  return { query, systemAttention: query.data?.systemAttention === true, membership: query.data?.microsoftMembership ?? null, notice: query.data?.accountUsernameNotice ?? null };
+  const data = enabled && signedIn && !query.isError ? query.data : undefined;
+  return { query, systemAttention: data?.systemAttention === true, membership: data?.microsoftMembership ?? null, notice: data?.accountUsernameNotice ?? null };
 }
 
 export function useAdminPrincipals(enabled = true) {
