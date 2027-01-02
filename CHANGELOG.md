@@ -6,6 +6,20 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- Replace Confluence `page.mentions.view`, `resolveMentions` and their CLI
+  equivalents with one [Resolve mentions](docs/providers-confluence.md#granting-mention-resolution)
+  permission. Remove old grants before stopped approval. Opt in separately
+  and reissue explicit token restrictions for automatic lookup on authorized
+  pages, blogs, comments and replies. Native bodies stay unchanged.
+  ([#218](https://github.com/kcosr/agent-access-broker/pull/218))
+- Blog and comment reads enforce the body size limit for every reader and
+  mark bodies, author data and resolved profiles sensitive. The SDK adds
+  policy-only supplemental read permissions. Host assemblies must set
+  `host::AdmittedRequestParts.authorized_supplemental_permissions` from
+  independent proofs, leaving it empty when none are authorized.
+  Git tag creation also moves outside the portal’s bulk action selection.
+  ([#218](https://github.com/kcosr/agent-access-broker/pull/218))
+
 - Upgrade every CLI and stdio MCP installation first, then the Broker and
   portal. Older clients reject the new personal credential fields in service
   discovery. [Check stored expiration dates](docs/postgresql-commands.md#check-credential-dates-before-upgrading)

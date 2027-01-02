@@ -611,3 +611,50 @@ fn hints_are_validated_and_consumed_only_by_an_eligible_readable_page() {
         json!({"format":"text","value":"[user: Sam Example]"})
     );
 }
+
+#[test]
+fn storage_hints_cannot_cross_bodies_or_leak_into_writes_and_native_formats() {
+    let config = config();
+    let source = r#"<ri:user ri:account-id="person-a"/>"#;
+    let row = json!({"accountId":"person-a","displayName":"Alex"});
+    let convert =
+        |name, format, value| select(name, &config, value, Some(format), None, 4096, 65536);
+    for format in [OutputContentFormat::Text, OutputContentFormat::Markdown] {
+        for body in [
+            json!({"resolvedUsers":[row]}),
+            json!({"storage":source,"resolvedUsers":[row,row]}),
+            json!({"storage":"<p>Other</p>","resolvedUsers":[row]}),
+        ] {
+            assert!(convert("blog.view", format, json!({"body":body})).is_err());
+        }
+        let mut wrong = storage("<p>Other</p>");
+        wrong["resolvedUsers"] = json!([row]);
+        let mixed = json!({"comments":[{"body":storage(source)},{"body":wrong}]});
+        assert!(convert("blog.footer_comment.list", format, mixed).is_err());
+        let mut resolved = storage(source);
+        resolved["resolvedUsers"] = json!([row]);
+        for write in [
+            "page.footer_comment.add",
+            "blog.inline_comment.reply.add",
+            "page.inline_comment.update",
+        ] {
+            assert!(convert(write, format, json!({"comment":{"body":resolved}})).is_err());
+        }
+        assert!(
+            convert(
+                "page.inline_comment.view",
+                OutputContentFormat::Storage,
+                json!({"comment":{"body":resolved}})
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        convert(
+            "blog.view",
+            OutputContentFormat::Storage,
+            json!({"body":{"storage":source,"resolvedUsers":[row]}})
+        )
+        .is_err()
+    );
+}

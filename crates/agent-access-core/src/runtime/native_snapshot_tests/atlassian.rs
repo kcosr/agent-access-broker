@@ -173,8 +173,7 @@ async fn fixture(source: Source) -> (BrokerRuntime, HeaderMap, Tenant) {
         "https://localhost/wiki/rest/api/**".into(),
         "https://localhost/wiki/api/v2/**".into(),
     ];
-    // page.view pins the preferred storage output. The body-free directory
-    // action uses the configured conversion source, ADF when both are enabled.
+    // Keep both native sources available for the same authorized read.
     wiki.content.page_formats = vec!["storage".into(), "atlas_doc_format".into()];
     wiki.content.preferred_output_format = Some(OutputContentFormat::Storage);
     config.policy.grants.clear();
@@ -184,7 +183,7 @@ async fn fixture(source: Source) -> (BrokerRuntime, HeaderMap, Tenant) {
             ..lookup_trace_grant_for_service(service, action, mode, None, &[resource])
         };
         if service == "confluence" {
-            grant.actions.push("page.mentions.view".into());
+            grant.actions.push("mentions.resolve".into());
         }
         config.policy.grants.push(grant);
         if let Some(personal) = &personal {
@@ -222,15 +221,24 @@ async fn prepare(
 async fn prepare_contacts(
     runtime: &BrokerRuntime,
     headers: &HeaderMap,
-    action: &str,
+    format: OutputContentFormat,
 ) -> PreparedInvocation {
     let identity = runtime.resolve_identity(headers).await.unwrap();
-    let inputs = match action {
-        "page.view" => json!({"pageId":"123457", "resolveMentions":true}),
-        "page.mentions.view" => json!({"pageId":"123457"}),
-        _ => unreachable!(),
-    };
-    super::prepare(runtime, identity, "confluence", action, inputs).await
+    let mut request = InvokeRequest::new(json!({"pageId":"123457"}));
+    request.output_content_format = Some(format);
+    Box::pin(runtime.begin_invoke(
+        governed(OperationContext {
+            agent_request_id: "contacts".into(),
+            broker_request_id: "contacts-broker".into(),
+            service: "confluence".into(),
+            action: "page.view".into(),
+            identity,
+            source: SourceContext::unknown(),
+        }),
+        request,
+    ))
+    .await
+    .unwrap()
 }
 
 enum Membership {
@@ -300,12 +308,14 @@ async fn disconnected(source: Source, membership: Membership) {
                 match service {
                     "jira" => assert_eq!(result["key"], "ENG-1"),
                     "confluence" => {
-                        assert!(
-                            spec.actions
-                                .iter()
-                                .any(|a| a.action == "page.mentions.view")
+                        assert!(!spec.actions.iter().any(|a| matches!(
+                            a.action.as_str(),
+                            "mentions.resolve" | "page.mentions.view"
+                        )));
+                        assert_eq!(
+                            result["mentionResolution"],
+                            json!({"status":"not_needed","users":[]})
                         );
-                        assert!(result.get("mentionResolution").is_none());
                         assert_eq!(result["space"], "ENG");
                         assert_eq!(
                             result["body"],
@@ -315,12 +325,12 @@ async fn disconnected(source: Source, membership: Membership) {
                     _ => unreachable!(),
                 }
             }
-            for action in ["page.view", "page.mentions.view"] {
-                let prepared = Box::pin(prepare_contacts(&runtime, &headers, action)).await;
+            for format in [OutputContentFormat::Storage, OutputContentFormat::Adf] {
+                let prepared = Box::pin(prepare_contacts(&runtime, &headers, format)).await;
                 let reply = Box::pin(runtime.finish_prepared_invoke(prepared, vec![])).await;
                 assert_eq!(
                     reply.status, 200,
-                    "{action}: {:?}",
+                    "{format:?}: {:?}",
                     reply.envelope.reason_code
                 );
                 let result = reply.envelope.result.unwrap();
@@ -333,11 +343,21 @@ async fn disconnected(source: Source, membership: Membership) {
                         {"accountId":"backup-1","displayName":"Backup Example"}
                     ]})
                 );
-                if action == "page.view" {
-                    assert_eq!(result["body"], json!({"format":"storage","value":CONTACTS}));
+                let expected_body = if format == OutputContentFormat::Storage {
+                    json!(CONTACTS)
                 } else {
-                    assert!(result.get("body").is_none());
-                }
+                    serde_json::from_str::<Value>(
+                        response(CONTACTS_ADF)["body"]["atlas_doc_format"]["value"]
+                            .as_str()
+                            .unwrap(),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(
+                    result["body"],
+                    json!({"format":format.as_str(),"value":expected_body})
+                );
+                assert!(!result.to_string().contains("resolvedUsers"));
             }
         }))
         .await;
@@ -394,7 +414,7 @@ async fn confluence_directory_dispatch_rechecks_the_material_used_for_the_page()
     let (runtime, headers, tenant) = fixture(Source::Connection).await;
     let store = runtime.managed_store().unwrap();
     let operation = store.term().admit().unwrap().scope(async {
-        let prepared = prepare_contacts(&runtime, &headers, "page.view").await;
+        let prepared = prepare_contacts(&runtime, &headers, OutputContentFormat::Storage).await;
         let reply = Box::pin(runtime.finish_prepared_invoke(prepared, vec![])).await;
         assert_eq!(
             reply.envelope.reason_code,

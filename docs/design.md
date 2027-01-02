@@ -835,9 +835,17 @@ expansions leave the requested reads and the base operation usable.
 Static `companionReadActions` discovery metadata describes dependencies without
 exposing the proof result. See [the SDK contract](provider-sdk.md#companion-reads).
 
-The grant picker separates Read-only and Write-capable actions, with independent
-All/None controls for search matches. Grant listings derive a Write-capable
-pencil marker from their explicit action selections. Unreviewed actions are treated
+A [supplemental read permission](provider-sdk.md#supplemental-read-permissions)
+binds a policy ID to one or more content reads without adding an operation.
+The policy catalog groups bindings by scope and credential modes. Proof uses
+only the primary read's location evidence. It checks the permission's own
+grants and the caller's ceilings in the winning mode. A missing proof leaves
+the primary unchanged. Confluence uses this for optional mention resolution.
+
+The picker separates Read-only and Write-capable actions. All and None apply
+to search matches in each column and leave Supplemental permissions alone.
+That section includes Git's write-capable tag action. Grant listings derive
+a Write-capable pencil marker from their explicit selections. Unreviewed actions are treated
 as potentially writable. Neither filtering nor classification changes silently
 modify grants, and future tools are not automatically selected.
 
@@ -1647,9 +1655,11 @@ path's read-only setting travels with it as `identitySource.readOnlyAccess`
 into `token_scopes` or stored token caveats). One agent-invoke ceiling rule
 judges each action for invocation, Git admission, caller discovery and resource
 clauses: execution context, then the read-only class ceiling, then service and
-action caveats. On a read-only path an action must have a runtime catalog
-descriptor this host serves with `read_only = true`; a missing descriptor is a
-write. The rule runs before grant selection and removes no grants, so a
+action caveats. A read-only invocation needs a served action descriptor
+with `read_only = true`. For a supplemental permission bound to that action,
+the same ceiling checks the policy catalog's read-only classification.
+The permission itself has no executable descriptor.
+The rule runs before grant selection and removes no grants, so a
 permitted read selects the same grant as on a full-access path. A refusal is
 `ServiceActionDenied` ("identity access is read-only") with an `identityAccess`
 audit payload, before credential lookup, OAuth leasing, scope resolution or
@@ -2164,9 +2174,12 @@ creating a grant. It also names each configured service (display name and
 gateway broker hosts) and classifies each action as reviewed read-only or not;
 those properties of the configured service never depend on the caller's
 execution context or grants. The portal keeps raw options for token choices and
-uses a separate effective-access preview for **My access > Access**. Supplemental
-gateway permissions carry `supplementalTo`; their effective coverage intersects
-primary and supplemental single-target reach within the same winning credential
+uses a separate effective-access preview for **My access > Access**.
+Explicit token action lists must allow both a read and its supplemental
+permission for automatic lookup. Management previews report that overlap
+separately for each owner domain and mode. Supplemental gateway actions
+carry `supplementalTo`. Their effective coverage intersects primary and
+supplemental single-target reach within the same winning credential
 mode. Projection budget exhaustion preserves the entry as unknown (`too_complex`)
 without changing token selections or runtime authority. Fresh personal issuance waits for
 both current session and token-options refreshes, then selects all eligible

@@ -645,11 +645,11 @@ fn parser_prefix_does_not_create_or_strip_html_control_tags() {
         "track",
         "wbr",
     ] {
-        assert_eq!(storage_page::tag_name(reserved, true), reserved);
+        assert_eq!(storage_tag_name(reserved, true), reserved);
         let suffix = &reserved[1..];
-        let prefixed = format!("{}{suffix}", storage_page::tag_prefix(suffix, true));
+        let prefixed = format!("{}{suffix}", storage_tag_prefix(suffix, true));
         assert_ne!(prefixed, reserved);
-        assert_eq!(storage_page::tag_name(&prefixed, true), suffix);
+        assert_eq!(storage_tag_name(&prefixed, true), suffix);
     }
     let original = r#"<zstrong>plain</zstrong><zri:user ri:account-id="account-unknown"/><x-ri:user ri:account-id="account-unknown"/>"#;
     assert!(!markdown(original).contains("**"));
@@ -695,4 +695,12 @@ fn code_preserves_direct_link_text_without_interpreting_the_target() {
             assert_eq!(properties(&page)[0]["rows"][0]["value"], "foo");
         }
     }
+}
+
+#[test]
+fn explicit_column_close_in_page_layout_preserves_the_table() {
+    let source = r#"<ac:layout-cell><table><colgroup><col></col></colgroup><tr><td>Note</td></tr></table></ac:layout-cell>"#;
+    assert_eq!(text(source), "Note");
+    assert!(markdown(source).contains("| Note |"));
+    assert_eq!(inspect(source).status, "complete");
 }

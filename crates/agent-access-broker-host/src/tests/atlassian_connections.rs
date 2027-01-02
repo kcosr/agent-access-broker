@@ -25,16 +25,20 @@ struct RecordingProduct {
 
 impl RecordingProduct {
     fn new(descriptor: ServiceDescriptor, action: &str, scope: &'static str) -> Arc<Self> {
-        let descriptor = descriptor.with_actions(vec![
-            ActionDescriptor::new(
-                action,
-                "Read in Atlassian connection tests",
-                json!({"type": "object"}),
-            )
-            .scope(scope)
-            .credential_modes(["per_user"])
-            .read_only(),
-        ]);
+        // This stand-in replaces the entire action set, including the content
+        // reads to which a real product's policy permissions are bound.
+        let descriptor = descriptor
+            .with_supplemental_permissions(vec![])
+            .with_actions(vec![
+                ActionDescriptor::new(
+                    action,
+                    "Read in Atlassian connection tests",
+                    json!({"type": "object"}),
+                )
+                .scope(scope)
+                .credential_modes(["per_user"])
+                .read_only(),
+            ]);
         Arc::new(Self {
             descriptor,
             scope,

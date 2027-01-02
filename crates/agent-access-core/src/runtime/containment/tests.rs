@@ -6,6 +6,10 @@ use agent_access_provider::ContainmentAncestor;
 use async_trait::async_trait;
 use std::sync::atomic::AtomicUsize;
 
+mod policy_permissions;
+mod supplemental;
+
+const NAMES: &str = "names.resolve";
 const SERVICE: &str = "location_fixture";
 const ORIGIN: &str = "https://docs.example.test";
 fn area_type() -> ResourceType {
@@ -212,6 +216,9 @@ impl BackendConfig for Fixture {
                 action("search", "document_location")
                     .read_only()
                     .native_search(NativeSearchEnforcement::ResultFiltered),
+                action("journal.view", "journal_location")
+                    .read_only()
+                    .lookup(LookupRequirement::ScopeResolution),
                 action("journal.search", "journal_location")
                     .read_only()
                     .native_search(NativeSearchEnforcement::ResultFiltered),
@@ -225,6 +232,12 @@ impl BackendConfig for Fixture {
                     .companion_read("universal")
                     .lookup(LookupRequirement::ScopeResolution),
             ])
+            .with_supplemental_permissions(vec![SupplementalPermissionDescriptor::new(
+                NAMES,
+                "Resolve names",
+                "Look up missing names.",
+                ["view", "journal.view"],
+            )])
     }
     fn egress_proxies(&self) -> Vec<(String, &EgressProxyConfig)> {
         Vec::new()
@@ -314,6 +327,7 @@ impl Provider for Fixture {
             authority.check_same_location(authority.evidence())?;
             json!({
                 "level": authority.evidence_level(), "universal": request.universal_reach(),
+                "names": request.supplemental_permission_authorized(NAMES),
                 "companion": request.companion_read_authorized("view"),
                 "secondCompanion": request.companion_read_authorized("universal")
             })

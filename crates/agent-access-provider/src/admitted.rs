@@ -1,6 +1,6 @@
 //! What the host admitted for one operation: the read-only context shared by
 //! multipart admission and invocation, and the invocation built from it.
-use crate::host::CompanionReads;
+use crate::host::{CompanionReads, SupplementalPermissions};
 use crate::presentation::OutputContentFormat;
 use crate::{
     BrokerBodyPart, ContainmentAuthorization, ContainmentCollectionAuthorization,
@@ -121,6 +121,7 @@ struct ContextInner {
     authority: InvocationAuthority,
     universal_reach: bool,
     authorized_companion_reads: CompanionReads,
+    authorized_supplemental_permissions: SupplementalPermissions,
 }
 
 impl AdmittedContext {
@@ -177,6 +178,19 @@ impl AdmittedContext {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn authorized_companion_reads(&self) -> CompanionReads {
         self.0.authorized_companion_reads.clone()
+    }
+
+    /// Whether the host proved this optional enhancement for this read
+    /// under the same policy, caller ceilings, owner and credential mode.
+    /// A false proof leaves the ordinary read intact. A true proof permits
+    /// only the declared enhancement using this read's execution credential.
+    pub fn supplemental_permission_authorized(&self, id: &str) -> bool {
+        self.0.authorized_supplemental_permissions.0.contains(id)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn authorized_supplemental_permissions(&self) -> SupplementalPermissions {
+        self.0.authorized_supplemental_permissions.clone()
     }
 
     pub fn containment_authorization(
@@ -287,6 +301,11 @@ macro_rules! admitted_accessors {
         /// See [`AdmittedContext::companion_read_authorized`].
         pub fn companion_read_authorized(&self, action: &str) -> bool {
             self.context().companion_read_authorized(action)
+        }
+
+        /// See [`AdmittedContext::supplemental_permission_authorized`].
+        pub fn supplemental_permission_authorized(&self, id: &str) -> bool {
+            self.context().supplemental_permission_authorized(id)
         }
 
         pub fn containment_authorization(
@@ -430,6 +449,7 @@ impl AdmittedContext {
         authority: InvocationAuthority,
         universal_reach: bool,
         authorized_companion_reads: CompanionReads,
+        authorized_supplemental_permissions: SupplementalPermissions,
     ) -> Self {
         Self(Arc::new(ContextInner {
             service,
@@ -441,6 +461,7 @@ impl AdmittedContext {
             authority,
             universal_reach,
             authorized_companion_reads,
+            authorized_supplemental_permissions,
         }))
     }
 }
@@ -524,6 +545,45 @@ mod tests {
             assert!(!format!("{:?}", invocation.context()).contains("item.note"));
             assert_eq!(invocation.resource_scopes(), Ok(&scopes()));
             assert!(!invocation.universal_reach());
+        }
+    }
+
+    #[test]
+    fn supplemental_proofs_are_explicit_and_separate_from_companion_reads() {
+        let base = InvocationBuilder::new("svc", "view")
+            .resources(scopes())
+            .authorize_companion_read("item.note")
+            .build();
+        assert!(!base.supplemental_permission_authorized("item.note"));
+        assert!(
+            !base
+                .admitted()
+                .supplemental_permission_authorized("names.resolve")
+        );
+        let admitted = InvocationBuilder::from(base)
+            .authorize_supplemental_permission("names.resolve")
+            .authorize_supplemental_permission("names.translate")
+            .build();
+        let copy = InvocationBuilder::from(admitted.clone()).build();
+        for request in [admitted, copy] {
+            assert!(request.supplemental_permission_authorized("names.resolve"));
+            assert!(
+                request
+                    .context()
+                    .supplemental_permission_authorized("names.translate")
+            );
+            assert!(
+                request
+                    .admitted()
+                    .supplemental_permission_authorized("names.resolve")
+            );
+            assert!(!request.supplemental_permission_authorized("names"));
+            assert!(!request.supplemental_permission_authorized("NAMES.RESOLVE"));
+            assert!(!request.companion_read_authorized("names.resolve"));
+            assert!(request.companion_read_authorized("item.note"));
+            assert!(!format!("{:?}", request.context()).contains("names.resolve"));
+            assert_eq!(request.resource_scopes(), Ok(&scopes()));
+            assert!(!request.universal_reach());
         }
     }
 

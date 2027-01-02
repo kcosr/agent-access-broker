@@ -43,7 +43,7 @@ import { useTableUrlState } from "../../app/list-state";
 import { paths } from "../../app/paths";
 import { useAccountEffectiveAccess, useAgentTokenOptions, useConsoleData } from "../../data/queries";
 import { useAgentTokenActions } from "../../mutations/tokens";
-import { AccessCoverage } from "../../components/effective-access";
+import { AccessCoverage, SupplementalCoverage } from "../../components/effective-access";
 
 const GROUPINGS = ["none", "service"] as const;
 
@@ -408,6 +408,8 @@ export function AccessDrawer({ model }: { model: AccessListModel }) {
   const { open, list, services, tokenActions, subject } = model;
   if (!open) return null;
   const service = services.find((item) => item.service === open.service);
+  const supplemental = model.effective.result?.supplementalPermissions?.filter((item) =>
+    item.service === open.service && item.action === open.action && open.contexts.includes(item.executionContext));
   return (
     <Drawer
       resetKey={open.key}
@@ -444,6 +446,11 @@ export function AccessDrawer({ model }: { model: AccessListModel }) {
         <p className="pt-prose">{open.description || "No description."}</p>
         {open.supplementalTo ? <p className="pt-prose">Requires <span className="wb-mono">{open.supplementalTo}</span> on the same resource. Both independently winning grants must select the same credential mode.</p> : null}
       </DrawerSection>
+      {supplemental?.length ? (
+        <DrawerSection title="Supplemental permissions">
+          <SupplementalCoverage items={supplemental} />
+        </DrawerSection>
+      ) : null}
       <DrawerSection title="Resources">
         <div className="wb-small wb-fg-2">
           <AccessCoverage coverage={open.coverage} />

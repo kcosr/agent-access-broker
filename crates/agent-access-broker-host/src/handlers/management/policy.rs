@@ -106,6 +106,8 @@ pub(crate) struct PolicyServiceCatalog {
     credential_verification_inputs: Vec<String>,
     credential_verification_supported: bool,
     actions: Vec<PolicyActionCatalog>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    supplemental_permissions: Vec<agent_access_provider::SupplementalPermissionCapabilities>,
     resource_scopes: BTreeMap<String, ResourceScopeCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
     aggregate_invocation_limit: Option<InvocationLimit>,
@@ -120,6 +122,8 @@ struct PolicyActionCatalog {
     #[serde(skip_serializing_if = "Option::is_none")]
     unavailable_reason: Option<String>,
     action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supplemental_to: Option<String>,
     read_only: bool,
     description: String,
     required_scope_types: Vec<String>,
@@ -1760,6 +1764,7 @@ pub(crate) fn service_catalog(
         credential_verification_inputs: capabilities.credential_verification_inputs,
         credential_verification_supported: capabilities.credential_verification_supported,
         actions,
+        supplemental_permissions: capabilities.supplemental_permissions,
         resource_scopes,
         aggregate_invocation_limit,
         configured_credential_modes,
@@ -1774,6 +1779,7 @@ fn action_catalog(action: ActionCapabilities) -> PolicyActionCatalog {
         available: true,
         unavailable_reason: None,
         action: action.action,
+        supplemental_to: action.supplemental_to,
         read_only: action.read_only,
         description: action.description,
         required_scope_types: action.required_scope_types,

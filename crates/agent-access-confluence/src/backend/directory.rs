@@ -1,4 +1,4 @@
-//! One optional directory read for the unlabeled mentions on an admitted page.
+//! One optional directory read for the unlabeled mentions in an admitted read.
 use super::*;
 use agent_access_atlassian::{known_account_id, valid_display_name};
 use serde::de::{Error as _, SeqAccess, Visitor};
@@ -12,7 +12,7 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
 const DIRECTORY_SCOPE: &str = "read:user:confluence";
 
-/// Only an explicitly optional outcome may accompany a successful page read.
+/// Only an explicitly optional outcome may accompany a successful read.
 /// The map contains usable names keyed by exact requested account ID.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConfluenceDirectoryOutcome {
@@ -49,7 +49,7 @@ fn io_timeout(
     (timeout >= Duration::from_millis(100)).then_some(timeout)
 }
 
-pub(super) async fn resolve_page_mentions(
+pub(super) async fn resolve_mentions(
     backend: &HttpConfluenceBackend,
     credential: &AtlassianCredential,
     ids: &[String],
@@ -99,11 +99,11 @@ pub(super) async fn resolve_page_mentions(
         .body(body)
         .timeout(timeout);
     let budget = UpstreamRequestBudget::new(1);
-    let call = UpstreamCall::new("page.mentions.view")
+    let call = UpstreamCall::new(mentions::PERMISSION)
         .with_authorization(presented.authorization())
         .with_request_budget(&budget);
     // A users-bulk 401 can mean missing directory permission. It must never
-    // reject the page credential, consume its recovery, or trigger a replay.
+    // reject the execution credential, consume its recovery, or trigger a replay.
     let mut response = match client.send(request, call).await {
         Ok(response) => response,
         Err(error) => return send_failure(error),
@@ -212,7 +212,10 @@ impl<'de> Visitor<'de> for RequestedUsers<'_> {
             if !self.0.remove(user.account_id.as_str()) {
                 return Err(S::Error::custom("unexpected Confluence user"));
             }
-            if let Some(name) = user.display_name.filter(|name| valid_display_name(name)) {
+            if let Some(name) = user.display_name {
+                if !valid_display_name(&name) {
+                    return Err(S::Error::custom("invalid Confluence display name"));
+                }
                 users.insert(user.account_id, name);
             }
         }

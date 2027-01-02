@@ -311,6 +311,30 @@ impl ResourceCatalog {
             Err(errors)
         }
     }
+    /// Check direct selections against the binding even when disabled.
+    /// A group is a live reference. Removing its last applicable member must
+    /// be able to revoke access. Only resolve_containment can give it effect.
+    pub(crate) fn selection_applies_to(
+        &self,
+        selection: &ResourceSelection,
+        contract: &agent_access_provider::ContainmentScopeCapabilities,
+        site_origin: &str,
+        registry: &ResourceTypeRegistry,
+    ) -> bool {
+        if !selection.resource_group_ids.is_empty() {
+            return true;
+        }
+        selection
+            .resource_ids
+            .iter()
+            .filter_map(|id| self.resources.get(id))
+            .any(|resource| {
+                registry
+                    .typed_selector(&resource.resource_type, &resource.selector)
+                    .is_ok_and(|selector| contract.selector_applicable(&selector, site_origin))
+            })
+    }
+
     /// Compile one selection across all types admitted by a containment contract.
     /// Exclusions are collected across the complete selection before any matching;
     /// disabled or context-ineligible negative entries retain their effect.

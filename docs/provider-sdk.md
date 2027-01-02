@@ -299,6 +299,10 @@ catalog, OpenAPI, the send schema, MCP tools and the portal's credential forms
 all read it. The host validates every descriptor before activation and in
 `config validate`; see [the descriptor checks](design.md#service-descriptors).
 
+Declare separately grantable enhancements with
+[`ServiceDescriptor::with_supplemental_permissions`](#supplemental-read-permissions).
+Only executable operations belong in the action list.
+
 Build actions with `ActionDescriptor::new(name, description, input_schema)` and
 its builder methods:
 
@@ -886,6 +890,7 @@ only view of the operation:
 | `authority()`, `resource_scopes()`, `search_authorization()` | The exact admitted authority. |
 | `universal_reach()` | Whether an opted-in read has universal same-mode resource coverage for disclosing metadata already carried in the same upstream response. |
 | `companion_read_authorized(action)` | Whether the named direct companion read is authorized for the admitted resources in the selected credential mode. |
+| `supplemental_permission_authorized(id)` | Whether the host proved this policy permission for the admitted read, owner and credential mode. |
 | `inputs()` | The caller's inputs as supplied; the host does not validate them against the action's schema. |
 | `output_content_format()` | The concrete output format selected at admission, or `None` for actions without a presentation. |
 | `execution()`, `lookup_access()` | The selected execution material and any [lookup access](#lookup-access). |
@@ -1061,13 +1066,6 @@ unrelated inclusions usable. Preliminary host scope-resolution reads may already
 have occurred. Reuse the primary execution credential and exact admitted source
 resources. The proof never authorizes another resource or credential mode.
 
-[Confluence page reads](providers-confluence.md#page-properties-and-mentions)
-use a best-effort inclusion. With `resolveMentions`, `page.view` must prove
-`page.mentions.view` before looking up unlabeled users. Missing proof leaves
-the authorized page intact. Direct `page.mentions.view` strictly requires a
-`page.view` proof before reading a body. Both use the same page evidence,
-including its lineage depth. The final location check follows the lookup.
-
 Jira `issue.view` declares `comment.list` and `comment.view` to guard
 `includeComments` and independently declares `worklog.list` and `worklog.view`
 to guard `includeWorklogs`. Each list declares its respective view action
@@ -1090,6 +1088,61 @@ Host constructors supply
 fixtures use `InvocationBuilder::authorize_companion_read(name)` once per
 simulated proof. The builder initially authorizes no companion reads.
 Actual authorization needs host-level coverage as well.
+
+### Supplemental read permissions
+
+Use a supplemental permission for an automatic enhancement that grants no
+independent read. For example, [Confluence](providers-confluence.md#granting-mention-resolution)
+checks `mentions.resolve` before fetching missing names. Callers cannot
+invoke a permission, pass it as a tool input or use it to discover a service.
+
+Pass a vector of `SupplementalPermissionDescriptor::new(id, label, description, actions)`
+to `ServiceDescriptor::with_supplemental_permissions`. Use a unique canonical
+service-local ID without the service prefix, distinct from all action names.
+Supply a nonempty label and description without control characters. Bind
+one or more distinct primary actions in this service. Each must be a native
+scoped JSON read on the invoke surface with explicit credential modes and a
+containment scope whose only effect is `ContainmentEffect::Content`. Writes,
+search, imports, gateway actions, private resource attributes and permission
+chains are ineligible.
+
+`ServiceDescriptor::supplemental_permission(id)` looks up a declaration
+separately from `action(name)`. `supplemental_permission_capabilities()`
+groups reads by resource scope and sorted credential modes in
+`SupplementalPermissionBinding` records. Management clients receive read-only
+`SupplementalPermissionCapabilities` in `ServiceCapabilities.supplemental_permissions`.
+See the [management catalog](http-api.md#admin-policy-management) for the wire shape.
+
+The host first authorizes the primary read. It uses the same policy snapshot,
+caller ceilings, token boundary, selected mode and verified location to prove
+the bound permission. It never requests extra lineage for this proof.
+
+1. Evaluate each eligible grant separately. A subtree test without complete
+   lineage is unknown even at its root. A definite match needs a proven
+   inclusion and no proven or unknown exclusion. A possible match needs a
+   proven or unknown inclusion and no proven exclusion.
+2. Find the highest subject rank and priority with a definite match.
+   Require a definite match there in the read's selected mode. A possible
+   match in another mode at that rank and priority or higher blocks proof.
+   An unknown match in the same mode cannot grant authority by itself or
+   cancel an independent definite match.
+3. Read `supplemental_permission_authorized(id)` on `ProviderInvocation`,
+   `AdmittedRequest` or `AdmittedContext`. A missing proof yields `false`.
+   Skip only the enhancement in that case. With proof, reuse the read's
+   execution credential and preserve all required final checks.
+
+For offline previews `ContainmentBoundary::prove_conjunction` tests one
+to three boundaries together. A read, permission and token can intersect
+pairwise without sharing any owner. Preserve each boundary's exclusions and
+treat `Conditional` as unresolved, including when the proof exceeds its
+operand or work budget. Only invocation can verify the current owner.
+
+Host constructors set `host::AdmittedRequestParts.authorized_supplemental_permissions`.
+Convert a `BTreeSet<String>` of proved IDs to `host::SupplementalPermissions`
+with `.into()` or use the empty default.
+`InvocationBuilder::authorize_supplemental_permission(id)` supplies a
+simulated proof in provider tests. Test real policy decisions at the host
+boundary, including missing lineage, competing modes and restricted tokens.
 
 ### Static credentials
 
@@ -2433,8 +2486,8 @@ production runtime behavior:
 
 ### Conformance reference
 
-`agent-access-conformance` is a test-only provider that uses every extension
-point: a namespace-capable resource type with an action-input projection and
+The test-only `agent-access-conformance` provider uses a namespace-capable
+resource type with an action-input projection and
 configured roots, typed configuration, a managed credential profile, JSON,
 raw-download and multipart-upload actions (the upload token-only), a declared
 companion read guarded by `companion_read_authorized(action)`, required and optional

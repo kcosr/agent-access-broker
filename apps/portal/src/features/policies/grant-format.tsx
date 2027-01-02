@@ -9,6 +9,7 @@ import {
   policySubjectShortLabel,
   selectsAllPolicyActions
 } from "../../lib/helpers";
+import { choiceLabel, policyChoices, splitSelection } from "../../lib/grant-actions";
 import { resourceSelectionLabels } from "../../lib/resource-labels";
 import type { ResourceTypes } from "../../lib/resource-types";
 import { AppLink, Badge, type Tone } from "../../workbench";
@@ -34,9 +35,11 @@ export function subjectsPreview(grant: GrantLike, catalog: PolicyCatalogResult |
 
 export function actionsPreview(grant: Pick<GrantLike, "service" | "actions">, catalog: PolicyCatalogResult | null) {
   const service = policyService(catalog, grant.service);
+  const { actions, permissions } = splitSelection(policyChoices(service), grant.actions);
+  if (permissions.length) return previewParts([...permissions.map(choiceLabel), ...actions]);
   if (selectsAllPolicyActions(service, grant.actions)) return { text: `All ${grant.actions.length} ${grant.actions.length === 1 ? "action" : "actions"}`, more: 0 };
   if (service && grant.actions.length > 1) {
-    const scoped = service.actions.filter((action) => action.requiredScopeTypes.length > 0);
+    const scoped = service.actions.filter((action) => !action.supplementalTo && action.requiredScopeTypes.length > 0);
     if (selectsAllPolicyActions({ ...service, actions: scoped }, grant.actions)) {
       return { text: `All ${scoped.length} resource actions`, more: 0 };
     }

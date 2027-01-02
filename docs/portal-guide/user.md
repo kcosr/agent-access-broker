@@ -259,6 +259,12 @@ permission refreshes block submission without discarding the draft.
 *Synthetic, unsubmitted token draft. Select only the service and action needed
 by this agent task. Unavailable selected actions remain visible for removal.*
 
+For services with **Supplemental permissions**, select each needed
+permission and its required actions. For Confluence, a read-only token
+can include **Resolve mentions** and a read such as `page.view`. For Git,
+**Create tags** needs push on the same repository and a write-capable
+token. Issue a new token to add a permission to an explicit selection.
+
 ![Token resource restriction selecting the exact DEMO Jira project](../images/portal/guide-annotated/user-token-resources-light.png)
 
 *Synthetic, unsubmitted resource choice. Select the Jira project entry. Each

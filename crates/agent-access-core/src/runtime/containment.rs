@@ -2,6 +2,8 @@
 //! eligibility, precedence, token conjunction and disclosure.
 use super::*;
 
+mod supplemental;
+
 #[cfg(test)]
 mod tests;
 
@@ -110,28 +112,16 @@ impl BrokerRuntime {
         let candidates =
             self.policy_candidates_for_action(snapshot, identity, context, service, action);
         let token = self.token_containment_boundary(snapshot, context, &scope, token, service);
-        let boundaries = candidates
-            .iter()
-            .filter_map(|candidate| candidate.containment.as_ref())
-            .chain(token.iter());
         let mut roots = Vec::new();
-        let mut lineage = scope
+        let level = containment_evidence_level(&scope, &candidates, token.as_ref());
+        // Region disjointness needs the exclusion root's authenticated
+        // lineage, including exact exclusions below a moved subtree.
+        if scope
             .contract
             .effects
-            .contains(&ContainmentEffect::SubtreeImpact);
-        for boundary in boundaries {
-            for selector in boundary.included().iter().chain(boundary.excluded()) {
-                if matches!(selector.selector(), ResourceSelector::Subtree { .. }) {
-                    lineage = true;
-                }
-            }
-            // Region disjointness needs the exclusion root's authenticated
-            // lineage, including exact exclusions below a moved subtree.
-            if scope
-                .contract
-                .effects
-                .contains(&ContainmentEffect::SubtreeImpact)
-            {
+            .contains(&ContainmentEffect::SubtreeImpact)
+        {
+            for boundary in candidate_containment_boundaries(&candidates).chain(token.iter()) {
                 for selector in boundary.excluded() {
                     if selector.projection().is_some() && !roots.contains(selector) {
                         roots.push(selector.clone());
@@ -139,14 +129,7 @@ impl BrokerRuntime {
                 }
             }
         }
-        (
-            if lineage {
-                ContainmentEvidenceLevel::CompleteLineage
-            } else {
-                ContainmentEvidenceLevel::ContainerOnly
-            },
-            roots,
-        )
+        (level, roots)
     }
 
     /// Bind policy-authored provenance to the exact root slice issued for this
@@ -928,6 +911,35 @@ struct ContainmentPlan {
     collection: bool,
 }
 
+fn is_subtree(selector: &TypedResourceSelector) -> bool {
+    matches!(selector.selector(), ResourceSelector::Subtree { .. })
+}
+
+fn containment_evidence_level(
+    scope: &ActionContainmentScope,
+    candidates: &[PolicyCandidate],
+    token: Option<&ContainmentBoundary>,
+) -> ContainmentEvidenceLevel {
+    if scope
+        .contract
+        .effects
+        .contains(&ContainmentEffect::SubtreeImpact)
+        || candidate_containment_boundaries(candidates)
+            .chain(token)
+            .any(|boundary| {
+                boundary
+                    .included()
+                    .iter()
+                    .chain(boundary.excluded())
+                    .any(is_subtree)
+            })
+    {
+        ContainmentEvidenceLevel::CompleteLineage
+    } else {
+        ContainmentEvidenceLevel::ContainerOnly
+    }
+}
+
 impl ContainmentPlan {
     fn requires_runtime_root_visibility(&self) -> bool {
         self.scope
@@ -1609,86 +1621,129 @@ fn projection_too_complex() -> LocationProjection {
     }
 }
 
-/// Preflight references and selector occurrences before cloning any boundary.
-/// This keeps stored selectors linear and caps the quadratic precedence links.
-fn project_location_plan<'a>(
-    plan: &'a ContainmentPlan,
+const MAX_LOCATION_REFERENCES: usize = 16_384;
+
+/// Accumulate bounded references before cloning selectors. Ordinary and
+/// supplemental management projections share the same size limits.
+#[derive(Default)]
+struct LocationProjectionBuilder<'a> {
+    boundaries: Vec<&'a ContainmentBoundary>,
+    clauses: Vec<LocationAccessClause>,
+    selector_count: usize,
+    reference_count: usize,
+}
+
+impl<'a> LocationProjectionBuilder<'a> {
+    fn references(
+        &mut self,
+        boundaries: impl IntoIterator<Item = &'a ContainmentBoundary>,
+    ) -> Option<Vec<usize>> {
+        let mut indices = Vec::new();
+        for boundary in boundaries {
+            self.reference_count += 1;
+            if self.reference_count > MAX_LOCATION_REFERENCES {
+                return None;
+            }
+            let index = match self
+                .boundaries
+                .iter()
+                .position(|stored| *stored == boundary)
+            {
+                Some(index) => index,
+                None => {
+                    self.selector_count = self
+                        .selector_count
+                        .checked_add(boundary.included().len())?
+                        .checked_add(boundary.excluded().len())?;
+                    if self.selector_count > 4096 {
+                        return None;
+                    }
+                    let index = self.boundaries.len();
+                    self.boundaries.push(boundary);
+                    index
+                }
+            };
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+        }
+        Some(indices)
+    }
+
+    fn add(
+        &mut self,
+        mode: &str,
+        required: impl IntoIterator<Item = &'a ContainmentBoundary>,
+        excluded: impl IntoIterator<Item = &'a ContainmentBoundary>,
+    ) -> Option<()> {
+        if self.clauses.len() == 512 {
+            return None;
+        }
+        let clause = LocationAccessClause {
+            required: self.references(required)?,
+            excluded_requests: self.references(excluded)?,
+            credential_mode: mode.into(),
+        };
+        self.clauses.push(clause);
+        Some(())
+    }
+
+    fn finish(self, plan: &ContainmentPlan, byte_limit: u64) -> LocationProjection {
+        if !location_projection_fits_bytes(
+            &plan.scope,
+            plan.collection,
+            plan.requires_runtime_root_visibility(),
+            &self.boundaries,
+            &self.clauses,
+            byte_limit,
+        ) {
+            return projection_too_complex();
+        }
+        LocationProjection::Complete {
+            boundaries: self
+                .boundaries
+                .into_iter()
+                .map(LocationBoundary::from)
+                .collect(),
+            clauses: self.clauses,
+        }
+    }
+}
+
+impl ContainmentPlan {
+    fn required(&self, index: usize) -> impl Iterator<Item = &ContainmentBoundary> {
+        std::iter::once(self.boundary(index)).chain(&self.token)
+    }
+
+    fn excluded_requests(&self, index: usize) -> impl Iterator<Item = &ContainmentBoundary> {
+        (0..self.candidates.len())
+            .filter(move |&other| self.competing(index, other))
+            .map(|other| self.boundary(other))
+    }
+}
+
+fn project_location_plan(
+    plan: &ContainmentPlan,
     available: impl Fn(&str) -> bool,
     byte_limit: u64,
 ) -> LocationProjection {
-    let mut boundaries: Vec<&ContainmentBoundary> = Vec::new();
-    let mut clauses = Vec::new();
-    let mut selector_count = 0usize;
-    let mut reference_count = 0usize;
+    let mut result = LocationProjectionBuilder::default();
     for (index, candidate) in plan.candidates.iter().enumerate() {
         if !available(&candidate.credential_mode) || !plan.possible(index) {
             continue;
         }
-        if clauses.len() == 512 {
+        if result
+            .add(
+                &candidate.credential_mode,
+                plan.required(index),
+                plan.excluded_requests(index),
+            )
+            .is_none()
+        {
             return projection_too_complex();
         }
-        let mut insert = |boundary: &'a ContainmentBoundary| -> Option<usize> {
-            reference_count = reference_count.checked_add(1)?;
-            if reference_count > 16_384 {
-                return None;
-            }
-            if let Some(index) = boundaries.iter().position(|stored| *stored == boundary) {
-                return Some(index);
-            }
-            selector_count = selector_count
-                .checked_add(boundary.included().len())?
-                .checked_add(boundary.excluded().len())?;
-            if selector_count > 4096 {
-                return None;
-            }
-            let index = boundaries.len();
-            boundaries.push(boundary);
-            Some(index)
-        };
-        let Some(grant) = insert(plan.boundary(index)) else {
-            return projection_too_complex();
-        };
-        let mut required = vec![grant];
-        if let Some(token) = &plan.token {
-            let Some(token) = insert(token) else {
-                return projection_too_complex();
-            };
-            if !required.contains(&token) {
-                required.push(token);
-            }
-        }
-        let mut excluded_requests = Vec::new();
-        for other in 0..plan.candidates.len() {
-            if !plan.competing(index, other) {
-                continue;
-            }
-            let Some(other) = insert(plan.boundary(other)) else {
-                return projection_too_complex();
-            };
-            if !excluded_requests.contains(&other) {
-                excluded_requests.push(other);
-            }
-        }
-        clauses.push(LocationAccessClause {
-            required,
-            excluded_requests,
-            credential_mode: candidate.credential_mode.clone(),
-        });
     }
-    if !location_projection_fits_bytes(
-        &plan.scope,
-        plan.collection,
-        plan.requires_runtime_root_visibility(),
-        &boundaries,
-        &clauses,
-        byte_limit,
-    ) {
-        return projection_too_complex();
-    }
-    LocationProjection::Complete {
-        boundaries: boundaries.into_iter().map(LocationBoundary::from).collect(),
-        clauses,
-    }
+    result.finish(plan, byte_limit)
 }
 
 /// SDK boundaries serialize exactly the authored selector fields used by the

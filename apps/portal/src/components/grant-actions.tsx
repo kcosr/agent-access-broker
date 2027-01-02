@@ -2,18 +2,11 @@
 // write-capability badge shown for a selection. A command import's actions
 // also say whether the Broker or the command checks their resources.
 import { useId, useState } from "react";
-import { actionSelectionCounts, grantActionGroups, selectMatchingActions, supplementalActionLabel, type ClassifiedAction } from "../lib/grant-actions";
+import { actionSelectionCounts, choiceDescription, choiceLabel, grantActionGroups, missingRead, selectMatchingActions, splitSelection, type ClassifiedAction } from "../lib/grant-actions";
 import { Badge, Button, Checkbox, FilterInput } from "../workbench";
 import { ActionName } from "./action-name";
 
 export const ACTION_COLUMNS_HINT = "All / None apply to the matching actions in that column. Actions without reviewed read-only metadata are write-capable.";
-
-function actionDescription(action: ClassifiedAction) {
-  if (action.available === false) return `Unavailable · ${action.unavailableReason ?? "Not currently executable"}`;
-  const label = supplementalActionLabel(action);
-  const description = action.description ?? "";
-  return label && !description.startsWith(label) ? `${label}. ${description}` : description;
-}
 
 const CHECKED_BY: Record<NonNullable<ClassifiedAction["resourcesCheckedBy"]>, string> = { broker: "Broker", command: "Command" };
 
@@ -46,16 +39,15 @@ export function GrantActionSelector({
       <FilterInput value={search} onChange={setSearch} placeholder="Filter actions…" label={filterLabel} hotkey={null} />
       {hint ? <p className="pt-prose">{ACTION_COLUMNS_HINT}</p> : null}
       {groups.some((group) => group.withoutResources) ? <p className="pt-prose">Use separate grants for actions with and without resources. Clear your selected actions to switch between them.</p> : null}
-      {available.some((action) => action.supplementalTo) ? <p className="pt-prose">Supplemental permissions require the primary action on the same resource, with the same independently winning credential mode. You can select either permission separately.</p> : null}
       <div className="pt-action-columns">
         {groups.map((group) => {
           const matching = group.matching.map((action) => action.action);
           const selectable = group.matching.filter((action) => action.available !== false).map((action) => action.action);
           const category = group.label.toLowerCase();
           const suffix = group.withoutResources ? " without resources" : "";
-          const groupId = `${id}-${category}${group.withoutResources ? "-without-resources" : ""}`;
+          const groupId = `${id}-${group.supplemental ? "supplemental" : category}${group.withoutResources ? "-without-resources" : ""}`;
           return (
-            <div className={group.withoutResources ? "pt-action-column pt-action-unscoped" : "pt-action-column"} role="group" aria-labelledby={groupId} key={groupId}>
+            <div className={group.supplemental ? "pt-action-column pt-action-supplemental" : group.withoutResources ? "pt-action-column pt-action-unscoped" : "pt-action-column"} role="group" aria-labelledby={groupId} key={groupId}>
               <div className="pt-action-column-head">
                 <span className="wb-label-caps" id={groupId}>
                   {group.label}{suffix}
@@ -63,7 +55,7 @@ export function GrantActionSelector({
                 <span className="pt-action-column-count wb-small wb-muted mr-auto">
                   {group.selected} of {group.total}
                 </span>
-                {!disabled ? (
+                {!disabled && !group.supplemental ? (
                   <span className="pt-action-column-buttons">
                     <Button
                       size="sm"
@@ -85,22 +77,22 @@ export function GrantActionSelector({
                 ) : null}
               </div>
               <div className="pt-action-list">
-                {group.matching.length === 0 ? <span className="wb-small wb-muted">No matching actions.</span> : null}
+                {group.matching.length === 0 ? <span className="wb-small wb-muted">{group.supplemental ? "No matching permissions." : "No matching actions."}</span> : null}
                 {group.matching.map((action) => (
                   <Checkbox
                     key={action.action}
-                    aria-label={action.action}
+                    aria-label={choiceLabel(action)}
                     aria-describedby={action.resourcesCheckedBy === "command" ? commandCaveatId : undefined}
                     label={
                       <span className="wb-mono">
-                        <ActionName action={action.action} />
+                        <ActionName action={choiceLabel(action)} />
                       </span>
                     }
-                    // Descriptions are clamped; the title shows the full text.
+                    // Ordinary action descriptions are clamped. The title shows the full text.
                     description={
-                      <span title={actionDescription(action)}>
+                      <span title={choiceDescription(action)}>
                         {action.resourcesCheckedBy ? <b>Resources checked by: {CHECKED_BY[action.resourcesCheckedBy]}. </b> : null}
-                        {actionDescription(action)}
+                        {choiceDescription(action)}
                       </span>
                     }
                     checked={selected.includes(action.action)}
@@ -113,6 +105,7 @@ export function GrantActionSelector({
           );
         })}
       </div>
+      {missingRead(available, selected) ? <p className="wb-field-hint" role="status">Requires a matching read. {separateUnscoped ? "It can be in a separate grant." : "Include a matching read in this restriction."}</p> : null}
     </div>
   );
 }
@@ -120,9 +113,14 @@ export function GrantActionSelector({
 /** "Write-capable" badge when any selected action is write-capable; missing metadata never claims read-only. */
 export function WriteCapability({ available, selected }: { available: readonly ClassifiedAction[]; selected: readonly string[] }) {
   if (!selected.length) return null;
-  const counts = actionSelectionCounts(available, selected);
-  const label = `${counts.readOnly} read-only ${counts.readOnly === 1 ? "action" : "actions"}, ${counts.writeCapable} write-capable ${counts.writeCapable === 1 ? "action" : "actions"}`;
-  if (!counts.writeCapable) {
+  const parts = splitSelection(available, selected);
+  const actions = actionSelectionCounts(available, parts.actions);
+  const label = [
+    `${actions.readOnly} read-only ${actions.readOnly === 1 ? "action" : "actions"}`,
+    `${actions.writeCapable} write-capable ${actions.writeCapable === 1 ? "action" : "actions"}`,
+    ...(parts.permissions.length ? [`${parts.permissions.length} supplemental ${parts.permissions.length === 1 ? "permission" : "permissions"}`] : [])
+  ].join(", ");
+  if (!actions.writeCapable && !parts.permissions.some((choice) => choice.readOnly !== true)) {
     return (
       <Badge variant="outline" title={label}>
         Read-only

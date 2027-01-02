@@ -3,34 +3,6 @@
 
 use super::*;
 
-// html5ever normally repairs HTML by closing paragraphs before tables and
-// moving invalid table children elsewhere in the tree. That can move a user
-// outside a hidden macro or parameter. Parse paired HTML tags as ordinary
-// elements in page mode. No HTML element starts with z, including raw text
-// and void elements. Charge one byte per prefix, including original z names.
-const TAG_PREFIX: &str = "z";
-
-pub(super) fn tag_prefix(name: &str, page: bool) -> &'static str {
-    if page
-        && !name.contains(':')
-        && !is_html_void_element(name)
-        && !is_raw_text_storage_element(name)
-        && !name.eq_ignore_ascii_case("plaintext")
-    {
-        TAG_PREFIX
-    } else {
-        ""
-    }
-}
-
-pub(super) fn tag_name(name: &str, page: bool) -> &str {
-    if page && !name.contains(':') {
-        name.strip_prefix(TAG_PREFIX).unwrap_or(name)
-    } else {
-        name
-    }
-}
-
 // A comment marker carries inline content. Other namespaces may contain
 // hidden bodies, alternate branches, parameters or reference metadata.
 pub(super) fn opaque_inline(name: &str) -> bool {
@@ -66,7 +38,7 @@ pub fn select_confluence_page_storage_bounded_with_budget(
         max_output_bytes,
         DEFAULT_RENDER_LIMITS,
         budget,
-        Some(PageState::render(names)),
+        StoragePass::Page(PageState::render(names)),
     )?;
     selected_text(format, value)
 }
@@ -85,7 +57,7 @@ pub fn inspect_confluence_page_storage(
         max_source_bytes,
         DEFAULT_RENDER_LIMITS,
         &mut RenderBudget::default(),
-        Some(PageState::inspect(valid_account)),
+        StoragePass::Page(PageState::inspect(valid_account)),
     )?;
     inspection.ok_or(ContentRenderError::MalformedDocument)
 }
@@ -94,7 +66,7 @@ pub(super) fn is_inline(node: &Handle) -> bool {
     let NodeData::Element { name, attrs, .. } = &node.data else {
         return false;
     };
-    match tag_name(name.local.as_ref(), true) {
+    match storage_tag_name(name.local.as_ref(), true) {
         "ac:macro" | "ac:structured-macro" => {
             attr_value(&attrs.borrow(), "ac:name") == Some("status")
         }
@@ -112,7 +84,7 @@ pub(super) fn is_inline(node: &Handle) -> bool {
 
 pub(super) fn is_primary_container(node: &Handle) -> bool {
     matches!(&node.data, NodeData::Element { name,.. }
-        if matches!(tag_name(name.local.as_ref(), true),
+        if matches!(storage_tag_name(name.local.as_ref(), true),
             "ac:adf-node" | "ac:layout" | "ac:layout-section" | "ac:layout-cell" | "div" | "section"))
 }
 
@@ -126,7 +98,7 @@ pub(super) fn cell_kind(cell: &Handle) -> CellKind {
         .any(|name| attr_value(&attrs, name).is_some_and(|value| value.trim() != "1"))
     {
         CellKind::Invalid
-    } else if tag_name(name.local.as_ref(), true) == "th" {
+    } else if storage_tag_name(name.local.as_ref(), true) == "th" {
         CellKind::Header
     } else {
         CellKind::Data
@@ -378,7 +350,7 @@ impl<'a> StorageRenderer<'a> {
         attrs: &[html5ever::Attribute],
         explicit: Option<&str>,
     ) -> Result<BoundedString, ContentRenderError> {
-        let account = attr_value(attrs, "ri:account-id");
+        let account = storage_account_id(attrs);
         if let Some(label) = explicit {
             self.page_state().mention(account, Some(label));
             let mut output = self.empty()?;

@@ -135,6 +135,18 @@ impl ContainmentBoundary {
         prove_conjunction(&[self, other], contract, site_origin)
     }
 
+    /// Check one to three independent boundaries together, preserving each
+    /// grant's exclusions. Use this for a primary, supplemental permission
+    /// and token boundary since pairwise overlap cannot prove joint coverage.
+    /// Outside the supported operand or work budget the result is conditional.
+    pub fn prove_conjunction(
+        boundaries: &[&Self],
+        contract: &ContainmentScopeCapabilities,
+        site_origin: &str,
+    ) -> OfflineContainmentProof {
+        prove_conjunction(boundaries, contract, site_origin)
+    }
+
     /// Proves complete coverage of the other boundary. Empty means provably
     /// disjoint; partial or unknown overlap is Conditional. No DNF expansion.
     pub fn prove_covers(

@@ -150,19 +150,23 @@ fn documentation_explains_page_options_even_without_a_body() {
             properties.contains("bodies are disabled"),
             action.presentation.is_none()
         );
-        let resolution = documentation["mentionResolution"].as_str().unwrap();
-        assert!(resolution.contains("resolveMentions"));
-        assert!(resolution.contains("no_body"));
-        assert!(
-            documentation["scope"]
-                .as_str()
-                .unwrap()
-                .contains("page.mentions.view")
-        );
-        let direct = descriptor.action("page.mentions.view").unwrap();
-        let guidance = direct.documentation.as_ref().unwrap();
-        assert!(guidance["scope"].as_str().unwrap().contains("page.view"));
-        assert!(direct.presentation.is_none());
+        for action in &descriptor.actions {
+            let documentation = action.documentation.as_ref().unwrap();
+            let resolution = documentation
+                .get("mentionResolution")
+                .and_then(Value::as_str);
+            let eligible = present::mention_reads().any(|(name, _)| name == action.action);
+            assert_eq!(resolution.is_some(), eligible, "{}", action.action);
+            if let Some(note) = resolution {
+                assert!(note.contains("no_body"));
+                assert_eq!(
+                    note.contains("Bodies are disabled"),
+                    action.presentation.is_none()
+                );
+            }
+            assert!(!documentation.to_string().contains("resolveMentions"));
+            assert!(!documentation.to_string().contains("page.mentions.view"));
+        }
     }
 }
 
@@ -263,7 +267,7 @@ fn parse_example(
             )
             .map(|_| ())
         }
-        "page.view" | "page.mentions.view" => page_read::parse(action, inputs, config).map(|_| ()),
+        "page.view" => page_read::parse(inputs, config).map(|_| ()),
         "page.create" => parse_page_create_inputs(inputs, config).map(|_| ()),
         "page.update" => parse_page_update_inputs(inputs).map(|_| ()),
         "page.move" => parse_page_move_inputs(inputs, config).map(|_| ()),

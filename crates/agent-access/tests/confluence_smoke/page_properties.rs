@@ -143,104 +143,82 @@ async fn typed_page_properties_follow_the_selected_body() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn optional_lookup_keeps_the_page_without_a_companion_grant() {
+async fn permission_automatically_resolves_names_without_rewriting_native_output() {
+    let args = [
+        "view",
+        "123456",
+        "--include-page-properties",
+        "--output-content-format",
+        "storage",
+    ];
     let broker = start_broker(&["page.view"], backend()).await;
-    let local = page(
-        &broker,
-        &[
-            "view",
-            "123456",
-            "--include-page-properties",
-            "--output-content-format",
-            "storage",
-        ],
-    );
+    let local = page(&broker, &args);
     assert!(local.get("mentionResolution").is_none());
-    let mut enriched = page(
-        &broker,
-        &[
-            "view",
-            "123456",
-            "--include-page-properties",
-            "--resolve-mentions",
-            "--output-content-format",
-            "storage",
-        ],
+    stop(broker).await;
+
+    let broker = start_broker(&["page.view", "mentions.resolve"], backend()).await;
+    let destination = broker.directory().join("contacts.json");
+    let output = confluence_cli()
+        .args(["--url", &broker.public_url(), "confluence", "page"])
+        .args(args)
+        .arg("--output")
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["output"]["sensitive"], true);
+    assert!(receipt.get("result").is_none());
+    let saved: Value = serde_json::from_slice(&std::fs::read(destination).unwrap()).unwrap();
+    let enriched = &saved["result"];
+    assert_eq!(enriched["body"], local["body"]);
+    assert_eq!(enriched["body"]["value"], STORAGE);
+    assert_eq!(
+        enriched["mentionResolution"],
+        json!({"status":"complete","users":[{"accountId":"account-2","displayName":"Taylor Example"}]})
     );
     assert_eq!(
-        enriched
-            .as_object_mut()
-            .unwrap()
-            .remove("mentionResolution"),
-        Some(json!({
-            "status":"unavailable","reason":"insufficient_permissions","users":[]
-        }))
+        enriched["pageProperties"][0]["rows"][0]["mentions"][0],
+        json!({"accountId":"account-2","label":null,"displayName":"Taylor Example"})
     );
-    assert_eq!(enriched, local);
-
-    let labeled = page(
-        &broker,
-        &["view", "--page-url", PAGE_URL, "--resolve-mentions"],
-    );
+    let labeled = page(&broker, &["view", "--page-url", PAGE_URL]);
     assert_eq!(
         labeled["mentionResolution"],
         json!({"status":"not_needed","users":[]})
     );
     assert!(labeled.get("pageProperties").is_none());
+    for private in ["Taylor Example", "account-2"] {
+        assert!(!broker.audit().unwrap().text().contains(private));
+        assert!(!receipt.to_string().contains(private));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(private));
+    }
     stop(broker).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn direct_mentions_requires_both_grants_and_returns_only_missing_name_results() {
-    let broker = start_broker(&["page.mentions.view"], backend()).await;
-    let denied = confluence_cli()
-        .args([
-            "--url",
-            &broker.public_url(),
-            "confluence",
-            "page",
-            "mentions",
-            "view",
-            "123456",
-        ])
-        .output()
-        .unwrap();
-    assert!(!denied.status.success());
-    let denied: Value = serde_json::from_slice(&denied.stdout).unwrap();
-    assert_eq!(denied["reasonCode"], "service_action_denied");
-    assert!(denied.get("result").is_none());
-    stop(broker).await;
-
-    let broker = start_broker(&["page.view", "page.mentions.view"], backend()).await;
-    let direct = page(&broker, &["mentions", "view", "--page-url", PAGE_URL]);
-    assert_eq!(
-        direct,
-        json!({
-            "id":"123456","version":7,"mentionResolution":{"status":"not_needed","users":[]}
+async fn mention_permissions_are_never_callable() {
+    let backend = backend();
+    let broker = start_broker(&["page.view", "mentions.resolve"], backend.clone()).await;
+    for action in ["page.mentions.view", "mentions.resolve"] {
+        let send_request = json!({
+            "version":"agent-access.send.v2","kind":"invoke","service":"confluence",
+            "action":action,"inputs":{"pageId":"123456"}
         })
-    );
-    let sent = confluence_cli()
-        .args([
-            "--url",
-            &broker.public_url(),
-            "send",
-            "--request-json",
-            &json!({
-                "version":"agent-access.send.v2","kind":"invoke","service":"confluence",
-                "action":"page.mentions.view","inputs":{"pageId":"123456"}
-            })
-            .to_string(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        sent.status.success(),
-        "{}",
-        String::from_utf8_lossy(&sent.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&sent.stdout).unwrap()["result"],
-        direct
-    );
+        .to_string();
+        let target = format!("confluence.{action}");
+        for command in [
+            &["send", "--request-json", &send_request][..],
+            &["invoke", &target, "--input-json", r#"{"pageId":"123456"}"#][..],
+        ] {
+            let output = confluence_cli()
+                .args(["--url", &broker.public_url()])
+                .args(command)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{command:?}");
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("Taylor Example"));
+        }
+    }
+    assert_eq!(*backend.metadata_calls.lock().unwrap(), 0);
     stop(broker).await;
 }

@@ -1,4 +1,4 @@
-import type { AgentTokenOptions, ConnectionConsumer, EffectiveAccessItem, EffectiveAccessResult, EffectiveAccessScope } from "../types";
+import type { AgentTokenOptions, ConnectionConsumer, EffectiveAccessItem, EffectiveAccessResult, EffectiveAccessScope, SupplementalAccess } from "../types";
 
 /**
  * Service display names from the services consuming the principal's credential
@@ -111,4 +111,16 @@ export function mergeEffectiveAccess(items: EffectiveAccessItem[]): EffectiveAcc
     rows.push(...merged.values());
   }
   return rows;
+}
+
+/** Compact only reads with identical context, mode, domain, status and boundaries. */
+export function mergeSupplementalAccess(items: SupplementalAccess[]) {
+  const rows = new Map<string, Omit<SupplementalAccess, "action"> & { actions: string[] }>();
+  for (const { action, ...detail } of items) {
+    const key = JSON.stringify(detail);
+    const row = rows.get(key);
+    if (row) row.actions.push(action);
+    else rows.set(key, { ...detail, actions: [action] });
+  }
+  return [...rows.values()];
 }

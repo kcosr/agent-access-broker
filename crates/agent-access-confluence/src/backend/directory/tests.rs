@@ -83,7 +83,7 @@ async fn uses_one_ordered_batch_on_selected_route_without_paging_or_metadata_cha
             .mount(&server)
             .await;
         let result = metadata
-            .scope(backend.resolve_page_mentions(&credential, &ids, Duration::ZERO))
+            .scope(backend.resolve_mentions(&credential, &ids, Duration::ZERO))
             .await
             .unwrap();
         let Users(names) = result else {
@@ -107,10 +107,6 @@ async fn uses_one_ordered_batch_on_selected_route_without_paging_or_metadata_cha
 fn only_usable_display_names_survive_and_missing_results_are_allowed() {
     let response = json!({"results":[
         {"accountId":"a", "displayName":"é".repeat(256)},
-        {"accountId":"b", "displayName":"é".repeat(257)},
-        {"accountId":"c", "displayName":" \t"},
-        {"accountId":"d", "displayName":"a@example.com"},
-        {"accountId":"e", "displayName":"A\nB"},
         {"accountId":"f", "displayName":null, "email":"a@example.com"},
         {"accountId":"g", "publicName":"Public Name", "profilePicture":{}},
     ]});
@@ -125,6 +121,24 @@ fn only_usable_display_names_survive_and_missing_results_are_allowed() {
 
 #[test]
 fn rejects_invalid_batches_atomically_even_when_some_names_look_valid() {
+    for bad in [
+        "é".repeat(257),
+        " \t".into(),
+        "a@example.com".into(),
+        "A\nB".into(),
+    ] {
+        let response = json!({"results":[
+            {"accountId":"a","displayName":"Good"},
+            {"accountId":"b","displayName":bad}
+        ]});
+        assert!(
+            parse_users(
+                &serde_json::to_vec(&response).unwrap(),
+                BTreeSet::from(["a", "b"])
+            )
+            .is_none()
+        );
+    }
     for raw in [
         r#"{"results":null}"#,
         r#"{"results":{}}"#,
@@ -196,7 +210,7 @@ async fn rechecks_the_time_left_after_revalidating_and_honors_host_cancellation(
     });
     let credential = lease.credential();
     let ids = ["a".to_owned()];
-    let lookup = || backend.resolve_page_mentions(&credential, &ids, Duration::ZERO);
+    let lookup = || backend.resolve_mentions(&credential, &ids, Duration::ZERO);
 
     // Pause at the lease's yield point. Cancelling here must leave no
     // independent lookup behind. On the next call simulate time spent in
@@ -236,7 +250,7 @@ async fn scope_is_revalidated_and_a_directory_401_does_not_reject_recover_or_rep
             failure: None,
         });
         let result = backend
-            .resolve_page_mentions(&lease.credential(), &["a".to_owned()], Duration::ZERO)
+            .resolve_mentions(&lease.credential(), &["a".to_owned()], Duration::ZERO)
             .await
             .unwrap();
         assert!(result == expected);
@@ -259,7 +273,7 @@ async fn lease_and_dispatch_refusals_remain_hard_failures() {
         failure: Some(failure.clone()),
     });
     let result = backend
-        .resolve_page_mentions(&lease.credential(), &["a".to_owned()], Duration::ZERO)
+        .resolve_mentions(&lease.credential(), &["a".to_owned()], Duration::ZERO)
         .await;
     assert!(matches!(result, Err(ConfluenceBackendError::Credential(error)) if error == failure));
     let dispatch = send_failure(UpstreamError::Authorization(Box::new(failure.clone())));
@@ -281,7 +295,7 @@ async fn local_limits_skip_the_post_and_bounded_replies_are_all_or_nothing() {
     backend.limits.max_http_body_bytes = body_len - 1;
     assert!(matches!(
         backend
-            .resolve_page_mentions(&credential, &ids, Duration::ZERO)
+            .resolve_mentions(&credential, &ids, Duration::ZERO)
             .await,
         Ok(Limited)
     ));
@@ -289,7 +303,7 @@ async fn local_limits_skip_the_post_and_bounded_replies_are_all_or_nothing() {
     ids.push("extra".to_string());
     assert!(matches!(
         backend
-            .resolve_page_mentions(&credential, &ids, Duration::ZERO)
+            .resolve_mentions(&credential, &ids, Duration::ZERO)
             .await,
         Ok(Limited)
     ));
@@ -301,7 +315,7 @@ async fn local_limits_skip_the_post_and_bounded_replies_are_all_or_nothing() {
     ] {
         assert!(matches!(
             backend
-                .resolve_page_mentions(&credential, &invalid, Duration::ZERO)
+                .resolve_mentions(&credential, &invalid, Duration::ZERO)
                 .await,
             Ok(UpstreamUnavailable)
         ));
@@ -309,7 +323,7 @@ async fn local_limits_skip_the_post_and_bounded_replies_are_all_or_nothing() {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(550);
     let skipped = with_provider_finalization(
         provider_finalization_context(Some(deadline)),
-        backend.resolve_page_mentions(&credential, &ids, Duration::ZERO),
+        backend.resolve_mentions(&credential, &ids, Duration::ZERO),
     )
     .await;
     assert!(matches!(skipped, Ok(Timeout)));
@@ -323,12 +337,12 @@ async fn local_limits_skip_the_post_and_bounded_replies_are_all_or_nothing() {
         .await;
     backend.limits.max_upstream_response_bytes = body.len() as u64;
     assert!(
-        matches!(backend.resolve_page_mentions(&credential, &ids, Duration::ZERO).await, Ok(Users(names)) if names.is_empty())
+        matches!(backend.resolve_mentions(&credential, &ids, Duration::ZERO).await, Ok(Users(names)) if names.is_empty())
     );
     backend.limits.max_upstream_response_bytes -= 1;
     assert!(matches!(
         backend
-            .resolve_page_mentions(&credential, &ids, Duration::ZERO)
+            .resolve_mentions(&credential, &ids, Duration::ZERO)
             .await,
         Ok(Limited)
     ));
@@ -350,7 +364,7 @@ async fn applies_the_directory_response_cap_even_when_the_operator_allows_more()
             .mount(&server)
             .await;
         let result = backend
-            .resolve_page_mentions(&site_credential(), &["a".to_owned()], Duration::ZERO)
+            .resolve_mentions(&site_credential(), &["a".to_owned()], Duration::ZERO)
             .await
             .unwrap();
         assert!(result == expected, "response bytes {size}");
@@ -389,7 +403,7 @@ async fn classifies_only_the_optional_exchange_without_following_links_or_retryi
             .mount(&server)
             .await;
         let result = backend
-            .resolve_page_mentions(&site_credential(), &["a".to_owned()], Duration::ZERO)
+            .resolve_mentions(&site_credential(), &["a".to_owned()], Duration::ZERO)
             .await
             .unwrap();
         assert!(result == expected, "status {status}");
@@ -452,7 +466,7 @@ async fn transport_timeout_covers_a_body_stalled_after_headers() {
         tokio::join!(
             with_provider_finalization(
                 provider_finalization_context(Some(deadline)),
-                backend.resolve_page_mentions(&credential, &ids, Duration::ZERO)
+                backend.resolve_mentions(&credential, &ids, Duration::ZERO)
             ),
             async {
                 let (mut socket, _) = listener.accept().await.unwrap();

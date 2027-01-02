@@ -1,4 +1,4 @@
-//! The two grants must be proved by the host against the same admission.
+//! The host must prove both the read and the supplemental permission at admission.
 //! Use the real Confluence transport so even a discarded POST is observable.
 use super::mcp::{Fixture, TOKEN_A, structured};
 use super::*;
@@ -8,8 +8,10 @@ use agent_access_provider::test_support::TestHost;
 use wiremock::matchers::{body_json, header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod discussions;
+
 const PAGE: &str = "page.view";
-const MENTIONS: &str = "page.mentions.view";
+const MENTIONS: &str = "mentions.resolve";
 const CLOUD: &str = "11111111-2222-4333-8444-555555555555";
 const V2: &str = "/ex/confluence/11111111-2222-4333-8444-555555555555/wiki/api/v2";
 const SERVICE: &str = "Bearer synthetic-upstream-token";
@@ -29,10 +31,14 @@ const CONTACTS: &str = r#"
   <ac:rich-text-body><table><tr><th>Hidden role</th><td><ri:user ri:account-id="hidden-99"/></td></tr></table></ac:rich-text-body>
 </ac:structured-macro>"#;
 
-enum Companion {
+enum Permission {
     Missing,
     Personal,
     Subtree,
+    SpaceAndSubtree,
+    MixedExact,
+    PageOnly,
+    Editor,
     Matching,
 }
 
@@ -46,19 +52,23 @@ fn config(gateway: Option<&str>, formats: &[&str]) -> ConfluenceProviderConfig {
         "tenant_host": "example.atlassian.net",
         "cloud_id": CLOUD,
         "allowed_upstream_hosts": hosts,
-        "content": {"page_formats": formats}
+        "content": {
+            "page_formats": formats,
+            "blog_formats": [],
+            "comment_formats": if formats.is_empty() { vec![] } else { vec!["storage"] }
+        }
     }))
     .unwrap()
 }
 
-async fn fixture(server: &MockServer, primary: &str, companion: Companion) -> Fixture {
-    fixture_with_formats(server, primary, companion, &["storage"]).await
+async fn fixture(server: &MockServer, primary: &str, permission: Permission) -> Fixture {
+    fixture_with_formats(server, primary, permission, &["storage"]).await
 }
 
 async fn fixture_with_formats(
     server: &MockServer,
     primary: &str,
-    companion: Companion,
+    permission: Permission,
     formats: &[&str],
 ) -> Fixture {
     let gateway = server.uri();
@@ -95,29 +105,54 @@ async fn fixture_with_formats(
                 priority: None,
             };
             broker.policy.grants = vec![grant(primary)];
-            let mut other = grant(if primary == PAGE { MENTIONS } else { PAGE });
-            match companion {
-                Companion::Missing => return,
-                Companion::Personal => {
+            let mut other = grant(MENTIONS);
+            let content = |id: &str, selector| ResourceDefinition {
+                id: id.into(),
+                browser_url: None,
+                display_name: None,
+                resource_type: CONFLUENCE_CONTENT_RESOURCE.id().clone(),
+                selector,
+                allowed_execution_contexts: vec!["default".into()],
+                enabled: true,
+            };
+            match permission {
+                Permission::Missing => return,
+                Permission::Personal => {
                     super::mcp::grant_account_view(broker, "confluence", &credential);
                     other.credential_mode = "per_user".into();
                 }
-                Companion::Subtree => {
-                    // The same page is covered, but the space proof has no lineage.
-                    broker.policy.resources.push(ResourceDefinition {
-                        id: "subtree".into(),
-                        browser_url: None,
-                        display_name: None,
-                        resource_type: CONFLUENCE_CONTENT_RESOURCE.id().clone(),
-                        selector: ResourceSelector::Subtree {
+                Permission::Subtree | Permission::SpaceAndSubtree => {
+                    // A space-wide reader has no lineage, even at the root.
+                    if matches!(permission, Permission::SpaceAndSubtree) {
+                        broker.policy.grants.push(grant(MENTIONS));
+                    }
+                    broker.policy.resources.push(content(
+                        "subtree",
+                        ResourceSelector::Subtree {
                             value: "https://example.atlassian.net/wiki/content/page/123456".into(),
                         },
-                        allowed_execution_contexts: vec!["default".into()],
-                        enabled: true,
-                    });
+                    ));
                     other.resources.resource_ids = vec!["subtree".into()];
                 }
-                Companion::Matching => {}
+                Permission::MixedExact | Permission::PageOnly => {
+                    other.resources.resource_ids.clear();
+                    for (kind, id) in [("page", "123456"), ("blog", "700")] {
+                        if kind == "blog" && matches!(permission, Permission::PageOnly) {
+                            continue;
+                        }
+                        broker.policy.resources.push(content(
+                            kind,
+                            ResourceSelector::Exact {
+                                value: format!(
+                                    "https://example.atlassian.net/wiki/content/{kind}/{id}"
+                                ),
+                            },
+                        ));
+                        other.resources.resource_ids.push(kind.into());
+                    }
+                }
+                Permission::Editor => broker.policy.grants.push(grant("page.update")),
+                Permission::Matching => {}
             }
             broker.policy.grants.push(other);
         },
@@ -235,16 +270,17 @@ async fn invoke(fixture: &Fixture, action: &str, inputs: Value, status: StatusCo
         Some(&json!({"inputs":inputs}).to_string()),
     )
     .await;
-    if status == StatusCode::OK {
-        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
-    }
     let actual = response.status();
+    let cache_control = response.headers().get(CACHE_CONTROL).cloned();
     let envelope = response_json(response).await;
     assert_eq!(actual, status, "{envelope}");
+    if status == StatusCode::OK {
+        assert_eq!(cache_control.unwrap(), "no-store", "{action}");
+    }
     envelope
 }
 
-pub(super) fn assert_audit(path: &Path, envelope: &Value, action: &str, outcome: Option<&str>) {
+pub(super) fn assert_audit(path: &Path, envelope: &Value, action: &str, outcome: &str) {
     let records = require_audit_request(
         path,
         envelope["agentRequestId"].as_str().unwrap(),
@@ -264,24 +300,20 @@ pub(super) fn assert_audit(path: &Path, envelope: &Value, action: &str, outcome:
         record["credentialMode"]
     );
     if action == PAGE {
-        for (input, field) in [
-            ("includePageProperties", "pageProperties"),
-            ("resolveMentions", "mentionResolution"),
-        ] {
-            let captured = record["auditInputs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|item| item["input"] == input);
-            assert_eq!(
-                captured.map(|item| item["value"].clone()),
-                envelope["result"].get(field).map(|_| Value::Bool(true))
-            );
-        }
+        let inputs = record["auditInputs"].as_array().unwrap();
+        assert!(inputs.iter().all(|item| item["input"] != "resolveMentions"));
+        let properties = inputs
+            .iter()
+            .find(|item| item["input"] == "includePageProperties");
+        assert_eq!(
+            properties.map(|item| item["value"].clone()),
+            envelope["result"]
+                .get("pageProperties")
+                .map(|_| Value::Bool(true))
+        );
     }
     assert_eq!(
-        record["providerAudit"].get("mentionResolution"),
-        outcome.map(Value::from).as_ref(),
+        record["providerAudit"]["mentionResolution"], outcome,
         "{record}"
     );
     assert_private_data_absent(&read_audit_text(path));
@@ -362,7 +394,7 @@ async fn migrated_adf_contacts_keep_the_page_label_without_directory_authority()
     let fixture = fixture_with_formats(
         &server,
         PAGE,
-        Companion::Missing,
+        Permission::Missing,
         &["storage", "atlas_doc_format"],
     )
     .await;
@@ -395,7 +427,7 @@ async fn migrated_adf_contacts_keep_the_page_label_without_directory_authority()
     let envelope = invoke(
         &fixture,
         PAGE,
-        json!({"pageId":"123456","includePageProperties":true,"resolveMentions":true}),
+        json!({"pageId":"123456","includePageProperties":true}),
         StatusCode::OK,
     )
     .await;
@@ -405,28 +437,27 @@ async fn migrated_adf_contacts_keep_the_page_label_without_directory_authority()
     assert_eq!(row["key"], "Owner");
     assert_eq!(row["value"], "@Local Example");
     assert_eq!(row["mentions"][0]["label"], "@Local Example");
-    assert_eq!(
-        result["mentionResolution"],
-        json!({"status":"not_needed","users":[]})
-    );
+    assert!(result.get("mentionResolution").is_none());
     assert_eq!(
         calls(&server, SERVICE).await,
         ["page", "space", "body", "page", "space"]
     );
-    assert_audit(&fixture.audit_path, &envelope, PAGE, Some("not_needed"));
+    assert_audit(&fixture.audit_path, &envelope, PAGE, "unproved");
 }
 
 #[tokio::test]
-async fn directory_and_properties_are_independent_opt_ins() {
-    for resolve in [false, true] {
+async fn directory_permission_and_property_selection_are_independent() {
+    for permission in [
+        Permission::Missing,
+        Permission::Matching,
+        Permission::SpaceAndSubtree,
+        Permission::MixedExact,
+    ] {
+        let resolve = !matches!(permission, Permission::Missing);
         let server = MockServer::start().await;
-        let fixture = fixture(&server, PAGE, Companion::Matching).await;
+        let fixture = fixture(&server, PAGE, permission).await;
         mount_page(&server, "ENG", SERVICE, 200, None).await;
-        let mut inputs = json!({"pageId":"123456"});
-        if resolve {
-            inputs["resolveMentions"] = json!(true);
-        }
-        let envelope = invoke(&fixture, PAGE, inputs, StatusCode::OK).await;
+        let envelope = invoke(&fixture, PAGE, json!({"pageId":"123456"}), StatusCode::OK).await;
         let result = &envelope["result"];
         assert_visible_body(result, resolve);
         for field in [
@@ -450,64 +481,44 @@ async fn directory_and_properties_are_independent_opt_ins() {
             &fixture.audit_path,
             &envelope,
             PAGE,
-            resolve.then_some("complete"),
+            if resolve { "complete" } else { "unproved" },
         );
     }
 }
 
 #[tokio::test]
-async fn page_properties_are_local_even_when_the_directory_is_granted() {
+async fn mcp_and_http_automatically_resolve_missing_names_on_page_view() {
     let server = MockServer::start().await;
-    let fixture = fixture(&server, PAGE, Companion::Matching).await;
-    mount_page(&server, "ENG", SERVICE, 200, None).await;
-    let envelope = invoke(
-        &fixture,
-        PAGE,
-        json!({"pageId":"123456","includePageProperties":true}),
-        StatusCode::OK,
-    )
-    .await;
-    let result = &envelope["result"];
-    assert_contacts(result, false);
-    assert!(result.get("mentionResolution").is_none());
-    assert_eq!(
-        calls(&server, SERVICE).await,
-        ["page", "space", "body", "page", "space"]
-    );
-    assert_audit(&fixture.audit_path, &envelope, PAGE, None);
-}
-
-#[tokio::test]
-async fn mcp_page_and_direct_http_share_the_same_bounded_lookup_behavior() {
-    let server = MockServer::start().await;
-    let fixture = fixture(&server, PAGE, Companion::Matching).await;
+    let fixture = fixture(&server, PAGE, Permission::Matching).await;
     mount_page(&server, "ENG", SERVICE, 200, None).await;
     let session = fixture.initialize().await;
-    let response = fixture.call(
-        &session, 10, &tool_name("confluence", PAGE),
-        json!({"inputs":{"pageId":"123456","includePageProperties":true,"resolveMentions":true}}),
-    ).await;
+    let response = fixture
+        .call(
+            &session,
+            10,
+            &tool_name("confluence", PAGE),
+            json!({"inputs":{"pageId":"123456","includePageProperties":true}}),
+        )
+        .await;
     assert_eq!(response["result"]["isError"], false, "{response}");
     let envelope = structured(&response);
     assert_contacts(&envelope["result"], true);
     assert_eq!(envelope["result"]["mentionResolution"], complete());
-    assert_audit(&fixture.audit_path, envelope, PAGE, Some("complete"));
+    assert_audit(&fixture.audit_path, envelope, PAGE, "complete");
     let expected = ["page", "space", "body", "directory", "page", "space"];
     assert_eq!(calls(&server, SERVICE).await, expected);
 
     let direct = invoke(
         &fixture,
-        MENTIONS,
+        PAGE,
         json!({"url":"https://example.atlassian.net/wiki/spaces/ENG/pages/123456/Roster"}),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(
-        direct["result"],
-        json!({"id":"123456","version":7,"mentionResolution":complete()})
-    );
+    assert_eq!(direct["result"]["mentionResolution"], complete());
+    assert_visible_body(&direct["result"], true);
     assert_eq!(calls(&server, SERVICE).await, expected.repeat(2));
-    assert_audit(&fixture.audit_path, &direct, MENTIONS, Some("complete"));
+    assert_audit(&fixture.audit_path, &direct, PAGE, "complete");
 
     let no_copy = fixture
         .call_at(
@@ -515,7 +526,7 @@ async fn mcp_page_and_direct_http_share_the_same_bounded_lookup_behavior() {
             None,
             &session,
             11,
-            &tool_name("confluence", MENTIONS),
+            &tool_name("confluence", PAGE),
             json!({"inputs":{"pageId":"123456"}}),
         )
         .await;
@@ -528,69 +539,237 @@ async fn mcp_page_and_direct_http_share_the_same_bounded_lookup_behavior() {
 }
 
 #[tokio::test]
-async fn missing_mismatched_or_unproved_companions_preserve_only_the_authorized_page() {
-    for companion in [Companion::Missing, Companion::Personal, Companion::Subtree] {
+async fn enriched_native_bodies_round_trip_through_edits_without_directory_fields() {
+    for (format, representation) in [("adf", "atlas_doc_format"), ("storage", "storage")] {
         let server = MockServer::start().await;
-        let fixture = fixture(&server, PAGE, companion).await;
+        let fixture =
+            fixture_with_formats(&server, PAGE, Permission::Editor, &[representation]).await;
+        mount_page(&server, "ENG", SERVICE, 200, None).await;
+        let page = format!("{V2}/pages/123456");
+        let original = if format == "adf" {
+            let adf = json!({"type":"doc", "version":1, "content":[
+                {"type":"paragraph", "content":[{"type":"mention","attrs":{"id":"backup-88"}}]}
+            ]});
+            let mut data = metadata();
+            data["body"] = json!({"atlas_doc_format":{"representation":representation,"value":adf.to_string()}});
+            Mock::given(method("GET"))
+                .and(path(&page))
+                .and(query_param("body-format", representation))
+                .respond_with(ResponseTemplate::new(200).set_body_json(data))
+                .expect(1)
+                .mount(&server)
+                .await;
+            adf
+        } else {
+            json!(CONTACTS)
+        };
+        let session = fixture.initialize().await;
+        let response = fixture
+            .call(
+                &session,
+                10,
+                &tool_name("confluence", PAGE),
+                json!({"inputs":{"pageId":"123456"},"outputContentFormat":format}),
+            )
+            .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let result = &structured(&response)["result"];
+        assert_eq!(result["mentionResolution"], complete());
+        assert_eq!(result["body"]["value"], original);
+        let mut edited = result["body"]["value"].clone();
+        let upstream = if format == "adf" {
+            edited["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"paragraph","content":[{"type":"text","text":"Edit"}]}));
+            edited.to_string()
+        } else {
+            edited = json!(format!("{}<p>Edit</p>", edited.as_str().unwrap()));
+            edited.as_str().unwrap().to_owned()
+        };
+        // Updates verify the subtype using the regular-page collection.
+        Mock::given(method("GET"))
+            .and(path(format!("{V2}/pages")))
+            .and(query_param("id", "123456"))
+            .and(query_param("status", "current"))
+            .and(query_param("subtype", "page"))
+            .and(query_param_is_missing("body-format"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results":[metadata()]})))
+            .mount(&server)
+            .await;
+        let mut updated = metadata();
+        updated["version"]["number"] = json!(8);
+        Mock::given(method("PUT"))
+            .and(path(&page))
+            .and(header("authorization", SERVICE))
+            .and(body_json(json!({
+                "id":"123456","title":"Roster","status":"current","version":{"number":8},
+                "body":{"representation":representation,"value":upstream}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(updated))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let response = fixture
+            .call(
+                &session,
+                11,
+                &tool_name("confluence", "page.update"),
+                json!({"inputs":{
+                    "pageId":"123456","baseVersion":result["version"],
+                    "contentFormat":representation,"content":edited
+                }}),
+            )
+            .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let update = structured(&response);
+        assert_eq!(update["result"]["version"], 8);
+        assert!(update["result"].get("mentionResolution").is_none());
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .count(),
+            1
+        );
+        assert_private_data_absent(&read_audit_text(&fixture.audit_path));
+    }
+}
+
+#[tokio::test]
+async fn missing_mismatched_or_unproved_permissions_preserve_only_the_authorized_page() {
+    for permission in [
+        Permission::Missing,
+        Permission::Personal,
+        Permission::Subtree,
+    ] {
+        let server = MockServer::start().await;
+        let fixture = fixture(&server, PAGE, permission).await;
         mount_page(&server, "ENG", SERVICE, 200, None).await;
         let envelope = invoke(
             &fixture,
             PAGE,
-            json!({"pageId":"123456","includePageProperties":true,"resolveMentions":true}),
+            json!({"pageId":"123456","includePageProperties":true}),
             StatusCode::OK,
         )
         .await;
-        assert_unavailable(&envelope["result"]);
+        assert_contacts(&envelope["result"], false);
+        assert!(envelope["result"].get("mentionResolution").is_none());
         assert_eq!(
             calls(&server, SERVICE).await,
             ["page", "space", "body", "page", "space"]
         );
-        assert_audit(
-            &fixture.audit_path,
-            &envelope,
-            PAGE,
-            Some("companion_unproved"),
-        );
+        assert_audit(&fixture.audit_path, &envelope, PAGE, "unproved");
     }
 }
 
 #[tokio::test]
-async fn direct_read_requires_matching_page_view_proof_before_the_body() {
-    for companion in [Companion::Missing, Companion::Personal, Companion::Subtree] {
+async fn granted_permission_and_retired_tool_are_uncallable_on_all_http_paths() {
+    let server = MockServer::start().await;
+    let fixture = fixture(&server, PAGE, Permission::Matching).await;
+    let aggregate = fixture.initialize().await;
+    let path = "/mcp/confluence";
+    let scoped = super::mcp::scoped::initialize(&fixture, path, TOKEN_A).await;
+    for (id, helper, args) in [
+        (2, "services_list", json!({})),
+        (3, "services_describe", json!({"service":"confluence"})),
+        (4, "actions_list", json!({"service":"confluence"})),
+        (
+            5,
+            "resource_access_describe",
+            json!({"service":"confluence"}),
+        ),
+    ] {
+        let response = fixture.call(&aggregate, id, helper, args).await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let catalog = structured(&response).to_string();
+        assert!(catalog.contains(PAGE), "{helper}: {catalog}");
+        for private in [MENTIONS, "page.mentions.view", "supplementalPermissions"] {
+            assert!(!catalog.contains(private), "{helper}: {private}");
+        }
+    }
+    for (index, action) in [MENTIONS, "page.mentions.view"].into_iter().enumerate() {
+        let inputs = json!({"pageId":"123456"});
+        let denied = invoke(&fixture, action, inputs.clone(), StatusCode::FORBIDDEN).await;
+        assert_eq!(denied["reasonCode"], "service_action_denied");
+        assert!(denied.get("result").is_none());
+
+        let description = fixture
+            .call(
+                &aggregate,
+                10 + index as u64,
+                "actions_describe",
+                json!({"service":"confluence","action":action}),
+            )
+            .await;
+        assert_eq!(description["result"]["isError"], true, "{description}");
+
+        let args = json!({"inputs":inputs});
+        let id = 20 + index as u64;
+        let response = fixture
+            .call(
+                &aggregate,
+                id,
+                &tool_name("confluence", action),
+                args.clone(),
+            )
+            .await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        let response = super::mcp::scoped::call(&fixture, path, &scoped, id, action, args).await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn permission_alone_cannot_read_the_page() {
+    let server = MockServer::start().await;
+    let fixture = fixture(&server, MENTIONS, Permission::Missing).await;
+    let session = fixture.initialize().await;
+    let services = fixture.call(&session, 2, "services_list", json!({})).await;
+    assert!(
+        structured(&services)["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|service| service["service"] != "confluence")
+    );
+    mount_page(&server, "ENG", SERVICE, 200, None).await;
+    let denied = invoke(
+        &fixture,
+        PAGE,
+        json!({"pageId":"123456"}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(denied.get("result").is_none());
+    let calls = calls(&server, SERVICE).await;
+    assert!(
+        !calls.contains(&"body") && !calls.contains(&"directory"),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn page_is_withheld_on_lost_access_after_success_or_failure_of_lookup() {
+    for directory_status in [200, 403] {
         let server = MockServer::start().await;
-        let fixture = fixture(&server, MENTIONS, companion).await;
-        mount_page(&server, "ENG", SERVICE, 200, None).await;
+        let fixture = fixture(&server, PAGE, Permission::Matching).await;
+        mount_page(&server, "ENG", SERVICE, directory_status, Some(404)).await;
         let envelope = invoke(
             &fixture,
-            MENTIONS,
-            json!({"pageId":"123456"}),
+            PAGE,
+            json!({"pageId":"123456","includePageProperties":true}),
             StatusCode::FORBIDDEN,
         )
         .await;
-        assert_eq!(envelope["reasonCode"], "service_action_denied");
-        assert!(envelope.get("result").is_none());
-        assert_eq!(calls(&server, SERVICE).await, ["page", "space"]);
-    }
-}
-
-#[tokio::test]
-async fn both_reads_withhold_all_results_on_lost_access_after_the_directory_attempt() {
-    for (action, inputs, directory_status) in [
-        (
-            PAGE,
-            json!({"pageId":"123456","includePageProperties":true,"resolveMentions":true}),
-            200,
-        ),
-        (MENTIONS, json!({"pageId":"123456"}), 403),
-    ] {
-        let server = MockServer::start().await;
-        let fixture = fixture(&server, action, Companion::Matching).await;
-        mount_page(&server, "ENG", SERVICE, directory_status, Some(404)).await;
-        let envelope = invoke(&fixture, action, inputs, StatusCode::FORBIDDEN).await;
         assert_eq!(envelope["reasonCode"], "scope_unresolved");
         assert!(envelope.get("result").is_none());
         assert_private_data_absent(&envelope.to_string());
-        let audit = require_audit_request(&fixture.audit_path, "contacts", "confluence", action);
+        let audit = require_audit_request(&fixture.audit_path, "contacts", "confluence", PAGE);
         assert_eq!(
             audit[0]["providerAudit"]["locationProof"]["finalCheck"],
             "unresolved"

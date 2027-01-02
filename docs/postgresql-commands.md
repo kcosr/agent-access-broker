@@ -366,6 +366,11 @@ before restoring access.
 
 ## Migrate or approve a stopped installation
 
+For a Confluence permission catalog change, complete the
+[policy preflight](operator-guide.md#confluence-policy-preflight) before
+approval. On `002_import_execution_version` this change requires only
+stopped approval, with no additional DDL.
+
 Back up the [database and required keys](database.md#backup-and-recovery).
 Stop all processes and disable restarts for the change.
 [Check credential dates](#check-credential-dates-before-upgrading)

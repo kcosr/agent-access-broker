@@ -26,6 +26,33 @@ pub struct ServiceCapabilities {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resource_scopes: BTreeMap<String, ResourceScopeCapabilities>,
     pub actions: Vec<ActionCapabilities>,
+    /// Grant choices for optional read enhancements. Management catalogs
+    /// only. An agent's callable catalog must omit these permissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplemental_permissions: Vec<SupplementalPermissionCapabilities>,
+}
+
+/// Management projection of a single independently granted permission.
+#[non_exhaustive]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplementalPermissionCapabilities {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub read_only: bool,
+    pub bindings: Vec<SupplementalPermissionBinding>,
+}
+
+/// Eligible primary reads with the same resource scope and credential modes.
+/// Each action determines its own binding when the host admits a request.
+#[non_exhaustive]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplementalPermissionBinding {
+    pub resource_scope: String,
+    pub actions: Vec<String>,
+    pub credential_modes: Vec<String>,
 }
 
 /// One declared matching contract. Containment is never projected as a scalar

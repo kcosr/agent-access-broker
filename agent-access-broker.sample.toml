@@ -466,6 +466,9 @@ read_only = true
 #
 # Add read:jira-user in the app and this profile for delegated watcher candidate
 # search. For Confluence, choose scopes per docs/providers-confluence.md#oauth-connections.
+# Automatic mention lookup is off by default. Enabling it for OAuth readers
+# requires both a mentions.resolve permission and explicit read:user:confluence
+# in the profile. Changing scopes requires everyone on that registration to reconnect.
 # This example includes the broad read:confluence-content.all scope. Add
 # read:folder:confluence, read:database:confluence, read:embed:confluence or
 # read:whiteboard:confluence in the app and profile for the ancestors you check.
@@ -977,8 +980,10 @@ download_media_types = { allow = ["*/*"], deny = [] } # default
 # ADF when enabled, otherwise storage. Missing sources omit the body.
 # Storage also enables normalized writes.
 page_formats = ["atlas_doc_format", "storage"]
+# blog_formats controls writes. Blog reads always use storage.
 blog_formats = ["storage"]
 comment_formats = ["storage"]
+# Applies per body, including every comment and reply, before optional lookup.
 max_body_bytes = 2097152
 
 [providers.confluence.search]

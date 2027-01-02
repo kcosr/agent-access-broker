@@ -238,14 +238,19 @@ actions and exposes typed wrappers for supported services.
   `comment.view`. Metadata listing stays independently usable. Keep comment
   pages bounded, preserve full bodies and reply parent IDs, and report exact
   continuation after any whole-comment byte-budget cut.
-- Confluence current pages share one visible-source traversal for readable
-  output, properties and missing-label candidates. Keep native bodies intact.
-  Inline `resolveMentions` is best effort. Skip the lookup without a proof for
-  `page.mentions.view`. Direct reads require `page.view` before reading a body.
-  Verify the directory scope against the same delegated access used for the
-  single optional send. A directory HTTP 401 must leave the lease alone.
-  Preserve mandatory access failures and the final location check. Keep
-  page content, profile data and conversion hints out of audit records.
+- Keep supplemental read permissions in the policy catalog only. Prove each
+  binding independently on the admitted content location under the caller's
+  ceilings and the read's selected mode. Never fetch extra lineage or treat
+  an unknown subtree exclusion as absent. Preserve executable discovery,
+  ordinary authorization, Git gateway rules and optional companion reads.
+- Confluence reads use a visible-source traversal for readable output,
+  Page Properties and missing-label candidates. Preserve native bodies.
+  Without a proof for `mentions.resolve`, skip enrichment and omit the map.
+  With proof, process only the verified response, at most one directory batch
+  with the execution credential. Verify delegated scope on that same access.
+  A directory HTTP 401 must leave the lease alone. Preserve ordinary body
+  limits, mandatory access failures and the final owner check. Keep content,
+  profile data and conversion hints out of audit records.
 - Use Jira's dedicated worklog endpoints with confirmed numeric issue IDs.
   Keep list metadata and notes independently grantable. Validate every entry
   against the issue, including any rows withheld by the body budget. Do not
@@ -1601,10 +1606,10 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   bands, token intersections and bounded location previews;
   `runtime/resource_access.rs` owns caller disclosure and registered references.
   Keep protected exclusions and competing roots out of ordinary agent projections.
-  `managed_store/confluence_content_resources.sql` (migration 038) adds stored
-  subtree selectors without changing existing membership or encrypted attributes.
-  `managed_store/resource_browser_urls.sql` (migration 039) adds nullable
-  navigation URLs; prior resource identities and policy revisions are preserved.
+  `runtime/containment/supplemental.rs` proves read permissions.
+  `runtime/supplemental.rs` owns management choices and effective previews.
+  The PostgreSQL schema stores subtree selectors, optional browser links
+  and policy action lists. Supplemental IDs use the same lists.
 - `crates/agent-access-content`: rich-content formats (ADF, Confluence storage,
   GitLab Markdown) rendering and conversion, plus attribution footers.
 - `crates/agent-access-jira`: the Jira backend (`project_list.rs` live project collection,
@@ -1665,6 +1670,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   seam and HTTP client, `hierarchy_backend.rs` strict current metadata,
   `attachment_backend.rs` typed v2 attachment collections and membership checks,
   `content_access.rs` offline URL entry and current location proofs,
+  `mentions.rs` optional name resolution and local Page Properties,
+  `backend/directory.rs` the single directory request,
   `content_search.rs` bounded result-filtered search, `cql.rs` caller CQL parser
   and `cql/containment.rs` trusted authority composition, `continuation.rs`
   page-token and draft-handle families, `config.rs`, `present.rs`), with the

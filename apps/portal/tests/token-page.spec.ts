@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import type { AgentTokenIssueBody, AgentTokenOptions, EffectiveAccessItem, PrincipalRole, Session } from "../src/types";
+import type { AgentTokenIssueBody, AgentTokenOptions, EffectiveAccessItem, PrincipalRole, Session, SupplementalAccess } from "../src/types";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
 import { independentEffectiveAccess } from "../unit/access.fixture";
 import { COMMAND_RESOURCE_TYPES } from "../unit/command-import.fixture";
@@ -44,6 +44,7 @@ async function fixture(page: Page, role: PrincipalRole = "user", selfServiceEnab
     requests: [] as string[],
     previews: [] as AgentTokenIssueBody[],
     effectiveAccess: [] as EffectiveAccessItem[],
+    supplementalPermissions: [] as SupplementalAccess[],
     invalidPreviews: [] as AgentTokenIssueBody[],
     issued: [] as { pathname: string; body: AgentTokenIssueBody }[],
     records: [] as unknown[],
@@ -81,7 +82,7 @@ async function fixture(page: Page, role: PrincipalRole = "user", selfServiceEnab
         await route.fulfill({ status: 400, json: { ok: false, reasonCode: "input_invalid", error: { message: "allowedServices, actions, and contexts must not be empty" } } });
         return;
       }
-      result = { policyGeneration: model.options.policyGeneration, access: model.effectiveAccess };
+      result = { policyGeneration: model.options.policyGeneration, access: model.effectiveAccess, supplementalPermissions: model.supplementalPermissions };
     } else if (pathname === "/v1/tokens" || /\/v1\/admin\/principals\/[^/]+\/agent-tokens$/.test(pathname)) {
       if (request.method() === "POST") {
         const body = request.postDataJSON() as AgentTokenIssueBody;
@@ -1188,8 +1189,9 @@ test("compound display failure leaves tag-only token choices and resource restri
   await editor(page).getByRole("checkbox", { name: "Read-only", exact: true }).uncheck();
   await editor(page).getByRole("checkbox", { name: "git", exact: true }).check();
   const git = editor(page).getByRole("group", { name: "git token access", exact: true });
-  await expect(git).toContainText("Create tags (requires Push on the same repository)");
-  await git.getByRole("checkbox", { name: "repo.tag.create", exact: true }).check();
+  const tags = git.getByRole("group", { name: "Supplemental permissions", exact: true }).getByRole("checkbox", { name: "Create tags", exact: true });
+  await expect(tags).toHaveAccessibleDescription("Requires Push on the same repository.");
+  await tags.check();
   await expect(git.getByRole("checkbox", { name: "repo.push", exact: true })).not.toBeChecked();
   await expect(editor(page).getByText(/Access coverage too complex to display/)).toBeVisible();
   await git.getByRole("group", { name: "git resources", exact: true }).getByRole("button", { name: "Selected resources and groups", exact: true }).click();
@@ -1221,5 +1223,50 @@ test("My Access uses compound effective coverage and keeps an unknown entry besi
   await access.getByRole("link", { name: "repo.tag.create", exact: true }).click();
   const drawer = page.getByRole("complementary", { name: "repo.tag.create on Git", exact: true });
   await expect(drawer).toContainText("Both independently winning grants must select the same credential mode");
+  expect(model.errors).toEqual([]);
+});
+
+test("read-only token selection handles an independently granted permission on a narrow screen", async ({ page }) => {
+  const model = await fixture(page);
+  const contexts = ["internal", "external"];
+  const scope = {
+    resourceTypes: ["confluence_space", "confluence_content"], domain: "page", enforcement: "request" as const, containmentVerification: "at_invocation" as const,
+    projectionStatus: "complete" as const, boundaries: [{ included: [{ resourceType: "confluence_space", selector: { kind: "exact" as const, value: "ENG" } }], excluded: [] }],
+    clauses: [{ required: [0], excludedRequests: [], credentialMode: "per_user" }]
+  };
+  model.options.services = [{
+    service: "wiki", displayName: "Wiki", brokerHosts: [], executionContexts: contexts,
+    actions: [{ action: "page.view", description: "View a page", readOnly: true, executionContexts: contexts, requiredScopeTypes: ["page_location"],
+      scope: "location", resourceTypes: scope.resourceTypes, domain: "page", effectiveAccessByExecutionContext: { internal: scope, external: scope } }],
+    supplementalPermissions: [{
+      id: "mentions.resolve", label: "Resolve mentions", description: "Automatically fill in missing names on pages, blogs, comments and replies the reader can access.",
+      readOnly: true, executionContexts: ["internal"], bindings: [{ resourceScope: "page_location", credentialModes: ["per_user"], actions: ["page.view"] }]
+    }]
+  }];
+  await page.setViewportSize({ width: 375, height: 830 });
+  await page.goto(`${baseUrl}/ui/tokens/new`);
+  await restrict(page);
+  await editor(page).getByRole("checkbox", { name: "wiki", exact: true }).check();
+  const group = service(page, "wiki");
+  const permission = group.getByRole("checkbox", { name: "Resolve mentions", exact: true });
+  const read = group.getByRole("checkbox", { name: "page.view", exact: true });
+  await expect(permission).not.toBeChecked();
+  await group.getByRole("button", { name: "Select all matching read-only actions", exact: true }).click();
+  await expect(permission).not.toBeChecked();
+  await group.getByRole("button", { name: "Select none of the matching read-only actions", exact: true }).click();
+  await permission.press("Space");
+  await expect(read).not.toBeChecked();
+  await expect(group).toContainText("Requires a matching read");
+  await expect.poll(() => model.previews.at(-1)?.serviceRestrictions).toEqual({ wiki: { actions: ["mentions.resolve"] } });
+  model.effectiveAccess = [{ service: "wiki", action: "page.view", scope: "location", executionContext: "internal", ...scope }];
+  model.supplementalPermissions = [{ service: "wiki", permission: "mentions.resolve", action: "page.view", executionContext: "internal", credentialMode: "per_user", state: "at_invocation", coverage: scope }];
+  await read.check();
+  await expect(editor(page)).toContainText("Verified at invocation");
+  await expect(group).not.toContainText("Requires a matching read");
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)).toBe(true);
+  await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("read-docs");
+  await editor(page).getByRole("button", { name: "Issue token", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
+  expect(model.issued[0].body).toMatchObject({ readOnly: true, serviceRestrictions: { wiki: { actions: ["mentions.resolve", "page.view"] } } });
   expect(model.errors).toEqual([]);
 });

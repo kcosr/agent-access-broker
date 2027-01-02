@@ -1022,9 +1022,6 @@ async fn admitted(
         .inputs(input.clone())
         .credential(credential())
         .lookup_credential(credential());
-    if action == "page.mentions.view" {
-        builder = builder.authorize_companion_read("page.view");
-    }
     if action.ends_with("attachment.add") {
         builder = builder.body_parts(vec![BrokerBodyPart::in_memory(
             "file",
@@ -1234,7 +1231,7 @@ macro_rules! cases {
             let expected=BTreeSet::from([$($action,)*]);
             let descriptor=confluence_descriptor(&confluence_config());
             let published=descriptor.actions.iter().map(|action|action.action.as_str()).collect::<BTreeSet<_>>();
-            assert_eq!(expected.len(),66);assert_eq!(expected,published);
+            assert_eq!(expected.len(),65);assert_eq!(expected,published);
             let documentation: Value = serde_json::from_str(include_str!("../action-documentation.json")).unwrap();
             let documented = documentation.as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>();
             assert_eq!(expected, documented);
@@ -1305,7 +1302,6 @@ cases! {
     page_move: "page.move" => "move_page",
     page_update: "page.update" => "update_page",
     page_view: "page.view" => "page",
-    page_mentions: "page.mentions.view" => "page",
     search: "search" => "search",
     space_list: "space.list" => "space_list",
     verify: "verify" => "page_metadata",

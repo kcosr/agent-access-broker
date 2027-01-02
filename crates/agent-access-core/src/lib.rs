@@ -4428,7 +4428,103 @@ pub(crate) fn normalized_policy_grant_validation_issues(
                 grant.service,
                 action,
             );
-            let Some(action_spec) = service.action(action) else {
+            let action_spec = service.action(action);
+            let scopes = if let Some(permission) = service.supplemental_permission(action) {
+                // One stored ID can bind to multiple content domains. Check
+                // each distinct domain once, using only supported credentials.
+                let mut scopes = permission
+                    .actions
+                    .iter()
+                    .filter_map(|name| service.action(name))
+                    .filter(|primary| {
+                        primary
+                            .credential_modes
+                            .iter()
+                            .any(|mode| mode == grant.credential_mode)
+                    })
+                    .filter_map(|primary| service.action_resource_scope(&primary.action))
+                    .collect::<BTreeMap<_, _>>();
+                if scopes.is_empty() {
+                    issues.push(normalized_policy_issue(
+                        NormalizedPolicyGrantIssueField::CredentialMode,
+                        "credential_mode_invalid",
+                        format!(
+                            "{} credential mode {} is unsupported for {}.{}",
+                            grant.label, grant.credential_mode, grant.service, action
+                        ),
+                    ));
+                    continue;
+                }
+                scopes.retain(|_, binding| {
+                    binding
+                        .as_containment()
+                        .zip(service.upstream_authority.as_ref())
+                        .is_some_and(|(contract, authority)| {
+                            resource_catalog.selection_applies_to(
+                                grant.resources,
+                                contract,
+                                authority.origin(),
+                                resource_types,
+                            )
+                        })
+                });
+                if scopes.is_empty() {
+                    issues.push(normalized_policy_issue(
+                        NormalizedPolicyGrantIssueField::Resources,
+                        "resource_selection_invalid",
+                        format!(
+                            "{} requires a compatible resource selection for {}.{}",
+                            grant.label, grant.service, action
+                        ),
+                    ));
+                    continue;
+                }
+                scopes
+            } else if let Some(action_spec) = action_spec {
+                if action_spec.resource_scope.is_none() && !grant.resources.is_empty() {
+                    issues.push(normalized_policy_issue(
+                        NormalizedPolicyGrantIssueField::Resources,
+                        "resource_selection_unsupported",
+                        format!(
+                            "{} action {}.{} does not support resource selections",
+                            grant.label, grant.service, action
+                        ),
+                    ));
+                }
+                if let Some(scope) = &action_spec.resource_scope
+                    && !service.resource_scopes.contains_key(scope)
+                {
+                    issues.push(normalized_policy_issue(
+                        NormalizedPolicyGrantIssueField::Resources,
+                        "resource_type_unbound",
+                        format!(
+                            "{} action {}.{} has no supported resource type for scope {scope}",
+                            grant.label, grant.service, action
+                        ),
+                    ));
+                }
+                if action_spec.requires_stable_signing_key {
+                    stable_signing_key_actions.insert(format!("{}.{action}", grant.service));
+                }
+                if !action_spec
+                    .credential_modes
+                    .iter()
+                    .any(|mode| mode == grant.credential_mode)
+                {
+                    issues.push(normalized_policy_issue(
+                        NormalizedPolicyGrantIssueField::CredentialMode,
+                        "credential_mode_invalid",
+                        format!(
+                            "{} credential mode {} is unsupported for {}.{}",
+                            grant.label, grant.credential_mode, grant.service, action
+                        ),
+                    ));
+                }
+                if action_spec.lookup.credential_required() && grant.credential_mode == "service" {
+                    services_requiring_lookup_credentials.insert(grant.service.to_string());
+                }
+                service.action_resource_scope(action).into_iter().collect()
+            } else {
                 issues.push(normalized_policy_issue(
                     NormalizedPolicyGrantIssueField::Actions,
                     "action_unknown",
@@ -4439,48 +4535,6 @@ pub(crate) fn normalized_policy_grant_validation_issues(
                 ));
                 continue;
             };
-            if action_spec.resource_scope.is_none() && !grant.resources.is_empty() {
-                issues.push(normalized_policy_issue(
-                    NormalizedPolicyGrantIssueField::Resources,
-                    "resource_selection_unsupported",
-                    format!(
-                        "{} action {}.{} does not support resource selections",
-                        grant.label, grant.service, action
-                    ),
-                ));
-            }
-            if let Some(scope) = &action_spec.resource_scope
-                && !service.resource_scopes.contains_key(scope)
-            {
-                issues.push(normalized_policy_issue(
-                    NormalizedPolicyGrantIssueField::Resources,
-                    "resource_type_unbound",
-                    format!(
-                        "{} action {}.{} has no supported resource type for scope {scope}",
-                        grant.label, grant.service, action
-                    ),
-                ));
-            }
-            if action_spec.requires_stable_signing_key {
-                stable_signing_key_actions.insert(format!("{}.{action}", grant.service));
-            }
-            if !action_spec
-                .credential_modes
-                .iter()
-                .any(|mode| mode == grant.credential_mode)
-            {
-                issues.push(normalized_policy_issue(
-                    NormalizedPolicyGrantIssueField::CredentialMode,
-                    "credential_mode_invalid",
-                    format!(
-                        "{} credential mode {} is unsupported for {}.{}",
-                        grant.label, grant.credential_mode, grant.service, action
-                    ),
-                ));
-            }
-            if action_spec.lookup.credential_required() && grant.credential_mode == "service" {
-                services_requiring_lookup_credentials.insert(grant.service.to_string());
-            }
             let mut reference_resources = grant.resources.resource_ids.clone();
             let mut reference_groups = grant.resources.resource_group_ids.clone();
             reference_resources.sort();
@@ -4535,7 +4589,7 @@ pub(crate) fn normalized_policy_grant_validation_issues(
                 credential_mode: grant.credential_mode.to_string(),
                 priority: grant.priority.unwrap_or(0),
             });
-            if let Some((scope_type, binding)) = service.action_resource_scope(action) {
+            for (scope_type, binding) in scopes {
                 for context in &grant.execution_contexts {
                     let boundary = if let Some((resource_type, _)) = binding.as_scalar() {
                         resource_catalog
@@ -4582,11 +4636,13 @@ pub(crate) fn normalized_policy_grant_validation_issues(
                         action: action.clone(),
                         scope_type: scope_type.to_string(),
                         boundary,
-                        native_collection: action_spec.native_search.is_some(),
+                        native_collection: action_spec
+                            .is_some_and(|spec| spec.native_search.is_some()),
                         execution_contexts: vec![context.clone()],
                         credential_mode: grant.credential_mode.to_string(),
                         priority: grant.priority.unwrap_or(0),
-                        lookup_required: action_spec.lookup.credential_required(),
+                        lookup_required: action_spec
+                            .is_some_and(|spec| spec.lookup.credential_required()),
                         command_enforced,
                     });
                 }

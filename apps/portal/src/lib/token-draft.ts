@@ -1,6 +1,6 @@
-import type { AgentTokenIssueBody, AgentTokenOptions, ResourceSelection, TokenEffectiveAccessBody, TokenTtlPolicy } from "../types";
-import type { ClassifiedAction } from "./grant-actions";
-import { agentTokenSelectedActions, buildAgentTokenServiceRestrictions } from "./helpers";
+import type { AgentTokenIssueBody, AgentTokenOptions, AgentTokenServiceOption, ResourceSelection, TokenEffectiveAccessBody, TokenTtlPolicy } from "../types";
+import { permissionChoice, type ClassifiedAction } from "./grant-actions";
+import { agentTokenSelectedActions, availableAgentTokenActions, buildAgentTokenServiceRestrictions } from "./helpers";
 
 /** Owner-scoped editor state. Live grant options and the owner are kept separately. */
 export type AgentTokenDraft = {
@@ -26,7 +26,9 @@ export function createAgentTokenDraft(options: AgentTokenOptions, ttlPolicy: Tok
     selectedServices,
     selectedActions: Object.fromEntries(selectedServices.map((service) => [
       service,
-      options.services.find((option) => option.service === service)!.actions.filter((action) => action.readOnly === true && action.executionContexts.some((context) => executionContexts.includes(context))).map((action) => action.action),
+      availableAgentTokenActions(options, service, executionContexts)
+        .filter((action) => !action.supplementalTo && action.readOnly === true)
+        .map((action) => action.action),
     ])),
     resourceSelections: {},
   };
@@ -75,7 +77,7 @@ export function buildAgentTokenIssuance(draft: AgentTokenDraft, options: AgentTo
   if (draft.selectedExecutionContexts.some((context) => !options.executionContexts.includes(context))) issues.push({ field: "contexts", message: "Remove execution contexts that are no longer granted." });
   if (draft.readOnly && draft.accessMode === "restricted") {
     for (const service of draft.selectedServices) {
-      const actions = options.services.find((option) => option.service === service)?.actions ?? [];
+      const actions = tokenServiceChoices(options.services.find((option) => option.service === service));
       const writes = agentTokenSelectedActions(draft.selectedActions, service).filter((id) => actions.some((action) => action.action === id && action.readOnly !== true));
       if (writes.length) issues.push({ field: `service:${service}`, message: `Remove write actions from the read-only token: ${writes.join(", ")}.` });
     }
@@ -91,9 +93,21 @@ export function buildAgentTokenIssuance(draft: AgentTokenDraft, options: AgentTo
   };
 }
 
+/** The same canonical identifiers are accepted in a service restriction. */
+export function tokenServiceChoices(service: AgentTokenServiceOption | undefined): (ClassifiedAction & { executionContexts: string[] })[] {
+  if (!service) return [];
+  return [
+    ...service.actions,
+    ...(service.supplementalPermissions ?? []).map((permission) => ({
+      ...permissionChoice(permission),
+      executionContexts: permission.executionContexts
+    }))
+  ];
+}
+
 /** Keep selected unavailable actions removable, with their reviewed effects when still known. */
 export function tokenActionChoices(options: AgentTokenOptions, service: string, contexts: string[], selected: string[], readOnly = false): ClassifiedAction[] {
-  const actions = options.services.find((option) => option.service === service)?.actions ?? [];
+  const actions = tokenServiceChoices(options.services.find((option) => option.service === service));
   const known = new Set(actions.map((action) => action.action));
   const choices: ClassifiedAction[] = actions.flatMap((action) => {
     const inContext = action.executionContexts.some((context) => contexts.includes(context));
@@ -103,6 +117,7 @@ export function tokenActionChoices(options: AgentTokenOptions, service: string, 
       action: action.action,
       description: action.description,
       ...(action.supplementalTo ? { supplementalTo: action.supplementalTo } : {}),
+      ...(action.permission ? { permission: action.permission } : {}),
       readOnly: action.readOnly,
       available,
       ...(available ? {} : { unavailableReason: !inContext ? "Not available in the selected execution contexts" : "Not allowed by the token’s read-only restriction" }),

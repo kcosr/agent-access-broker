@@ -605,21 +605,21 @@ requires user read access (`read:confluence-user` for classic scopes).
 Changing the profile's scopes changes the registration, so every person
 reconnects.
 
-**Optional Confluence mention lookup.** Keep the existing profile for page
-reads, local Page Properties extraction and embedded labels. To enable
-[directory lookup](providers-confluence.md#granting-mention-resolution), first
-approve `read:user:confluence` in the Atlassian app and explicitly request it
-in the selected Broker profile. Plan reconnection for **everyone using that
-registration**, including Jira users when shared. Until reconnection, ordinary
-reads can fail under the changed registration. Then grant `page.mentions.view`
-only to trusted readers alongside `page.view`. Confluence still controls site
-and profile visibility.
+**Optional Confluence mention lookup.** Embedded labels and local Page
+Properties extraction need no directory scope. To enable automatic
+[directory lookup](providers-confluence.md#granting-mention-resolution),
+approve `read:user:confluence` in the Atlassian app and explicitly request
+it in the selected Broker profile. If the registration changes, plan
+reconnection for **everyone using it**, including Jira users when shared.
+Until reconnection, ordinary reads can fail under the changed registration.
 
-The Broker skips the directory request without validated access to that exact
-scope on the selected site. An otherwise valid connection with a profile
-omitting this scope can continue reading pages. If a profile requires the scope
-and the connection no longer satisfies the profile, normal connection checks
-still fail.
+Grant `mentions.resolve` to trusted readers alongside the relevant page,
+blog, comment or reply reads. The Broker uses the read's execution credential.
+For a delegated connection it skips the directory request unless that same
+access has the exact scope validated for the selected site. An otherwise
+valid profile that omits the scope can still support ordinary reads. Normal
+connection checks still fail if the connection no longer satisfies its
+profile. Confluence controls site and profile visibility for all credentials.
 
 ### Jira and Confluence through OAuth
 
@@ -644,7 +644,7 @@ still fail.
 - **Confluence directory exception.** A 401 on the single `users-bulk` POST
   gives `insufficient_permissions` for mention resolution. That response
   does not reject, renew or invalidate the shared access or trigger a replay.
-  The mandatory page location check still revalidates access and retains the
+  The mandatory content location check still revalidates access and retains the
   normal recovery rules.
 - **Writes.** A connection failure before a write keeps its own reason and
   carries no receipt. One that stops a read-back after Atlassian accepted the

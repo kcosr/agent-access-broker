@@ -1924,21 +1924,28 @@ assets, configuration, and persisted schema. Use matching clients that consume
 `agent-access.catalog.v3`, including its required `scopedMcpName` and
 `scopedMcpReady` metadata.
 
+Before approving a Broker that changes Confluence permissions, complete the
+[Confluence policy preflight](#confluence-policy-preflight). An unknown active
+grant can prevent startup even after a successful approval.
+
 When upgrading a PostgreSQL preview, verify that every binary reading the
 configuration accepts the [snapshot timings](configuration.md#request-snapshot-checks)
 before adding settings or extending the poll interval beyond one minute.
 Keep a matching configuration for rollback. The timing settings alone
 require a restart without a schema migration or shared approval change.
 
-**Upgrade Broker discovery endpoints before the CLI.** Update every Broker
-serving a client to support [prepared stdio discovery](http-api.md#prepared-stdio-discovery)
-and [service summaries](http-api.md#compact-service-summaries). Preserve query
-parameters at ingress and route continuation pages to the issuing Broker.
-Then update the CLI and restart local MCP processes. Check `services list`,
-`actions describe` for an authorized action and `tools/list` through a client.
-Local initialization alone makes no Broker request. The CLI does not retry
-with a full catalog. For rollback, restore the compatible CLI and restart
-local MCP processes before reverting the Broker.
+**Check discovery compatibility.** For Brokers supporting
+[prepared stdio discovery](http-api.md#prepared-stdio-discovery) and
+[service summaries](http-api.md#compact-service-summaries), upgrade all
+CLI and stdio MCP installations before introducing `personalCredential`
+fields on the Broker. Older clients reject those fields. If the current
+Broker lacks either discovery endpoint, keep clients stopped during the
+change and bring up the matching Broker before resuming them. Preserve
+query parameters at ingress and route continuation pages to the issuing
+Broker. Restart local MCP processes. Check `services list`, `actions describe`
+for an authorized action and `tools/list` through a client. Local initialization
+alone makes no Broker request. For rollback, keep clients stopped until
+their matching Broker and CLI are restored.
 
 **Review audit delivery before upgrading.** Ordinary operations now continue
 even when audit storage fails. Deployments based on the production sample
@@ -2043,6 +2050,68 @@ Before granting an export, account for any eligible older keys. A 409
 requires retirement or reissuance. A 409 `snapshot_capacity_exceeded` means
 the complete export exceeds configured capacity. Adjust the scope or limits
 before retrying.
+
+### Confluence policy preflight
+
+A deployment on PostgreSQL `002_import_execution_version` needs no schema
+change or reimport for [mention resolution](providers-confluence.md#granting-mention-resolution).
+Confirm the actual ledger. Use stopped build approval for this catalog
+change. Never run both catalogs together.
+
+1. **Clear stale references before approval.** With the current Broker,
+   inspect policy for `page.mentions.view`. Check the source files for TOML
+   policy. For managed policy, use `agent-access admin policy grants export`
+   and check active and disabled grants. Review token and application
+   restrictions, provisioning templates and clients. Remove live references
+   through supported administration. Clean up disabled grants now to avoid
+   failures editing or reactivating them later. Reissue affected restricted
+   tokens. Preserve deleted rows and historical audit.
+   Never rewrite database rows or translate a page grant into broader access.
+   Stop the rollout if any live reference remains.
+2. **Rehearse startup.** Grant validation reports `action_unknown` for
+   an obsolete action. An active grant with that action blocks activation.
+   A managed Broker can stay alive and log `broker_activation_failed` while
+   `/v1/readyz` returns HTTP 503. Check readiness after starting. Candidate
+   verification and approval measure the build and configuration without
+   certifying stored grants. Approval can leave neither binary able to serve.
+   Take a [matched backup](#backup-and-restore)
+   including the database, approval state, keys, configuration, audit,
+   binaries and portal. On a protected, isolated restore with real policy,
+   block external writes and outbound traffic. Rehearse stopped approval
+   and start the proposed Broker. Verify grant loading. Use a
+   separate disposable fixture to check refusal and recovery with a stale
+   grant created through the previous Broker.
+3. **Check body sizes and freeze changes.** Blog storage and every returned
+   comment and reply must fit `max_body_bytes` for all readers. Check
+   representative content before scheduling downtime. If policy changes,
+   repeat the preflight. Stop ingress, disable restarts, drain and stop all
+   candidates, and confirm the final matched backup.
+4. **Approve the candidate.** Stage matching Broker, portal and CLI builds.
+   Follow [stopped approval](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
+   with exactly the next `configuration_revision` and the normal key
+   revision rules. Review the predecessor and target from `store verify
+   --candidate --report FILE` before `store approve --expected-approval FILE`.
+   Run `store verify` on every staged host before enabling starts.
+5. **Start without the permission.** Check ordinary reads and current
+   discovery. Before opting in a test reader, confirm directory routing and
+   profile visibility. Plan [OAuth reconnection](oauth.md#atlassian-scopes)
+   if changing scopes. Test lookup inside and outside the intended boundary
+   and after revocation on the next admitted snapshot. Monitor latency,
+   throttling and audit outcomes.
+
+Before changing a Confluence site, review the direct resources on
+`mentions.resolve` grants. A grant that selects only exact content or
+subtrees from another site fails validation and can prevent startup.
+Resource groups can remain empty. A group grants no access until it has
+an applicable member.
+
+Remove `mentions.resolve` from grants to disable lookup. For rollback,
+clear new selections and replace affected token restrictions through the
+running Broker where possible. An active `mentions.resolve` grant blocks
+the earlier build in the same way. Stop all candidates and follow
+[upgrade and rollback](#upgrade-and-rollback) with the matched backup and
+previous artifacts. Restore in isolation and reconcile intervening grants,
+revocations, sessions, credentials and upstream writes before resuming.
 
 ### Restore an access key snapshot stream
 

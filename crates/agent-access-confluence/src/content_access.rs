@@ -558,8 +558,8 @@ impl ConfluenceProvider {
         };
         let blog = |id, url_space| ContentPlan::Blog { id, url_space };
         Ok(match action {
-            "page.view" | "page.mentions.view" => {
-                let value = page_read::parse(action, inputs, &self.config)?.locator;
+            "page.view" => {
+                let value = page_read::parse(inputs, &self.config)?.locator;
                 page(value.page_id, value.url_space, false)
             }
             "page.update" => page(parse_page_update_inputs(inputs)?.page_id, None, true),

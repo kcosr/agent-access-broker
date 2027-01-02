@@ -653,6 +653,13 @@ use `x-agent-access-companion-read-actions`. This static list names possible
 same-scope reads. Action documentation identifies which reads each inclusion
 requires. The host proves same-mode access to each read at invocation time. See [companion reads](provider-sdk.md#companion-reads).
 
+[Supplemental read permissions](provider-sdk.md#supplemental-read-permissions)
+are visible to management clients. They add no action, invocation parameter,
+send operation or MCP tool, even in administrative discovery. For example,
+[Confluence reads](providers-confluence.md#page-properties-and-mentions)
+can return an optional sensitive `result.mentionResolution`. Clients cannot
+request a lookup by ID or supply conversion hints.
+
 Jira JQL and Confluence CQL syntax, unsupported fields/operators/functions, and
 query complexity limits return `input_invalid`. Scope resolution and returned
 resource containment failures remain scope errors.
@@ -1353,6 +1360,13 @@ which loads combined coverage separately from the effective-access preview.
 Optional `supplementalTo` identifies an action’s primary requirement; it does not
 automatically add that action or change token resource choices.
 
+Both personal and administrative token options can include a service's
+`supplementalPermissions`. Each entry has the
+[management catalog](#admin-policy-management) fields plus `executionContexts`,
+the union of contexts with an eligible binding. Each binding lists only reads
+available to the target principal. Options describe selections. Check the
+effective-access preview for overlap on the same resource and mode.
+
 Resources in token options contain `id`, optional `displayName`, `resourceType`,
 `selector`, `allowedExecutionContexts`, and `enabled`. Authored group exclusions
 can remain selectable even when disabled. These references omit administrative
@@ -1401,7 +1415,14 @@ The specialized issue body accepts the canonical restriction shape:
 ```
 
 `serviceRestrictions` requires `allowedServices`; every restriction service
-must be selected there. Actions are unprefixed configured action names.
+must be selected there. `actions` accepts service-local action names and
+supplemental permission IDs. For example, `["page.view", "mentions.resolve"]`
+lets a read-only token use mention resolution on an authorized page when
+policy grants both. Selecting a permission alone grants no read. Reissue
+a token to add a permission to an explicit list. Tokens following current
+grants inherit new permissions within their other restrictions.
+Git's `repo.tag.create` and its required `repo.push` are both write-capable.
+
 Optional `resources` contains `resourceIds` and `resourceGroupIds`. Unknown IDs
 and duplicate authored references are invalid. An absent selection follows
 current grants; a present empty selection permits no resource access. Selected
@@ -2156,13 +2177,31 @@ writability, config generation, policy generation, grant counts, and managed
 policy revision metadata when available. `GET /v1/admin/policy/catalog` returns
 configured service/action/scope metadata plus known policy subjects so UIs can
 build grant forms without hardcoding provider- or gateway-specific fields.
+
+A service may declare `supplementalPermissions` alongside `actions`.
+The field is omitted when empty. Each item contains `id`, `label`,
+`description`, `readOnly: true` and `bindings`. A binding groups primary
+`actions` sharing one `resourceScope` and a set of `credentialModes`.
+For example, Confluence groups the eligible reads for `mentions.resolve` by
+`page_location` and `blog_location`. Keep those scopes separate when
+checking resources. Grant `actions` can contain permission IDs alone or
+alongside ordinary reads. Select a resource group or at least one direct
+resource that applies to a binding. A group with no applicable members
+contributes no access. Each primary read needs its own authorization.
+
+`GET /v1/admin/principals/{principal}/services` uses the same shape, filtered
+to bindings with an independently visible read and an eligible permission
+grant in a common context. A permission alone adds no service or credential
+setup option. Git's `repo.tag.create` stays in `actions` with
+`supplementalTo: "repo.push"`.
+
 A command import's actions also carry `resourcesCheckedBy`: `broker` when the
 Broker checks the resources an action names before it runs, `command` when the
 command enforces the caller's grants itself, including for an action without a
 resource type. Other actions omit it.
 Resource forms take type choices from `GET /v1/resource-types`.
-It also returns configured execution-context choices and default/required
-metadata. Every grant create requires a non-empty unique `executionContexts`
+The policy catalog also returns configured execution-context choices and
+default/required metadata. Every grant create requires a non-empty unique `executionContexts`
 array; patch and validate accept it as a full replacement. Grant list supports
 an additional exact `executionContext` filter, and inspect/export preserve the
 configured order.
@@ -2314,6 +2353,24 @@ empty or broad. Preserve explicit selections. Aggregate inspection responses are
 bounded to 16 MiB and fail as a whole with HTTP 422 rather than omit actions;
 MCP additionally observes its configured response limit. Invocation and token
 issuance evaluate policy independently of preview serialization.
+
+Grant and token previews can return a separate `supplementalPermissions`
+array alongside `access`. Each entry identifies `service`, `permission`,
+the primary `action`, `executionContext`, `domain` and `credentialMode`.
+The optional `coverage` object carries the location fields above, including
+`projectionStatus`. When a token preview would disclose private selectors,
+the Broker omits `coverage` and still reports the computed `state`.
+
+| State | Meaning |
+| --- | --- |
+| `not_usable` | The read and permission have no usable overlap in this mode with the evidence the read gathers. |
+| `at_invocation` | The Broker must verify the actual owner at invocation. Directory access and results remain subject to upstream checks. |
+| `unknown` | The Broker cannot project coverage within its complexity limits. |
+
+A grant preview pairs only reads and permissions in the draft. A token
+preview also considers independent grants, precedence, caller ceilings and the
+token boundary. A permission without a matching read creates no standalone
+access entry. The array is omitted when there are no entries.
 
 Authorized management location previews can also report
 `requiresRuntimeRootVisibility: true`, including on `too_complex` entries. This
@@ -3367,6 +3424,10 @@ optional `inputs`, and `restricted`. Exact and namespace selectors carry `value`
 identities are never named. Restricted broad entries retain useful exact/narrower
 granted entries; containment removes an entry only under unrestricted coverage.
 Unscoped entries are `{action,scope:"unscoped"}`.
+
+Policy-only read permissions have no entry here. Use the
+[management previews](#admin-policy-management) to inspect their coverage.
+
 Supplemental scalar actions also expose `supplementalTo` and
 `projectionStatus: "complete"` with their same-mode combined `coverage`.
 An expensive entry remains present as `projectionStatus: "too_complex"` with

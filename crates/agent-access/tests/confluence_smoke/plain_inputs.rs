@@ -39,7 +39,7 @@ async fn start() -> RunningBroker {
         application.directory(),
         &[
             "page.view",
-            "page.mentions.view",
+            "mentions.resolve",
             "page.create",
             "page.move",
             "attachment.add",
@@ -133,7 +133,7 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
         schema["properties"]["includePageProperties"]["type"],
         "boolean"
     );
-    assert_eq!(schema["properties"]["resolveMentions"]["type"], "boolean");
+    assert!(schema["properties"].get("resolveMentions").is_none());
     let pointers = tool["_meta"]["agent-access/sensitive-output-pointers"]
         .as_array()
         .unwrap();
@@ -220,7 +220,7 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
         );
     }
     let properties = mcp.request("tools/call", json!({
-        "name": name, "arguments": {"inputs": {"url": PAGE_URL, "includePageProperties": true, "resolveMentions": true}}
+        "name": name, "arguments": {"inputs": {"url": PAGE_URL, "includePageProperties": true}}
     })).await;
     let metadata = &properties["result"]["structuredContent"]["result"];
     assert_eq!(metadata["pagePropertiesStatus"], "unavailable");
@@ -229,33 +229,31 @@ async fn confluence_plain_inputs_preserve_stdio_and_send_validation() {
     assert!(metadata.get("body").is_none());
     let no_body = json!({"status":"unavailable","reason":"no_body","users":[]});
     assert_eq!(metadata["mentionResolution"], no_body);
-    let direct = tools
-        .iter()
-        .find(|tool| tool["_meta"]["agent-access/action"] == "page.mentions.view")
-        .unwrap();
-    assert_eq!(
-        direct["_meta"]["agent-access/sensitive-output-pointers"],
-        json!(["/result/mentionResolution"])
-    );
-    assert!(
-        direct["inputSchema"]["properties"]
-            .get("outputContentFormat")
-            .is_none()
-    );
-    let response = mcp
-        .request(
-            "tools/call",
-            json!({
-                "name": direct["name"], "arguments": {"inputs": {"pageId":"123456"}}
-            }),
-        )
-        .await;
-    assert_eq!(
-        response["result"]["structuredContent"]["result"],
-        json!({
-            "id": "123456", "version": 1, "mentionResolution": no_body
-        })
-    );
+    for action in ["page.mentions.view", "mentions.resolve"] {
+        let forbidden = agent_access_core::mcp::tool_name("confluence", action);
+        assert!(tools.iter().all(|tool| {
+            tool["name"] != forbidden && tool["_meta"]["agent-access/action"] != action
+        }));
+        let response = mcp
+            .request(
+                "tools/call",
+                json!({
+                    "name": forbidden, "arguments": {"inputs":{"pageId":"123456"}}
+                }),
+            )
+            .await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    for retired in [false, true] {
+        let response = mcp.request("tools/call", json!({
+            "name": name, "arguments": {"inputs":{"pageId":"123456","resolveMentions":retired}}
+        })).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(
+            response["result"]["structuredContent"]["reasonCode"],
+            "input_invalid"
+        );
+    }
 
     let request_file = broker.directory().join("page-inputs.json");
     std::fs::write(&request_file, json!({"url": PAGE_URL}).to_string()).unwrap();

@@ -17,7 +17,7 @@ async fn connected(server: &MockServer, configured: bool) -> OAuthFixture {
     };
     let fixture = products_fixture_with_scopes(server, false, requested).await;
     fixture
-        .grant_collection("confluence", "page.mentions.view", "confluence-alice")
+        .grant_collection("confluence", "mentions.resolve", "confluence-alice")
         .await;
 
     // The access token and matching site advertise user reads in *both* cases.
@@ -34,7 +34,7 @@ async fn connected(server: &MockServer, configured: bool) -> OAuthFixture {
 }
 
 fn inputs() -> Value {
-    json!({"pageId":"123456","includePageProperties":true,"resolveMentions":true})
+    json!({"pageId":"123456","includePageProperties":true})
 }
 
 async fn delegated_read(configured: bool, directory_status: u16, outcome: &str) {
@@ -47,7 +47,7 @@ async fn delegated_read(configured: bool, directory_status: u16, outcome: &str) 
         .await;
     assert_eq!(status, StatusCode::OK, "{envelope}");
     assert_unavailable(&envelope["result"]);
-    assert_audit(&fixture.audit_path, &envelope, "page.view", Some(outcome));
+    assert_audit(&fixture.audit_path, &envelope, "page.view", outcome);
     let mut expected = vec!["page", "space", "body"];
     if configured {
         expected.push("directory");
@@ -61,11 +61,8 @@ async fn delegated_read(configured: bool, directory_status: u16, outcome: &str) 
     );
 }
 
-#[tokio::test]
-async fn an_action_caveat_limits_the_inline_read_despite_both_grants_and_oauth_scope() {
-    let server = MockServer::start().await;
-    let fixture = connected(&server, true).await;
-    let token = fixture
+async fn read_token(fixture: &OAuthFixture, actions: &[&str]) -> String {
+    fixture
         .runtime
         .managed_store()
         .unwrap()
@@ -73,12 +70,12 @@ async fn an_action_caveat_limits_the_inline_read_despite_both_grants_and_oauth_s
             fixture.runtime.broker_token_hasher().unwrap(),
             BrokerTokenIssueRequest {
                 principal_id: "alice".into(),
-                name: "page only".into(),
+                name: "contacts".into(),
                 token_class: BrokerTokenClass::AgentInvoke,
                 scopes: json!({
                     "readOnly":true, "allowedExecutionContexts":["default"],
                     "allowedServices":["confluence"],
-                    "serviceRestrictions":{"confluence":{"actions":["page.view"]}}
+                    "serviceRestrictions":{"confluence":{"actions":actions}}
                 }),
                 expires_at: None,
                 created_by: "test".into(),
@@ -86,29 +83,84 @@ async fn an_action_caveat_limits_the_inline_read_despite_both_grants_and_oauth_s
         )
         .await
         .unwrap()
-        .token;
+        .token
+}
+
+#[tokio::test]
+async fn read_only_tokens_require_both_action_ids_and_a_current_permission() {
+    let server = MockServer::start().await;
+    let fixture = connected(&server, true).await;
     mount_page(&server, "~alice", BEARER, 200, None).await;
-    let (status, envelope) = fixture
+    let permission_only = read_token(&fixture, &["mentions.resolve"]).await;
+    let (status, denied) = fixture
         .invoke_as(
-            &token,
+            &permission_only,
             "confluence",
             "page.view",
-            "narrow-contacts",
+            "no-page",
             inputs(),
         )
         .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert!(denied.get("result").is_none());
+    assert!(calls(&server, BEARER).await.is_empty());
+
+    let mut expected = Vec::new();
+    for (id, actions) in [
+        ("narrow", &["page.view"][..]),
+        ("obsolete", &["page.view", "page.mentions.view"][..]),
+    ] {
+        let token = read_token(&fixture, actions).await;
+        let (status, envelope) = fixture
+            .invoke_as(&token, "confluence", "page.view", id, inputs())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{envelope}");
+        assert_contacts(&envelope["result"], false);
+        assert!(envelope["result"].get("mentionResolution").is_none());
+        assert_audit(&fixture.audit_path, &envelope, "page.view", "unproved");
+        expected.extend(["page", "space", "body", "page", "space"]);
+        assert_eq!(calls(&server, BEARER).await, expected);
+    }
+
+    let token = read_token(&fixture, &["page.view", "mentions.resolve"]).await;
+    let (status, envelope) = fixture
+        .invoke_as(&token, "confluence", "page.view", "both", inputs())
+        .await;
     assert_eq!(status, StatusCode::OK, "{envelope}");
-    assert_unavailable(&envelope["result"]);
-    assert_audit(
-        &fixture.audit_path,
-        &envelope,
-        "page.view",
-        Some("companion_unproved"),
-    );
-    assert_eq!(
-        calls(&server, BEARER).await,
-        ["page", "space", "body", "page", "space"]
-    );
+    assert_contacts(&envelope["result"], true);
+    assert_eq!(envelope["result"]["mentionResolution"], complete());
+    assert_audit(&fixture.audit_path, &envelope, "page.view", "complete");
+    expected.extend(["page", "space", "body", "directory", "page", "space"]);
+    assert_eq!(calls(&server, BEARER).await, expected);
+
+    let grant = fixture
+        .runtime
+        .managed_store()
+        .unwrap()
+        .policy_grants()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|grant| grant.actions == ["mentions.resolve"])
+        .unwrap();
+    fixture
+        .runtime
+        .disable_managed_policy_grant(agent_access_core::ManagedPolicyGrantStatusRequest {
+            grant_id: grant.grant_id,
+            expected_version: grant.version,
+            updated_by: "admin".into(),
+        })
+        .await
+        .unwrap();
+    let (status, envelope) = fixture
+        .invoke_as(&token, "confluence", "page.view", "revoked", inputs())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{envelope}");
+    assert_contacts(&envelope["result"], false);
+    assert!(envelope["result"].get("mentionResolution").is_none());
+    assert_audit(&fixture.audit_path, &envelope, "page.view", "unproved");
+    expected.extend(["page", "space", "body", "page", "space"]);
+    assert_eq!(calls(&server, BEARER).await, expected);
 }
 
 #[tokio::test]
@@ -145,7 +197,7 @@ async fn only_the_mandatory_page_401_spends_the_single_recovery() {
         &fixture.audit_path,
         &envelope,
         "page.view",
-        Some("upstream_denied"),
+        "upstream_denied",
     );
     assert_eq!(
         calls(&server, renewed).await,
@@ -223,7 +275,7 @@ async fn snapshot_page_mentions_respect_scope_and_keep_valid_access_during_a_cut
         } else {
             assert_unavailable(&envelope["result"]);
         }
-        assert_audit(&fixture.audit_path, &envelope, "page.view", Some(outcome));
+        assert_audit(&fixture.audit_path, &envelope, "page.view", outcome);
         let mut expected = vec!["page", "space", "body"];
         if configured {
             expected.push("directory");
@@ -237,7 +289,11 @@ async fn snapshot_page_mentions_respect_scope_and_keep_valid_access_during_a_cut
                 snapshot_read(&fixture, "still-valid", json!({"pageId":"123456"})).await;
             assert_eq!(status, StatusCode::OK, "{next}");
             assert_eq!(next["result"]["id"], "123456");
-            expected.extend(["page", "space", "body", "page", "space"]);
+            assert_eq!(
+                next["result"]["mentionResolution"]["reason"],
+                "insufficient_permissions"
+            );
+            expected.extend(["page", "space", "body", "directory", "page", "space"]);
         }
         assert_eq!(calls(&server, BEARER).await, expected);
         assert_eq!(refreshes(&server, consented).await, 0);

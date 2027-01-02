@@ -237,7 +237,8 @@ pub use backend::{
     ServiceCredentialKinds, ValidationContext, parse_backend_config,
 };
 pub use capabilities::{
-    ActionCapabilities, ResourceScopeCapabilities, ServiceCapabilities, UpstreamResourceOwnership,
+    ActionCapabilities, ResourceScopeCapabilities, ServiceCapabilities,
+    SupplementalPermissionBinding, SupplementalPermissionCapabilities, UpstreamResourceOwnership,
 };
 pub use config::{
     AttachmentLimitsConfig, ProviderLimits, SearchLimitsConfig, UrlPatternPolicy,
@@ -274,7 +275,7 @@ pub use descriptor::{
     ActionDescriptor, ActionIo, AuditInput, CredentialDescriptor, CredentialProfile,
     DelegatedConnection, HeaderEncoding, LookupRequirement, MultipartUploadSpec,
     NativeSearchEnforcement, RESULT_METADATA_HEADER, ScopedMcpNameSource, ServiceDescriptor,
-    ServiceSurface, attachment_upload_plan, raw_download_io,
+    ServiceSurface, SupplementalPermissionDescriptor, attachment_upload_plan, raw_download_io,
 };
 pub use domain_reason::{
     ProviderFailureStatus, ProviderReason, ProviderReasonDefinition, domain_reason_prefix,

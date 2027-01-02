@@ -1,5 +1,6 @@
 // Pure helpers and constants extracted from App.tsx (no JSX).
 import { canViewPolicies, canUseSelfService, hasPolicyScope } from "./capabilities";
+import { policyChoices } from "./grant-actions";
 import { ApiError } from "../api";
 import { savedExpiration } from "./expiration";
 import type {
@@ -117,6 +118,7 @@ export function agentTokenServiceHasResources(options: AgentTokenOptions, servic
   // A stale action may use resources when its grant returns. Dropping that
   // explicit boundary now would broaden the token's future effective access.
   return option === undefined
+    || Boolean(option.supplementalPermissions?.length)
     || option.actions.some((action) => action.scope !== "unscoped")
     || selectedActions.some((selected) => !option.actions.some((action) => action.action === selected));
 }
@@ -255,9 +257,10 @@ export function policyGrantKey(grant: Pick<PolicyGrantRecord, "grantRef" | "inde
 }
 
 export function selectsAllPolicyActions(service: PolicyServiceCatalog | null, actions: string[]) {
-  if (!service || service.actions.length === 0) return false;
+  const ordinary = service?.actions.filter((action) => !action.supplementalTo);
+  if (!ordinary?.length) return false;
   const selected = new Set(actions);
-  return selected.size === service.actions.length && service.actions.every((action) => selected.has(action.action));
+  return selected.size === ordinary.length && ordinary.every((action) => selected.has(action.action));
 }
 
 export function policyService(catalog: PolicyCatalogResult | null, serviceName: string) {
@@ -266,7 +269,7 @@ export function policyService(catalog: PolicyCatalogResult | null, serviceName: 
 
 export function selectedPolicyActions(service: PolicyServiceCatalog | null, actions: string[]) {
   if (!service) return [];
-  return service.actions.filter((action) => actions.includes(action.action));
+  return policyChoices(service).filter((action) => actions.includes(action.action));
 }
 
 /** Whether a grant authorizes its actions without resources: every action it
@@ -424,8 +427,9 @@ export function policyGrantBody(
   if (service?.available === false && !retainedSelection) {
     messages.push({ field: "service", code: "unavailable", message: "This service is unavailable. Existing grant selections can be retained or removed." });
   }
+  const selectedActions = selectedPolicyActions(service, draft.actions);
   if (draft.actions.some((name) => {
-    const action = service?.actions.find((item) => item.action === name);
+    const action = selectedActions.find((item) => item.action === name);
     return (!action || action.available === false) && !(retainedService && draft.originalActions?.includes(name));
   })) {
     messages.push({ field: "actions", code: "unavailable", message: "Unavailable actions cannot be added to a grant." });
@@ -435,7 +439,6 @@ export function policyGrantBody(
   if (!draft.credentialMode || (!credentialModes.includes(draft.credentialMode) && !retainedMode)) {
     messages.push({ field: "credentialMode", code: "invalid", message: "Choose a configured credential mode supported by the selected actions." });
   }
-  const selectedActions = selectedPolicyActions(service, draft.actions);
   if ((draft.resources.resourceIds.length || draft.resources.resourceGroupIds.length) && selectedActions.some((action) => action.available !== false && action.requiredScopeTypes.length === 0)) {
     messages.push({ field: "resources", code: "resource_selection_unsupported", message: "Remove selected resources and groups to grant actions that take no resources." });
   }

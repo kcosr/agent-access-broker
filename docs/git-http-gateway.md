@@ -174,8 +174,12 @@ The gateway registers these policy actions when enabled in `[gateways.<name>.git
 | `repo.push` | `repository` | `allow_push = true` |
 | `repo.tag.create` | `repository` | `allow_push = true`; additionally requires `repo.push` on the same repository |
 
-`repo.tag.create` is a supplemental write permission, declared with
-`supplementalTo: "repo.push"`. It uses the existing `git_repository` resources and
+In the grant and token editors, select **Create tags** under
+**Supplemental permissions** and select `repo.push` on the same repository.
+The ordinary action columns' **All** and **None** controls leave this
+permission unchanged. A read-only token cannot use either write.
+`repo.tag.create` is a gateway action with `supplementalTo: "repo.push"`.
+It uses the existing `git_repository` resources and
 credential modes. A single grant may contain both actions, or separate grants
 may supply them. Broker independently selects each action's ordinary winning
 grant; both winners must select the same credential mode. A higher-ranked or

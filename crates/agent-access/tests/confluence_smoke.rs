@@ -2806,6 +2806,18 @@ fn read_fixture_space(
 
 #[async_trait]
 impl ConfluenceBackend for StubConfluenceBackend {
+    async fn resolve_mentions(
+        &self,
+        _credential: &agent_access_confluence::AtlassianCredential,
+        ids: &[String],
+        _reserve: std::time::Duration,
+    ) -> Result<agent_access_confluence::ConfluenceDirectoryOutcome, ConfluenceBackendError> {
+        assert_eq!(ids, ["account-2"]);
+        Ok(agent_access_confluence::ConfluenceDirectoryOutcome::Users(
+            BTreeMap::from([("account-2".into(), "Taylor Example".into())]),
+        ))
+    }
+
     async fn hierarchy_node(
         &self,
         kind: ConfluenceNodeKind,

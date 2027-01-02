@@ -4,7 +4,7 @@ import { AdminButton, AdminIconButton, AdminForm } from "../../components/admin-
 import { useEffect, useMemo, useState } from "react";
 import { useLocation } from "react-router";
 import type { GroupPolicyReference, PolicyCatalogResult, PolicyGrantRecord, PolicyReferenceSection } from "../../types";
-import { actionSelectionCounts } from "../../lib/grant-actions";
+import { actionSelectionCounts, policyChoices } from "../../lib/grant-actions";
 import { errorMessage, policyGrantKey, policyService } from "../../lib/helpers";
 import { useResourceTypes } from "../../lib/resource-types";
 import { Badge, Checkbox, Combobox, type DataColumn, DataTable, EmptyState, ListNote, plural, StateCell, TableGroupHeader, Toolbar, ToolbarRow, ToolbarSummary } from "../../workbench";
@@ -144,7 +144,7 @@ export function GrantReferences({
         minWidth: "9ch",
         title: ({ reference }) => reference.actions.join(", "),
         cell: ({ reference }) => actionsPreview(reference, catalog).text,
-        extra: (row) => actionsExtra(actionsPreview(row.reference, catalog).more, actionSelectionCounts(service(row)?.actions ?? [], row.reference.actions).writeCapable > 0)
+        extra: (row) => actionsExtra(actionsPreview(row.reference, catalog).more, actionSelectionCounts(policyChoices(service(row)), row.reference.actions).writeCapable > 0)
       },
       {
         key: "through",

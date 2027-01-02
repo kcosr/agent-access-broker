@@ -22,10 +22,10 @@ accepts. The provider enforces those relationships and returns field-specific
 messages when they fail. A request passing the published schema can still be
 refused by provider validation.
 
-`page.view`, `page.mentions.view`, `attachment.list` and `page.move` require
-exactly one of `pageId` or `url`. Only `page.view` accepts the independent
-boolean inputs `includePageProperties` and `resolveMentions`. Both default to
-false and reject null. `blog.view` and `blog.attachment.list` require exactly
+`page.view`, `attachment.list` and `page.move` require exactly one of
+`pageId` or `url`. Only `page.view` accepts `includePageProperties`, a Boolean
+that defaults to false and rejects null. [Mention resolution](#resolving-missing-names)
+is automatic when authorized. `blog.view` and `blog.attachment.list` require exactly
 one of `blogId` or `url`. `page.move` independently requires exactly one of
 `targetPageId` or `targetUrl`. For `page.create` and `page.draft.create`,
 parent placement is optional. Supply typed `parent: {"kind":"page"|"folder","id":"…"}`
@@ -223,7 +223,7 @@ document one service-account token holding both products' scopes.
 - **Directory exception.** A 401 from the optional `users-bulk` request alone
   gives `insufficient_permissions` for mention resolution. The Broker never
   rejects or renews access on this response and never replays this request.
-  The mandatory page location check still runs with normal 401 recovery.
+  The mandatory location check still runs with normal 401 recovery.
 - **Writes.** A connection failure before a write keeps its own reason and
   carries no receipt; in an attachment batch, before any upload applied, the
   batch fails with it. One that stops a read-back after Confluence accepted
@@ -245,7 +245,7 @@ its space. The Broker checks location even for attachment and comment actions.
 | `space.list` | `read:space:confluence` |
 | `search`, `blog.search` | `search:confluence` plus content reads when the Broker checks individual results against content grants, exclusions or token restrictions |
 | `page.view`, `blog.view`, `page.draft.view`, `blog.draft.view` | Content reads |
-| `page.mentions.view` and `page.view` with `resolveMentions` | Content reads plus `read:user:confluence` for the optional directory request |
+| [Reads with `mentions.resolve`](#granting-mention-resolution) | The read’s own scopes plus `read:user:confluence` for directory lookup |
 | `verify`, `blog.verify`, `page.draft.verify`, `blog.draft.verify` | Content reads plus `read:attachment:confluence` when checking `expectAttachmentId` |
 | `page.create`, `page.draft.create` | `read:space:confluence`, `write:page:confluence` and the parent's read scope (`read:page:confluence` for a page or the default homepage, `read:folder:confluence` for a folder) |
 | `blog.create`, `blog.draft.create` | `read:space:confluence`, `write:page:confluence` |
@@ -342,8 +342,6 @@ agent-access --url http://127.0.0.1:8787 confluence page view 123456789
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --output-content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --output-content-format adf
 agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --include-page-properties
-agent-access --url http://127.0.0.1:8787 confluence page view 123456789 --include-page-properties --resolve-mentions
-agent-access --url http://127.0.0.1:8787 confluence page mentions view 123456789
 agent-access --url http://127.0.0.1:8787 confluence page view --page-url 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789'
 agent-access --url http://127.0.0.1:8787 confluence page create --space ENG --title 'Deploy Runbook' --content-file page.md --content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page create --space ENG --title 'Child Runbook' --parent-kind page --parent-id 123456789 --content-file child.storage.html --content-format storage
@@ -363,8 +361,6 @@ Generic invoke uses canonical action names and compact JSON inputs:
 agent-access invoke confluence.page.view --input-json '{"pageId":"123456789"}'
 agent-access invoke confluence.page.view --input-json '{"pageId":"123456789"}' --output-content-format markdown
 agent-access invoke confluence.page.view --input-json '{"pageId":"123456789","includePageProperties":true}'
-agent-access invoke confluence.page.view --input-json '{"pageId":"123456789","resolveMentions":true}'
-agent-access invoke confluence.page.mentions.view --input-json '{"pageId":"123456789"}'
 agent-access invoke confluence.page.view --input-json '{"url":"https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456789"}'
 agent-access invoke confluence.search --input-json '{"query":{"type":"text","value":"runbook"},"spaces":["ENG"],"maxResults":10}'
 agent-access invoke confluence.page.update --input-file confluence-page-update.json
@@ -595,7 +591,6 @@ Comment actions follow below.
 | `account.view` | none | no |
 | `space.list` | `space` | no |
 | `page.view` | `page_location` | yes |
-| `page.mentions.view` | `page_location` plus `page.view` on the same page | yes |
 | `search` | `page_location` | no |
 | `page.create` | `page_destination` | lookup-backed; parent lookup when supplied |
 | `page.update` | `page_location` | yes |
@@ -1122,9 +1117,11 @@ use a fixed placeholder. Conversion makes no provider calls and follows no
 links or pagination. The Broker can measure output locally before the final
 location check. It releases content only after rechecking the admitted grants.
 
-All declared returned sources and selected bodies are bounded by
-`providers.confluence.content.max_body_bytes`. Source parsing, depth, work,
-aggregate bodies, final serialized JSON and transport limits also apply.
+`providers.confluence.content.max_body_bytes` bounds each returned source
+and each selected body. This includes blog storage even with `blog_formats=[]`
+and each comment or reply, including items in a list. The ordinary body check
+applies before any optional name lookup for every reader. Source parsing,
+depth, work, aggregate bodies, final JSON and transport limits also apply.
 A malformed source or body overflow produces the fixed sanitized
 `upstream_protocol_failed`/502 response. A read whose Markdown conversion
 exceeds its limit may be invoked manually with exact `adf` or `storage` when
@@ -1213,26 +1210,38 @@ remains subject to the normal validation and size limits.
 
 ### Resolving missing names
 
-Set `resolveMentions` to `true` on `page.view` to request display names for
-visible mentions without usable labels. It works with or without
-`includePageProperties`. Only recognized mentions in the selected body can
-supply account IDs. Hidden or ambiguous properties, ordinary text, authors
-and special mentions supply none. A directory match fills in missing names
-in Markdown, text and any requested property values. The original `label`
-stays intact, including null. Match `mentionResolution.users` to accounts in
-native ADF or storage by `accountId`. Both native formats and the page's
-author summaries remain unchanged.
+Read the content as usual. With [Resolve mentions](#granting-mention-resolution),
+the Broker automatically looks up missing names on 14 reads. Lookup is
+independent of `includePageProperties`. The read accepts no directory control
+or account ID for lookup.
 
-For only the mapping, `page.mentions.view` reads a current page and returns
-`id`, `version` and `mentionResolution`. It takes just the page locator and
-has no body selector. It reads ADF when enabled, otherwise storage if enabled.
-Compare versions before joining with a separate read. Each invocation observes
-one page version. Directory data can change independently.
+| Eligible reads | Inspected bodies |
+| --- | --- |
+| `page.view`, `blog.view` | `result.body` |
+| Footer and inline comment `view` on a page or blog, including a reply by ID | `result.comment.body` |
+| Footer and inline comment `list` and `reply.list` on a page or blog | `result.comments[].body` on this result page only |
+
+Only recognized, unlabeled user mentions in the selected source are eligible.
+Existing labels win at each occurrence, even if a different mention of the
+same account needs lookup. Authors, plain account ID strings, code, special
+mentions and hidden or ambiguous properties do not supply candidates. Page
+inspection follows the same visible properties and migrated content as page
+rendering. For blog and comment storage, the Broker skips macros and ambiguous
+links. It checks that strict parsing agrees with the ordinary conversion
+before sending any IDs. Drafts, search and write responses never trigger lookup.
+
+Markdown and text can show resolved names inline. Requested property rows can
+also contain resolved values and `displayName`. The original `label` stays
+intact, including null. Native ADF and storage remain unchanged. When editing,
+use the native body and the operation's version checks. Keep directory data
+out of the write.
+
+There is at most one `result.mentionResolution` for the whole response.
+For example, a list with two missing names and one match can include this
+additional field alongside `comments`.
 
 ```json
 {
-  "id": "123456789",
-  "version": 7,
   "mentionResolution": {
     "status": "partial",
     "reason": "unresolved",
@@ -1241,58 +1250,86 @@ one page version. Directory data can change independently.
 }
 ```
 
-`users` contains each accepted account once in order of first request.
-Resolution covers only eligible missing labels in the inspected source.
-Missing names do not prove that an account is absent.
+Join `users` to native mentions by `accountId`. Each resolved account appears
+once in first-request order. The list covers successful lookups only. An
+absent entry says nothing about the existence of that account.
 
 | Status | Meaning |
 | --- | --- |
-| `not_needed` | There were no eligible missing labels. No directory request was made. |
-| `complete` | Every eligible account resolved. |
-| `partial` | Some names resolved. The reason is `unresolved` or `limited`. |
-| `unavailable` | No names were returned. Check `reason` for `no_body`, `insufficient_permissions`, `unresolved`, `limited`, `timeout`, `rate_limited` or `upstream_unavailable`. |
+| `not_needed` | An enabled source contained no eligible mentions, or the returned list was empty. No directory request was sent. |
+| `complete` | All eligible accounts resolved. |
+| `partial` | Some names resolved. `unresolved` indicates missing matches. `limited` takes precedence if more accounts were eligible than fit in the batch. |
+| `unavailable` | No names were applied. Check `reason` for `no_body`, `insufficient_permissions`, `unresolved`, `limited`, `timeout`, `rate_limited` or `upstream_unavailable`. |
 
-A missing or disabled source yields `no_body`. When lookup is needed but
-permission is missing, `page.view` keeps the authorized page and any local
-properties. Affected users remain `[user]` with null directory names. The
-same applies on a directory outage. A tight response size or time budget can
-omit the optional `mentionResolution` on a page read. Treat this as unavailable.
+Without a permission proof the Broker skips lookup and omits
+`mentionResolution`. With proof, disabled sources take precedence over empty
+lists and give `no_body`, as does an absent optional source. A strict inspection
+failure or conversion mismatch gives `unresolved` for the whole batch.
+Missing or null directory names remain unresolved. A malformed response,
+invalid name string, duplicate or unrequested account invalidates the batch.
+Missing directory access, throttling and temporary directory failures leave
+the ordinary read and any local properties available.
+
+The Broker checks both the raw and selected result against the response limit,
+including repeated conversion data. If optional work exceeds the shared work
+budget or even one enriched body is too large, the entire response reverts
+to ordinary content. It reports `limited` when possible. A tight size or time
+budget may omit `mentionResolution` entirely. The Broker never drops a comment
+or changes the continuation to make room for names. Each continuation is a
+fresh read.
 
 ### Granting mention resolution
 
-Grant `page.mentions.view` alongside `page.view` only to readers trusted
-with the selected credential's profile visibility. Page editors can insert
-arbitrary account IDs into mentions. A resolved name does not verify a
-person's role or identity. Prefer `per_user` execution. Review the directory
-access of any `service` credential before allowing it.
+In the grant editor, select **Supplemental permissions → Resolve mentions**
+for the Confluence service. It defaults off. In a policy or token action
+list use `mentions.resolve`. For example, `["page.view", "mentions.resolve"]`
+permits page reads with lookup on the grant's resources. A separate scoped
+grant can contain just `["mentions.resolve"]`. It grants no content access,
+connection setup or callable action. Authors can insert arbitrary account
+IDs. Grant lookup only to readers trusted with the execution credential's
+profile visibility. Prefer `per_user` execution.
 
-Use the same resources, scope shape and credential mode for both actions.
-The Broker checks both against the admitted page location, including token
-restrictions. A space or exact-page grant may lack the ancestry evidence
-needed to prove a subtree grant. The Broker does no extra ancestry lookup
-for this option. `page.view` skips lookup without the companion proof.
-A direct `page.mentions.view` always requires both grants. Missing
-`page.view` proof denies the direct request with `service_action_denied`
-before reading the body, even when no profile request would be needed.
+The permission and the read must both be granted on the verified page or
+blog and independently select the same credential mode. Comments
+and replies use their verified owner and need only the relevant comment
+read. A token with an explicit action list must include **both** the read
+and `mentions.resolve`. Reissue restricted tokens to add it. Tokens following
+current policy pick up new grants within their other restrictions.
 
-The Broker uses the page's execution credential for at most one
+A space can cover both pages and blogs. Exact page or blog resources narrow
+lookup to that item and its readable discussions. Page and folder subtrees
+apply only to pages. The Broker uses only the location evidence required by
+the primary read and token. For example, a space-wide page read with no
+ancestry check cannot prove a subtree-only permission, even at the root.
+An independent same-mode space grant can still prove access. See
+[permission proofs](provider-sdk.md#supplemental-read-permissions).
+
+The Broker uses the read's execution credential for at most one
 [Confluence bulk user request](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-user/)
-to `POST /wiki/api/v2/users-bulk`. The service's upstream allowlist must
-cover that path on the selected site or OAuth gateway. A Broker routing
-refusal withholds the result. Atlassian requires site access and
-profile visibility. OAuth also needs an explicitly requested and validated
-`read:user:confluence` scope for this site. See
-[Atlassian scopes](oauth.md#atlassian-scopes) before changing a registration.
-With a static token, Confluence checks permission on the request. The
-Broker sends at most 100 distinct IDs and limits the request to 16 KiB and
-the decoded response to 512 KiB. It never follows pagination or caches names
-between requests. A directory 401, 403 or 404 gives `insufficient_permissions`.
+to `POST /wiki/api/v2/users-bulk`. Allow this route on the selected site or OAuth
+gateway before enabling lookup. A Broker routing refusal withholds the result.
+Atlassian requires site access and profile visibility. For static tokens,
+Confluence checks those permissions on the request. OAuth requires explicit
+validated `read:user:confluence` for this site. Without that scope, no
+directory request is sent. See [Atlassian scopes](oauth.md#atlassian-scopes)
+before changing a registration. A missing scope or directory 401, 403 or 404
+gives `insufficient_permissions`.
 
-The final location and credential checks still apply after lookup. If
-the page read fails, access is revoked, the page moves outside the admitted
-location or the invocation times out, the Broker withholds the entire result.
-Treat page bodies, author data, properties and resolution results as sensitive.
-The CLI marks file receipts accordingly.
+One request covers at most 100 distinct IDs, 16 KiB of request data and
+512 KiB of decoded response, subject to lower configured limits. The timeout
+is at most one second, bounded by the provider timeout and one quarter of
+the remaining deadline. The Broker reserves at least 500 ms or the initial
+location check duration, whichever is greater. It skips directory I/O when
+less than 100 ms is available. The Broker skips pagination, redirects and
+retries for directory requests. It never caches names across reads.
+
+Mandatory credential, membership and final location checks still apply.
+If a check fails or the invocation deadline expires, the Broker withholds
+the entire result. Treat bodies, author data, properties and directory results as
+sensitive. The CLI marks file receipts accordingly. Audit records the read
+and a fixed lookup outcome such as `unproved` or `complete`. The upstream
+trace identifies a lookup as `mentions.resolve`. Neither records the list of
+mentioned IDs or returned names.
 
 ## Normalized rich-content write contract
 
@@ -1459,22 +1496,21 @@ implemented; those paths fail closed until live evidence is added.
 
 ## Blog posts
 
-Blog actions are separate from page actions. Existing page grants do not
-implicitly authorize blog access; policy must list `blog.*` actions explicitly.
-The grantable scope remains `space`, and response/audit metadata may include
-`blogId` and `spaceId` without adding a grantable `blog` scope.
+Grant blog actions separately from page actions. The `blog_location` scope
+accepts space and exact blog resources. Page and folder subtrees cannot cover
+a blog. Creation uses the destination space.
 
-`blog.view` accepts `blogId` or `url` and returns current blog metadata, the
-configured body formats, `webUrl`, and `spaceUrl`.
+`blog.view` accepts `blogId` or `url` and returns current blog metadata,
+`webUrl`, `spaceUrl` and the selected body when available. Blog reads use
+storage as their source even with `blog_formats=[]`.
 `blog.create` requires `space`, `title`, `contentFormat`, and `content`; it authorizes
 the space key, resolves it to a v2 `spaceId`, and creates the blog post.
 `blog.update` requires `blogId`, `baseVersion`, `contentFormat`, and `content`, with
 optional `title` and `versionMessage`. Updates are optimistic-concurrency and
 must return `version == baseVersion + 1`.
 
-Blog native format support is controlled by
-`providers.confluence.content.blog_formats`. Storage is a non-empty UTF-8
-string; when enabled it also backs normalized Markdown and plain-text writes.
+`providers.confluence.content.blog_formats` controls writes. When enabled,
+storage accepts a non-empty UTF-8 string and backs Markdown and plain-text writes.
 
 `blog.search` has the same input shape, authorization planning, and
 [pagination](#search-pagination) as page search. It starts the composed query
@@ -1549,9 +1585,11 @@ Comment read bodies use `bodyFormat` and are limited by
 non-whitespace storage body. Audit metadata records safe comment IDs, kind,
 container IDs, content format, result counts, and pagination state, but never
 records source, converted, or readback comment content.
+[Automatic name lookup](#resolving-missing-names) covers only the current
+read response, including the returned items in a list or reply list.
 
 Comment authorization is lookup-backed. For a top-level list or add, the broker
-confirms the current parent page or blog and authorizes its space. For a comment
+confirms the current parent page or blog and authorizes its location. For a comment
 view, update, delete, reply list, or reply add, the broker traverses parent
 comments up to a bounded depth until it finds the root page or blog, requiring
 every traversed comment to be current and to match the requested comment kind.
