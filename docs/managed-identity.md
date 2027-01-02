@@ -98,6 +98,11 @@ classification, not a stored list of actions:
   from read-only paths. Reclassifying an action takes effect on every read-only
   path for requests admitted after the change is published; see
   [classification review](imported-services.md#classification-and-read-only-identity-access).
+- **Supplemental read permissions** use the same ceiling. The Broker checks
+  their read-only classification in the policy catalog when proving an
+  enhancement for an admitted read. For example, an authorized Confluence
+  read may [resolve mentions](providers-confluence.md#granting-mention-resolution).
+  A permission ID alone cannot be invoked.
 - **Discovery shows only reads.** HTTP MCP `tools/list` (aggregate and
   `/mcp/{service}`), the six discovery helpers, `/v1/spec/catalog`, OpenAPI, the
   send schema, `/v1/services*`, `/v1/capabilities`, `/v1/me` service limits and

@@ -33,10 +33,6 @@ pub(super) fn with_guidance(
             json!(
                 "Page bodies are disabled. Requesting includePageProperties returns pagePropertiesStatus unavailable, an empty pageProperties array and hiddenPagePropertiesCount zero."
             )
-        } else if metadata_only_page && key == "mentionResolution" {
-            json!(
-                "Page bodies are disabled. Requesting resolveMentions returns mentionResolution with status unavailable, reason no_body and empty users. No directory request is made."
-            )
         } else if EXAMPLE_KEYS.contains(&key.as_str()) {
             let examples = value
                 .as_array()
@@ -54,6 +50,14 @@ pub(super) fn with_guidance(
             value.clone()
         };
         fields.insert(key.clone(), value);
+    }
+    if super::present::mention_reads().any(|(name, _)| name == action.action) {
+        let note = if action.presentation.is_none() {
+            "Bodies are disabled. When automatic name lookup is authorized, mentionResolution can report unavailable with reason no_body and empty users. No directory request is made."
+        } else {
+            "When authorized, missing mention names are looked up automatically across the returned bodies. Text and Markdown can show the names inline. Native content and author summaries stay unchanged. Optional mentionResolution covers this response only. Check status (not_needed, complete, partial or unavailable), reason (including no_body or insufficient_permissions) and users (accountId and displayName). A missing name does not establish account absence."
+        };
+        fields.insert("mentionResolution".into(), json!(note));
     }
     if matches!(
         action.action.as_str(),

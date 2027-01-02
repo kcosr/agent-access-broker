@@ -801,6 +801,12 @@ subcommands reject `--token-value`.
 - `tokens resume <token_id>` — `POST /v1/tokens/{token_id}/resume`.
 - `tokens revoke <token_id>` — `DELETE /v1/tokens/{token_id}`.
 
+To include automatic Confluence name lookup on page reads with an explicit
+token restriction, use `--service confluence --action confluence=page.view
+--action confluence=mentions.resolve`. Both entries are read-only and need
+matching grants. Check `supplementalPermissions` in `GET /v1/tokens/options`
+for eligible choices.
+
 Pause and resume apply only to an owned `agent_invoke` token and preserve its
 secret, caveats, expiry, and dynamic policy lookup. Paused tokens remain in the
 default list. Revocation is permanent and remains the correct response to a
@@ -1235,6 +1241,10 @@ the same effective group.
   and `delete-by-id` use `/v1/admin/credentials/{credential_id}` for cleanup of
   any row.
 - `admin policy status | catalog | grants list [--subject ...] [--service ...] [--execution-context ...] [--status ...] | grants inspect <grant_ref> | grants create [--grant-id <ID>] --subject <SUBJECT> [--subject <SUBJECT> ...] --service <SERVICE> --action <ACTION> ... --execution-context <CONTEXT> [--execution-context <CONTEXT> ...] --credential-mode <MODE> [--resource-id <ID> ...] [--resource-group-id <ID> ...] [--resources-json <JSON> | --resources-file <PATH>] | grants update <grant_ref> --expected-version <N> [field flags] | grants validate [--grant-id <ID>] [--expected-version <N>] [field flags] | grants subjects add <grant_ref> --subject <SUBJECT> --expected-version <N> | grants subjects remove <grant_ref> --subject <SUBJECT> --expected-version <N> [--last-subject-behavior reject|disable_grant] | grants enable|disable|delete <grant_ref> --expected-version <N> | grants export`.
+  Grant `--action` accepts service-local action names and permission IDs
+  from `admin policy catalog`. For example, use `--service confluence
+  --action page.view --action mentions.resolve` to select a read and
+  automatic name lookup. A separate grant can select only the permission.
   Policy grant create requires one or more repeatable `--subject` flags. Update
   and validate accept repeated `--subject` flags as a full replacement list when
   present; the CLI sends the plural HTTP `subjects` field.
@@ -1406,8 +1416,9 @@ returns metadata without a body. To select a specific enabled source, use
 
 Where a Confluence command exposes `--body-format storage`, it chooses the
 upstream representation independently of `--output-content-format`. Write-side
-`--content-format` continues to describe supplied content. No output preference
-changes either input contract or causes an extra provider request.
+`--content-format` continues to describe supplied content. Conversion is
+local. [Automatic name lookup](providers-confluence.md#resolving-missing-names)
+can make one directory request for unlabeled mentions in the selected source.
 
 The client validates only declared `bodyFields`, including optional/null paths
 and custom-field predicates. Exact requests require the returned tag to match.
@@ -2028,8 +2039,6 @@ agent-access --url http://127.0.0.1:8787 confluence page view 123456
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --output-content-format markdown
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --output-content-format storage
 agent-access --url http://127.0.0.1:8787 confluence page view 123456 --include-page-properties
-agent-access --url http://127.0.0.1:8787 confluence page view 123456 --include-page-properties --resolve-mentions
-agent-access --url http://127.0.0.1:8787 confluence page mentions view 123456
 agent-access --url http://127.0.0.1:8787 confluence page view --page-url 'https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456'
 agent-access --url http://127.0.0.1:8787 confluence page search --text 'runbook' --max-results 10
 agent-access --url http://127.0.0.1:8787 confluence page search --cql 'contributor = currentUser() ORDER BY lastModified DESC'
@@ -2050,12 +2059,19 @@ labels in Markdown and text. Add `--include-page-properties` for structured
 rows from the selected source. Check `result.pagePropertiesStatus` for gaps.
 Native ADF and storage preserve hidden sections.
 
-Use `--resolve-mentions` independently or with `--include-page-properties`
-to request missing names. Missing lookup permission leaves the page available.
-Check `result.mentionResolution.status` and any `reason`. For a mapping alone,
-`confluence page mentions view` takes a page ID or `--page-url` and requires
-both `page.view` and `page.mentions.view` on the same page. It accepts no
-account ID, body format or page options. See
+The Broker automatically fills missing names on authorized page, blog,
+comment and reply reads when **Resolve mentions** applies. There is no
+lookup command or input. An explicit token action list must include the read
+and `mentions.resolve`. Without the permission, local labels still display
+and `result.mentionResolution` is absent. When present, check its `status`
+and any `reason` before relying on the mapping.
+
+For a page edit, request `--output-content-format storage` or
+`--output-content-format adf`. Lookup leaves the native body intact.
+`--output` saves the full response. Extract and edit `result.body.value`,
+then submit the content with the base version you read. Use `--content-format
+storage` for the XML string or `--content-format atlas_doc_format` for the
+ADF object. See
 [Page Properties and mentions](providers-confluence.md#page-properties-and-mentions).
 
 The `currentUser()` search requires a `per_user` search grant. It finds pages

@@ -1162,11 +1162,11 @@ hash_key_ref = "env:AGENT_ACCESS_BROKER_TOKEN_HASH_KEY"
   selected context. Selected services must be visible in at least one selected
   context. A token caveat can only narrow matching grants. Stored agent tokens without valid contexts or `readOnly` fail closed.
   Stored token caveats cannot be amended.
-- Issuance may add the request-level `serviceRestrictions` caveat to constrain
-  selected services to immutable action lists and finite canonical resource
-  values. It is derived from the configured service/action catalog and current
-  target-principal grants; it does not add a broker TOML key, reusable template,
-  policy object, or deployment setting.
+- Issuance may add `serviceRestrictions` to limit selected services to immutable
+  lists of actions and permission IDs and to selected resources or groups.
+  An explicit list must include both a read and any supplemental permission
+  needed on that read. Choices come from the principal's current grants and
+  [token options](http-api.md#admin-policy-management).
 
 ### `[credential_encryption]`
 
@@ -1562,8 +1562,13 @@ priority = 0                  # optional
   principals or groups reject admission with `config_admission_failed`; disabled
   DB principals and groups may remain referenced but do not authenticate or
   authorize while disabled.
-- `actions` must be non-empty; each action must be known for the service, must
-  not repeat the service prefix, and must support the chosen credential mode.
+- `actions` must be nonempty. Use service-local action names or supplemental
+  permission IDs from the [policy catalog](http-api.md#admin-policy-management).
+  Every selection must support the chosen credential mode. A permission such as
+  Confluence's `mentions.resolve` requires a resource group or at least one
+  direct resource applicable to a binding on the configured site. Groups may
+  be empty and contribute only their applicable members. You can grant the
+  permission separately. The reader still needs an ordinary action grant.
 - `credential_mode` must be `service` or `per_user`, and the matching
   credentials must actually be configured for the service, except for service
   mode on a backend explicitly declaring no execution credential.
@@ -2041,7 +2046,8 @@ max_scan_bytes = 16777216            # default
   allowlists containing only `storage`. Current blog writes, blog drafts, and
   comment writes advertise `storage`, `markdown`, and `plain_text` when storage
   is enabled. Both default to `["storage"]`. Do not add normalized format names
-  to these lists.
+  to these lists. `blog.view` reads storage even with `blog_formats = []`.
+  An empty `comment_formats` list keeps comment reads metadata-only.
 - Page draft writes use a hardcoded storage target and advertise `storage`,
   `markdown`, and `plain_text` independently of `page_formats`. A config-gated
   required-content action with no effective format is omitted from the
@@ -2052,11 +2058,16 @@ max_scan_bytes = 16777216            # default
 - `max_body_bytes` defaults to 2 MiB and must be non-zero. On writes it
   independently bounds the source and complete serialized native body after
   conversion and attribution; overflow returns `body_size_denied`/413. On
-  reads it bounds every declared storage or ADF source and selected output body;
-  malformed or oversized upstream content
-  returns sanitized `upstream_protocol_failed`/502. Conversion never truncates
-  or falls back to native content. Unsupported write formats return
-  `body_format_unsupported`/415.
+  reads it bounds each storage or ADF source and each selected body, including
+  blog storage and every comment or reply in a list. Oversized or malformed
+  ordinary content fails the whole read with `upstream_protocol_failed`/502.
+  Conversion never truncates or falls back to native content. Unsupported
+  write formats return `body_format_unsupported`/415.
+- [Mention resolution](providers-confluence.md#granting-mention-resolution)
+  is opt-in through the `mentions.resolve` permission. No provider setting
+  enables it. The Broker checks ordinary bodies before directory access. If
+  lookup alone would exceed a body or response limit, it keeps the ordinary
+  result and drops enrichment for the whole response.
 - Normalized write format has no configuration, environment, or client default.
   Every Confluence rich-content write carries explicit `contentFormat`.
 - Service-mode `blog.create` grants require `credentials.lookup.confluence` so

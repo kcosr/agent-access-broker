@@ -3,7 +3,8 @@
 //! context, service credential mode, action-only authority, and no
 //! credentials unless supplied.
 use crate::host::{
-    AdmittedRequestParts, CompanionReads, admitted_request, invocation, with_output_content_format,
+    AdmittedRequestParts, CompanionReads, SupplementalPermissions, admitted_request, invocation,
+    with_output_content_format,
 };
 use crate::presentation::OutputContentFormat;
 use crate::{
@@ -25,6 +26,7 @@ pub struct InvocationBuilder {
     authority: InvocationAuthority,
     universal_reach: bool,
     authorized_companion_reads: CompanionReads,
+    authorized_supplemental_permissions: SupplementalPermissions,
     execution: ExecutionAccess,
     lookup_access: Option<LookupAccess>,
     output_content_format: Option<OutputContentFormat>,
@@ -46,6 +48,7 @@ impl InvocationBuilder {
             authority: InvocationAuthority::ActionOnly,
             universal_reach: false,
             authorized_companion_reads: CompanionReads::default(),
+            authorized_supplemental_permissions: SupplementalPermissions::default(),
             execution: ExecutionAccess::None,
             lookup_access: None,
             output_content_format: None,
@@ -140,6 +143,12 @@ impl InvocationBuilder {
         self
     }
 
+    /// Simulate an independent host proof for a policy-only permission.
+    pub fn authorize_supplemental_permission(mut self, id: impl Into<String>) -> Self {
+        self.authorized_supplemental_permissions.0.insert(id.into());
+        self
+    }
+
     /// Supply the host's same-response disclosure proof for a provider test.
     /// Defaults to false; does not change exact resource authority.
     pub fn universal_reach(mut self, universal_reach: bool) -> Self {
@@ -226,6 +235,7 @@ impl InvocationBuilder {
             authority: self.authority.clone(),
             universal_reach: self.universal_reach,
             authorized_companion_reads: self.authorized_companion_reads.clone(),
+            authorized_supplemental_permissions: self.authorized_supplemental_permissions.clone(),
             inputs: self.inputs.clone(),
             execution: self.execution.clone(),
             lookup_access: self.lookup_access.clone(),
@@ -259,6 +269,7 @@ impl From<ProviderInvocation> for InvocationBuilder {
             authority: context.authority().clone(),
             universal_reach: context.universal_reach(),
             authorized_companion_reads: context.authorized_companion_reads(),
+            authorized_supplemental_permissions: context.authorized_supplemental_permissions(),
             execution: invocation.execution().clone(),
             lookup_access: invocation.lookup_access().cloned(),
             output_content_format: invocation.output_content_format(),

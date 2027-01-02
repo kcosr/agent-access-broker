@@ -72,18 +72,26 @@
       },
       "required": ["status", "users"]
     },
+    "resolvedUsers": {
+      "description": "Provider-internal input to the readable body codec. Never returned in a selected body.",
+      "type": "array",
+      "items": {"$ref": "#/definitions/directoryUser"},
+      "maxItems": 100
+    },
     "pageBodyMap": {
       "description": "Native body keyed by the configured or requested representation. Absent when no body is projected.",
       "type": "object",
       "properties": {
         "storage": {"$ref": "#/definitions/storageBody"},
         "atlas_doc_format": {"$ref": "#/definitions/adfBody"},
-        "resolvedUsers": {
-          "description": "Provider-internal input to the current-page codec. Never returned in a selected body.",
-          "type": "array",
-          "items": {"$ref": "#/definitions/directoryUser"},
-          "maxItems": 100
-        }
+        "resolvedUsers": {"$ref": "#/definitions/resolvedUsers"}
+      }
+    },
+    "commentReadBody": {
+      "type": "object",
+      "properties": {
+        "storage": {"$ref": "#/definitions/storageBody"},
+        "resolvedUsers": {"$ref": "#/definitions/resolvedUsers"}
       }
     },
     "bodyMap": {
@@ -459,10 +467,33 @@
         "author", "createdAt", "updatedAt", "parentCommentId"
       ]
     },
+    "pageCommentRead": {
+      "type": "object",
+      "properties": {
+        "commentId": {"type": "string"},
+        "kind": {"enum": ["footer", "inline"]},
+        "containerType": {"const": "page"},
+        "space": {"type": "string"},
+        "pageId": {"type": "string"},
+        "status": {"const": "current"},
+        "resolutionStatus": {"type": ["string", "null"]},
+        "version": {"type": ["integer", "null"]},
+        "author": {"$ref": "#/definitions/author"},
+        "createdAt": {"type": ["string", "null"]},
+        "updatedAt": {"type": ["string", "null"]},
+        "parentCommentId": {"description": "null for a top-level comment.", "type": ["string", "null"]},
+        "body": {"$ref": "#/definitions/commentReadBody"}
+      },
+      "required": [
+        "commentId", "kind", "containerType", "space", "pageId", "status", "resolutionStatus", "version",
+        "author", "createdAt", "updatedAt", "parentCommentId"
+      ]
+    },
     "pageCommentList": {
       "type": "object",
       "properties": {
-        "comments": {"type": "array", "items": {"$ref": "#/definitions/pageComment"}},
+        "comments": {"type": "array", "items": {"$ref": "#/definitions/pageCommentRead"}},
+        "mentionResolution": {"$ref": "#/definitions/mentionResolution"},
         "count": {"type": "integer"},
         "hasMore": {"description": "Whether nextPageToken continues the listing.", "type": "boolean"},
         "nextPageToken": {
@@ -471,6 +502,14 @@
         }
       },
       "required": ["comments", "count", "hasMore", "nextPageToken"]
+    },
+    "pageCommentReadResult": {
+      "type": "object",
+      "properties": {
+        "comment": {"$ref": "#/definitions/pageCommentRead"},
+        "mentionResolution": {"$ref": "#/definitions/mentionResolution"}
+      },
+      "required": ["comment"]
     },
     "pageCommentResult": {
       "type": "object",
@@ -530,10 +569,34 @@
         "version", "author", "createdAt", "updatedAt", "parentCommentId"
       ]
     },
+    "blogCommentRead": {
+      "type": "object",
+      "properties": {
+        "commentId": {"type": "string"},
+        "kind": {"enum": ["footer", "inline"]},
+        "containerType": {"const": "blog"},
+        "space": {"type": "string"},
+        "blogId": {"type": "string"},
+        "spaceId": {"type": "string"},
+        "status": {"const": "current"},
+        "resolutionStatus": {"type": ["string", "null"]},
+        "version": {"type": ["integer", "null"]},
+        "author": {"$ref": "#/definitions/author"},
+        "createdAt": {"type": ["string", "null"]},
+        "updatedAt": {"type": ["string", "null"]},
+        "parentCommentId": {"description": "null for a top-level comment.", "type": ["string", "null"]},
+        "body": {"$ref": "#/definitions/commentReadBody"}
+      },
+      "required": [
+        "commentId", "kind", "containerType", "space", "blogId", "spaceId", "status", "resolutionStatus",
+        "version", "author", "createdAt", "updatedAt", "parentCommentId"
+      ]
+    },
     "blogCommentList": {
       "type": "object",
       "properties": {
-        "comments": {"type": "array", "items": {"$ref": "#/definitions/blogComment"}},
+        "comments": {"type": "array", "items": {"$ref": "#/definitions/blogCommentRead"}},
+        "mentionResolution": {"$ref": "#/definitions/mentionResolution"},
         "count": {"type": "integer"},
         "hasMore": {"description": "Whether nextPageToken continues the listing.", "type": "boolean"},
         "nextPageToken": {
@@ -542,6 +605,14 @@
         }
       },
       "required": ["comments", "count", "hasMore", "nextPageToken"]
+    },
+    "blogCommentReadResult": {
+      "type": "object",
+      "properties": {
+        "comment": {"$ref": "#/definitions/blogCommentRead"},
+        "mentionResolution": {"$ref": "#/definitions/mentionResolution"}
+      },
+      "required": ["comment"]
     },
     "blogCommentResult": {
       "type": "object",
@@ -663,17 +734,6 @@
           "id", "title", "space", "spaceUrl", "webUrl", "version", "createdAt", "updatedAt", "createdBy",
           "updatedBy"
         ]
-      }
-    },
-    "page.mentions.view": {
-      "success": {
-        "type": "object",
-        "properties": {
-          "id": {"type": "string"},
-          "version": {"type": "integer"},
-          "mentionResolution": {"$ref": "#/definitions/mentionResolution"}
-        },
-        "required": ["id", "version", "mentionResolution"]
       }
     },
     "search": {
@@ -864,10 +924,14 @@
           "updatedAt": {"type": ["string", "null"]},
           "createdBy": {"$ref": "#/definitions/author"},
           "updatedBy": {"$ref": "#/definitions/author"},
+          "mentionResolution": {"$ref": "#/definitions/mentionResolution"},
           "body": {
             "description": "Empty when Confluence returned no storage body.",
             "type": "object",
-            "properties": {"storage": {"description": "Storage-format XHTML.", "type": "string"}}
+            "properties": {
+              "storage": {"description": "Storage-format XHTML.", "type": "string"},
+              "resolvedUsers": {"$ref": "#/definitions/resolvedUsers"}
+            }
           }
         },
         "required": [
@@ -1348,7 +1412,7 @@
       }
     },
     "page.footer_comment.list": {"success": {"$ref": "#/definitions/pageCommentList"}},
-    "page.footer_comment.view": {"success": {"$ref": "#/definitions/pageCommentResult"}},
+    "page.footer_comment.view": {"success": {"$ref": "#/definitions/pageCommentReadResult"}},
     "page.footer_comment.add": {"success": {"$ref": "#/definitions/pageCommentResult"}},
     "page.footer_comment.update": {
       "success": {"$ref": "#/definitions/pageCommentUpdate"},
@@ -1358,7 +1422,7 @@
     "page.footer_comment.reply.list": {"success": {"$ref": "#/definitions/pageCommentList"}},
     "page.footer_comment.reply.add": {"success": {"$ref": "#/definitions/pageCommentResult"}},
     "page.inline_comment.list": {"success": {"$ref": "#/definitions/pageCommentList"}},
-    "page.inline_comment.view": {"success": {"$ref": "#/definitions/pageCommentResult"}},
+    "page.inline_comment.view": {"success": {"$ref": "#/definitions/pageCommentReadResult"}},
     "page.inline_comment.update": {
       "success": {"$ref": "#/definitions/pageCommentUpdate"},
       "error": {"$ref": "#/definitions/pageCommentConflict"}
@@ -1367,7 +1431,7 @@
     "page.inline_comment.reply.list": {"success": {"$ref": "#/definitions/pageCommentList"}},
     "page.inline_comment.reply.add": {"success": {"$ref": "#/definitions/pageCommentResult"}},
     "blog.footer_comment.list": {"success": {"$ref": "#/definitions/blogCommentList"}},
-    "blog.footer_comment.view": {"success": {"$ref": "#/definitions/blogCommentResult"}},
+    "blog.footer_comment.view": {"success": {"$ref": "#/definitions/blogCommentReadResult"}},
     "blog.footer_comment.add": {"success": {"$ref": "#/definitions/blogCommentResult"}},
     "blog.footer_comment.update": {
       "success": {"$ref": "#/definitions/blogCommentUpdate"},
@@ -1377,7 +1441,7 @@
     "blog.footer_comment.reply.list": {"success": {"$ref": "#/definitions/blogCommentList"}},
     "blog.footer_comment.reply.add": {"success": {"$ref": "#/definitions/blogCommentResult"}},
     "blog.inline_comment.list": {"success": {"$ref": "#/definitions/blogCommentList"}},
-    "blog.inline_comment.view": {"success": {"$ref": "#/definitions/blogCommentResult"}},
+    "blog.inline_comment.view": {"success": {"$ref": "#/definitions/blogCommentReadResult"}},
     "blog.inline_comment.update": {
       "success": {"$ref": "#/definitions/blogCommentUpdate"},
       "error": {"$ref": "#/definitions/blogCommentConflict"}

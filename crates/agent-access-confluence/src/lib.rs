@@ -11,6 +11,7 @@ mod continuation;
 mod cql;
 mod documentation;
 mod locations;
+mod mentions;
 mod page_read;
 mod present;
 mod space_list;
@@ -455,6 +456,7 @@ pub fn confluence_descriptor(config: &ConfluenceProviderConfig) -> ServiceDescri
             vec!["space".into(), "exact".into(), "subtree".into()],
         ))
         .with_resource_scopes(confluence_resource_scopes())
+        .with_supplemental_permissions(vec![mentions::permission()])
         .with_actions(
             actions
                 .into_iter()
@@ -581,7 +583,6 @@ fn confluence_lookup_requirement(action: &str) -> LookupRequirement {
     }
     match action {
         "page.view"
-        | "page.mentions.view"
         | "page.create"
         | "page.update"
         | "page.move"
@@ -665,22 +666,11 @@ fn confluence_content_actions(config: &ConfluenceProviderConfig) -> Vec<ActionDe
         .audit_input("pageId", "Page ID")
         .audit_input("url", "URL")
         .audit_input("includePageProperties", "Include page properties")
-        .audit_input("resolveMentions", "Resolve mentions")
-        .companion_read("page.mentions.view")
         .sensitive_output("/result/body")
         .sensitive_output("/result/pageProperties")
         .sensitive_output("/result/mentionResolution")
         .sensitive_output("/result/createdBy")
         .sensitive_output("/result/updatedBy"),
-        confluence_read_action(
-            "page.mentions.view",
-            "Resolve unlabeled mentions on a current Confluence page with page.view access",
-            page_read::locator_schema(),
-        )
-        .audit_input("pageId", "Page ID")
-        .audit_input("url", "URL")
-        .companion_read("page.view")
-        .sensitive_output("/result/mentionResolution"),
         confluence_read_action(
             "search",
             "Search Confluence pages with CQL or title text; omitted spaces use effective authorized spaces; empty CQL and ORDER BY alone are supported",
@@ -871,7 +861,11 @@ fn confluence_content_actions(config: &ConfluenceProviderConfig) -> Vec<ActionDe
             }),
         )
         .audit_input("blogId", "Blog post ID")
-        .audit_input("url", "URL"),
+        .audit_input("url", "URL")
+        .sensitive_output("/result/body")
+        .sensitive_output("/result/mentionResolution")
+        .sensitive_output("/result/createdBy")
+        .sensitive_output("/result/updatedBy"),
         confluence_read_action(
             "blog.search",
             "Search Confluence blog posts with CQL or title text; omitted spaces use effective authorized spaces; empty CQL and ORDER BY alone are supported",
@@ -1332,7 +1326,9 @@ fn confluence_comment_actions(config: &ConfluenceProviderConfig) -> Vec<ActionDe
                         "additionalProperties": false
                     }),
                 )
-                .audit_input(container_id_field, container_id_label),
+                .audit_input(container_id_field, container_id_label)
+                .sensitive_output("/result/comments")
+                .sensitive_output("/result/mentionResolution"),
             );
 
             let view_action = format!("{container_prefix}.{family}.view");
@@ -1351,7 +1347,10 @@ fn confluence_comment_actions(config: &ConfluenceProviderConfig) -> Vec<ActionDe
                     "additionalProperties": false
                 }),
             )
-            .audit_input("commentId", "Comment ID"));
+            .audit_input("commentId", "Comment ID")
+            .sensitive_output("/result/comment/body")
+            .sensitive_output("/result/comment/author")
+            .sensitive_output("/result/mentionResolution"));
 
             let update_action = format!("{container_prefix}.{family}.update");
             if !write_formats.is_empty() {
@@ -1434,7 +1433,9 @@ fn confluence_comment_actions(config: &ConfluenceProviderConfig) -> Vec<ActionDe
                     "additionalProperties": false
                 }),
             )
-            .audit_input("commentId", "Comment ID"));
+            .audit_input("commentId", "Comment ID")
+            .sensitive_output("/result/comments")
+            .sensitive_output("/result/mentionResolution"));
 
             let reply_add_action = format!("{container_prefix}.{family}.reply.add");
             if !write_formats.is_empty() {
@@ -1474,10 +1475,10 @@ impl ConfluenceProvider {
                 space_list::parse_inputs(inputs, &self.config.listing, &self.limits)?;
                 Ok(ResourceScopes::new())
             }
-            "page.view" | "page.mentions.view" => {
+            "page.view" => {
                 // A URL's space segment may be the space's URL alias: only the
                 // page's looked-up space key is a scope.
-                let locator = page_read::parse(action, inputs, &self.config)?.locator;
+                let locator = page_read::parse(inputs, &self.config)?.locator;
                 Err(page_scope_requires_lookup(locator.page_id))
             }
             "search" => {
@@ -1853,7 +1854,7 @@ impl ConfluenceProvider {
         match request.action() {
             "account.view" => self.invoke_account_view(request).await,
             "space.list" => self.invoke_space_list(request).await,
-            "page.view" | "page.mentions.view" => self.invoke_page_view(request).await,
+            "page.view" => self.invoke_page_view(request).await,
             "search" => self.invoke_search(request).await,
             "page.create" => self.invoke_page_create(request).await,
             "page.update" => self.invoke_page_update(request).await,
@@ -2335,11 +2336,11 @@ impl ConfluenceProvider {
             action,
             &container,
             body_format.as_deref(),
+            self.config.content.max_body_bytes,
             has_more,
             next_page_token,
         )?;
-        enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
-        Ok(ProviderResult::new(result)
+        let response = ProviderResult::new(result)
             .with_audit(comment_audit(
                 &request,
                 &container,
@@ -2356,7 +2357,9 @@ impl ConfluenceProvider {
             .with_object_ids(comment_list_object_ids(
                 &response.value.comments,
                 &container,
-            )))
+            ));
+        self.finish_read(&request, credential, response, false)
+            .await
     }
 
     async fn invoke_comment_view(
@@ -2404,10 +2407,15 @@ impl ConfluenceProvider {
             admitted_space(request.admitted())?,
         )?;
         let result = json!({
-            "comment": comment_result(&execution_evidence.target, action, &execution_evidence.container, body_format.as_deref())?,
+            "comment": read_comment_result(
+                &execution_evidence.target,
+                action,
+                &execution_evidence.container,
+                body_format.as_deref(),
+                self.config.content.max_body_bytes,
+            )?,
         });
-        enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
-        Ok(ProviderResult::new(result)
+        let response = ProviderResult::new(result)
             .with_audit(comment_audit(
                 &request,
                 &execution_evidence.container,
@@ -2424,7 +2432,9 @@ impl ConfluenceProvider {
             .with_object_ids(comment_object_ids(
                 &execution_evidence.target,
                 &execution_evidence.container,
-            )))
+            ));
+        self.finish_read(&request, credential, response, false)
+            .await
     }
 
     async fn invoke_comment_add(
@@ -2851,11 +2861,11 @@ impl ConfluenceProvider {
             action,
             &execution_evidence.container,
             body_format.as_deref(),
+            self.config.content.max_body_bytes,
             has_more,
             next_page_token,
         )?;
-        enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
-        Ok(ProviderResult::new(result)
+        let response = ProviderResult::new(result)
             .with_audit(comment_audit(
                 &request,
                 &execution_evidence.container,
@@ -2879,7 +2889,9 @@ impl ConfluenceProvider {
             .with_object_ids(comment_list_object_ids(
                 &response.value.comments,
                 &execution_evidence.container,
-            )))
+            ));
+        self.finish_read(&request, credential, response, false)
+            .await
     }
 
     async fn invoke_comment_reply_add(
@@ -5436,15 +5448,14 @@ impl ConfluenceProvider {
                 "Confluence blog status is not current",
             ));
         }
-        enforce_blog_body_sizes(
-            &blog,
-            &self.config.content.blog_formats,
+        // blog_formats controls writes. Current blog reads always request storage.
+        enforce_storage_size(
+            blog.bodies.get("storage"),
             self.config.content.max_body_bytes,
         )?;
         let mut url_fallbacks = BrowserUrlFallbacks::default();
         let result = blog_view_result(&blog, &self.config, &mut url_fallbacks)?;
-        enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
-        Ok(ProviderResult::new(result)
+        let response = ProviderResult::new(result)
             .with_audit(url_fallbacks.into_audit(json!({
                 "provider": "confluence",
                 "operation": "blog.view",
@@ -5458,7 +5469,9 @@ impl ConfluenceProvider {
             .with_upstream(Some(response.status), Some(response.duration_ms))
             .with_object_ids(json!({
                 "blogId": blog.id,
-            })))
+            }));
+        self.finish_read(&request, credential, response, false)
+            .await
     }
 
     async fn invoke_blog_search(
@@ -11829,12 +11842,13 @@ fn comment_list_result(
     action: ConfluenceCommentAction,
     container: &ConfluenceResolvedCommentContainer,
     body_format: Option<&str>,
+    byte_cap: u64,
     has_more: bool,
     next_page_token: Option<String>,
 ) -> Result<Value, ProviderError> {
     let comments = comments
         .iter()
-        .map(|comment| comment_result(comment, action, container, body_format))
+        .map(|comment| read_comment_result(comment, action, container, body_format, byte_cap))
         .collect::<Result<Vec<_>, ProviderError>>()?;
     Ok(json!({
         "comments": comments,
@@ -11842,6 +11856,19 @@ fn comment_list_result(
         "hasMore": has_more,
         "nextPageToken": next_page_token,
     }))
+}
+
+fn read_comment_result(
+    comment: &ConfluenceComment,
+    action: ConfluenceCommentAction,
+    container: &ConfluenceResolvedCommentContainer,
+    body_format: Option<&str>,
+    byte_cap: u64,
+) -> Result<Value, ProviderError> {
+    if let Some(format) = body_format {
+        enforce_storage_size(comment.bodies.get(format), byte_cap)?;
+    }
+    comment_result(comment, action, container, body_format)
 }
 
 fn comment_result(
@@ -11975,21 +12002,12 @@ fn comment_list_object_ids(
     ids
 }
 
-fn enforce_blog_body_sizes(
-    blog: &ConfluenceBlog,
-    allowed_formats: &[String],
-    byte_cap: u64,
-) -> Result<(), ProviderError> {
-    for format in allowed_formats {
-        let Some(value) = blog.bodies.get(format) else {
-            continue;
-        };
-        if value.len() as u64 > byte_cap {
-            return Err(ProviderError::error(
-                ReasonCode::UpstreamProtocolFailed,
-                "Confluence blog body exceeded the configured byte cap",
-            ));
-        }
+fn enforce_storage_size(value: Option<&String>, max: u64) -> Result<(), ProviderError> {
+    if value.is_some_and(|body| body.len() as u64 > max) {
+        return Err(ProviderError::error(
+            ReasonCode::UpstreamProtocolFailed,
+            "Confluence storage body exceeded the configured byte cap",
+        ));
     }
     Ok(())
 }

@@ -302,6 +302,14 @@ unsupported shapes and exhausted limits fail closed. Service-mode initial lookup
 can use its read-only lookup account; execution checks use the selected execution
 credential without fallback. Per-user-only policy needs no shared credential.
 
+[Resolve mentions](providers-confluence.md#granting-mention-resolution)
+uses the location already verified for the read and its token. Comments and
+replies use the owning page or blog. The permission never triggers additional
+ancestry requests. A subtree-only permission cannot be proved from container
+evidence, even at its root. An uncertain subtree exclusion also blocks its
+own grant. Other grants can independently prove the permission in the read's
+mode. The final location check follows any directory lookup.
+
 Point operations check location again before writes or releasing protected results.
 Searches involving content selectors check each retained candidate again; scalar-only
 space searches keep the indexed-space contract described above.
@@ -327,17 +335,13 @@ replaying the query with fewer constraints.
 
 ## Upgrade and qualification
 
-Back up the managed database and keys before migrations
-`038_confluence_content_resources` and `039_resource_browser_urls`. They add
-stored subtree selectors and optional browser links while preserving existing
-resources, memberships and encrypted attributes. Existing resources start with
-no browser link; the canonical identity alone cannot reconstruct the original
-URL. Upgrade
-Broker, CLI and portal together, and restart searches without an old continuation
-token after upgrading. A rollback needs the matching pre-upgrade database and
-binaries. Provider SDK consumers must adopt the explicit scalar or
-containment scope contracts; subtree selectors cannot be converted to scalar
-search authority.
+Complete the [Confluence policy preflight](operator-guide.md#confluence-policy-preflight)
+before approving a build with a changed permission catalog. Verify the
+[managed schema and approval](postgresql-commands.md#migrate-or-approve-a-stopped-installation).
+Upgrade Broker, CLI and portal together. Restart searches without an older
+continuation token after upgrading. Rollback requires the matching pre-upgrade
+database, keys and binaries. Provider SDK consumers must use typed containment
+for subtrees and keep permission bindings separate from executable actions.
 
 Local fixtures establish Broker behavior, not live tenant compatibility. Before
 production use, qualify the selected direct and gateway credentials against

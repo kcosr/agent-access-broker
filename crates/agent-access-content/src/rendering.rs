@@ -716,6 +716,8 @@ impl<'a> GitlabTextRenderer<'a> {
         let mut renderer = StorageRenderer {
             format: OutputContentFormat::Text,
             page: None,
+            mentions: None,
+            prefixed: false,
             in_link_label: false,
             max_output_bytes: self.max_output_bytes,
             limits: RenderLimits {
@@ -979,6 +981,12 @@ fn is_foreign_html_root(name: &str) -> bool {
     name.eq_ignore_ascii_case("svg") || name.eq_ignore_ascii_case("math")
 }
 
+mod storage_mentions;
+use storage_mentions::MentionTracker;
+pub use storage_mentions::{
+    ConfluenceStorageMentions, inspect_confluence_storage_mentions,
+    select_confluence_storage_with_mentions_bounded_with_budget,
+};
 mod storage_page;
 pub use storage_page::{
     inspect_confluence_page_storage, select_confluence_page_storage_bounded_with_budget,
@@ -1001,9 +1009,15 @@ fn render_confluence_storage_with_limits_and_budget(
         max_output_bytes,
         limits,
         budget,
-        None,
+        StoragePass::Ordinary,
     )
     .map(|(value, _)| value)
+}
+
+enum StoragePass<'a> {
+    Ordinary,
+    Page(PageState<'a>),
+    Mentions(MentionTracker<'a>),
 }
 
 fn render_storage_fragment(
@@ -1013,7 +1027,7 @@ fn render_storage_fragment(
     max_output_bytes: u64,
     limits: RenderLimits,
     budget: &mut RenderBudget,
-    page: Option<PageState<'_>>,
+    pass: StoragePass<'_>,
 ) -> Result<(String, Option<ConfluencePageInspection>), ContentRenderError> {
     if !matches!(
         format,
@@ -1022,7 +1036,8 @@ fn render_storage_fragment(
         return Err(ContentRenderError::UnsupportedFormat);
     }
     validate_string_source_size(source, max_source_bytes)?;
-    let source = preflight_storage_fragment(source, limits, budget, page.is_some())?;
+    let prefixed = !matches!(pass, StoragePass::Ordinary);
+    let source = preflight_storage_fragment(source, limits, budget, prefixed)?;
     let context = QualName::new(None, ns!(html), local_name!("div"));
     let dom = parse_fragment(
         RcDom::default(),
@@ -1032,9 +1047,23 @@ fn render_storage_fragment(
         false,
     )
     .one(source);
+    let (page, mentions) = match pass {
+        StoragePass::Ordinary => (None, None),
+        StoragePass::Page(page) => (Some(page), None),
+        StoragePass::Mentions(tracker) => {
+            // The tokenizer reports duplicate attributes before dropping them.
+            // Never infer a unique ID from the resulting normalized attributes.
+            if !dom.errors.borrow().is_empty() {
+                return Err(ContentRenderError::MalformedDocument);
+            }
+            (None, Some(tracker))
+        }
+    };
     let mut renderer = StorageRenderer {
         format,
         page,
+        mentions,
+        prefixed,
         in_link_label: false,
         max_output_bytes,
         limits,
@@ -1043,6 +1072,9 @@ fn render_storage_fragment(
         budget,
     };
     let output = renderer.render_children_block(&dom.document, 0)?;
+    if let Some(tracker) = renderer.mentions {
+        tracker.finish()?;
+    }
     let inspection = renderer.page.map(PageState::finish).transpose()?;
     Ok((output.into_string(), inspection))
 }
@@ -1065,11 +1097,41 @@ fn render_confluence_storage_with_limits(
     )
 }
 
+// html5ever normally repairs HTML by closing paragraphs before tables and
+// moving invalid table children elsewhere in the tree. That can move a user
+// outside a hidden macro or parameter. Parse paired HTML tags as ordinary
+// elements for pages and strict mention inspection. HTML void and raw
+// text elements never start with z. Prefix even original z names.
+const TAG_PREFIX: &str = "z";
+
+fn storage_tag_prefix(name: &str, prefixed: bool) -> &'static str {
+    if prefixed
+        && !name.contains(':')
+        // A native col outside a native table is a parse error. Keep it
+        // inert with the surrounding prefixed table and colgroup.
+        && (!is_html_void_element(name) || name.eq_ignore_ascii_case("col"))
+        && !is_raw_text_storage_element(name)
+        && !name.eq_ignore_ascii_case("plaintext")
+    {
+        TAG_PREFIX
+    } else {
+        ""
+    }
+}
+
+fn storage_tag_name(name: &str, prefixed: bool) -> &str {
+    if prefixed && !name.contains(':') {
+        name.strip_prefix(TAG_PREFIX).unwrap_or(name)
+    } else {
+        name
+    }
+}
+
 fn preflight_storage_fragment(
     source: &str,
     limits: RenderLimits,
     budget: &mut RenderBudget,
-    page: bool,
+    prefixed: bool,
 ) -> Result<String, ContentRenderError> {
     let bytes = source.as_bytes();
     let mut output = String::with_capacity(source.len());
@@ -1150,7 +1212,7 @@ fn preflight_storage_fragment(
                 return Err(ContentRenderError::MalformedDocument);
             }
             let name = &source[name_start..name_end];
-            let prefix = storage_page::tag_prefix(name, page);
+            let prefix = storage_tag_prefix(name, prefixed);
             charge_storage_preflight(
                 &mut nodes,
                 &mut work_units,
@@ -1159,6 +1221,12 @@ fn preflight_storage_fragment(
                 limits,
                 budget,
             )?;
+            // A prefixed void element was closed at its opening tag. An
+            // explicit XML end tag such as </col> must not pop its parent.
+            if !prefix.is_empty() && is_html_void_element(name) {
+                cursor = end + 1;
+                continue;
+            }
             // In a page macro a mismatched HTML close could pop the macro
             // and move its remaining contents outside the visibility boundary.
             if is_custom_storage_element(name) || (!prefix.is_empty() && !custom_stack.is_empty()) {
@@ -1190,7 +1258,7 @@ fn preflight_storage_fragment(
             before_end -= 1;
         }
         let self_closing = before_end > name_end && bytes[before_end - 1] == b'/';
-        let prefix = storage_page::tag_prefix(name, page);
+        let prefix = storage_tag_prefix(name, prefixed);
         charge_storage_preflight(
             &mut nodes,
             &mut work_units,
@@ -1223,8 +1291,20 @@ fn preflight_storage_fragment(
         }
         output.push('<');
         output.push_str(prefix);
-        if self_closing && !is_html_void_element(name) {
-            output.push_str(&source[name_start..before_end - 1]);
+        // Prefixed void elements need an explicit closing tag in either
+        // source spelling, e.g. <col> and <col/> both become <zcol></zcol>.
+        let expand = if is_html_void_element(name) {
+            !prefix.is_empty()
+        } else {
+            self_closing
+        };
+        if expand {
+            let attributes_end = if self_closing {
+                before_end - 1
+            } else {
+                before_end
+            };
+            output.push_str(&source[name_start..attributes_end]);
             output.push_str(&source[before_end..=end]);
             let expansion = name
                 .len()
@@ -2222,6 +2302,8 @@ fn validate_string_source_size(source: &str, max_bytes: u64) -> Result<(), Conte
 struct StorageRenderer<'a> {
     format: OutputContentFormat,
     page: Option<PageState<'a>>,
+    mentions: Option<MentionTracker<'a>>,
+    prefixed: bool,
     in_link_label: bool,
     max_output_bytes: u64,
     limits: RenderLimits,
@@ -2237,15 +2319,14 @@ impl StorageRenderer<'_> {
         depth: usize,
     ) -> Result<BoundedString, ContentRenderError> {
         self.visit_node(depth)?;
-        if self.page.is_some()
-            && let NodeData::Element { name, attrs, .. } = &node.data
-        {
-            return self.render_page_element(
-                node,
-                depth,
-                storage_page::tag_name(name.local.as_ref(), true),
-                &attrs.borrow(),
-            );
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            let name = storage_tag_name(name.local.as_ref(), self.prefixed);
+            if self.page.is_some() {
+                return self.render_page_element(node, depth, name, &attrs.borrow());
+            }
+            if self.mentions.is_some() && !storage_mentions::prose(name, &attrs.borrow()) {
+                return self.render_mention_boundary(node, depth, name);
+            }
         }
         self.render_storage_node(node, depth)
     }
@@ -2274,7 +2355,7 @@ impl StorageRenderer<'_> {
                 }
             }
             NodeData::Element { name, attrs, .. } => {
-                let name = storage_page::tag_name(name.local.as_ref(), self.page.is_some());
+                let name = storage_tag_name(name.local.as_ref(), self.prefixed);
                 let attrs = attrs.borrow();
                 match name {
                     "script" | "style" | "iframe" | "frame" | "frameset" | "object" | "embed"
@@ -2327,7 +2408,7 @@ impl StorageRenderer<'_> {
                         Ok(output)
                     }
                     "pre" => {
-                        let language = html_pre_code_language(node, self.page.is_some());
+                        let language = html_pre_code_language(node, self.prefixed);
                         self.render_storage_code_block(node, depth, language.as_deref())
                     }
                     "blockquote" => self.render_blockquote(node, depth),
@@ -2484,7 +2565,7 @@ impl StorageRenderer<'_> {
         let mut output = self.empty()?;
         let mut item_index = ordered_start.unwrap_or(1);
         for child in children.iter() {
-            if !matches!(&child.data, NodeData::Element {name, ..} if storage_page::tag_name(name.local.as_ref(), self.page.is_some()) == "li")
+            if !matches!(&child.data, NodeData::Element {name, ..} if storage_tag_name(name.local.as_ref(), self.prefixed) == "li")
             {
                 self.add_work(1)?;
                 self.visit_node(depth + 1)?;
@@ -2534,7 +2615,7 @@ impl StorageRenderer<'_> {
         let mut previous_was_block = false;
         for child in children.iter() {
             self.add_work(1)?;
-            let block = html_list_item_child_is_block(child, self.page.is_some())
+            let block = html_list_item_child_is_block(child, self.prefixed)
                 && !(self.page.is_some() && storage_page::is_inline(child));
             let mut rendered = self.render_node(child, depth + 1)?;
             if block {
@@ -2616,7 +2697,7 @@ impl StorageRenderer<'_> {
         let code_links = self.page.is_some()
             && !self.in_link_label
             && matches!(&node.data, NodeData::Element { name, .. }
-                if matches!(storage_page::tag_name(name.local.as_ref(), true), "code" | "pre"));
+                if matches!(storage_tag_name(name.local.as_ref(), true), "code" | "pre"));
         self.collect_plain_text(node, depth, code_links)
     }
 
@@ -2651,9 +2732,9 @@ impl StorageRenderer<'_> {
                     }
                 }
                 NodeData::Element { name, .. }
-                    if is_active_storage_element(storage_page::tag_name(
+                    if is_active_storage_element(storage_tag_name(
                         name.local.as_ref(),
-                        self.page.is_some(),
+                        self.prefixed,
                     )) || (self.page.is_some()
                         && storage_page::opaque_inline(name.local.as_ref())) =>
                 {
@@ -2966,24 +3047,29 @@ impl StorageRenderer<'_> {
         depth: usize,
     ) -> Result<BoundedString, ContentRenderError> {
         let mut table = self.page.as_mut().and_then(PageState::start_table);
-        let rows = self.collect_table_rows_bounded(node, depth)?;
+        let rows = self.collect_table_rows_bounded(node, depth, false)?;
         let width = rows
             .iter()
-            .map(|row| table_cells(row, self.page.is_some()).len())
+            .map(|(row, _)| table_cells(row, self.prefixed).len())
             .max()
             .unwrap_or(0);
         if width == 0 && table.is_none() {
             return self.empty();
         }
         let mut output = self.empty()?;
-        for (row_index, row) in rows.iter().enumerate() {
-            if let Some(table) = table.as_mut() {
+        for (row_index, (row, hidden)) in rows.iter().enumerate() {
+            if table.is_some() || self.mentions.is_some() {
                 self.add_work(width)?;
+            }
+            if let Some(table) = table.as_mut() {
                 table.start_row();
             }
+            // Row groups and rows bypass render_node. Propagate their
+            // visibility while the ordinary table formatting still runs.
+            let suspended = if *hidden { self.mentions.take() } else { None };
             self.add_work(1)?;
             self.visit_node(depth + 1)?;
-            let cells = table_cells(row, self.page.is_some());
+            let cells = table_cells(row, self.prefixed);
             let mut rendered_row = self.empty()?;
             if self.format == OutputContentFormat::Markdown {
                 rendered_row.push_str("|")?;
@@ -3013,6 +3099,9 @@ impl StorageRenderer<'_> {
                 if self.format == OutputContentFormat::Markdown {
                     rendered_row.push_str(" |")?;
                 }
+            }
+            if let Some(tracker) = suspended {
+                self.mentions = Some(tracker);
             }
             output.push_joined(rendered_row.as_str(), "\n")?;
             if table.is_none() && row_index == 0 && self.format == OutputContentFormat::Markdown {
@@ -3084,16 +3173,19 @@ impl StorageRenderer<'_> {
         &mut self,
         node: &Handle,
         depth: usize,
-    ) -> Result<Vec<Handle>, ContentRenderError> {
+        hidden: bool,
+    ) -> Result<Vec<(Handle, bool)>, ContentRenderError> {
         let mut rows = Vec::new();
         for child in node.children.borrow().iter() {
             self.add_work(1)?;
             self.visit_node(depth + 1)?;
-            if let NodeData::Element { name, .. } = &child.data {
-                match storage_page::tag_name(name.local.as_ref(), self.page.is_some()) {
-                    "tr" => rows.push(child.clone()),
+            if let NodeData::Element { name, attrs, .. } = &child.data {
+                let hidden = hidden
+                    || (self.mentions.is_some() && storage_mentions::hidden(&attrs.borrow()));
+                match storage_tag_name(name.local.as_ref(), self.prefixed) {
+                    "tr" => rows.push((child.clone(), hidden)),
                     "thead" | "tbody" | "tfoot" => {
-                        rows.extend(self.collect_table_rows_bounded(child, depth + 1)?);
+                        rows.extend(self.collect_table_rows_bounded(child, depth + 1, hidden)?);
                     }
                     _ => {}
                 }
@@ -3150,23 +3242,43 @@ fn attr_value<'a>(attrs: &'a [html5ever::Attribute], expected: &str) -> Option<&
         .map(|attr| attr.value.as_ref())
 }
 
-fn table_cells(row: &Handle, page: bool) -> Vec<Handle> {
+fn individual_account(id: &str) -> Option<&str> {
+    let collection = ["all", "here", "everyone"]
+        .iter()
+        .any(|s| id.eq_ignore_ascii_case(s))
+        || id.split_once(':').is_some_and(|(prefix, _)| {
+            prefix.eq_ignore_ascii_case("group") || prefix.eq_ignore_ascii_case("team")
+        });
+    (!collection).then_some(id)
+}
+
+fn storage_account_id(attrs: &[html5ever::Attribute]) -> Option<&str> {
+    if attr_value(attrs, "ri:user-type").is_some_and(|kind| !kind.eq_ignore_ascii_case("default"))
+        || attr_value(attrs, "ri:account-type")
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("atlassian"))
+    {
+        return None;
+    }
+    individual_account(attr_value(attrs, "ri:account-id")?)
+}
+
+fn table_cells(row: &Handle, prefixed: bool) -> Vec<Handle> {
     row.children
         .borrow()
         .iter()
         .filter(|child| {
             matches!(&child.data, NodeData::Element {name, ..}
-            if matches!(storage_page::tag_name(name.local.as_ref(), page), "th" | "td"))
+            if matches!(storage_tag_name(name.local.as_ref(), prefixed), "th" | "td"))
         })
         .cloned()
         .collect()
 }
 
-fn html_list_item_child_is_block(node: &Handle, page: bool) -> bool {
+fn html_list_item_child_is_block(node: &Handle, prefixed: bool) -> bool {
     match &node.data {
         NodeData::Text { .. } | NodeData::Comment { .. } => false,
         NodeData::Element { name, .. } => {
-            !html_inline_element(storage_page::tag_name(name.local.as_ref(), page))
+            !html_inline_element(storage_tag_name(name.local.as_ref(), prefixed))
         }
         _ => true,
     }
@@ -3195,14 +3307,14 @@ fn html_inline_element(name: &str) -> bool {
     )
 }
 
-fn html_pre_code_language(node: &Handle, page: bool) -> Option<String> {
+fn html_pre_code_language(node: &Handle, prefixed: bool) -> Option<String> {
     let children = node.children.borrow();
     let mut language = None;
     for child in children.iter() {
         let NodeData::Element { name, attrs, .. } = &child.data else {
             continue;
         };
-        if storage_page::tag_name(name.local.as_ref(), page) != "code" {
+        if storage_tag_name(name.local.as_ref(), prefixed) != "code" {
             continue;
         }
         if language.is_some() {

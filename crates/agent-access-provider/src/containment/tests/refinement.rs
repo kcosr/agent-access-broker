@@ -909,7 +909,7 @@ fn indexed_proofs_preserve_all_three_operands_and_every_negative() {
     let b = boundary(vec![space("OPS"), space("WEST")], vec![]);
     let c = boundary(vec![space("ENG"), space("WEST")], vec![]);
     assert_eq!(
-        matching::prove_conjunction(
+        ContainmentBoundary::prove_conjunction(
             &[&a, &b, &c],
             &contract(vec![ContainmentEffect::Content]),
             ORIGIN

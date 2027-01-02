@@ -448,13 +448,12 @@ fn space_only_urls_are_not_content_locators() {
         format!("{SITE}/spaces/VECTOR/overview"),
         format!("{SITE}/spaces/VECTOR/pages"),
     ] {
-        let page = page_read::parse("page.view", &json!({ "url": url }), &config).unwrap_err();
+        let page = page_read::parse(&json!({ "url": url }), &config).unwrap_err();
         assert_eq!(page.reason_code(), ReasonCode::LocatorInvalid, "{url}");
         let blog = parse_blog_view_inputs(&json!({ "url": url }), &config).unwrap_err();
         assert_eq!(blog.reason_code(), ReasonCode::LocatorInvalid, "{url}");
     }
     let page = page_read::parse(
-        "page.view",
         &json!({ "url": format!("{SITE}/spaces/vector/pages/{PAGE_ID}/Title") }),
         &config,
     )
@@ -462,7 +461,7 @@ fn space_only_urls_are_not_content_locators() {
     assert_eq!(page.locator.url_space.as_deref(), Some("vector"));
     for segment in ["VEC%20TOR", "%7Evector", "-vector"] {
         let url = format!("{SITE}/spaces/{segment}/pages/{PAGE_ID}/Title");
-        let error = page_read::parse("page.view", &json!({ "url": url }), &config).unwrap_err();
+        let error = page_read::parse(&json!({ "url": url }), &config).unwrap_err();
         assert_eq!(error.reason_code(), ReasonCode::InputInvalid, "{segment}");
     }
 }

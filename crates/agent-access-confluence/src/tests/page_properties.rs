@@ -75,7 +75,6 @@ fn property_flag_is_strict_and_reuses_exactly_one_locator() {
         json!(["flag-marker"]),
     ] {
         let error = page_read::parse(
-            "page.view",
             &json!({"pageId":"123456","includePageProperties":invalid}),
             &config,
         )
@@ -179,10 +178,10 @@ fn resolve(format: OutputContentFormat, properties: bool) -> ProviderInvocation 
     InvocationBuilder::from(invocation(
         "page.view",
         json!({
-            "pageId":"123456","includePageProperties":properties,"resolveMentions":true
+            "pageId":"123456","includePageProperties":properties
         }),
     ))
-    .authorize_companion_read("page.mentions.view")
+    .authorize_supplemental_permission(mentions::PERMISSION)
     .output_content_format(format)
     .build()
 }
@@ -195,42 +194,25 @@ async fn directory(server: &MockServer, users: Value) {
         .await;
 }
 
-fn direct() -> ProviderInvocation {
-    InvocationBuilder::from(invocation("page.mentions.view", json!({"pageId":"123456"})))
-        .authorize_companion_read("page.view")
-        .build()
-}
-
 #[test]
-fn only_view_accepts_options_and_neither_action_accepts_supplied_ids() {
+fn page_view_rejects_mention_switches_and_supplied_ids() {
     let config = confluence_config();
-    for action in ["page.view", "page.mentions.view"] {
-        for extra in [
-            json!({"accountIds":["test-user"]}),
-            json!({"resolvedUsers":[]}),
-            json!({"resolveMentions":null}),
-            json!({"resolveMentions":"true"}),
-            json!({"resolveMentions":0}),
-            json!({"resolveMentions":[]}),
-        ] {
-            let mut inputs = extra;
-            inputs["pageId"] = json!("123456");
-            assert_eq!(
-                page_read::parse(action, &inputs, &config)
-                    .unwrap_err()
-                    .reason_code(),
-                ReasonCode::InputInvalid
-            );
-        }
-    }
-    for flag in ["includePageProperties", "resolveMentions"] {
-        assert!(
-            page_read::parse(
-                "page.mentions.view",
-                &json!({"pageId":"123456",flag:false}),
-                &config
-            )
-            .is_err()
+    for mut inputs in [
+        json!({"accountIds":["test-user"]}),
+        json!({"resolvedUsers":[]}),
+        json!({"resolveMentions":null}),
+        json!({"resolveMentions":"true"}),
+        json!({"resolveMentions":true}),
+        json!({"resolveMentions":false}),
+        json!({"resolveMentions":0}),
+        json!({"resolveMentions":[]}),
+    ] {
+        inputs["pageId"] = json!("123456");
+        assert_eq!(
+            page_read::parse(&inputs, &config)
+                .unwrap_err()
+                .reason_code(),
+            ReasonCode::InputInvalid
         );
     }
 }
@@ -284,14 +266,9 @@ async fn directory_preserves_candidate_order_and_native_source_and_marks_unresol
             assert_eq!(value.matches("Zed Example").count(), 2);
         }
     }
-    let result = reader.invoke_fixture(direct()).await.unwrap().result;
-    assert_eq!(
-        result,
-        json!({"id":"123456","version":3,"mentionResolution":expected})
-    );
     let requests = server.received_requests().await.unwrap();
     let posts: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
-    assert_eq!(posts.len(), 4);
+    assert_eq!(posts.len(), 3);
     for request in posts {
         assert_eq!(
             request.body_json::<Value>().unwrap(),
@@ -369,18 +346,6 @@ async fn local_properties_survive_both_enrichment_overflow_and_no_status_headroo
             assert_eq!(delivered["body"]["value"], DETAILS);
         }
     }
-    let direct_result = provider(&server, "storage", 180)
-        .invoke_fixture(direct())
-        .await
-        .unwrap()
-        .result;
-    assert_eq!(direct_result["mentionResolution"]["reason"], "limited");
-    assert!(
-        provider(&server, "storage", 50)
-            .invoke_fixture(direct())
-            .await
-            .is_err()
-    );
     assert_eq!(
         server
             .received_requests()
@@ -389,7 +354,7 @@ async fn local_properties_survive_both_enrichment_overflow_and_no_status_headroo
             .iter()
             .filter(|r| r.method == "POST")
             .count(),
-        7
+        6
     );
 }
 
@@ -435,7 +400,11 @@ async fn capped_batch_reports_partial_and_uses_only_the_first_hundred_once() {
     .await;
     let mut reader = provider(&server, "storage", 65536);
     reader.config.content.max_body_bytes = source.len() as u64;
-    let result = reader.invoke_fixture(direct()).await.unwrap().result;
+    let result = reader
+        .invoke_fixture(resolve(OutputContentFormat::Storage, false))
+        .await
+        .unwrap()
+        .result;
     assert_eq!(result["mentionResolution"]["status"], "partial");
     assert_eq!(result["mentionResolution"]["reason"], "limited");
     let requests = server.received_requests().await.unwrap();
@@ -466,14 +435,12 @@ async fn no_body_or_no_missing_labels_never_queries_the_directory() {
     ] {
         let server = serve(body).await;
         let reader = provider(&server, "storage", 65536);
-        for request in [
-            direct(),
-            invocation(
-                "page.view",
-                json!({"pageId":"123456","resolveMentions":true}),
-            ),
-        ] {
-            let result = reader.invoke_fixture(request).await.unwrap().result;
+        for format in [OutputContentFormat::Storage, OutputContentFormat::Markdown] {
+            let result = reader
+                .invoke_fixture(resolve(format, false))
+                .await
+                .unwrap()
+                .result;
             assert_eq!(result["mentionResolution"], status);
         }
         assert!(

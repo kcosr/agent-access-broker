@@ -20,9 +20,9 @@ pub use hierarchy_backend::*;
 
 #[async_trait]
 pub trait ConfluenceBackend: Send + Sync {
-    /// One optional, page-scoped directory read. Errors withhold the page.
-    /// The caller always rechecks the page's location after a soft outcome.
-    async fn resolve_page_mentions(
+    /// One optional directory read scoped to the admitted result. Errors withhold the result.
+    /// The caller always rechecks the content location after a soft outcome.
+    async fn resolve_mentions(
         &self,
         _credential: &AtlassianCredential,
         _ids: &[String],
@@ -1408,13 +1408,13 @@ impl HttpConfluenceBackend {
 
 #[async_trait]
 impl ConfluenceBackend for HttpConfluenceBackend {
-    async fn resolve_page_mentions(
+    async fn resolve_mentions(
         &self,
         credential: &AtlassianCredential,
         ids: &[String],
         reserve: Duration,
     ) -> Result<ConfluenceDirectoryOutcome, ConfluenceBackendError> {
-        directory::resolve_page_mentions(self, credential, ids, reserve).await
+        directory::resolve_mentions(self, credential, ids, reserve).await
     }
 
     async fn hierarchy_node(

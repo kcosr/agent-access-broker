@@ -34,7 +34,7 @@ const BODY_MUTATIONS: &[&str] = &[
     "blog.inline_comment.reply.add",
 ];
 
-fn backend_for_action(action: &str) -> CommentStubConfluenceBackend {
+pub(super) fn backend_for_action(action: &str) -> CommentStubConfluenceBackend {
     let mut backend = CommentStubConfluenceBackend::page_thread();
     if action.starts_with("blog.") {
         backend.blogs.insert(

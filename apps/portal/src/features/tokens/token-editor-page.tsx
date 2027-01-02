@@ -4,13 +4,14 @@ import { TokenEffect, TokenReadOnlyControl } from "./token-effect";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useBlocker, useNavigate, useParams, useSearchParams } from "react-router";
 import type { AgentTokenOptions, ResourceType, TokenTtlPolicy } from "../../types";
-import { agentTokenResourceSelection, agentTokenSelectedActions, agentTokenServiceHasResources, availableAgentTokenActions, availableAgentTokenServices, errorMessage } from "../../lib/helpers";
+import { agentTokenResourceSelection, agentTokenSelectedActions, agentTokenServiceHasResources, availableAgentTokenServices, errorMessage } from "../../lib/helpers";
 import { canWriteSubject } from "../../lib/capabilities";
 import { grantedServiceActions, serviceDisplayNames } from "../../lib/access";
 import { buildAgentTokenBoundary, buildAgentTokenIssuance, createAgentTokenDraft, lifetimeLabel, tokenActionChoices, type AgentTokenDraft, type AgentTokenDraftField } from "../../lib/token-draft";
 import { Banner, Button, Card, Checkbox, EmptyState, ErrorState, Field, Icon, Input, KeyValue, List, Main, PageHeader, Seg, Select, SkeletonBlock } from "../../workbench";
 import { DiscardChangesDialog } from "../../components/discard-changes-dialog";
 import { EffectiveAccessPanel } from "../../components/effective-access";
+import { isSupplemental, splitSelection } from "../../lib/grant-actions";
 import { ACTION_COLUMNS_HINT, GrantActionSelector } from "../../components/grant-actions";
 import { ResourcePicker } from "../../components/resource-picker";
 import { ServiceLabel } from "../../components/service-label";
@@ -329,7 +330,10 @@ function serviceSelection(draft: AgentTokenDraft, options: AgentTokenOptions, se
   const selection = resourceScoped ? agentTokenResourceSelection(draft.resourceSelections, service) : undefined;
   const chosen = selection ? [selection.resourceIds.length ? plural(selection.resourceIds.length, "resource") : null, selection.resourceGroupIds.length ? plural(selection.resourceGroupIds.length, "group") : null].filter(Boolean).join(", ") : "";
   const resources = !resourceScoped ? "no resource selection" : selection === undefined ? "all granted resources" : chosen || "no resources selected";
-  return { selected, actions, resourceScoped, selection, summary: `${selected.length} of ${plural(actions.length, "action")} · ${resources}` };
+  const parts = splitSelection(actions, selected);
+  const permissions = actions.filter(isSupplemental).length;
+  const permissionCount = permissions ? ` · ${parts.permissions.length} of ${plural(permissions, "permission")}` : "";
+  return { selected, actions, resourceScoped, selection, summary: `${parts.actions.length} of ${plural(actions.length - permissions, "action")}${permissionCount} · ${resources}` };
 }
 
 function TokenAccess({ subject, draft, options, disabled, update, collapsed, setServiceOpen }: {
@@ -367,13 +371,16 @@ function TokenAccess({ subject, draft, options, disabled, update, collapsed, set
               <legend>Services</legend>
               <div className="pt-token-services">{services.map((service) => {
                 const name = names.get(service);
-                const count = availableAgentTokenActions(options, service, draft.selectedExecutionContexts).length;
+                const offered = tokenActionChoices(options, service, draft.selectedExecutionContexts, []);
+                const permissions = offered.filter(isSupplemental).length;
+                const count = plural(offered.length - permissions, "action");
+                const description = permissions ? `${count} · ${plural(permissions, "permission")}` : count;
                 return (
                   <Checkbox
                     key={service}
                     aria-label={service}
                     label={<span title={service}>{name && name !== service ? name : <span className="wb-mono">{service}</span>}</span>}
-                    description={options.services.some((option) => option.service === service) ? plural(count, "action") : "Not currently granted"}
+                    description={options.services.some((option) => option.service === service) ? description : "Not currently granted"}
                     checked={draft.selectedServices.includes(service)}
                     onChange={(event) => toggleService(service, event.target.checked)}
                   />
@@ -425,7 +432,7 @@ function TokenServiceCard({ service, name, draft, options, disabled, update, ope
       {open ? (
         <fieldset className="pt-fieldset--bare pt-card-body" id={bodyId} aria-label={`${service} token access`} disabled={disabled}>
           <GrantActionSelector available={actions} selected={selected} disabled={disabled} hint={false} filterLabel={`Filter ${service} actions`} onChange={(selectedActions) => update({ ...draft, selectedActions: { ...draft.selectedActions, [service]: selectedActions } })} />
-          {actions.some((action) => action.supplementalTo) ? <p className="pt-prose">These choices show each permission separately. Selecting a permission does not prove that every requirement for a push is met; the effective-access preview shows their combined coverage.</p> : null}
+          {actions.some((choice) => choice.permission) ? <p className="wb-field-hint">Restricted tokens only include permissions selected at issuance. Issue a new token to add one.</p> : null}
           {selected.length === 0 ? <p className="wb-small wb-muted m-0">Select at least one action.</p> : null}
           {resourceScoped ? (
             <>

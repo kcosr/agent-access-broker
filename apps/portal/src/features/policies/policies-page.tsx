@@ -2,7 +2,7 @@ import { canViewAdmin, canWriteAdmin, canWritePolicies } from "../../lib/capabil
 // Admin › Policies: grants with status, facets, and a detail drawer.
 import { useMemo, type ReactNode } from "react";
 import type { PolicyCatalogResult, PolicyGrantRecord, ServicePolicyManagerAssignment } from "../../types";
-import { actionSelectionCounts } from "../../lib/grant-actions";
+import { actionSelectionCounts, choiceDescription, choiceLabel, missingRead, policyChoices, splitSelection } from "../../lib/grant-actions";
 import { actionEffectsParam, matchesActionEffects, type ActionEffect } from "../../lib/action-effects";
 import { policyService, policySubjectDisplayLabel, uniqueSortedOptions } from "../../lib/helpers";
 import { auditListPath } from "../../lib/audit";
@@ -96,6 +96,7 @@ function grantText(grant: PolicyGrantRecord, catalog: PolicyCatalogResult | null
     ...grant.subjects,
     ...grant.subjects.map((subject) => policySubjectDisplayLabel(subject, catalog)),
     ...grant.actions,
+    ...splitSelection(policyChoices(policyService(catalog, grant.service)), grant.actions).permissions.map(choiceLabel),
     ...grant.executionContexts,
     JSON.stringify(grant.resources)
   ]
@@ -394,7 +395,7 @@ function grantColumns({
       grow: 2,
       title: (grant) => grant.actions.join(", "),
       cell: (grant) => actionsPreview(grant, catalog).text,
-      extra: (grant) => actionsExtra(actionsPreview(grant, catalog).more, actionSelectionCounts(service(grant)?.actions ?? [], grant.actions).writeCapable > 0)
+      extra: (grant) => actionsExtra(actionsPreview(grant, catalog).more, actionSelectionCounts(policyChoices(service(grant)), grant.actions).writeCapable > 0)
     },
     {
       key: "contexts",
@@ -538,7 +539,7 @@ function PoliciesSidebar({
     ...grants.flatMap((grant) => grant.subjects)
   ]);
   const actionServices = state.service.length ? services.filter((service) => state.service.includes(service.service)) : services;
-  const serviceActions = new Set(actionServices.flatMap((service) => service.actions.map((action) => action.action)));
+  const serviceActions = new Set(actionServices.flatMap((service) => policyChoices(service).map((choice) => choice.action)));
   const actions = uniqueSortedOptions([...serviceActions], state.action);
   // A chosen action stays selectable after the service filter changes, marked when no selected service offers it.
   const actionOutside = Boolean(state.action && state.service.length && !serviceActions.has(state.action));
@@ -643,8 +644,10 @@ export function GrantDrawer({
   const service = policyService(catalog, grant.service);
   const duplicable = canWritePolicies(session, grant.service) && writableAuthority && grant.status !== "deleted";
   const editable = duplicable && grant.writable;
-  const readActions = grant.actions.filter((action) => service?.actions.find((item) => item.action === action)?.readOnly === true);
-  const writeActions = grant.actions.filter((action) => !readActions.includes(action));
+  const choices = policyChoices(service);
+  const { actions, permissions } = splitSelection(choices, grant.actions);
+  const readActions = actions.filter((action) => service?.actions.find((item) => item.action === action)?.readOnly === true);
+  const writeActions = actions.filter((action) => !readActions.includes(action));
   const auditHref =
     session.auditQueryable && grant.grantId
       ? auditListPath("admin", { service: grant.service, q: `"${grant.grantId}"` })
@@ -723,14 +726,28 @@ export function GrantDrawer({
           ))}
         </ul>
       </DrawerSection>
-      <DrawerSection title="Actions" count={grant.actions.length} action={<WriteCapability available={service?.actions ?? []} selected={grant.actions} />}>
+      {actions.length ? <DrawerSection title="Actions" count={actions.length} action={<WriteCapability available={choices} selected={actions} />}>
         <KeyValue
           items={[
             readActions.length ? { label: "Read-only", value: <span className="wb-mono">{readActions.join(", ")}</span> } : null,
             writeActions.length ? { label: "Write-capable", value: <span className="wb-mono">{writeActions.join(", ")}</span> } : null
           ]}
         />
-      </DrawerSection>
+      </DrawerSection> : null}
+      {permissions.length ? <DrawerSection title="Supplemental permissions" count={permissions.length} action={<WriteCapability available={choices} selected={permissions.map((choice) => choice.action)} />}>
+        {missingRead(choices, grant.actions) ? <p className="pt-prose">Requires a matching read. It can be in a separate grant.</p> : null}
+        {permissions.map((choice) => (
+          <div key={choice.action}>
+            <strong>{choiceLabel(choice)}</strong> · <span className="wb-mono">{choice.action}</span>
+            <p className="pt-prose">{choiceDescription(choice)}</p>
+            {choice.permission?.bindings.filter((binding) => binding.credentialModes.includes(grant.credentialMode)).map((binding) => (
+              <p className="wb-small" key={JSON.stringify([binding.resourceScope, binding.credentialModes])}>
+                {binding.resourceScope} · {binding.actions.join(", ")}
+              </p>
+            ))}
+          </div>
+        ))}
+      </DrawerSection> : null}
       <DrawerSection title="Scope">
         <KeyValue
           items={[

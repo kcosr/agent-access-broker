@@ -34,9 +34,11 @@ describe("grant action classification and selection", () => {
     ];
     const selected = ["repo.tag.create"];
     const html = renderToStaticMarkup(createElement(GrantActionSelector, { available, selected, disabled: false, onChange: () => undefined }));
-    expect(html).toContain("Create tags (requires Push on the same repository)");
-    expect(html).toContain("same independently winning credential mode");
-    expect(html.match(/<input[^>]*aria-label="repo.tag.create"[^>]*>/)?.[0]).toContain('checked=""');
+    expect(html).toContain("Supplemental permissions");
+    expect(html).toContain("Requires Push on the same repository.");
+    expect(grantActionGroups(available, selected, "")[1].matching.map((choice) => choice.action)).toEqual(["repo.push"]);
+    expect(actionSelectionCounts(available, selected).writeCapable).toBe(1);
+    expect(html.match(/<input[^>]*aria-label="Create tags"[^>]*>/)?.[0]).toContain('checked=""');
     expect(html.match(/<input[^>]*aria-label="repo.push"[^>]*>/)?.[0]).not.toContain('checked=""');
     expect(selected).toEqual(["repo.tag.create"]);
   });

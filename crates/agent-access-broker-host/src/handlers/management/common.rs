@@ -490,15 +490,19 @@ pub(super) fn validate_agent_token_options(
                 format!("serviceRestrictions service is not visible to the principal: {service}")
             })?;
         for action in &restriction.actions {
-            let option = service_option.actions.iter().find(|option| option.action == *action)
+            let (read_only, contexts) = service_option.actions.iter()
+                .find(|option| option.action == *action)
+                .map(|option| (option.read_only,&option.execution_contexts))
+                .or_else(|| service_option.supplemental_permissions.iter()
+                    .find(|option| option.permission.id == *action)
+                    .map(|option| (option.permission.read_only,&option.execution_contexts)))
                 .ok_or_else(|| format!("serviceRestrictions action is not available to the principal: {service}.{action}"))?;
-            if caveats.read_only && !option.read_only {
+            if caveats.read_only && !read_only {
                 return Err(format!(
                     "readOnly tokens cannot select write actions: {service}.{action}"
                 ));
             }
-            if !option
-                .execution_contexts
+            if !contexts
                 .iter()
                 .any(|context| selected_contexts.contains(context.as_str()))
             {
@@ -2588,6 +2592,7 @@ mod tests {
             resource_groups: vec![],
             execution_contexts: vec![internal.clone(), external.clone()],
             services: vec![AgentTokenServiceOption {
+                supplemental_permissions: Vec::new(),
                 service: "jira".to_string(),
                 display_name: "Jira".to_string(),
                 broker_hosts: vec![],
@@ -2607,6 +2612,43 @@ mod tests {
             }],
             mcp: None,
         }
+    }
+
+    #[test]
+    fn token_issuance_limits_supplemental_permissions_to_their_own_contexts() {
+        let mut options = restricted_token_options();
+        let service = &mut options.services[0];
+        service.supplemental_permissions.push(serde_json::from_value(json!({
+            "id":"names.resolve", "label":"Resolve names", "description":"Fill in missing names.",
+            "readOnly":true, "executionContexts":["internal"],
+            "bindings":[{"resourceScope":"document_location","actions":["issue.view"],"credentialModes":["service"]}]
+        })).unwrap());
+        let proposed = |context: &str, extra: &str| {
+            AgentInvokeTokenCaveats::parse_stored(&json!({
+                "readOnly":true, "allowedServices":["jira"], "allowedExecutionContexts":[context],
+                "serviceRestrictions":{"jira":{"actions":["issue.view",extra]}}
+            }))
+            .unwrap()
+        };
+        assert!(
+            validate_agent_token_options(&proposed("internal", "names.resolve"), &options).is_ok()
+        );
+        assert!(
+            validate_agent_token_options(&proposed("external", "names.resolve"), &options).is_err()
+        );
+        assert!(
+            validate_agent_token_options(&proposed("internal", "names.view"), &options).is_err()
+        );
+        let wire = serde_json::to_value(&options).unwrap();
+        assert_eq!(wire["services"][0]["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            wire["services"][0]["supplementalPermissions"][0]["id"],
+            "names.resolve"
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentTokenOptions>(wire).unwrap(),
+            options
+        );
     }
 
     #[test]

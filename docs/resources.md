@@ -428,8 +428,24 @@ that selection's resource coverage by service, action, and context. A token
 preview additionally applies the principal's current grants, credential
 precedence, and the token caveats. Both report the policy generation used.
 
+Grant and token editors list **Supplemental permissions** separately.
+Select them explicitly. **All** and **None** affect only their own action
+column. Confluence's **Resolve mentions** is read-only. It can apply across
+both page and blog locations. Only selectors applicable to a read's owner
+contribute to that binding. A separate grant can narrow lookup to a subset
+of the reader's resources. See [granting mention resolution](providers-confluence.md#granting-mention-resolution).
+
+The [management preview](http-api.md#admin-policy-management) pairs each
+permission with eligible reads, by execution context, domain and credential
+mode. **Not usable with this read** means no usable overlap. **Verified at
+invocation** requires checking the actual owner and gives no assurance of an
+upstream directory result. A token preview can show this state while
+withholding coverage details that would reveal private selectors. **Unknown**
+means the projection exceeded its complexity limits. A permission-only grant
+has no independent read to show.
+
 Gateway supplemental permissions expose `supplementalTo` in management and token
-options. For Git, **Create tags (requires Push on the same repository)** names
+options. For Git, the write-capable **Create tags** choice names
 `repo.tag.create`, which requires `repo.push` with the same independently winning
 credential mode. A grant selection preview shows only that grant's constituent
 coverage; separate grants may provide the two permissions. Tag-only grants and

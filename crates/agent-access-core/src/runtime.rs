@@ -34,7 +34,11 @@ mod catalog;
 pub(crate) use catalog::CatalogBuildError;
 mod command_dispatch;
 mod containment;
+mod supplemental;
 use containment::{candidate_is_universe, containment_contract_error};
+pub use supplemental::{
+    AgentTokenPermissionOption, EffectiveSupplementalAccess, SupplementalAccessState,
+};
 mod access_keys;
 mod decision;
 mod discovery;
@@ -432,6 +436,8 @@ pub struct AgentTokenServiceOption {
     pub broker_hosts: Vec<String>,
     pub execution_contexts: Vec<ExecutionContext>,
     pub actions: Vec<AgentTokenActionOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplemental_permissions: Vec<AgentTokenPermissionOption>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4080,8 +4086,40 @@ impl BrokerRuntime {
                         })
                     })
                     .collect::<Vec<_>>();
-                (!actions.is_empty())
-                    .then(|| SelectedService::new(self, descriptor, actions).owned_capabilities())
+                if actions.is_empty() {
+                    return None;
+                }
+                let mut capabilities =
+                    SelectedService::new(self, descriptor, actions).owned_capabilities();
+                capabilities.supplemental_permissions = self
+                    .permission_options(
+                        &policy_snapshot,
+                        identity,
+                        descriptor,
+                        &configured_contexts,
+                        token_caveats.as_ref(),
+                        |name, context| {
+                            token_caveats.as_ref().is_none_or(|token| {
+                                self.agent_invoke_permits_action(
+                                    token,
+                                    context,
+                                    &descriptor.service,
+                                    name,
+                                )
+                            }) && self.action_has_effective_access(
+                                &policy_snapshot,
+                                identity,
+                                context,
+                                &descriptor.service,
+                                name,
+                                token_caveats.as_ref(),
+                            )
+                        },
+                    )
+                    .into_iter()
+                    .map(|option| option.permission)
+                    .collect();
+                Some(capabilities)
             })
             .collect()
     }
@@ -4122,6 +4160,18 @@ impl BrokerRuntime {
                     service: descriptor.service.clone(),
                     display_name: descriptor.display_name.clone(),
                     broker_hosts: descriptor.broker_hosts(),
+                    supplemental_permissions: self.permission_options(
+                        &policy_snapshot,
+                        identity,
+                        descriptor,
+                        &execution_contexts,
+                        None,
+                        |name, context| {
+                            actions.iter().any(|action| {
+                                action.action == name && action.execution_contexts.contains(context)
+                            })
+                        },
+                    ),
                     execution_contexts,
                     actions,
                 })
@@ -6105,6 +6155,19 @@ impl BrokerRuntime {
                 &policy.credential_mode,
             ),
         };
+        let authorized_supplemental_permissions = match &authority {
+            InvocationAuthority::Containment(source) => self.admitted_supplemental_permissions(
+                &policy_snapshot,
+                &identity,
+                &execution_context,
+                &service,
+                action_descriptor,
+                source,
+                token_caveats.as_ref(),
+                &policy.credential_mode,
+            ),
+            _ => BTreeSet::new(),
+        };
         let dispatch = self.execution_dispatch(
             &service,
             &action,
@@ -6127,6 +6190,7 @@ impl BrokerRuntime {
                 authority,
                 universal_reach,
                 authorized_companion_reads: authorized_companion_reads.into(),
+                authorized_supplemental_permissions: authorized_supplemental_permissions.into(),
                 inputs: request.inputs,
                 execution: credentials,
                 lookup_access,
@@ -6659,17 +6723,47 @@ impl BrokerRuntime {
         service: &str,
         action: &str,
     ) -> Vec<PolicyCandidate> {
+        self.policy_candidates_for_binding(
+            policy_snapshot,
+            identity,
+            execution_context,
+            service,
+            action,
+            action,
+        )
+    }
+
+    /// Resolve the granted name against the executable primary. Prepared
+    /// availability and the resource domain always belong to the primary.
+    fn policy_candidates_for_binding(
+        &self,
+        policy_snapshot: &PolicySnapshot,
+        identity: &IdentityContext,
+        execution_context: &ExecutionContext,
+        service: &str,
+        action: &str,
+        grant_name: &str,
+    ) -> Vec<PolicyCandidate> {
         if !policy_snapshot.actions.available(self, service, action) {
             return Vec::new();
         }
         let resource_scope = self.action_resource_scope(service, action);
         let containment_scope = self.action_containment_scope(service, action);
+        let supported_modes = if action == grant_name {
+            None
+        } else {
+            let Some(primary) = self.action_descriptor(service, action) else {
+                return Vec::new();
+            };
+            Some(&primary.credential_modes)
+        };
         policy_snapshot
             .grants
             .iter()
             .filter_map(|grant| {
                 if grant.service != service
-                    || !grant.actions.iter().any(|item| item == action)
+                    || !grant.actions.iter().any(|item| item == grant_name)
+                    || supported_modes.is_some_and(|modes| !modes.contains(&grant.credential_mode))
                     || !grant.execution_contexts.contains(execution_context)
                     || (resource_scope.is_none()
                         && containment_scope.is_none()
@@ -6953,11 +7047,16 @@ impl BrokerRuntime {
             .is_none()
     }
 
-    /// Whether the runtime catalog classifies the action as a read this host
-    /// serves. A missing descriptor or an unserved I/O kind is not a read.
+    /// Read-only ceilings apply to both served actions and policy-only read
+    /// permissions. Invocation still requires a served action descriptor.
     fn action_is_read_only(&self, service: &str, action: &str) -> bool {
         self.served_action_descriptor(service, action)
             .is_some_and(|descriptor| descriptor.read_only)
+            || self
+                .services
+                .get(service)
+                .and_then(|service| service.supplemental_permission(action))
+                .is_some()
     }
 
     /// The runtime catalog descriptor of an action whose I/O kind this host

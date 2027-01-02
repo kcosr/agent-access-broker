@@ -15,6 +15,8 @@ pub struct ResourceGroupOption {
 pub struct EffectiveAccessPreview {
     pub policy_generation: u64,
     pub access: Vec<EffectiveAccessEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplemental_permissions: Vec<EffectiveSupplementalAccess>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -434,6 +436,23 @@ impl BrokerRuntime {
         self.validate_preview_contexts(execution_contexts)?;
         let mut access = Vec::new();
         for action in actions {
+            if let Some(permission) = self
+                .services
+                .get(service)
+                .and_then(|s| s.supplemental_permission(action))
+            {
+                if !permission
+                    .actions
+                    .iter()
+                    .any(|primary| self.action_supports_mode(service, primary, credential_mode))
+                {
+                    return Err(ManagedStoreError::PolicyValidationFailed(
+                        "preview credential mode is not supported by the permission".into(),
+                    ));
+                }
+                // The permission has no standalone resource-access entry.
+                continue;
+            }
             if self.action_descriptor(service, action).is_none() {
                 return Err(ManagedStoreError::PolicyValidationFailed(
                     "preview service/action is not supported".into(),
@@ -516,6 +535,12 @@ impl BrokerRuntime {
         }
         Ok(EffectiveAccessPreview {
             policy_generation: snapshot.generation(),
+            supplemental_permissions: self.grant_permission_preview(
+                service,
+                actions,
+                credential_mode,
+                &access,
+            ),
             access,
         })
     }
@@ -660,6 +685,8 @@ impl BrokerRuntime {
         }
         Ok(EffectiveAccessPreview {
             policy_generation: snapshot.generation(),
+            supplemental_permissions: self
+                .token_permission_preview(&snapshot, identity, &token, &access),
             access,
         })
     }

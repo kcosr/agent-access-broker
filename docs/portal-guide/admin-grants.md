@@ -95,6 +95,14 @@ resources, settings, and the effective-access preview. Saving stores explicit
 action selections; provider actions added later do not automatically join this
 grant.
 
+Some services also list **Supplemental permissions**. Select each one
+individually. The ordinary action columns' **All** and **None** controls
+leave them unchanged. For example, Confluence's **Resolve mentions** can
+automatically fill in missing names on pages, blogs, comments and replies
+the reader can access. A grant containing just this permission lets you
+limit lookup to particular resources. Check the reader's combined
+**Access** view for a matching read.
+
 **Expected outcome:** the saved grant opens in its detail drawer and appears in
 **Policies**. Members of Jira Users can perform the selected reads when the
 request, token restrictions, and credentials also permit them. A preview does

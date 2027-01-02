@@ -892,6 +892,15 @@ Read-only actions of the grants that reach it.
 Saving selects explicit actions, so future provider actions are not added
 implicitly. Start with the smallest useful action set and add writes separately.
 
+Select **Supplemental permissions** individually. **All** and **None** in
+the action columns leave these choices unchanged. [Resolve mentions](providers-confluence.md#granting-mention-resolution)
+adds automatic name lookup to authorized Confluence reads and works with
+read-only tokens. For example, use `--action page.view --action mentions.resolve`
+on a Confluence grant. A separate permission-only grant can narrow lookup
+to specific resources. Check the reader's combined **Access** view for
+overlap. [Create tags](git-http-gateway.md#actions-and-authentication)
+is write-capable and also requires push on the same repository.
+
 A request must fit one grant's complete authorization alternative. Grants are not
 combined to authorize one multi-resource operation. Exclusions win across groups
 selected within the same grant or token restriction, including excluded entries

@@ -5,8 +5,9 @@ use agent_access_atlassian::{known_account_id, valid_display_name};
 use agent_access_content::{
     select_confluence_adf_bounded_with_budget, select_confluence_page_adf_bounded_with_budget,
     select_confluence_page_storage_bounded_with_budget,
-    select_confluence_storage_bounded_with_budget, validate_confluence_adf_bounded_with_budget,
-    validate_confluence_storage_bounded_with_budget,
+    select_confluence_storage_bounded_with_budget,
+    select_confluence_storage_with_mentions_bounded_with_budget,
+    validate_confluence_adf_bounded_with_budget, validate_confluence_storage_bounded_with_budget,
 };
 use agent_access_provider::presentation::*;
 use serde_json::{Map, Value};
@@ -39,7 +40,7 @@ const DRAFT_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(&[], "body", &Confluence
 const COMMENT_READ_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(
     &[BodyPathSegment::Field("comment")],
     "body",
-    &ConfluenceBodyMap::Other,
+    &ConfluenceBodyMap::CommentRead,
 )
 .optional()];
 const COMMENT_WRITE_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(
@@ -50,12 +51,12 @@ const COMMENT_WRITE_BODY: &[EmbeddedBody] = &[EmbeddedBody::new(
 const COMMENT_BODIES: &[EmbeddedBody] = &[EmbeddedBody::new(
     &[BodyPathSegment::Field("comments"), BodyPathSegment::Each],
     "body",
-    &ConfluenceBodyMap::Other,
+    &ConfluenceBodyMap::CommentRead,
 )
 .optional()];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyKind {
+pub(super) enum BodyKind {
     Page,
     Blog,
     Draft,
@@ -91,6 +92,17 @@ const BODY_ACTIONS: &[(&str, BodyKind)] = &[
     ("blog.footer_comment.reply.add", BodyKind::CommentWrite),
     ("blog.inline_comment.reply.add", BodyKind::CommentWrite),
 ];
+
+/// The explicit body inventory is also the permission binding and inspection
+/// inventory. Drafts and mutation responses never participate.
+pub(super) fn mention_reads() -> impl Iterator<Item = (&'static str, BodyKind)> {
+    BODY_ACTIONS.iter().copied().filter(|(_, kind)| {
+        matches!(
+            kind,
+            BodyKind::Page | BodyKind::Blog | BodyKind::CommentRead | BodyKind::Comments
+        )
+    })
+}
 
 pub(super) fn presentation(
     action: &str,
@@ -163,6 +175,7 @@ pub(super) fn page_body_format(
 // Draft and comment bodies retain the general purpose conversion rules.
 enum ConfluenceBodyMap {
     Page,
+    CommentRead,
     Other,
 }
 
@@ -181,33 +194,15 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
         let source = source.as_object().ok_or(RenderError)?;
         let adf = representation(source, "atlas_doc_format")?;
         let storage = representation(source, "storage")?;
-        let mut names = BTreeMap::new();
-        if let Some(users) = source.get("resolvedUsers") {
-            if !matches!(self, Self::Page)
-                || !matches!(
-                    format,
-                    OutputContentFormat::Markdown | OutputContentFormat::Text
-                )
-                || adf.is_some() == storage.is_some()
-            {
-                return Err(RenderError);
-            }
-            let users = users.as_array().ok_or(RenderError)?;
-            if !(1..=super::MAX_DIRECTORY_USERS).contains(&users.len()) {
-                return Err(RenderError);
-            }
-            for user in users {
-                let id = user["accountId"].as_str().ok_or(RenderError)?;
-                let name = user["displayName"].as_str().ok_or(RenderError)?;
-                if user.as_object().ok_or(RenderError)?.len() != 2
-                    || !known_account_id(id)
-                    || !valid_display_name(name)
-                    || names.insert(id.to_owned(), name.to_owned()).is_some()
-                {
-                    return Err(RenderError);
-                }
-            }
-        }
+        let names = directory_hints(
+            source,
+            format,
+            match self {
+                Self::Page => adf.is_some() != storage.is_some(),
+                Self::CommentRead => adf.is_none() && storage.is_some(),
+                Self::Other => false,
+            },
+        )?;
         let use_adf = match format {
             OutputContentFormat::Markdown | OutputContentFormat::Text => adf.is_some(),
             OutputContentFormat::Adf => true,
@@ -227,13 +222,15 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
                             budget,
                             &names,
                         ),
-                        Self::Other => select_confluence_adf_bounded_with_budget(
-                            source,
-                            format,
-                            max_body_bytes,
-                            max_body_bytes,
-                            budget,
-                        ),
+                        Self::CommentRead | Self::Other => {
+                            select_confluence_adf_bounded_with_budget(
+                                source,
+                                format,
+                                max_body_bytes,
+                                max_body_bytes,
+                                budget,
+                            )
+                        }
                     }
                     .map_err(|_| RenderError)?,
                 );
@@ -254,6 +251,16 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
                             budget,
                             &names,
                         ),
+                        Self::CommentRead => {
+                            select_confluence_storage_with_mentions_bounded_with_budget(
+                                source,
+                                format,
+                                max_body_bytes,
+                                max_body_bytes,
+                                budget,
+                                &names,
+                            )
+                        }
                         Self::Other => select_confluence_storage_bounded_with_budget(
                             source,
                             format,
@@ -271,6 +278,43 @@ impl EmbeddedBodyCodec for ConfluenceBodyMap {
         }
         Ok(selected)
     }
+}
+
+// Only the provider inserts hints. The renderer additionally checks that
+// every hint is consumed by an eligible occurrence in this exact body.
+fn directory_hints(
+    source: &Map<String, Value>,
+    format: OutputContentFormat,
+    eligible: bool,
+) -> Result<BTreeMap<String, String>, RenderError> {
+    let mut names = BTreeMap::new();
+    let Some(users) = source.get("resolvedUsers") else {
+        return Ok(names);
+    };
+    if !eligible
+        || !matches!(
+            format,
+            OutputContentFormat::Markdown | OutputContentFormat::Text
+        )
+    {
+        return Err(RenderError);
+    }
+    let users = users.as_array().ok_or(RenderError)?;
+    if !(1..=super::MAX_DIRECTORY_USERS).contains(&users.len()) {
+        return Err(RenderError);
+    }
+    for user in users {
+        let id = user["accountId"].as_str().ok_or(RenderError)?;
+        let name = user["displayName"].as_str().ok_or(RenderError)?;
+        if user.as_object().ok_or(RenderError)?.len() != 2
+            || !known_account_id(id)
+            || !valid_display_name(name)
+            || names.insert(id.to_owned(), name.to_owned()).is_some()
+        {
+            return Err(RenderError);
+        }
+    }
+    Ok(names)
 }
 
 fn representation<'a>(
@@ -306,16 +350,18 @@ impl EmbeddedBodyCodec for ConfluenceBlogStorage {
         budget: &mut RenderBudget,
     ) -> Result<Option<SelectedContent>, RenderError> {
         let source = source.as_object().ok_or(RenderError)?;
+        let names = directory_hints(source, format, source.contains_key("storage"))?;
         let Some(storage) = source.get("storage") else {
             return Ok(None);
         };
         let storage = storage.as_str().ok_or(RenderError)?;
-        select_confluence_storage_bounded_with_budget(
+        select_confluence_storage_with_mentions_bounded_with_budget(
             storage,
             format,
             max_body_bytes,
             max_body_bytes,
             budget,
+            &names,
         )
         .map(Some)
         .map_err(|_| RenderError)

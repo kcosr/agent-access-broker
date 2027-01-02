@@ -14,6 +14,7 @@ mod attachment_collections;
 mod documentation;
 mod download_media_policy;
 mod execution_matrix;
+mod mention_resolution;
 mod output_content;
 mod page_properties;
 mod personal_spaces;
@@ -6436,7 +6437,7 @@ fn locator_rejects_untrusted_or_ambiguous_url_shapes() {
         "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=123456&foo=bar",
         "https://example.atlassian.net/wiki/x/abcd",
     ] {
-        let error = page_read::parse("page.view", &json!({ "url": url }), &config).unwrap_err();
+        let error = page_read::parse(&json!({ "url": url }), &config).unwrap_err();
         assert_eq!(error.reason_code(), ReasonCode::LocatorInvalid);
     }
 }
@@ -6587,6 +6588,8 @@ struct CredentialObservation {
 }
 
 struct CommentStubConfluenceBackend {
+    directory_batches: std::sync::Mutex<Vec<Vec<String>>>,
+    directory_names: BTreeMap<String, String>,
     pages: BTreeMap<String, ConfluencePage>,
     blogs: BTreeMap<String, ConfluenceBlog>,
     comments: BTreeMap<String, ConfluenceComment>,
@@ -6610,6 +6613,8 @@ impl CommentStubConfluenceBackend {
     fn page_thread() -> Self {
         let page = attachment_list_page();
         Self {
+            directory_batches: Default::default(),
+            directory_names: BTreeMap::new(),
             pages: BTreeMap::from([(page.id.clone(), page)]),
             blogs: BTreeMap::new(),
             comments: BTreeMap::from([
@@ -6795,6 +6800,26 @@ struct VerifyForbiddenBackend {
 
 #[async_trait]
 impl ConfluenceBackend for CommentStubConfluenceBackend {
+    async fn resolve_mentions(
+        &self,
+        credential: &AtlassianCredential,
+        ids: &[String],
+        reserve: Duration,
+    ) -> Result<ConfluenceDirectoryOutcome, ConfluenceBackendError> {
+        assert!(reserve >= Duration::from_millis(500));
+        self.observe("directory", credential, None, None);
+        self.directory_batches.lock().unwrap().push(ids.to_vec());
+        Ok(ConfluenceDirectoryOutcome::Users(
+            ids.iter()
+                .filter_map(|id| {
+                    self.directory_names
+                        .get(id)
+                        .map(|name| (id.clone(), name.clone()))
+                })
+                .collect(),
+        ))
+    }
+
     async fn space_by_id(
         &self,
         id: &str,

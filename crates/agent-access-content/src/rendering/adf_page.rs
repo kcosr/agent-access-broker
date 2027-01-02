@@ -296,13 +296,7 @@ fn account_id(attrs: Option<&Map<String, Value>>) -> Option<&str> {
         return None;
     }
     let id = attrs.get("id")?.as_str()?;
-    let collection = ["all", "here", "everyone"]
-        .iter()
-        .any(|s| id.eq_ignore_ascii_case(s))
-        || id.split_once(':').is_some_and(|(prefix, _)| {
-            prefix.eq_ignore_ascii_case("group") || prefix.eq_ignore_ascii_case("team")
-        });
-    (!collection).then_some(id)
+    individual_account(id)
 }
 
 #[cfg(test)]

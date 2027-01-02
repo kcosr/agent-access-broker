@@ -341,7 +341,8 @@
 .pt-action-column + .pt-action-column {
   border-left: 1px solid var(--wb-border);
 }
-.pt-action-column.pt-action-unscoped {
+.pt-action-column.pt-action-unscoped,
+.pt-action-column.pt-action-supplemental {
   grid-column: 1 / -1;
   border-top: 1px solid var(--wb-border);
   border-left: 0;
@@ -375,8 +376,11 @@
   min-width: 0;
   overflow-wrap: break-word;
 }
-/* Descriptions stay in the accessible name; two lines keep rows scannable. */
-.pt-action-list .wb-check-desc {
+.pt-action-supplemental .pt-action-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+/* Keep ordinary action rows scannable. Permission descriptions wrap in full. */
+.pt-action-column:not(.pt-action-supplemental) .pt-action-list .wb-check-desc {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;

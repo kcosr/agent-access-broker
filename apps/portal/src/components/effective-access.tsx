@@ -3,9 +3,9 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { brokerApi } from "../api";
-import type { EffectiveAccessClause, EffectiveAccessScope, EffectiveAccessResult, GrantEffectiveAccessBody, ResourceType, TokenEffectiveAccessBody } from "../types";
+import type { EffectiveAccessClause, EffectiveAccessScope, EffectiveAccessResult, GrantEffectiveAccessBody, ResourceType, SupplementalAccess, TokenEffectiveAccessBody } from "../types";
 import { ACTION_GRANT_LABEL } from "../lib/helpers";
-import { mergeEffectiveAccess } from "../lib/access";
+import { mergeEffectiveAccess, mergeSupplementalAccess } from "../lib/access";
 import { ActionName } from "./action-name";
 import { ServiceLabel } from "./service-label";
 import { clauseLabel, coverageLabels } from "../lib/resource-labels";
@@ -86,6 +86,33 @@ function ActionList({ actions }: { actions: string[] }) {
 
 /** Rows naming more actions than this start collapsed to their count. */
 const LISTED_ACTIONS = 6;
+
+const permissionStates = {
+  at_invocation: "Verified at invocation",
+  not_usable: "Not usable with this read",
+  unknown: "Unknown"
+};
+
+/** Retain empty and unknown proofs separately, outside executable action counts. */
+export function SupplementalCoverage({ items }: { items: SupplementalAccess[] }) {
+  const types = useResourceTypes();
+  return (
+    <div className="flex flex-col gap-2">
+      {mergeSupplementalAccess(items).map((row) => (
+        <div key={JSON.stringify([row.service, row.permission, row.actions, row.executionContext, row.credentialMode])}>
+          <span className="wb-mono">{row.service} · {row.permission}</span> · {permissionStates[row.state]}
+          <div className="pt-clause-note">{row.executionContext} · {row.domain} · {row.credentialMode}</div>
+          <ActionList actions={row.actions} />
+          {row.state === "at_invocation" && row.coverage ? (
+            <ul className="pt-clauses">
+              {coverageLabels(types, { scope: "location", ...row.coverage }).map((label, index) => <li key={index}>{label}</li>)}
+            </ul>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 /**
  * What a grant or token allows now, as a compact table: one row per set of
@@ -168,6 +195,12 @@ export function EffectiveAccessSummary({
           ))}
         </table>
       )}
+      {result.supplementalPermissions?.length ? (
+        <section>
+          <h4 className="wb-label-caps">Supplemental permissions</h4>
+          <SupplementalCoverage items={result.supplementalPermissions} />
+        </section>
+      ) : null}
     </div>
   );
 }

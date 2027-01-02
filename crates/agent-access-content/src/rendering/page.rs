@@ -14,7 +14,7 @@ const MAX_ID: usize = 256;
 const MAX_KEY: usize = 512;
 const MAX_VALUE: usize = 16 * 1024;
 const MAX_PROPERTIES: usize = 128 * 1024;
-const MAX_CANDIDATES: usize = 100;
+pub(super) const MAX_CANDIDATES: usize = 100;
 const MISSING_USER: &str = "[user]";
 
 /// The optional, operation-local observation of one authorized page source.

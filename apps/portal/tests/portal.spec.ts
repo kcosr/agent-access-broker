@@ -2975,6 +2975,7 @@ function brokerSecrets(root: string) {
     csrfKey: path.join(root, "csrf-key"),
     passwordPepper: path.join(root, "password-pepper"),
     auditToken: path.join(root, "audit-token"),
+    lookupToken: path.join(root, "lookup-token"),
     gitToken: path.join(root, "git-token"),
     trustedCaller: path.join(root, "trusted-caller")
   };
@@ -3016,6 +3017,108 @@ test("Jira account access is granted separately from project actions", async ({ 
     actions: ["account.view"], credentialMode: "per_user", resources: { resourceIds: [], resourceGroupIds: [] }
   });
   await expect(page).toHaveURL(/\/ui\/admin\/policies\?grant=jira-account$/);
+});
+
+test("Confluence grants store one scoped permission independently of read actions", async ({ page }) => {
+  const errors = watchPageErrors(page);
+  await signInAsAdmin(page);
+  await page.goto(`${baseUrl}/ui/admin/policies`);
+  await browserManagementRequest(page, "/v1/admin/policy/resources", { method: "POST", body: {
+    id: "mention-space", displayName: "Mention space", resourceType: "confluence_space",
+    selector: { kind: "exact", value: "MENTIONS" }, allowedExecutionContexts: ["default"], enabled: true
+  } });
+  await page.goto(`${baseUrl}/ui/admin/policies/new`);
+  const editor = grantEditor(page);
+  await page.getByLabel("Grant ID").fill("automatic-mentions");
+  await addGrantSubject(page, "User", "admin", /^admin/);
+  await editor.service.selectOption("confluence");
+  const supplemental = page.getByRole("group", { name: "Supplemental permissions", exact: true });
+  const permission = supplemental.getByRole("checkbox", { name: "Resolve mentions", exact: true });
+  await expect(supplemental.getByRole("checkbox")).toHaveCount(1);
+  await expect(permission).toHaveAccessibleDescription("Automatically fill in missing names on pages, blogs, comments and replies the reader can access.");
+  await expect(permission).not.toBeChecked();
+  const search = page.getByRole("searchbox", { name: "Filter actions", exact: true });
+  await search.fill("mentions.resolve");
+  await permission.check();
+  await search.fill("page.view");
+  const read = page.getByRole("checkbox", { name: "page.view", exact: true });
+  await expect(read).not.toBeChecked();
+  await read.check();
+  await page.getByRole("button", { name: "Select none of the matching read-only actions", exact: true }).click();
+  await search.fill("Resolve mentions");
+  await expect(permission).toBeChecked();
+  await search.fill("");
+  await expect(page.getByRole("checkbox", { name: "account.view", exact: true })).toBeDisabled();
+  await expect(page.locator("#grant-service")).toContainText("Requires a matching read");
+  await editor.resources.getByRole("checkbox", { name: /^Mention space/ }).check();
+  await editor.create.click();
+  await expect(page).toHaveURL(/\/ui\/admin\/policies\?grant=automatic-mentions$/);
+  const detail = page.getByRole("region", { name: "Supplemental permissions", exact: true });
+  await expect(detail).toContainText("mentions.resolve");
+  await expect(detail).toContainText("blog.view");
+  await expect(detail).toContainText("page.view");
+  const path = "/v1/admin/policy/grants/automatic-mentions";
+  expect(await browserManagementRequest(page, path)).toMatchObject({
+    service: "confluence", actions: ["mentions.resolve"], credentialMode: "service",
+    resources: { resourceIds: ["mention-space"], resourceGroupIds: [] }
+  });
+  await page.goto(`${baseUrl}/ui/admin/policies/automatic-mentions/edit`);
+  await expect(permission).toBeChecked();
+  await expect(read).not.toBeChecked();
+  await browserManagementRequest(page, path + "?expectedVersion=1", { method: "DELETE" });
+  await browserManagementRequest(page, "/v1/admin/policy/resources/mention-space?expectedVersion=1", { method: "DELETE" });
+  expect(errors).toEqual([]);
+});
+
+test("emptying and restoring a Confluence resource group revokes and restores both page reads and mention resolution", async ({ page }) => {
+  await signInAsAdmin(page);
+  await page.goto(`${baseUrl}/ui/admin/policies`);
+  const policy = "/v1/admin/policy";
+  const space = "mention-group-space";
+  const group = "mention-readers-spaces";
+  const grant = "mention-group-reader";
+  const actions = ["page.view", "mentions.resolve"];
+  const preview = () => browserManagementRequest<{ access: unknown[]; supplementalPermissions?: unknown[] }>(
+    page, "/v1/admin/principals/admin/agent-token-effective-access", { method: "POST", body: {
+      readOnly: true, allowedExecutionContexts: ["default"], allowedServices: ["confluence"],
+      serviceRestrictions: { confluence: { actions } }
+    } }
+  );
+  const expectAccess = async () => expect(await preview()).toMatchObject({
+    access: [{ service: "confluence", action: "page.view" }],
+    supplementalPermissions: [{ permission: "mentions.resolve", action: "page.view", state: "at_invocation" }]
+  });
+  let version = 1;
+  const setMembers = async (includedResourceIds: string[]) => {
+    const { record } = await browserManagementRequest<{ record: { version: number } }>(page, `${policy}/resource-groups/${group}`, {
+      method: "PATCH", body: { expectedVersion: version, includedResourceIds }
+    });
+    expect(record).toMatchObject({ version: version + 1, includedResourceIds });
+    version = record.version;
+  };
+  await browserManagementRequest(page, `${policy}/resources`, { method: "POST", body: {
+    id: space, resourceType: "confluence_space", selector: { kind: "exact", value: "GROUPMENTIONS" }, allowedExecutionContexts: ["default"]
+  } });
+  await browserManagementRequest(page, `${policy}/resource-groups`, { method: "POST", body: {
+    id: group, name: "Mention spaces", includedResourceIds: [space], excludedResourceIds: []
+  } });
+  await browserManagementRequest(page, `${policy}/grants`, { method: "POST", body: {
+    grantId: grant, subjects: ["user:admin"], service: "confluence", actions, executionContexts: ["default"],
+    credentialMode: "service", resources: { resourceGroupIds: [group] }
+  } });
+  try {
+    await expectAccess();
+    await setMembers([]);
+    const empty = await preview();
+    expect(empty.access).toEqual([]);
+    expect(empty.supplementalPermissions ?? []).toEqual([]);
+    await setMembers([space]);
+    await expectAccess();
+  } finally {
+    await browserManagementRequest(page, `${policy}/grants/${grant}?expectedVersion=1`, { method: "DELETE" });
+    await browserManagementRequest(page, `${policy}/resource-groups/${group}?expectedVersion=${version}`, { method: "DELETE" });
+    await browserManagementRequest(page, `${policy}/resources/${space}?expectedVersion=1`, { method: "DELETE" });
+  }
 });
 
 test("grant action columns preserve hidden selections and show write capability", async ({ page }, testInfo) => {
@@ -3188,6 +3291,7 @@ async function writeBrokerFixture(root: string, port: number) {
   await fs.writeFile(secrets.csrfKey, base64UrlByte(5));
   await fs.writeFile(secrets.passwordPepper, base64UrlByte(6));
   await fs.writeFile(secrets.auditToken, "audit-service-token");
+  await fs.writeFile(secrets.lookupToken, "confluence-lookup-token");
   await fs.writeFile(secrets.gitToken, "git-service-token");
   await fs.writeFile(secrets.trustedCaller, "portal-test-managed-client");
   await writeBrokerConfig(root, port);
@@ -3304,6 +3408,12 @@ connection = "jira"
 type = "basic_api_token"
 username_ref = "file:${secrets.auditToken}"
 token_ref = "file:${secrets.auditToken}"
+
+[credentials.lookup.confluence]
+type = "basic_api_token"
+username_ref = "file:${secrets.lookupToken}"
+token_ref = "file:${secrets.lookupToken}"
+read_only = true
 
 [credentials.service.gitlab_git]
 type = "bearer_token"

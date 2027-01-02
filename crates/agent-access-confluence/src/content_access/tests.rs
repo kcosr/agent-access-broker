@@ -873,7 +873,7 @@ async fn admitted_inputs(
 #[tokio::test]
 async fn every_point_action_admits_its_complete_operation_and_rechecks_current_location() {
     let descriptor = confluence_descriptor(&config());
-    assert_eq!(descriptor.actions.len(), 66);
+    assert_eq!(descriptor.actions.len(), 65);
     let mut count = 0;
     let mut handles = 0;
     for action in descriptor.actions.iter().filter(|action| {
@@ -915,7 +915,7 @@ async fn every_point_action_admits_its_complete_operation_and_rechecks_current_l
         handles += usize::from(consumes_draft_handle(&action.action));
         count += 1;
     }
-    assert_eq!(count, 60);
+    assert_eq!(count, 59);
     assert_eq!(handles, 16);
 }
 

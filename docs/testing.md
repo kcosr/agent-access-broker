@@ -528,15 +528,21 @@ message. Host `tests::jira_plain_schemas`, `tests::confluence_plain_schemas`,
 projections through stdio MCP, HTTP MCP, JSON send and OpenAPI, and confirm that
 providers still refuse invalid relationships accepted by published schemas.
 
-For Confluence page reading, use synthetic storage and ADF bodies. The content
-tests cover migrated documents, visibility, table shapes and rendering limits.
-The provider's `tests::page_properties` checks the selected format, bounded
-property groups and directory results. `backend::directory` exercises the
-single bulk request, access checks and response limits. Host
-`tests::confluence_page_mentions` and OAuth fixtures check companion grants,
-missing consent, HTTP denials and final location checks. The CLI
-`confluence_smoke::page_properties` tests drive the page options and direct
-read. These tests use local services and require no tenant credentials.
+Confluence read tests use synthetic storage and ADF, with no tenant credentials.
+Content tests cover migrated documents, visibility, table shapes, rendering
+limits and strict storage inspection. Provider `tests::page_properties` and
+`tests::mention_resolution` cover all eligible reads, native fidelity, body
+limits, ordered batches and whole-result fallback. `backend::directory`
+exercises the single bulk request, access checks and response limits.
+
+The SDK and core containment tests use a synthetic service to check bindings,
+same-mode permission proofs, missing lineage, preview and token restrictions.
+Host `tests::confluence_page_mentions` and OAuth fixtures cover automatic
+resolution, access denials, missing consent, discovery and final location
+checks. CLI `confluence_smoke::page_properties` checks automatic lookup,
+native storage and direct-call refusals. For an upgrade also rehearse
+[policy loading and rollback](operator-guide.md#confluence-policy-preflight)
+on an isolated restore.
 
 The `confluence_smoke::plain_inputs` CLI fixture also drives real stdio MCP,
 generic invocation and JSON send, including omitted inputs, locator alternatives,
@@ -660,6 +666,11 @@ resource/user groups, nested navigation, service actions, imports, personal
 credentials, audit-search links, keyboard expansion, loading, and retry. A
 real-broker browser regression creates a resource group, searches its name and
 member selector, and opens its persisted details.
+
+The portal's `portal.spec.ts` and `token-page.spec.ts` cover explicit
+supplemental permission selection, independent action controls, a
+permission-only selection and a read-only token combining the permission
+with a read. The picker presents one choice across page and blog scopes.
 
 Portal unit and mocked browser tests preserve supplemental Git action metadata,
 tag-only staged token selections and editable resource restrictions when compound

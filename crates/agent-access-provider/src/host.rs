@@ -461,6 +461,23 @@ impl fmt::Debug for CompanionReads {
     }
 }
 
+/// Policy-only permissions proved on this request's owner and selected mode.
+/// The empty default authorizes no enhancement.
+#[derive(Clone, Default)]
+pub struct SupplementalPermissions(pub(crate) BTreeSet<String>);
+
+impl From<BTreeSet<String>> for SupplementalPermissions {
+    fn from(ids: BTreeSet<String>) -> Self {
+        Self(ids)
+    }
+}
+
+impl fmt::Debug for SupplementalPermissions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SupplementalPermissions(..)")
+    }
+}
+
 /// The host's admission decision for one operation: the admitted context, the
 /// caller's inputs and the execution and lookup material it selected.
 ///
@@ -468,7 +485,8 @@ impl fmt::Debug for CompanionReads {
 /// fails to compile until the host provides it. The `universal_reach` field
 /// intentionally requires every constructor to supply the host's proof;
 /// constructors that do not compute it must pass false. Pass an empty set
-/// for `authorized_companion_reads` when no direct read was proved.
+/// for `authorized_companion_reads` and `authorized_supplemental_permissions`
+/// when the corresponding proofs are absent.
 #[derive(Debug)]
 pub struct AdmittedRequestParts {
     pub service: String,
@@ -485,6 +503,8 @@ pub struct AdmittedRequestParts {
     pub universal_reach: bool,
     /// Only declared direct reads proved on the exact resources in the selected mode.
     pub authorized_companion_reads: CompanionReads,
+    /// Only separately granted permissions proved for this primary read.
+    pub authorized_supplemental_permissions: SupplementalPermissions,
     pub inputs: Value,
     pub execution: ExecutionAccess,
     /// Delegated lookup access holds the same lease as delegated
@@ -505,6 +525,7 @@ pub fn admitted_request(parts: AdmittedRequestParts) -> AdmittedRequest {
         authority,
         universal_reach,
         authorized_companion_reads,
+        authorized_supplemental_permissions,
         inputs,
         execution,
         lookup_access,
@@ -520,6 +541,7 @@ pub fn admitted_request(parts: AdmittedRequestParts) -> AdmittedRequest {
             authority,
             universal_reach,
             authorized_companion_reads,
+            authorized_supplemental_permissions,
         ),
         inputs,
         execution,

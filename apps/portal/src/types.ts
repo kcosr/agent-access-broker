@@ -150,6 +150,15 @@ export type AgentTokenOptions = {
 
 export type AgentTokenMcpEndpoint = { url: string };
 
+/** One policy selection can enhance multiple reads with different scopes. */
+export type SupplementalPermission = {
+  id: string;
+  label: string;
+  description: string;
+  readOnly: boolean;
+  bindings: { resourceScope: string; actions: string[]; credentialModes: string[] }[];
+};
+
 /**
  * A service the principal holds grants for. Display name and broker hosts do
  * not depend on the caller's execution context (unlike agent discovery).
@@ -161,6 +170,7 @@ export type AgentTokenServiceOption = {
   brokerHosts: string[];
   executionContexts: string[];
   actions: AgentTokenActionOption[];
+  supplementalPermissions?: (SupplementalPermission & { executionContexts: string[] })[];
 };
 
 export type EffectiveAccessClause = { included: ScalarResourceSelector[]; excluded: ScalarResourceSelector[]; excludedRequests?: EffectiveAccessClause[] };
@@ -192,7 +202,21 @@ export type NormalizedResourceLocation = {
   resourceType: ResourceType; selector: ResourceSelector; locationKind: string;
   verification: "not_checked";
 };
-export type EffectiveAccessResult = { policyGeneration: number; access: EffectiveAccessItem[] };
+export type SupplementalAccess = {
+  service: string;
+  permission: string;
+  action: string;
+  executionContext: string;
+  credentialMode: string;
+  domain: string;
+  state: "not_usable" | "at_invocation" | "unknown";
+  coverage?: LocationAccessDetail;
+};
+export type EffectiveAccessResult = {
+  policyGeneration: number;
+  access: EffectiveAccessItem[];
+  supplementalPermissions?: SupplementalAccess[];
+};
 export type GrantEffectiveAccessBody = { service: string; credentialMode: string; actions: string[]; executionContexts: string[]; resources: ResourceSelection };
 export type TokenEffectiveAccessBody = Pick<AgentTokenIssueBody, "readOnly" | "allowedServices" | "allowedExecutionContexts" | "serviceRestrictions">;
 export type ResourceUsage = { kind: string; id: string; service?: string | null; principalId?: string | null; viaGroupId?: string | null; effect?: string | null };
@@ -880,6 +904,7 @@ export type PolicyServiceCatalog = {
   credentialVerificationSupported?: boolean;
   credentialVerificationInputs?: string[];
   actions: PolicyActionCatalog[];
+  supplementalPermissions?: SupplementalPermission[];
   resourceScopes: Record<string, PolicyScopeCatalog>;
   /** Configured combined invocation allowance; no live usage is exposed here. */
   aggregateInvocationLimit?: { requests: number; windowSeconds: number };

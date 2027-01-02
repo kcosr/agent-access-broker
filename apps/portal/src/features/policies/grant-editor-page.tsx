@@ -46,6 +46,7 @@ import {
 import { FieldGroup, FormError } from "../../components/form";
 import { DiscardChangesDialog } from "../../components/discard-changes-dialog";
 import { EffectiveAccessPanel } from "../../components/effective-access";
+import { policyChoices } from "../../lib/grant-actions";
 import { GrantActionSelector, WriteCapability } from "../../components/grant-actions";
 import { COMMAND_CHECK_CAVEAT } from "../../lib/import-command";
 import { GrantResourcePicker } from "../../components/resource-picker";
@@ -465,6 +466,7 @@ function SubjectsSection({ draft, catalog, readonly, update, messages }: Section
 
 function ServiceSection({ draft, catalog, readonly, lockService, update, messages }: SectionProps & { catalog: PolicyCatalogResult | null; lockService: boolean }) {
   const service = policyService(catalog, draft.service);
+  const choices = policyChoices(service);
   const credentialModes = commonCredentialModes(service, draft.actions);
   const supported = commonSupportedCredentialModes(service, draft.actions);
   const modeOptions = uniqueSortedOptions(draft.actions.length > 0 ? supported : credentialModes, draft.credentialMode);
@@ -495,7 +497,7 @@ function ServiceSection({ draft, catalog, readonly, lockService, update, message
       title="Service and actions"
       subtitle="The service, the actions granted on it, and the credential they use."
       id={sectionElementId("service")}
-      actions={service ? <WriteCapability available={service.actions} selected={draft.actions} /> : undefined}
+      actions={service ? <WriteCapability available={choices} selected={draft.actions} /> : undefined}
     >
       <div className="pt-card-body">
         <Field label="Service" hint={lockService ? "Service policy managers cannot move a grant to another service." : undefined}>
@@ -510,7 +512,7 @@ function ServiceSection({ draft, catalog, readonly, lockService, update, message
           </Select>
         </Field>
         {service ? (
-          <GrantActionSelector key={service.service} available={service.actions} selected={draft.actions} separateUnscoped disabled={readonly} commandCaveatId={commandChecked ? caveatId : undefined} onChange={setActions} />
+          <GrantActionSelector key={service.service} available={choices} selected={draft.actions} separateUnscoped disabled={readonly} commandCaveatId={commandChecked ? caveatId : undefined} onChange={setActions} />
         ) : (
           <p className="pt-prose">Choose a service to select its actions.</p>
         )}

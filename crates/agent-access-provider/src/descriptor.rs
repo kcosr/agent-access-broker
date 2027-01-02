@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod supplemental;
+pub use supplemental::SupplementalPermissionDescriptor;
+
 const PROJECT_KEY_VERIFICATION_INPUT: &str = "projectKey";
 const JOB_VERIFICATION_INPUTS: [&str; 2] = ["controller", "job"];
 
@@ -44,6 +47,8 @@ pub struct ServiceDescriptor {
     /// Resource scope names mapped to the resource type each one authorizes.
     pub resource_scopes: BTreeMap<String, ResourceScopeCapabilities>,
     pub actions: Vec<ActionDescriptor>,
+    /// Policy-only permissions for optional enhancements of declared reads.
+    pub supplemental_permissions: Vec<SupplementalPermissionDescriptor>,
     pub credentials: CredentialDescriptor,
     /// Largest embedded upstream body the broker renders for this service.
     pub presentation_body_limit: Option<u64>,
@@ -373,6 +378,18 @@ impl CredentialProfile {
 }
 
 impl ActionDescriptor {
+    fn is_native_scoped_json_read(&self) -> bool {
+        self.read_only
+            && self.resource_scope.is_some()
+            && self.native_search.is_none()
+            && !self.requires_resource_attributes
+            && matches!(self.io, ActionIo::Json)
+            && matches!(
+                self.scoped_mcp_name_source,
+                ScopedMcpNameSource::CanonicalAction
+            )
+    }
+
     /// Raw adapter-selected name before the narrower scoped MCP profile is applied.
     pub fn raw_scoped_mcp_name(&self) -> Option<&str> {
         match &self.scoped_mcp_name_source {
@@ -678,6 +695,7 @@ impl ServiceDescriptor {
             surface: ServiceSurface::Invoke,
             resource_scopes: BTreeMap::new(),
             actions: Vec::new(),
+            supplemental_permissions: Vec::new(),
             credentials: CredentialDescriptor::default(),
             presentation_body_limit: None,
             preferred_output_content_format: None,
@@ -815,7 +833,7 @@ impl ServiceDescriptor {
         matches!(self.surface, ServiceSurface::Gateway { .. })
     }
 
-    /// Wire projection returned by capability discovery.
+    /// Full wire projection, including management-only permission choices.
     pub fn capabilities(&self) -> ServiceCapabilities {
         let (surface, gateway_kind) = match &self.surface {
             ServiceSurface::Invoke => ("invoke".to_string(), None),
@@ -831,6 +849,7 @@ impl ServiceDescriptor {
             credential_verification_supported: self.credentials.verification_supported,
             scope_types: self.resource_scopes.keys().cloned().collect(),
             resource_scopes: self.resource_scopes.clone(),
+            supplemental_permissions: self.supplemental_permission_capabilities(),
             actions: self
                 .actions
                 .iter()
@@ -963,6 +982,7 @@ impl ServiceDescriptor {
                 ));
             }
         }
+        self.validate_supplemental_permissions(&mut errors);
         let mut actions = BTreeSet::new();
         for action in &self.actions {
             let name = &action.action;
@@ -1085,18 +1105,7 @@ impl ServiceDescriptor {
                 ));
             }
             if !action.companion_read_actions.is_empty() {
-                let ordinary_read = |candidate: &ActionDescriptor| {
-                    candidate.read_only
-                        && candidate.resource_scope.is_some()
-                        && candidate.native_search.is_none()
-                        && !candidate.requires_resource_attributes
-                        && matches!(candidate.io, ActionIo::Json)
-                        && matches!(
-                            candidate.scoped_mcp_name_source,
-                            ScopedMcpNameSource::CanonicalAction
-                        )
-                };
-                if !ordinary_read(action) {
+                if !action.is_native_scoped_json_read() {
                     errors.push(format!(
                         "{service}.{name} companion reads require a native ordinary scoped JSON read without private resource attributes"
                     ));
@@ -1113,7 +1122,8 @@ impl ServiceDescriptor {
                         continue;
                     }
                     if self.action(companion).is_none_or(|target| {
-                        !ordinary_read(target) || target.resource_scope != action.resource_scope
+                        !target.is_native_scoped_json_read()
+                            || target.resource_scope != action.resource_scope
                     }) {
                         errors.push(format!(
                             "{service}.{name} companion read {companion} must name a native ordinary scoped JSON read in the same service and resource scope"
@@ -1456,6 +1466,7 @@ mod tests {
                 ),
             )]),
             actions,
+            supplemental_permissions: Vec::new(),
             credentials: CredentialDescriptor::without_execution_credential(),
             presentation_body_limit: None,
             preferred_output_content_format: None,
